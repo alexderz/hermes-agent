@@ -1,0 +1,1066 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Design Gate — Session Roles (Hermes)</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --surface: #121821;
+    --surface-2: #18212d;
+    --surface-3: #1e2938;
+    --border: #263345;
+    --border-strong: #33465e;
+    --text: #e6edf6;
+    --text-2: #9fb0c4;
+    --text-3: #6e8199;
+    /* Peacock / jewel-tone palette */
+    --teal-bg: #0d3b3e;
+    --teal-fg: #5eead4;
+    --teal-bd: #146c66;
+    --amethyst-bg: #2a1c47;
+    --amethyst-fg: #c4b5fd;
+    --amethyst-bd: #5b37a6;
+    --sapphire-bg: #132c4c;
+    --sapphire-fg: #7dd3fc;
+    --sapphire-bd: #1f5a96;
+    --amber-bg: #3b2a0e;
+    --amber-fg: #fcd34d;
+    --amber-bd: #855a14;
+    --ruby-bg: #3f151d;
+    --ruby-fg: #fda4af;
+    --ruby-bd: #8f2438;
+    --emerald-bg: #0f3827;
+    --emerald-fg: #6ee7b7;
+    --emerald-bd: #19744f;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  .page {
+    width: 100%;
+    max-width: 820px;
+    margin: 0 auto;
+    padding: 20px 16px 40px;
+  }
+
+  /* Header */
+  .gate-header {
+    background: linear-gradient(135deg, #101b27 0%, #141c2c 60%, #19172e 100%);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: 18px 18px 16px;
+    margin-bottom: 20px;
+  }
+  .gate-eyebrow {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--teal-fg);
+    margin-bottom: 6px;
+  }
+  .gate-header h1 {
+    margin: 0 0 8px;
+    font-size: 22px;
+    line-height: 1.25;
+    color: #f4f8fc;
+  }
+  .gate-subtitle {
+    margin: 0 0 12px;
+    color: var(--text-2);
+    font-size: 13.5px;
+  }
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .meta-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text-2);
+  }
+  .sketch-note {
+    font-size: 12px;
+    color: var(--sapphire-fg);
+    background: var(--sapphire-bg);
+    border: 1px solid var(--sapphire-bd);
+    border-radius: 8px;
+    padding: 8px 11px;
+  }
+
+  /* Section chrome */
+  section.block {
+    margin-bottom: 22px;
+  }
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+    margin: 0 0 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .sec-head h2 {
+    margin: 0;
+    font-size: 16px;
+    color: #f1f5f9;
+  }
+  .sec-head .sec-tag {
+    font-size: 11px;
+    color: var(--text-3);
+    font-family: var(--font-mono);
+  }
+  .sec-desc {
+    margin: 0 0 12px;
+    font-size: 13px;
+    color: var(--text-2);
+  }
+
+  /* Grids that collapse cleanly to 1 column at 390px */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 720px) {
+    .grid-3 { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 640px) {
+    .grid-2 { grid-template-columns: minmax(0, 1fr); }
+    .page { padding: 14px 12px 32px; }
+    .gate-header { padding: 14px; }
+    .gate-header h1 { font-size: 19px; }
+  }
+
+  /* Phone / App frames */
+  .frame {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    min-width: 0;
+  }
+  .frame.recommended {
+    border-color: var(--teal-bd);
+    box-shadow: 0 0 0 1px rgba(94, 234, 212, 0.16);
+  }
+  .frame-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text-2);
+    min-width: 0;
+  }
+  .frame-bar .label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .badge-rec {
+    flex-shrink: 0;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--teal-bg);
+    color: var(--teal-fg);
+    border: 1px solid var(--teal-bd);
+  }
+  .badge-alt {
+    flex-shrink: 0;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface-3);
+    color: var(--text-3);
+    border: 1px solid var(--border);
+  }
+
+  /* Sidebar mockup rows (390px phone proportions) */
+  .sidebar-list {
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .sidebar-group-title {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--text-3);
+    padding: 4px 8px 2px;
+  }
+  .s-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 8px;
+    border-radius: 7px;
+    background: transparent;
+    border: 1px solid transparent;
+    min-width: 0;
+  }
+  .s-row.active {
+    background: var(--surface-2);
+    border-color: var(--border);
+  }
+  .s-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .s-dot.idle { background: #3b4b60; }
+  .s-dot.unread { background: #34d399; }
+  .s-dot.working { background: #38bdf8; }
+  .s-title {
+    min-width: 0;
+    flex: 1;
+    font-size: 13px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .s-row.muted-row .s-title { color: var(--text-2); }
+
+  /* Role indicator variants */
+  /* Variant A: trailing jewel-tone pill */
+  .pill {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1.1;
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+    max-width: 82px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pill.owner {
+    background: var(--teal-bg);
+    color: var(--teal-fg);
+    border: 1px solid var(--teal-bd);
+  }
+  .pill.orch {
+    background: var(--amethyst-bg);
+    color: var(--amethyst-fg);
+    border: 1px solid var(--amethyst-bd);
+  }
+  .pill.custom {
+    background: var(--sapphire-bg);
+    color: var(--sapphire-fg);
+    border: 1px solid var(--sapphire-bd);
+  }
+
+  /* Variant B: leading compact tag */
+  .lead-tag {
+    flex-shrink: 0;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 4px;
+    letter-spacing: 0.02em;
+  }
+  .lead-tag.owner {
+    background: var(--teal-bg);
+    color: var(--teal-fg);
+    border: 1px solid var(--teal-bd);
+  }
+  .lead-tag.orch {
+    background: var(--amethyst-bg);
+    color: var(--amethyst-fg);
+    border: 1px solid var(--amethyst-bd);
+  }
+
+  /* Variant C: muted trailing label + colored dot */
+  .inline-dot-label {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .mini-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .mini-dot.owner { background: var(--teal-fg); }
+  .mini-dot.orch { background: var(--amethyst-fg); }
+
+  .variant-notes {
+    padding: 8px 11px 10px;
+    border-top: 1px solid var(--border);
+    background: rgba(11, 15, 20, 0.45);
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+  .variant-notes strong { color: var(--text); }
+
+  /* Chat transcript mock */
+  .chat-body {
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .msg {
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12.5px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .msg-user {
+    background: var(--surface-3);
+    border: 1px solid var(--border-strong);
+    color: #f1f5f9;
+  }
+  .msg-sys {
+    background: #101925;
+    border: 1px solid var(--border);
+    color: var(--text-2);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    white-space: pre-wrap;
+  }
+  .msg-agent {
+    background: #121c27;
+    border: 1px solid var(--teal-bd);
+    color: var(--text);
+  }
+  .msg-err {
+    background: var(--ruby-bg);
+    border: 1px solid var(--ruby-bd);
+    color: var(--ruby-fg);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    white-space: pre-wrap;
+  }
+  .msg-role-tag {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-3);
+    margin-bottom: 3px;
+  }
+  .cmd-code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--teal-fg);
+  }
+
+  /* CLI block */
+  .cli-box {
+    background: #090d12;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-2);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    margin-top: 10px;
+  }
+  .cli-prompt { color: var(--teal-fg); }
+  .cli-ok { color: var(--emerald-fg); }
+
+  /* State cards */
+  .state-strip {
+    margin-top: 12px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 680px) {
+    .state-strip { grid-template-columns: minmax(0, 1fr); }
+  }
+  .state-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 11px;
+    font-size: 12px;
+    min-width: 0;
+  }
+  .state-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 700;
+    font-size: 12px;
+    margin-bottom: 4px;
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .status-pill.ok { background: var(--emerald-bg); color: var(--emerald-fg); border: 1px solid var(--emerald-bd); }
+  .status-pill.warn { background: var(--amber-bg); color: var(--amber-fg); border: 1px solid var(--amber-bd); }
+  .status-pill.err { background: var(--ruby-bg); color: var(--ruby-fg); border: 1px solid var(--ruby-bd); }
+
+  /* Scope table (desktop columns + stacked key-value cards at <= 560px) */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+  table.scope-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    table-layout: fixed;
+  }
+  table.scope-table col.col-comp { width: 24%; }
+  table.scope-table col.col-loc { width: 28%; }
+  table.scope-table col.col-ship { width: 48%; }
+  table.scope-table th, table.scope-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+    overflow-wrap: break-word;
+    word-break: normal;
+  }
+  table.scope-table th {
+    background: var(--surface-2);
+    color: var(--text-2);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  table.scope-table tr:last-child td { border-bottom: none; }
+  table.scope-table td::before { display: none; }
+  @media (max-width: 560px) {
+    .table-wrap {
+      overflow-x: visible;
+      border: none;
+      background: transparent;
+      border-radius: 0;
+    }
+    table.scope-table,
+    table.scope-table tbody,
+    table.scope-table tr,
+    table.scope-table td {
+      display: block;
+      width: 100%;
+    }
+    table.scope-table thead,
+    table.scope-table colgroup {
+      display: none;
+    }
+    table.scope-table tr {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    table.scope-table tr:last-child {
+      margin-bottom: 0;
+    }
+    table.scope-table td {
+      padding: 4px 0;
+      border-bottom: none;
+      overflow-wrap: anywhere;
+    }
+    table.scope-table td:first-child {
+      padding-top: 0;
+      padding-bottom: 6px;
+      margin-bottom: 4px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    table.scope-table td[data-label]::before {
+      display: block;
+      content: attr(data-label);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-3);
+      margin-bottom: 2px;
+    }
+  }
+  code {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    background: var(--surface-3);
+    padding: 1px 4px;
+    border-radius: 4px;
+    color: var(--teal-fg);
+  }
+
+  .scope-split {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 12px;
+  }
+  @media (max-width: 640px) {
+    .scope-split { grid-template-columns: minmax(0, 1fr); }
+  }
+  .scope-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    min-width: 0;
+  }
+  .scope-card h3 {
+    margin: 0 0 8px;
+    font-size: 13px;
+    color: var(--text);
+  }
+  .scope-card ul {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  .scope-card li { margin-bottom: 4px; }
+  .dropped {
+    text-decoration: line-through;
+    color: var(--text-3);
+  }
+
+  /* Guardrails & Gate checklist */
+  .guardrail-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 640px) {
+    .guardrail-list { grid-template-columns: minmax(0, 1fr); }
+  }
+  .guardrail {
+    background: var(--amber-bg);
+    border: 1px solid var(--amber-bd);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 12.5px;
+    color: #fde68a;
+  }
+  .guardrail strong { display: block; color: var(--amber-fg); margin-bottom: 3px; }
+
+  .checklist {
+    background: var(--surface);
+    border: 1px solid var(--teal-bd);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .checklist h3 {
+    margin: 0 0 8px;
+    font-size: 13.5px;
+    color: var(--teal-fg);
+  }
+  .check-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+    color: var(--text);
+  }
+  .check-item:last-child { border-bottom: none; }
+  .check-box {
+    flex-shrink: 0;
+    width: 15px;
+    height: 15px;
+    margin-top: 2px;
+    border-radius: 4px;
+    border: 1.5px solid var(--teal-fg);
+    background: rgba(13, 59, 62, 0.5);
+  }
+
+  /* Footer */
+  footer.gate-footer {
+    margin-top: 24px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text-3);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- 1. HEADER -->
+  <header class="gate-header">
+    <div class="gate-eyebrow">
+      <span>Single Design Gate</span>
+      <span>•</span>
+      <span>Plan + Spec + Mockup</span>
+    </div>
+    <h1>Session Roles — Per-Chat Behavioral Posture</h1>
+    <p class="gate-subtitle">
+      Named markdown roles injected cleanly into each tagged chat's system prompt, visible on the narrow phone sidebar, centrally updatable on next turn, and strictly excluded from delegated subagents.
+    </p>
+    <div class="chip-row">
+      <span class="meta-chip">apps/desktop (0.23 Webapp · 390px + desktop)</span>
+      <span class="meta-chip">In-chat /role slash command</span>
+      <span class="meta-chip">CLI: hermes role</span>
+      <span class="meta-chip">Tool: session_role</span>
+    </div>
+    <div class="sketch-note">
+      <strong>Design sketches, not live app screenshots:</strong> Every phone sidebar and transcript panel below is sketched directly from <code>docs/session-roles/ux.md</code> and <code>docs/session-roles/mockup.md</code> against verified <code>apps/desktop</code> slots (<code>SESSION_ROW_AREAS</code>).
+    </div>
+  </header>
+
+  <!-- 2. BEFORE -> AFTER PHONE SIDEBAR + CHAT VIEW -->
+  <section class="block">
+    <div class="sec-head">
+      <h2>Before → After: Narrow Phone Sidebar (390px) &amp; In-Chat Flows</h2>
+      <span class="sec-tag">SRL-01 · SRL-02 · SRL-03 · SRL-04 · SRL-05 · SRL-06 · SRL-07</span>
+    </div>
+    <p class="sec-desc">
+      Untagged chats (<code>Scratch Chat</code>) stay completely clean. Tagged chats get one compact trailing jewel-tone pill in <code>SESSION_ROW_AREAS.trailing</code> that updates live via gateway event.
+    </p>
+
+    <div class="grid-2">
+      <!-- Before -->
+      <div class="frame">
+        <div class="frame-bar">
+          <span class="label">BEFORE — Sidebar (390px)</span>
+          <span class="badge-alt">Current</span>
+        </div>
+        <div class="sidebar-list">
+          <div class="sidebar-group-title">Active Sessions</div>
+          <div class="s-row active">
+            <span class="s-dot unread" aria-hidden="true"></span>
+            <span class="s-title">Payments API — Owner</span>
+          </div>
+          <div class="s-row">
+            <span class="s-dot working" aria-hidden="true"></span>
+            <span class="s-title">Payments API — Billing Migration</span>
+          </div>
+          <div class="s-row">
+            <span class="s-dot idle" aria-hidden="true"></span>
+            <span class="s-title">Home Lab — Owner</span>
+          </div>
+          <div class="s-row muted-row">
+            <span class="s-dot idle" aria-hidden="true"></span>
+            <span class="s-title">Scratch Chat</span>
+          </div>
+        </div>
+        <div class="variant-notes">
+          No visual distinction between owner chats, feature orchestrators, and scratch chats.
+        </div>
+      </div>
+
+      <!-- After (Variant A) -->
+      <div class="frame recommended">
+        <div class="frame-bar">
+          <span class="label">AFTER — Sidebar (390px · Variant A)</span>
+          <span class="badge-rec">Recommended</span>
+        </div>
+        <div class="sidebar-list">
+          <div class="sidebar-group-title">Active Sessions</div>
+          <div class="s-row active">
+            <span class="s-dot unread" aria-hidden="true"></span>
+            <span class="s-title">Payments API — Owner</span>
+            <span class="pill owner" aria-label="Role: project-owner" title="Role: project-owner">owner</span>
+          </div>
+          <div class="s-row">
+            <span class="s-dot working" aria-hidden="true"></span>
+            <span class="s-title">Payments API — Billing Migration</span>
+            <span class="pill orch" aria-label="Role: orchestrator" title="Role: orchestrator">orch</span>
+          </div>
+          <div class="s-row">
+            <span class="s-dot idle" aria-hidden="true"></span>
+            <span class="s-title">Home Lab — Owner</span>
+            <span class="pill owner" aria-label="Role: project-owner" title="Role: project-owner">owner</span>
+          </div>
+          <div class="s-row muted-row">
+            <span class="s-dot idle" aria-hidden="true"></span>
+            <span class="s-title">Scratch Chat</span>
+          </div>
+        </div>
+        <div class="variant-notes">
+          <strong>Instant scan:</strong> left title edge stays aligned, untagged rows render <code>null</code>, branched chats carry their explicit pill immediately.
+        </div>
+      </div>
+    </div>
+
+    <!-- Chat View + Error / Edit Flows -->
+    <div class="grid-2" style="margin-top: 12px;">
+      <div class="frame">
+        <div class="frame-bar">
+          <span class="label">Chat — /role assign, show &amp; off</span>
+          <span class="badge-alt">SRL-01 · SRL-02</span>
+        </div>
+        <div class="chat-body">
+          <div class="msg msg-user">
+            <div class="msg-role-tag">Operator</div>
+            <div class="cmd-code">/role project-owner</div>
+          </div>
+          <div class="msg msg-sys">Role set to project-owner (explicit).
+Prompt refresh queued for next turn (1 cache break).</div>
+          <div class="msg msg-user">
+            <div class="msg-role-tag">Operator</div>
+            <div class="cmd-code">/role show</div>
+          </div>
+          <div class="msg msg-sys">Role: project-owner (source: explicit)
+Budget: 2,614 body + 31 header = 2,645 / 4,000 chars (max body: 3,969)
+
+You are the persistent Project Owner for this project…</div>
+          <div class="msg msg-user">
+            <div class="msg-role-tag">Operator</div>
+            <div class="cmd-code">/role off</div>
+          </div>
+          <div class="msg msg-sys">Role cleared for this session.
+Prompt refresh queued for next turn.</div>
+        </div>
+      </div>
+
+      <div class="frame">
+        <div class="frame-bar">
+          <span class="label">Chat — Central Live Update &amp; Ceiling Guard</span>
+          <span class="badge-alt">SRL-04 · SRL-05</span>
+        </div>
+        <div class="chat-body">
+          <div class="msg msg-user">
+            <div class="msg-role-tag">Operator</div>
+            <div>Update the orchestrator role to require a rollback note in every Build handoff.</div>
+          </div>
+          <div class="msg msg-agent">
+            <div class="msg-role-tag">Agent · via session_role(action="write", name="orchestrator", ...)</div>
+            <div>Updated <code>orchestrator</code> (2,662 / 3,970 body chars; 2,692 / 4,000 rendered chars including 30-char header). Queued next-turn prompt refresh for <strong>3 sessions</strong> holding this role; in-flight turns are untouched.</div>
+          </div>
+          <div class="msg msg-err">Refused — Role 'orchestrator' exceeds ceiling:
+rendered 4,186 chars (body 4,156 + header 30) &gt; 4,000 max (+186 chars).
+Trim at least 186 chars and retry. Nothing was saved.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="cli-box"><span class="cli-prompt">$</span> hermes role create-session --role orchestrator --title "Payments API — Billing Migration" --cwd ~/code/payments-api
+<span class="cli-prompt">&gt;</span> session_role(action="create_session", name="orchestrator", title="Payments API — Billing Migration", cwd="~/code/payments-api")
+<span class="cli-ok">Created visible session local-9b14e001 (source: cli, role: orchestrator, ready for Turn 1 intercom kickoff).</span></div>
+  </section>
+
+  <!-- 3. SIDE-BY-SIDE VARIANT COMPARISON (A / B / C) + TRUNCATION + STATES -->
+  <section class="block">
+    <div class="sec-head">
+      <h2>Sidebar Row Indicator Variants (A / B / C)</h2>
+      <span class="sec-tag">390px phone · truncation · empty/error states</span>
+    </div>
+    <p class="sec-desc">
+      Each variant tests long-title truncation (<code>Payments API — Billing Migration &amp; Invoice Reconcile</code>) beside an untagged chat (<code>Scratch Chat</code>) on a narrow 390px row.
+    </p>
+
+    <div class="grid-3">
+      <!-- Variant A -->
+      <div class="frame recommended">
+        <div class="frame-bar">
+          <span class="label">Variant A · Trailing Pill</span>
+          <span class="badge-rec">Recommended</span>
+        </div>
+        <div class="sidebar-list">
+          <div class="s-row active">
+            <span class="s-dot unread" aria-hidden="true"></span>
+            <span class="s-title">Payments API — Owner</span>
+            <span class="pill owner">owner</span>
+          </div>
+          <div class="s-row">
+            <span class="s-dot working" aria-hidden="true"></span>
+            <span class="s-title">Payments API — Billing Migration &amp; Invoice Reconcile</span>
+            <span class="pill orch">orch</span>
+          </div>
+          <div class="s-row muted-row">
+            <span class="s-dot idle" aria-hidden="true"></span>
+            <span class="s-title">Scratch Chat</span>
+          </div>
+        </div>
+        <div class="variant-notes">
+          <strong>Slot:</strong> <code>SESSION_ROW_AREAS.trailing</code>.<br>
+          Left title alignment intact; high contrast; zero collision with leading status dot; title truncates cleanly. Touch devices inspect full name via <code>/role show</code>.
+        </div>
+      </div>
+
+      <!-- Variant B -->
+      <div class="frame">
+        <div class="frame-bar">
+          <span class="label">Variant B · Leading Tag</span>
+          <span class="badge-alt">Alternative</span>
+        </div>
+        <div class="sidebar-list">
+          <div class="s-row active">
+            <span class="s-dot unread" aria-hidden="true"></span>
+            <span class="lead-tag owner">PO</span>
+            <span class="s-title">Payments API — Owner</span>
+          </div>
+          <div class="s-row">
+            <span class="s-dot working" aria-hidden="true"></span>
+            <span class="lead-tag orch">OR</span>
+            <span class="s-title">Payments API — Billing Migration &amp; Invoice Reconcile</span>
+          </div>
+          <div class="s-row muted-row">
+            <span class="s-dot idle" aria-hidden="true"></span>
+            <span class="s-title">Scratch Chat</span>
+          </div>
+        </div>
+        <div class="variant-notes">
+          <strong>Slot:</strong> <code>SESSION_ROW_AREAS.leading</code>.<br>
+          Trade-off: ragged left edge between tagged and untagged titles; cryptic 2-letter codes for custom roles.
+        </div>
+      </div>
+
+      <!-- Variant C -->
+      <div class="frame">
+        <div class="frame-bar">
+          <span class="label">Variant C · Dot + Muted Text</span>
+          <span class="badge-alt">Alternative</span>
+        </div>
+        <div class="sidebar-list">
+          <div class="s-row active">
+            <span class="s-dot unread" aria-hidden="true"></span>
+            <span class="s-title">Payments API — Owner</span>
+            <span class="inline-dot-label"><span class="mini-dot owner" aria-hidden="true"></span>owner</span>
+          </div>
+          <div class="s-row">
+            <span class="s-dot working" aria-hidden="true"></span>
+            <span class="s-title">Payments API — Billing Migration &amp; Invoice Reconcile</span>
+            <span class="inline-dot-label"><span class="mini-dot orch" aria-hidden="true"></span>orch</span>
+          </div>
+          <div class="s-row muted-row">
+            <span class="s-dot idle" aria-hidden="true"></span>
+            <span class="s-title">Scratch Chat</span>
+          </div>
+        </div>
+        <div class="variant-notes">
+          <strong>Slot:</strong> <code>SESSION_ROW_AREAS.trailing</code>.<br>
+          Trade-off: second dot visually competes with leading status dot; weaker scan contrast on dark mobile displays.
+        </div>
+      </div>
+    </div>
+
+    <div class="state-strip">
+      <div class="state-card">
+        <div class="state-title"><span class="status-pill ok">Empty</span> No role assigned</div>
+        <div>Renders <code>null</code> in the row slot. Untagged chats show zero extra chrome and zero bytes injected into the prompt.</div>
+      </div>
+      <div class="state-card">
+        <div class="state-title"><span class="status-pill warn">Loading</span> Initial RPC fetch</div>
+        <div>Row renders without placeholder jitter; pills appear once <code>plugin.session-roles.state</code> settles.</div>
+      </div>
+      <div class="state-card">
+        <div class="state-title"><span class="status-pill err">Error</span> Backend unreachable</div>
+        <div>Fail-open: sidebar rows stay fully clickable without pills; slash/CLI commands return a plain one-line error.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. WHAT GETS BUILT / DROPPED / DEFERRED -->
+  <section class="block">
+    <div class="sec-head">
+      <h2>Scope: What Gets Built, Dropped &amp; Deferred</h2>
+      <span class="sec-tag">Slice 1 vs. Slice 2</span>
+    </div>
+
+    <div class="table-wrap">
+      <table class="scope-table">
+        <colgroup>
+          <col class="col-comp">
+          <col class="col-loc">
+          <col class="col-ship">
+        </colgroup>
+        <thead>
+          <tr>
+            <th>Component</th>
+            <th>Location</th>
+            <th>What Ships in Slice 1</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Role &amp; Assignment Store</strong></td>
+            <td data-label="Location"><code>plugins/session-roles/store.py</code></td>
+            <td data-label="What Ships in Slice 1">Profile-scoped markdown roles (<code>roles/&lt;name&gt;.md</code>, <code>0700</code> dir, <code>0600</code> atomic writes, <code>O_NOFOLLOW</code> reads) + locked <code>assignments.json</code>, keyed by durable compression-lineage root.</td>
+          </tr>
+          <tr>
+            <td><strong>System Prompt Injection</strong></td>
+            <td data-label="Location"><code>plugins/session-roles/resolver.py</code></td>
+            <td data-label="What Ships in Slice 1">One section <code>session-roles.role</code> (<code>after_memory</code>, &le; 4,000 chars); returns <code>""</code> for unassigned chats and all delegated/side/fork agents. Re-validates external edits on read; includes Slice 2 resolver seam.</td>
+          </tr>
+          <tr>
+            <td><strong>Chat, CLI &amp; Tool Surfaces</strong></td>
+            <td data-label="Location"><code>commands.py</code> · <code>tool.py</code> · <code>specialist.py</code></td>
+            <td data-label="What Ships in Slice 1"><code>/role &lt;name&gt;|off|show|list</code>, <code>hermes role …</code>, compact opt-in <code>session_role</code> tool (operator-gated atomic write + holder tip refresh + 1-step visible specialist <code>create_session</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>Phone &amp; Desktop Sidebar</strong></td>
+            <td data-label="Location"><code>plugins/session-roles/desktop/plugin.js</code></td>
+            <td data-label="What Ships in Slice 1">Auto-materialized bundled ESM plugin painting Variant A pill in <code>SESSION_ROW_AREAS.trailing</code> via <code>plugin.session-roles.state</code> RPC + live <code>assignments.changed</code> event (<code>matchMedia</code> &le;420px switch).</td>
+          </tr>
+          <tr>
+            <td><strong>2 Minimal Core Patches</strong></td>
+            <td data-label="Location"><code>agent/system_prompt.py</code> · lifecycle hooks (~30 lines + hook docs)</td>
+            <td data-label="What Ships in Slice 1">(1) Stringified <code>is_delegate</code>/<code>is_side_agent</code>/<code>fork_origin</code>/<code>parent_session_id</code> in <code>_plugin_session_info</code> (excludes routed <code>background_review</code> forks); (2) generic <code>on_session_branch</code> hook + <code>on_session_reset</code> parity.</td>
+          </tr>
+          <tr>
+            <td><strong>Starter Roles (2 drafts)</strong></td>
+            <td data-label="Location"><code>starter-roles/project-owner.md</code> (2,614 chars) · <code>orchestrator.md</code> (2,614 chars)</td>
+            <td data-label="What Ships in Slice 1">Crisp behavioral starters ready for operator tweak (2,645 and 2,644 rendered chars); 1,355+ chars headroom under the 4,000-char ceiling.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="scope-split">
+      <div class="scope-card">
+        <h3>Dropped (Explicitly Excluded)</h3>
+        <ul>
+          <li class="dropped">Raising core's 4,000-char section ceiling or multi-section splitting</li>
+          <li class="dropped">Stacking multiple roles on one session</li>
+          <li class="dropped">Folder-wide or repo-scoped role files / inheritance</li>
+          <li class="dropped">Extra profiles/bots or per-turn <code>pre_llm_call</code> injection</li>
+          <li class="dropped">Interactive <code>/role edit</code> text editor UI</li>
+          <li class="dropped">Legacy <code>web/</code> dashboard modifications</li>
+        </ul>
+      </div>
+      <div class="scope-card">
+        <h3>Still Deferred (Slice 2 — Project UI)</h3>
+        <ul>
+          <li><code>projects.owner_session_id</code> column in <code>projects.db</code> (sibling chunk)</li>
+          <li>Plugging the project-owner lookup into Slice 1's <code>resolve_effective_role</code> hook</li>
+          <li>Derived project-owner role stays read-only on branch (never copies across <code>/branch</code>, never clobbers explicit chat tags)</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. DISCLOSED GUARDRAILS & GATE CHECKLIST -->
+  <section class="block">
+    <div class="sec-head">
+      <h2>Disclosed Guardrails &amp; Operator Gate Checklist</h2>
+      <span class="sec-tag">All 5 guardrails disclosed (why · cost · how to change)</span>
+    </div>
+
+    <div class="guardrail-list">
+      <div class="guardrail">
+        <strong>1. Loud 4,000-Char Ceiling &amp; External-Edit Validation</strong>
+        <em>Why:</em> Core skips &gt;4,000-char or marker-bearing sections with a warning only. Refusing writes loudly and surfacing <code>invalid_reason</code> on broken external hand-edits prevents silent prompt loss. <em>Cost:</em> Body capped at <code>4,000 - (18 + len(name))</code> chars. <em>Change:</em> Core <code>MAX_SYSTEM_PROMPT_SECTION_CHARS</code> governs the ceiling.
+      </div>
+      <div class="guardrail">
+        <strong>2. Next-Turn-Only Prompt Refresh</strong>
+        <em>Why:</em> Preserves prompt-cache safety and never mutates an in-flight turn. <em>Cost:</em> Updates apply on the next turn (one full system-prompt rebuild / cache break per warm holder). <em>Change:</em> Core cache invariant; adopt immediately via a new turn or <code>/new</code>.
+      </div>
+      <div class="guardrail">
+        <strong>3. Operator-Only Interactive Write Gate</strong>
+        <em>Why:</em> Blocks delegated subagents, detached forks (<code>background_review</code>, <code>/btw</code>), group/channel chats, and cron/kanban/webhook automation turns from rewriting roles or retargeting sessions (enforced in-process and under <code>plugins.isolation: host</code>). <em>Cost:</em> Non-operator contexts are read-only (<code>list</code>/<code>get</code>); because <code>ctx.turn_origin() is not None</code> is gated, writes are also refused on an operator session's <code>process_notification</code> or <code>delegation_result</code> callback turns (safe default; human-initiated turns in the same operator session work normally). <em>Change:</em> Gate lives in <code>plugins/session-roles/tool.py</code>.
+      </div>
+      <div class="guardrail">
+        <strong>4. Role-Name Grammar (<code>^[a-z0-9][a-z0-9_-]{0,47}$</code>)</strong>
+        <em>Why:</em> Eliminates path traversal, shell/slash parsing ambiguity, and oversized headers. <em>Cost:</em> Names are 1–48 lowercase ASCII letters/digits/<code>-</code>/<code>_</code>. <em>Change:</em> Single regex <code>ROLE_NAME_RE</code> in <code>store.py</code>.
+      </div>
+      <div class="guardrail" style="grid-column: 1 / -1;">
+        <strong>5. Reserved Role Names (<code>off</code>, <code>none</code>, <code>clear</code>, <code>show</code>, <code>list</code>, <code>help</code>)</strong>
+        <em>Why:</em> Prevents role filenames from colliding with <code>/role</code> slash subcommands. <em>Cost:</em> Those six words cannot be role names. <em>Change:</em> Single frozenset <code>RESERVED_ROLE_NAMES</code> in <code>store.py</code> (removable only if subcommands switch to prefixed flags).
+      </div>
+    </div>
+
+    <div class="checklist">
+      <h3>Gate Decision Checklist</h3>
+      <div class="check-item">
+        <span class="check-box" aria-hidden="true"></span>
+        <span><strong>Sidebar variant:</strong> Approve Variant A (trailing jewel-tone pill in <code>SESSION_ROW_AREAS.trailing</code>), or select B / C.</span>
+      </div>
+      <div class="check-item">
+        <span class="check-box" aria-hidden="true"></span>
+        <span><strong>Minimal core patches:</strong> Approve the 2 tiny generic core patches (~30 lines + hook docs: stringified <code>_plugin_session_info</code> delegate/side-agent/fork flags + <code>on_session_branch</code> / <code>on_session_reset</code> parity).</span>
+      </div>
+      <div class="check-item">
+        <span class="check-box" aria-hidden="true"></span>
+        <span><strong>Starter role prose:</strong> Review and accept/tweak <code>starter-roles/project-owner.md</code> (2,614 chars; 2,645 rendered) and <code>starter-roles/orchestrator.md</code> (2,614 chars; 2,644 rendered).</span>
+      </div>
+      <div class="check-item">
+        <span class="check-box" aria-hidden="true"></span>
+        <span><strong>Proceed to Build:</strong> Authorize implementation of <code>plugins/session-roles/</code> and the 2 core patches per <code>lld.md</code>.</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. FOOTER -->
+  <footer class="gate-footer">
+    <span>Branch: <code>integrate/session-roles</code> (base <code>e32fbab1a0</code>)</span>
+    <span>Docs: <code>docs/session-roles/{hld,ux,lld,mockup,comparables}.md</code> · <code>starter-roles/*.md</code></span>
+  </footer>
+
+</div>
+</body>
+</html>
