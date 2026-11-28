@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 from types import SimpleNamespace
 
@@ -12,6 +13,10 @@ import pytest
 
 from agent.delegation_context import delegated_child_context
 from agent.turn_facade import bind_detached_fork_origin
+from hermes_cli.plugins_dispatch import (
+    RenderedPluginSystemPromptSection,
+    format_system_prompt_sections,
+)
 from persistence.conversation.sessions import SessionLineageKind
 
 from hermes_plugins.session_roles import lifecycle, resolver
@@ -42,11 +47,53 @@ from helpers import create_session
 
 START = "<!-- hermes-plugin-sections:start -->"
 END = "<!-- hermes-plugin-sections:end -->"
+_PLUGIN_HEADING = re.compile(
+    r"^## Plugin Context: (?P<id>[a-z0-9][a-z0-9._-]{0,127})\n\n(?P<body>.*)\Z",
+    re.DOTALL,
+)
+
+
+def _section_pair(text: str) -> tuple[str, str]:
+    """Map a fixture body to ``(section_id, content)`` for the core frame."""
+    match = _PLUGIN_HEADING.match(text)
+    if match:
+        return match.group("id"), match.group("body")
+    return "session-roles.role", text
+
+
+def canonical_container(*sections: str) -> str:
+    """Core's length-framed plugin container (``format_system_prompt_sections``)."""
+    framed = [
+        RenderedPluginSystemPromptSection(
+            id=section_id,
+            content=content,
+            position="after_memory",
+            plugin="persisted-prompt",
+        )
+        for section_id, content in (_section_pair(text) for text in sections)
+    ]
+    return format_system_prompt_sections(framed)
 
 
 def stored_prompt(*sections: str) -> str:
-    body = "\n\n".join(sections)
-    return f"You are Hermes.\n\n{START}\n{body}\n{END}\n"
+    """Prompt whose plugin block is the real canonical container.
+
+    The tail matches a persisted prompt: the active-profile line, then
+    ``Conversation started:``.
+    """
+    container = canonical_container(*sections)
+    return (
+        "You are Hermes.\n\n"
+        f"{container}\n\n"
+        "Active Hermes profile: default. Other profiles live under "
+        "profiles/<name>/.\n\n"
+        "Conversation started: Monday, January 01, 2026\n"
+    )
+
+
+def _legacy_pair(body: str) -> str:
+    """An earlier start/end pair that is not a length-framed container."""
+    return f"{START}\n{body}\n{END}"
 
 
 def _branch(db, parent, child, prompt, *, kind=SessionLineageKind.BRANCH):
@@ -342,11 +389,12 @@ def test_session_end_checked_set_is_bounded(db, monkeypatch):
     limit = _require(lifecycle, "_CHECKED_LIMIT")
     assert limit == 4096
     calls = []
-    monkeypatch.setattr(
-        lifecycle,
-        "sync_branch_carryover_and_refresh",
-        lambda session_id, persistence=None: calls.append(session_id),
-    )
+
+    def _sync(session_id, persistence=None):
+        calls.append(session_id)
+        return True
+
+    monkeypatch.setattr(lifecycle, "sync_branch_carryover_and_refresh", _sync)
     checked.clear()
     checked.update({("pad", str(index)) for index in range(limit)})
     try:
@@ -646,3 +694,175 @@ def test_plugin_data_is_created_mode_0700(hermes_home):
         assert stat.S_IMODE(plugin_root().stat().st_mode) == 0o700
     finally:
         os.umask(previous)
+
+
+def test_open_refreshes_shortened_role_above_markdown_heading(db):
+    """A role shortened above ``## `` must not stay warm inside the length frame."""
+    long_body = "Intro.\n\n## Core Posture\nDetails."
+    write_role_and_refresh("project-owner", long_body)
+    rendered = read_role("project-owner").rendered
+    assert rendered == f"# Session Role: project-owner\n\n{long_body}"
+    prompt = stored_prompt(rendered)
+    assert f"<!-- hermes-plugin-section-chars:{len(rendered)} -->" in prompt
+    _branch(db, "parent", "child", prompt)
+    assign_role("parent", "project-owner")
+    write_role_file("project-owner", "Intro.")
+    assert (
+        read_role("project-owner").rendered == "# Session Role: project-owner\n\nIntro."
+    )
+    assert db.sessions.prompt_refresh_epoch("child") == 0
+    on_session_open(session_id="child")
+    assert get_assignment("child")["role"] == "project-owner"
+    assert db.sessions.prompt_refresh_epoch("child") > 0
+
+
+def test_open_keeps_warm_cache_beside_another_plugin_section(db):
+    """An exact ``session-roles.role`` match ignores a sibling plugin section."""
+    body = "Intro.\n\n## Core Posture\nDetails."
+    write_role_and_refresh("project-owner", body)
+    rendered = read_role("project-owner").rendered
+    container = canonical_container(
+        rendered,
+        "## Plugin Context: other.section\n\nKeep this other plugin.",
+    )
+    # End the prompt at the container. Live prompts also continue into the
+    # profile line; ``stored_prompt`` covers that tail.
+    prompt = f"You are Hermes.\n\n{container}"
+    assert prompt.endswith(END)
+    _branch(db, "parent", "child", prompt)
+    assign_role("parent", "project-owner")
+    on_session_open(session_id="child", platform="web")
+    assert get_assignment("child")["role"] == "project-owner"
+    assert db.sessions.prompt_refresh_epoch("child") == 0
+
+
+def test_last_canonical_container_ignores_an_earlier_decoy(db):
+    """Memory may quote an earlier marker pair. The last container decides."""
+    write_role_and_refresh("project-owner", "Own the outcome.")
+    current = read_role("project-owner").rendered
+    stale = render_role_section("project-owner", "Old copied plan.")
+
+    def prompt_with_decoy(decoy_body: str, real_body: str) -> str:
+        return (
+            "You are Hermes.\n\n"
+            "Workspace context quotes a marker pair:\n"
+            f"{_legacy_pair(decoy_body)}\n\n"
+            f"{canonical_container(real_body)}\n\n"
+            "Conversation started: Monday, January 01, 2026\n"
+        )
+
+    stale_prompt = prompt_with_decoy(current, stale)
+    _branch(db, "parent", "child-stale", stale_prompt)
+    assign_role("parent", "project-owner")
+    on_session_open(session_id="child-stale")
+    assert get_assignment("child-stale")["role"] == "project-owner"
+    assert db.sessions.prompt_refresh_epoch("child-stale") > 0
+
+    warm_prompt = prompt_with_decoy(stale, current)
+    _branch(db, "parent-warm", "child-warm", warm_prompt)
+    assign_role("parent-warm", "project-owner")
+    on_session_open(session_id="child-warm")
+    assert get_assignment("child-warm")["role"] == "project-owner"
+    assert db.sessions.prompt_refresh_epoch("child-warm") == 0
+
+    cleared_prompt = prompt_with_decoy(
+        "## Plugin Context: memory\n\nRemember the workspace.",
+        current,
+    )
+    _branch(db, "parent-clear", "child-clear", cleared_prompt)
+    assign_role("parent-clear", "project-owner")
+    put_assignment(
+        "child-clear",
+        {"role": None, "source": "cleared", "updated_at": 1},
+    )
+    on_session_open(session_id="child-clear")
+    tombstone = get_assignment("child-clear")
+    assert tombstone["role"] is None
+    assert tombstone["source"] == "cleared"
+    assert db.sessions.prompt_refresh_epoch("child-clear") > 0
+
+
+def test_session_end_retries_after_transient_persistence_failure(db, monkeypatch):
+    """A failed persistence open must not consume the one-check slot."""
+    end = _require(lifecycle, "on_session_end")
+    checked = _require(lifecycle, "_CHECKED_SESSIONS")
+    checked.clear()
+    write_role_and_refresh("project-owner", "Own the outcome.")
+    prompt = stored_prompt(render_role_section("orchestrator", "Old plan."))
+    _branch(db, "parent", "child", prompt)
+    assign_role("parent", "project-owner")
+
+    from hermes_plugins.session_roles import lineage
+
+    real_open = lineage.open_profile_persistence
+    opens = {"n": 0}
+
+    def flaky_open():
+        opens["n"] += 1
+        if opens["n"] == 1:
+            raise OSError("temporary persistence outage")
+        return real_open()
+
+    monkeypatch.setattr(lineage, "open_profile_persistence", flaky_open)
+    key = (str(plugin_root()), "child")
+    try:
+        end(session_id="child", platform="cli", completed=True, failed=False)
+        assert opens["n"] == 1
+        assert key not in checked
+        assert get_assignment("child") is None
+        end(session_id="child", platform="cli", completed=True)
+        assert key in checked
+        assert get_assignment("child")["role"] == "project-owner"
+        epoch = db.sessions.prompt_refresh_epoch("child")
+        assert epoch > 0
+        end(session_id="child", platform="cli", completed=True)
+        assert opens["n"] == 2
+        assert db.sessions.prompt_refresh_epoch("child") == epoch
+    finally:
+        checked.clear()
+
+
+def test_sync_returns_false_when_session_lookup_fails():
+    record = SimpleNamespace(
+        branched_from="parent",
+        reset_from=None,
+        model_config={},
+        parent_session_id="parent",
+        lineage_kind=SessionLineageKind.BRANCH,
+        system_prompt="You are Hermes.",
+        source="cli",
+    )
+    fake, sessions = _fake_db(record)
+
+    def get(session_id):
+        raise RuntimeError("session lookup failed")
+
+    sessions.get = get
+    assert (
+        resolver.sync_branch_carryover_and_refresh("child", persistence=fake) is False
+    )
+
+
+def test_session_end_does_not_cache_when_sync_returns_false(db, monkeypatch):
+    end = _require(lifecycle, "on_session_end")
+    checked = _require(lifecycle, "_CHECKED_SESSIONS")
+    checked.clear()
+    calls = {"n": 0}
+
+    def flaky(session_id, persistence=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        return True
+
+    monkeypatch.setattr(lifecycle, "sync_branch_carryover_and_refresh", flaky)
+    key = (str(plugin_root()), "child")
+    try:
+        end(session_id="child", platform="cli", completed=True)
+        assert calls["n"] == 1
+        assert key not in checked
+        end(session_id="child", platform="cli", completed=True)
+        assert calls["n"] == 2
+        assert key in checked
+    finally:
+        checked.clear()

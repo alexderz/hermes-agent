@@ -22,16 +22,25 @@ _CHECKED_GUARD = threading.Lock()
 _CHECKED_LIMIT = 4096
 
 
-def _claim_end_check(session_id: str) -> bool:
-    """Return True the first time this profile sees ``session_id`` at turn end."""
-    key = (str(plugin_root()), session_id)
+def _checked_key(session_id: str) -> tuple[str, str]:
+    return (str(plugin_root()), session_id)
+
+
+def _end_already_checked(session_id: str) -> bool:
+    """True when this profile already finished an end check for ``session_id``."""
+    with _CHECKED_GUARD:
+        return _checked_key(session_id) in _CHECKED_SESSIONS
+
+
+def _record_checked(session_id: str) -> None:
+    """Remember a session whose end-of-turn sync completed."""
+    key = _checked_key(session_id)
     with _CHECKED_GUARD:
         if key in _CHECKED_SESSIONS:
-            return False
+            return
         if len(_CHECKED_SESSIONS) >= _CHECKED_LIMIT:
             _CHECKED_SESSIONS.clear()
         _CHECKED_SESSIONS.add(key)
-        return True
 
 
 def on_session_reset(
@@ -77,19 +86,24 @@ def on_session_end(session_id: str | None = None, **kwargs: Any) -> None:
 
     CLI, messaging, and API ``/branch`` replay the parent's copied system prompt
     on Turn 1. This hook materializes the child assignment and, when that copy
-    is stale, schedules a rebuild for Turn 2+. Repeat turns do no database work.
+    is stale, schedules a rebuild for Turn 2+. The session is recorded only
+    after that sync succeeds, so a transient persistence failure retries next
+    turn. Repeat turns after a success do no database work.
     """
     sid = str(session_id or "").strip()
     if not sid:
         return
     if is_fast_excluded({"platform": kwargs.get("platform"), "session_id": sid}):
         return
-    if not _claim_end_check(sid):
+    if _end_already_checked(sid):
         return
     try:
-        sync_branch_carryover_and_refresh(sid)
+        synced = sync_branch_carryover_and_refresh(sid)
     except Exception:
         logger.error("session-roles end carryover failed", exc_info=True)
+        return
+    if synced:
+        _record_checked(sid)
 
 
 def on_session_delete(

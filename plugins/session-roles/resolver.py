@@ -21,7 +21,15 @@ from .store import (
 
 _SECTIONS_START = "<!-- hermes-plugin-sections:start -->"
 _SECTIONS_END = "<!-- hermes-plugin-sections:end -->"
-_ROLE_HEADER = re.compile(r"^# Session Role: .+$", re.MULTILINE)
+_MAX_SECTION_CHARS = 4000
+_ROLE_SECTION_ID = "session-roles.role"
+_CONVERSATION_ANCHOR = "\n\nConversation started:"
+_PROFILE_ANCHOR = "\n\nActive Hermes profile:"
+_SECTION_FRAME_RE = re.compile(
+    r"^## Plugin Context: (?P<id>[a-z0-9][a-z0-9._-]{0,127})\n"
+    r"<!-- hermes-plugin-section-chars:(?P<chars>[0-9]{1,4}) -->\n\n",
+    re.MULTILINE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -159,51 +167,82 @@ def maybe_materialize_carryover(
     return call_with_persistence(work, persistence)
 
 
-def _sections_block(prompt: str) -> str | None:
-    start = prompt.find(_SECTIONS_START)
+def _format_canonical_container(sections: list[tuple[str, str]]) -> str:
+    """Rebuild the length-framed container core persists. Empty is not a container."""
+    if not sections:
+        return ""
+    blocks = [
+        (
+            f"## Plugin Context: {section_id}\n"
+            f"<!-- hermes-plugin-section-chars:{len(content)} -->\n\n"
+            f"{content}"
+        )
+        for section_id, content in sections
+    ]
+    return f"{_SECTIONS_START}\n" + "\n\n".join(blocks) + f"\n{_SECTIONS_END}"
+
+
+def _parse_canonical_container(framed: str) -> list[tuple[str, str]] | None:
+    """Return sections when ``framed`` round-trips to core's container bytes."""
+    parsed: list[tuple[str, str]] = []
+    for match in _SECTION_FRAME_RE.finditer(framed):
+        content_len = int(match.group("chars"))
+        content = framed[match.end() : match.end() + content_len]
+        if content_len > _MAX_SECTION_CHARS or len(content) != content_len:
+            continue
+        parsed.append((match.group("id"), content))
+    if _format_canonical_container(parsed) != framed:
+        return None
+    return parsed
+
+
+def _tail_marks_persisted_container(after: str) -> bool:
+    """Accept the tails a persisted prompt and the fixtures actually use.
+
+    Core restore requires an immediate ``Conversation started:`` line.
+    Live assembly inserts the active-profile line before that stamp, and
+    a fixture may stop at the end marker.
+    """
+    if after.strip("\n") == "":
+        return True
+    if after.startswith(_CONVERSATION_ANCHOR) or after.startswith(_PROFILE_ANCHOR):
+        return True
+    return after.startswith("\n\n") and _CONVERSATION_ANCHOR in after
+
+
+def _last_framed_region(prompt: str) -> tuple[str, str] | None:
+    """Return the last start/end span and the text that follows it."""
+    start = prompt.rfind(_SECTIONS_START)
     if start < 0:
         return None
-    content = start + len(_SECTIONS_START)
-    end = prompt.find(_SECTIONS_END, content)
+    end = prompt.find(_SECTIONS_END, start + len(_SECTIONS_START))
     if end < 0:
         return None
-    return prompt[content:end]
-
-
-def _at_section_boundary(tail: str) -> bool:
-    """True when ``tail`` ends the role section instead of continuing its body."""
-    rest = tail.lstrip(" \t")
-    if rest == "":
-        return True
-    if not rest.startswith("\n"):
-        return False
-    after = rest.lstrip("\n")
-    return after == "" or after.startswith("## ") or after.startswith("<!--")
-
-
-def _appears_verbatim(block: str, rendered: str) -> bool:
-    start = 0
-    while True:
-        index = block.find(rendered, start)
-        if index < 0:
-            return False
-        if _at_section_boundary(block[index + len(rendered) :]):
-            return True
-        start = index + 1
+    after_end = end + len(_SECTIONS_END)
+    return prompt[start:after_end], prompt[after_end:]
 
 
 def _prompt_matches_effective(prompt: str, rendered: str) -> bool:
     """True when the stored prompt already matches the child's effective role."""
-    block = _sections_block(prompt)
-    if rendered:
-        if block is None or not _appears_verbatim(block, rendered):
+    region = _last_framed_region(prompt)
+    if region is None:
+        return rendered == ""
+    framed, after = region
+    parsed = (
+        _parse_canonical_container(framed)
+        if _tail_marks_persisted_container(after)
+        else None
+    )
+    if parsed is None:
+        if rendered:
             return False
-        expected = rendered.split("\n", 1)[0]
-        headers = _ROLE_HEADER.findall(block)
-        return all(header == expected for header in headers)
-    if block is None:
-        return True
-    return "# Session Role:" not in block
+        return "# Session Role:" not in framed
+    stored = [
+        content for section_id, content in parsed if section_id == _ROLE_SECTION_ID
+    ]
+    if rendered:
+        return stored == [rendered]
+    return not stored
 
 
 def _rendered_assignment(entry: dict[str, Any] | None) -> str:
@@ -217,34 +256,37 @@ def _rendered_assignment(entry: dict[str, Any] | None) -> str:
 
 def sync_branch_carryover_and_refresh(
     session_id: str, persistence: Any | None = None
-) -> None:
+) -> bool:
     """Copy an explicit parent role and refresh a stale copied system prompt.
 
     A matching stored prompt is left alone so the warm cache survives. An empty
     stored prompt is also left alone: Turn 1 builds it from scratch.
+
+    Returns ``True`` when the session lookup completed. Returns ``False`` when
+    that lookup fails. Opening persistence still raises so the caller can retry.
     """
     if not session_id:
-        return
+        return True
 
-    def work(db: Any) -> None:
+    def work(db: Any) -> bool:
         try:
             record = db.sessions.get(session_id)
         except Exception:
             logger.debug("session-roles carryover lookup failed", exc_info=True)
-            return
+            return False
         if record is None or _structurally_excluded(record):
-            return
+            return True
         if _parent_marker(record):
             maybe_materialize_carryover(session_id, persistence=db)
         if not is_branch_or_reset(record):
-            return
+            return True
         prompt = getattr(record, "system_prompt", None)
         if not isinstance(prompt, str) or not prompt:
-            return
+            return True
         root = resolve_lineage_root(session_id, persistence=db)
         rendered = _rendered_assignment(get_assignment(root))
         if _prompt_matches_effective(prompt, rendered):
-            return
+            return True
         try:
             db.sessions.request_prompt_refresh(session_id)
         except Exception:
@@ -253,8 +295,9 @@ def sync_branch_carryover_and_refresh(
                 session_id,
                 exc_info=True,
             )
+        return True
 
-    call_with_persistence(work, persistence)
+    return call_with_persistence(work, persistence)
 
 
 def _assignment_key(session_info: Mapping[str, Any], db: Any) -> str:

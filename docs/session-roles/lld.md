@@ -249,15 +249,26 @@ Resolution order after those exclusions:
 3. Resolve the parent's lineage root and copy only when `source == "explicit"` and `role` is truthy. Slice 2 project-derived roles (`source != "explicit"`) are not copied.
 4. Write `assignments[child_root]` and broadcast `assignments.changed` only when the copy is new.
 
-`sync_branch_carryover_and_refresh(session_id)` calls that materializer, then inspects a non-empty copied `system_prompt` on a branch or reset child. The effective rendered section is `""` when there is no role, a clear tombstone, or an invalid file, and `read_role(role).rendered` otherwise. The comparison uses only the plugin-sections block between `<!-- hermes-plugin-sections:start -->` and `<!-- hermes-plugin-sections:end -->` (the same markers as `hermes_cli/plugins_dispatch.py`; the plugin does not import that module):
+`sync_branch_carryover_and_refresh(session_id)` calls that materializer, then inspects a non-empty copied `system_prompt` on a branch or reset child. The effective rendered section is `""` when there is no role, a clear tombstone, or an invalid file, and `read_role(role).rendered` otherwise. The comparison reads the **last** `<!-- hermes-plugin-sections:start -->` … `<!-- hermes-plugin-sections:end -->` span (the same markers as `hermes_cli/plugins_dispatch.py`; the plugin does not import that module or `agent.system_prompt`). The span is canonical only when every block is the length-framed form core persists and the reconstruction equals the captured bytes:
 
-- A non-empty effective role is current only when that rendered text appears verbatim inside the block, at a section boundary (the tail after the match is empty, or a newline followed by the end of the block, `## `, or `<!--`), and every `# Session Role:` header in the block equals that section's header. A longer body that merely starts with the expected text is stale. Role text outside the block does not count.
-- An empty effective role is stale when `# Session Role:` appears inside the block. No complete block means the empty role is current.
-- A stale non-empty prompt calls `request_prompt_refresh(session_id)` on the child, so the next turn rebuilds the system prompt and keeps pinned tools. A matching prompt is left cached. An empty or missing `system_prompt` is left alone, because Turn 1 builds it fresh.
+```text
+<!-- hermes-plugin-sections:start -->
+## Plugin Context: <section_id>
+<!-- hermes-plugin-section-chars:N -->
+
+<exact N characters, N <= 4,000>
+<!-- hermes-plugin-sections:end -->
+```
+
+The text after the end marker may be the end of the prompt, an immediate `\n\nConversation started:` line, or the live volatile tail that places `Active Hermes profile:` before `Conversation started:`. An earlier marker pair quoted in memory or workspace context is ignored.
+
+- A non-empty effective role is current only when the canonical container's `session-roles.role` sections are exactly `[rendered]`. Other plugins' sections in the same container stay in place and are ignored. A longer body, a shortened body, or a body that continues into a `## ` heading is stale, because the declared character count and the bytes must match.
+- An empty effective role is stale when that container still contains a `session-roles.role` section. No container means the empty role is current. A start/end pair that fails the canonical round-trip is stale when the effective role is non-empty or `# Session Role:` appears inside that pair.
+- A stale non-empty prompt calls `request_prompt_refresh(session_id)` on the child, so the next turn rebuilds the system prompt and keeps pinned tools. A matching prompt is left cached. An empty or missing `system_prompt` is left alone, because Turn 1 builds it fresh. The function returns `True` after a completed session lookup and `False` when that lookup fails. Opening persistence still raises, and the caller decides whether to retry.
 
 On Webapp, Desktop, and TUI local open, `on_session_open` runs this before Turn 1. A matching parent prompt stays warm. A stale or cleared copy is refreshed so Turn 1 is exact.
 
-CLI, messaging gateway, and API warm branches do not fire `on_session_open` before Turn 1, so Turn 1 replays the parent's copied prompt verbatim (zero core patches). `on_session_end` then runs the same sync once, materializing `assignments[child_root]` and scheduling refresh when the copy is stale, so Turn 2+ gets the effective role. An in-memory set of `(plugin data directory, session_id)` pairs, cleared when it reaches 4,096 entries, limits each ordinary session to one check. Empty ids and fast-excluded delegated or fork turns return before they are recorded. Repeat turns do no database work.
+CLI, messaging gateway, and API warm branches do not fire `on_session_open` before Turn 1, so Turn 1 replays the parent's copied prompt verbatim (zero core patches). `on_session_end` then runs the same sync, materializing `assignments[child_root]` and scheduling refresh when the copy is stale, so Turn 2+ gets the effective role. An in-memory set of `(plugin data directory, session_id)` pairs, cleared when it reaches 4,096 entries, records a session only after that sync returns success. Empty ids and fast-excluded delegated or fork turns return before they are recorded. A persistence-open error or a failed session lookup leaves the session unrecorded so the next turn retries. Repeat turns after a successful check do no database work.
 
 Turn rendering still calls `maybe_materialize_carryover` inside `resolve_effective_role` when the system prompt is actually rebuilt. A warm replay that skips `render_section` does not, which is why the open and end hooks own the copied-prompt check.
 
@@ -272,9 +283,9 @@ Classic CLI `/new` that writes neither distinct `on_session_reset` ids nor a res
   - No `request_prompt_refresh` is required on `/new` when the fresh reset row has `system_prompt=None` and builds on Turn 1. `maybe_materialize_carryover` covers a Turn 1 that races the hook when the row has `_reset_from`.
 - **`on_session_open(session_id, ...)`** (Webapp, Desktop, and TUI, before Turn 1):
   - Calls `sync_branch_carryover_and_refresh(session_id)`. Existing assignment keys, including clear tombstones, are left alone. A stale copied `system_prompt` requests a prompt refresh; a matching prompt does not.
-- **`on_session_end(session_id, ...)`** (one check per session):
-  - Skips an empty id and any fast-excluded delegated or fork turn.
-  - On the first end for that `(plugin data directory, session_id)`, calls `sync_branch_carryover_and_refresh`. Later ends for the same pair return immediately. The set is cleared at 4,096 entries.
+- **`on_session_end(session_id, ...)`** (one successful check per session):
+  - Skips an empty id and any fast-excluded delegated or fork turn before they are recorded.
+  - Calls `sync_branch_carryover_and_refresh`. The `(plugin data directory, session_id)` pair is recorded only when that call returns `True`. A later end for a recorded pair returns immediately. The set is cleared at 4,096 entries. A persistence-open exception or a `False` lookup leaves the pair unrecorded so the next turn retries.
 - **`on_session_delete(session_id=None, deleted_ids=None, reason=None, profile=None, sessions_dir=None, **_kwargs)`** (`session_retention.py:27-57`):
   - If `reason == "archive"`: return without pruning (preserving the role across soft-archive/unarchive).
   - Compute `ids = list(deleted_ids) if deleted_ids else ([session_id] if session_id else [])`.
