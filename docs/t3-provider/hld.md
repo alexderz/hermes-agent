@@ -92,17 +92,17 @@ See [comparables.md](comparables.md) — covers Hermes `codex_app_server`, `fran
 
 ### Component 1 — Generic delegated-loop core seam (`agent/delegated_runtime.py`)
 
-- Small, upstreamable registry in Hermes core: `register_delegated_runtime(api_mode, handler)` and `get_delegated_runtime(api_mode)`.
+- Small, upstreamable registry in Hermes core: `register_delegated_runtime(spec: DelegatedRuntimeSpec)` and `get_delegated_runtime(api_mode)`.
 - `_turn_without_loop` (`agent/conversation_loop.py`) dispatches any `agent.api_mode` registered as a delegated runtime (including built-in `codex_app_server` and plugin-registered `t3_delegated`) rather than hard-coding Codex.
-- Compaction (`agent/conversation_compression.py`), background review (`agent/background_review.py`), and fallback (`agent/turn_recovery.py`) query a delegated-runtime capability trait (`owns_authoritative_thread`, `fallback_api_mode`, `supports_native_compaction`) instead of checking `api_mode == "codex_app_server"` directly.
+- Compaction (`agent/conversation_compression.py`), background review (`agent/background_review.py`), and fallback (`agent/turn_recovery.py`) query `DelegatedRuntimeSpec` capability traits (`owns_authoritative_thread`, `supports_hermes_compaction`, `refuses_checkpoint_required`, `background_review_fallback_mode`, `activate_fallback`) instead of checking `api_mode == "codex_app_server"` directly.
 - Preserves full backwards compatibility for `codex_app_server` and all direct API transports.
 
 ### Component 2 — Opt-in bundled plugin (`plugins/t3-provider/`)
 
 - **Provider & model grammar:** Registers provider `t3` (`api_mode="t3_delegated"`). Accepts canonical `t3/<host>/<provider>/<model>` and 3-part shorthand `t3/<provider>/<model>` (resolved to the configured local host alias). Resolves `<provider>` to the configured `*-hermes` `providerInstanceId` on `<host>` (e.g., `antigravity` → `antigravity-hermes`, `omp` → `omp-hermes`).
 - **Transport & remote routing:** Connects to the primary T3 server over WebSocket (`GET /ws?orchestrationProtocol=2`) using a paired client session token (`0600`).
-  - Local host turns use `orchestration.launchThread`, `orchestration.dispatchCommand` (`thread.turn.start`, `thread.turn.interrupt`, `thread.tag.set`), and `orchestration.subscribeThread`.
-  - Remote peer-linked host turns discover peers via `peerLinks.list` and use either (a) a per-peer WebSocket session bootstrapped via `peerLinks.pairClient` (giving identical launch/dispatch/tag/subscribe semantics on the peer), or (b) `peerLinks.subscribeThread` relay paired with forwarded launch/send/interrupt when a peer is not directly reachable. Trial validates both paths and settles the primary mode in LLD.
+  - Local host turns use `orchestration.launchThread`, `orchestration.dispatchCommand` (`message.dispatch`, `thread.stop`, `run.interrupt`, `thread.tag.set`), and `orchestration.subscribeThread`.
+  - Remote peer-linked host turns discover peers via `peerLinks.list` and use a per-peer WebSocket session bootstrapped via `peerLinks.pairClient` (giving identical launch/dispatch/tag/subscribe semantics on the peer), with `peerLinks.subscribeThread` relay as a verified read fallback.
 - **Event projection & transcript continuity:** Projects `OrchestrationV2ThreadStreamItem` (`snapshot` + incremental `OrchestrationV2DomainEvent`) into Hermes's live UI callbacks (streaming deltas, tool-call previews, busy state) and finalized OpenAI-shaped transcript rows (enforcing Hermes's message-alternation invariant and deterministic tool-call IDs). Maps Hermes interrupts to `thread.turn.interrupt` and mid-turn steers to T3's follow-up turn intake.
 - **Workspace & sidebar hygiene:** Maps the Hermes session's `cwd` to a matching T3 project root (creating or reusing a T3 project cleanly when needed) and applies a configured tag (e.g., `hermes-managed`) via `thread.tag.set` so stock `hiddenThreadTags` keeps Hermes threads out of the interactive T3 sidebar.
 - **Actionable error surfacing:** Detects harness-level failures (including known Antigravity token-refresh drops `#40369`/`#40386` and peer disconnects) and surfaces clear error notices rather than silently idling.
@@ -114,7 +114,7 @@ See [comparables.md](comparables.md) — covers Hermes `codex_app_server`, `fran
   - Strictly rejects missing or invalid `Authorization: Bearer <token>` (`401`, constant-time comparison) against per-host tokens stored in `0600` files.
   - Enforces DNS-rebinding / `Host` header allowlisting for the configured VPN/mesh address only.
   - **Slice 1 tool allowlist (default):** Strict 5-tool read-only/stateless set (`skills_list`, `skill_view`, `web_search`, `web_extract`, and URL-restricted `vision_analyze` accepting only `http(s)://` and `data:`). Excludes `memory` writes, shell/file tools, `text_to_speech`, `image_generate`, `intercom`, and `kanban_*` over the network boundary until per-spawn scoped claims are designed in Slice 2.
-- **Hosting mode (settled in Spec):** Either hosted in-process inside `hermes-gateway` (giving full gateway tool context) or as a dedicated systemd user service that initializes the full allowlisted toolset cleanly.
+- **Hosting mode (settled in Spec):** Opt-in in-process ASGI server inside `hermes-gateway` (`gateway/hermes_tools_http_lifecycle.py`, disabled by default), with a standalone CLI entry point (`python -m agent.transports.hermes_tools_http`) for isolated testing or dedicated-unit deployment.
 
 ### Component 4 — Stock T3 `*-hermes` provider instances & host shims
 
