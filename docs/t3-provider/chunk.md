@@ -2,9 +2,10 @@
 
 - Slug: `t3-provider`
 - Type: Epic (tracked in project tracker; mapping kept in private project vault)
-- HLD: `docs/t3-provider/hld.md`
+- HLD: `docs/t3-provider/hld.md` (accepted)
 - Comparables: `docs/t3-provider/comparables.md`
-- LLD: `n/a` until Spec (after HLD gate)
+- Trial: `docs/t3-provider/poc/poc.md` (complete — all 4 risks retired)
+- LLD: `docs/t3-provider/lld.md` (awaiting Security Gate + Design Gate)
 - Groom: kept in private project vault per public-repo hygiene rules
 - project-main: `integrate/t3-provider`
 - Land path: merge-and-delete after explicit Review (local, serialized); push item branches and project-main; no internal PRs
@@ -20,7 +21,12 @@ External coding builders (Oh My Pi, Antigravity, Grok Build, Codex, Claude Code,
 
 ## Children
 
-- Pending Spec and Groom (created after Design Gate).
+Slice 1 items (tracked in private project tracker; created during Groom after Design Gate):
+- `t3p-1-core-seam` — Generic `agent/delegated_runtime.py` registry + core call-site refactor + `codex_app_server` regression tests.
+- `t3p-2-hermes-tools-http` — Authenticated `hermes-tools` Streamable HTTP server (bind guard, `Host` allowlist, hashed per-host Bearer auth, Slice 1 allowlist, audit log).
+- `t3p-3-host-shims` — `acp_mcp_shim.py` (Antigravity 1x quota + Grok), `hermes-mcp-ext.ts` (Pi/Oh My Pi), `token-wrapper.sh.tmpl`, and tests.
+- `t3p-4-plugin-rpc-projector` — `plugins/t3-provider/` model route grammar, Effect-RPC v2 WS client (`peerLinks.pairClient` + `peerLinks.subscribeThread`), event projector, and mock-WS tests.
+- `t3p-5-runtime-cli-e2e` — `plugins/t3-provider/runtime.py`, `hermes t3 pair` / `status` CLI, docs, and 4-journey E2E verification.
 
 ## Wave view
 
@@ -28,7 +34,7 @@ External coding builders (Oh My Pi, Antigravity, Grok Build, Codex, Claude Code,
 
 ## Blocked by
 
-- `none` (HLD gate open for Touchpoint 2).
+- Independent Security Gate review + Touchpoint 3 Design Gate.
 
 ## Blocks
 
