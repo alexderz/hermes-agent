@@ -32,7 +32,7 @@ High-level experience: who does what, how every journey feels across phone Webap
 - **Failure — backend temporarily unreachable:** Sidebar rows render cleanly with no role pills (fail-open; never crashes or blocks clicking any session).
 
 ### Journey 3 — Inspect Role in Chat (`/role show`, `/role list`)
-- **Happy path (`/role show`):** Shows the active role name, source (`explicit`), exact character count vs. ceiling (e.g., `2,614 body + 31 header = 2,645 / 4,000 chars (max body: 3,969)`), and the role text (or `No role assigned to this session.` when untagged).
+- **Happy path (`/role show`):** Shows the active role name, source (`explicit`), exact character count vs. ceiling (e.g., `3,207 body + 31 header = 3,238 / 4,000 chars (max body: 3,969)`), and the role text (or `No role assigned to this session.` when untagged).
 - **Happy path (`/role list`):** Lists all defined roles in the active profile with character count, ceiling headroom, holder count, and a `← active` marker on the current chat's role.
 - **Failure — externally hand-edited role file broke validation:** If a user manually edited `roles/project-owner.md` outside Hermes so it now exceeds 4,000 rendered chars or contains a reserved marker, the plugin logs at `ERROR`, skips injection cleanly, and surfaces the exact problem visibly instead of pretending the role is active:
   - `/role show` prints: `Role: project-owner (source: explicit) — INVALID (not injected): rendered section is 4,186 chars (body 4,155 + header 31) > 4,000 max (+186 chars). Trim at least 186 chars and run a role write or edit the file.`
@@ -42,7 +42,7 @@ High-level experience: who does what, how every journey feels across phone Webap
 - **Happy path:** In an operator-owned interactive chat (local CLI/TUI/Desktop or authorized 1:1 DM), the operator says: *"Update the orchestrator role to require a rollback note in every Build handoff."*
   - The agent reads the current `orchestrator` role via `session_role(action="get", name="orchestrator")`, drafts the updated body, and calls `session_role(action="write", name="orchestrator", content="...")`.
   - In one atomic operation, the plugin validates the ceiling, writes `orchestrator.md`, and calls `request_prompt_refresh` on the compression-lineage tip of every session holding `orchestrator` (e.g., 3 sessions).
-  - The agent confirms: *"Updated `orchestrator` (2,662 / 3,970 body chars; 2,692 / 4,000 rendered chars including 30-char header). Queued next-turn prompt refresh for 3 active sessions holding this role; in-flight turns are untouched."*
+  - The agent confirms: *"Updated `orchestrator` (2,201 / 3,970 body chars; 2,231 / 4,000 rendered chars including 30-char header). Queued next-turn prompt refresh for 3 active sessions holding this role; in-flight turns are untouched."*
 - **Failure — oversized role body (> 4,000 chars total section):**
   - The plugin refuses the write BEFORE touching disk and returns a plain structured error:
     `Role 'orchestrator' is too long: rendered section is 4,186 chars (body 4,156 + header 30), exceeding the 4,000-char ceiling by 186 chars. Trim at least 186 chars and retry; nothing was saved.`

@@ -31,9 +31,9 @@ All three variants plug exclusively into `apps/desktop`'s existing `SESSION_ROW_
 1. **`apps/desktop` 0.23 Webapp — Narrow Phone Sidebar (390px):** Before vs. After comparison showing `Payments API — Owner`, `Payments API — Billing Migration`, `Home Lab — Owner`, a long-title truncation row (`Payments API — Billing Migration & Invoice Reconcile`), and untagged `Scratch Chat`.
 2. **`apps/desktop` 0.23 Webapp — Chat Transcript View (390px & 820px):**
    - `/role project-owner` confirmation notice
-   - `/role show` structured output (role name, source, exact `2,614 body + 31 header = 2,645 / 4,000 chars`, markdown body)
+   - `/role show` structured output (role name, source, exact `3,207 body + 31 header = 3,238 / 4,000 chars`, markdown body)
    - `/role off` clear confirmation
-   - Conversational central update ("Update the orchestrator role to …") with atomic write (`2,662 body + 30 header = 2,692 / 4,000 rendered chars`) + holder refresh summary
+   - Conversational central update ("Update the orchestrator role to …") with atomic write (`2,201 body + 30 header = 2,231 / 4,000 rendered chars`) + holder refresh summary
    - Loud oversized write refusal (`4,186 chars = 4,156 body + 30 header > 4,000 max, +186 chars`) confirming disk state is untouched
 3. **CLI & Tool (`hermes role ...` / `session_role`):** `hermes role list`, `hermes role create-session --role orchestrator --title "Payments API — Billing Migration"`, and `session_role(action="create_session", name="orchestrator", ...)`.
 
