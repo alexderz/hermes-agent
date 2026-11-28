@@ -7,4 +7,5 @@ provides_tools:
 provides_hooks:
   - on_session_reset
   - on_session_open
+  - on_session_end
   - on_session_delete

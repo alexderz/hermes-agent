@@ -17,7 +17,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NoReturn
 
 from hermes_constants import display_hermes_home, get_hermes_home
 
@@ -47,6 +47,10 @@ _LOCKS_GUARD = threading.Lock()
 
 class RoleError(Exception):
     """User-facing role failure."""
+
+
+class StoreError(RoleError):
+    """A profile JSON file is corrupt and was left unchanged."""
 
 
 class RoleValidationError(RoleError):
@@ -213,18 +217,26 @@ def _reject_symlink_dir(path: Path) -> None:
         raise RoleError(f"{path.name} must be a real directory.")
 
 
+def _ensure_real_dir(directory: Path) -> None:
+    """Create ``directory`` at mode 0700, or refuse a symlink or non-directory."""
+    if directory.is_symlink():
+        raise RoleError(f"{directory.name} must be a real directory.")
+    _reject_symlink_dir(directory)
+    try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    except FileExistsError as exc:
+        raise RoleError(f"{directory.name} must be a real directory.") from exc
+    _reject_symlink_dir(directory)
+    os.chmod(directory, 0o700)
+
+
 def ensure_layout() -> Path:
     """Create the profile data directories at mode 0700. Never follows a symlink."""
-    root = plugin_root()
-    root.parent.mkdir(parents=True, exist_ok=True)
+    plugin_data = get_hermes_home() / "plugin-data"
+    _ensure_real_dir(plugin_data)
+    root = plugin_data / "session-roles"
     for directory in (root, root / "roles"):
-        _reject_symlink_dir(directory)
-        try:
-            directory.mkdir(mode=0o700, exist_ok=True)
-        except FileExistsError as exc:
-            raise RoleError(f"{directory.name} must be a real directory.") from exc
-        _reject_symlink_dir(directory)
-        os.chmod(directory, 0o700)
+        _ensure_real_dir(directory)
     return root
 
 
@@ -371,40 +383,63 @@ def require_valid_role(name: str) -> RoleInspection:
     return inspection
 
 
+def _lock_error(lock_path: Path) -> RoleError:
+    return RoleError(f"{lock_path.name} must be a regular lock file.")
+
+
 @contextmanager
 def locked_file(path: Path) -> Iterator[None]:
-    """Sibling ``fcntl`` lock plus a process-local re-entrant lock."""
+    """Sibling ``fcntl`` lock plus a process-local re-entrant lock.
+
+    The lock file is created at mode 0600 and opened with ``O_NOFOLLOW`` so a
+    planted symlink cannot redirect the lock onto another file.
+    """
     ensure_layout()
     lock_path = path.with_name(f".{path.name}.lock")
     with _LOCKS_GUARD:
         thread_lock = _LOCKS.setdefault(str(lock_path), threading.RLock())
     with thread_lock:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock_path, "a+b") as handle:
-            if os.name == "nt":  # pragma: no cover - Windows lock
-                import msvcrt
-
-                if handle.seek(0, os.SEEK_END) == 0:
-                    handle.write(b"\0")
-                    handle.flush()
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                if os.name == "nt":  # pragma: no cover - Windows unlock
+        flags = os.O_CREAT | os.O_RDWR
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        if nofollow:
+            flags |= nofollow
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as exc:
+            raise _lock_error(lock_path) from exc
+        try:
+            os.fchmod(fd, 0o600)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise _lock_error(lock_path)
+            with os.fdopen(fd, "a+b") as handle:
+                fd = -1
+                if os.name == "nt":  # pragma: no cover - Windows lock
                     import msvcrt
 
+                    if handle.seek(0, os.SEEK_END) == 0:
+                        handle.write(b"\0")
+                        handle.flush()
                     handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
                 else:
                     import fcntl
 
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if os.name == "nt":  # pragma: no cover - Windows unlock
+                        import msvcrt
+
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
 
 def _default_assignments() -> dict[str, Any]:
@@ -434,17 +469,54 @@ def _read_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
     return loaded
 
 
+def _refuse_corrupt(path: Path, reason: str) -> NoReturn:
+    logger.error(
+        "session-roles data file %s is corrupt or unreadable (%s); "
+        "refusing to overwrite it",
+        path.name,
+        reason,
+    )
+    raise StoreError(
+        f"{path.name} is corrupt or unreadable ({reason}) and was not overwritten. "
+        "Repair or remove the file, then retry."
+    )
+
+
+def _load_json_for_update(path: Path, default: dict[str, Any]) -> dict[str, Any]:
+    """Load JSON for a mutating update.
+
+    A missing file, or a symlink that the caller will replace in place, uses
+    ``default``. An existing regular file that is unreadable, truncated, or not
+    a JSON object is refused so other sessions' rows are not wiped.
+    """
+    if path.is_symlink() or not path.exists():
+        return dict(default)
+    try:
+        text = _read_regular(path)
+    except (OSError, RoleReadError):
+        _refuse_corrupt(path, "unreadable")
+    try:
+        loaded = json.loads(text)
+    except ValueError:
+        _refuse_corrupt(path, "invalid JSON")
+    if not isinstance(loaded, dict):
+        _refuse_corrupt(path, "not a JSON object")
+    return loaded
+
+
 def update_json(
     path: Path,
     mutator: Callable[[dict[str, Any]], dict[str, Any]],
     default: dict[str, Any],
 ) -> dict[str, Any]:
     with locked_file(path):
-        current = _read_json_file(path, default)
+        current = _load_json_for_update(path, default)
         updated = mutator(current)
-        # Replace the path itself. The shared JSON helper resolves symlinks first,
-        # which would write the link target outside this profile.
-        _atomic_text(path, json.dumps(updated, indent=2) + "\n")
+        # Returning the same object means the mutator declined the write.
+        # Replace the path itself. The shared JSON helper resolves symlinks
+        # first, which would write the link target outside this profile.
+        if updated is not current:
+            _atomic_text(path, json.dumps(updated, indent=2) + "\n")
     return updated
 
 
@@ -452,8 +524,17 @@ def assignment_document() -> dict[str, Any]:
     path = assignments_path()
     if not path.exists() and not path.is_symlink():
         return _default_assignments()
-    with locked_file(path):
+    lock_path = path.with_name(f".{path.name}.lock")
+    if lock_path.is_symlink():
+        logger.error(
+            "session-roles lock %s is a symlink; reading %s without it",
+            lock_path.name,
+            path.name,
+        )
         loaded = _read_json_file(path, _default_assignments())
+    else:
+        with locked_file(path):
+            loaded = _read_json_file(path, _default_assignments())
     assignments = loaded.get("assignments")
     if not isinstance(assignments, dict):
         return _default_assignments()
@@ -483,6 +564,33 @@ def put_assignment(conversation_id: str, entry: dict[str, Any]) -> None:
         return {"schema_version": 1, "assignments": assignments}
 
     update_json(assignments_path(), mutate, _default_assignments())
+
+
+def put_assignment_if_absent(
+    root: str, entry: dict[str, Any]
+) -> tuple[dict[str, Any], bool]:
+    """Store ``entry`` only when ``root`` is absent. Check and write share one lock."""
+    if not root:
+        raise ValueError("assignment key is empty")
+    stored = dict(entry)
+    written = False
+
+    def mutate(doc: dict[str, Any]) -> dict[str, Any]:
+        nonlocal stored, written
+        assignments = doc.get("assignments")
+        if isinstance(assignments, dict) and root in assignments:
+            current = assignments[root]
+            stored = dict(current) if isinstance(current, dict) else {}
+            written = False
+            return doc
+        updated = dict(assignments) if isinstance(assignments, dict) else {}
+        updated[root] = dict(entry)
+        stored = dict(entry)
+        written = True
+        return {"schema_version": 1, "assignments": updated}
+
+    update_json(assignments_path(), mutate, _default_assignments())
+    return stored, written
 
 
 def delete_assignment(conversation_id: str) -> bool:

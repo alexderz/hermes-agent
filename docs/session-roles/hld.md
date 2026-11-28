@@ -98,7 +98,10 @@ See [comparables.md](comparables.md) for analysis of Claude Code subagents/outpu
 │    (after_memory, <=4000)     │   persistence.sessions.request_prompt_    │
 │  • "" when unassigned,        │   refresh(tip) for every holder           │
 │    excluded, or invalid       │ • on_session_reset -> key new_root only   │
-│    (ERROR log + reason)       │ • on_session_open -> carryover fallback   │
+│    (ERROR log + reason)       │ • on_session_open -> carryover + stale    │
+│                               │   copied-prompt refresh before Turn 1     │
+│                               │ • on_session_end -> one check for warm    │
+│                               │   CLI/messaging/API branches (Turn 2+)    │
 │                               │ • on_session_delete -> prune deleted_ids  │
 │                               │ • no on_session_branch (not a core hook)  │
 │                               │ • broadcast_plugin_event on change        │
@@ -147,7 +150,7 @@ Slice 1 implements one central resolution function, `resolve_effective_role(sess
 
 ## Zero Core Patches
 
-The plugin registers only hooks that already exist in core `VALID_HOOKS`: `on_session_reset`, `on_session_open`, and `on_session_delete`. It does not register `on_session_branch`, and it does not change `agent/system_prompt.py`.
+The plugin registers only hooks that already exist in core `VALID_HOOKS`: `on_session_reset`, `on_session_open`, `on_session_end`, and `on_session_delete`. It does not register `on_session_branch`, and it does not change `agent/system_prompt.py`.
 
 ### Workers and detached forks
 
@@ -163,20 +166,21 @@ When a session row is loaded, the resolver also returns `None` if `lineage_kind 
 
 ### `/branch` and `/new` without a branch hook
 
-Carry-over does not wait for a hook that core does not fire.
+Carry-over does not wait for a hook that core does not fire. Canonical `/branch` (CLI, TUI/Desktop seed, gateway, and API fork) stores the parent's `system_prompt` on the child. A warm child replays that stored prompt on Turn 1 unless `request_prompt_refresh` has already stamped the session.
 
-- `maybe_materialize_carryover`, called synchronously from `resolve_effective_role` on Turn 1, copies an explicit parent role (`source == "explicit"` and a truthy role) onto the child's lineage root when the row has `_branched_from` or `_reset_from`, then broadcasts `assignments.changed`. Slice 2 roles with `source != "explicit"` are not copied.
+- `maybe_materialize_carryover`, called synchronously from `resolve_effective_role` on Turn 1, copies an explicit parent role (`source == "explicit"` and a truthy role) onto the child's lineage root. The parent is `_branched_from`, `_reset_from`, or `parent_session_id` when `lineage_kind` is `BRANCH` or `RESET` (the gateway `/branch` shape). The copy is `put_assignment_if_absent` under the assignments lock, so a concurrent `/role off` tombstone on the child is never overwritten. `assignments.changed` fires only when the key was absent. Slice 2 roles with `source != "explicit"` are not copied.
 - `on_session_reset` does the same write when core fires it. Viewer close (`new_session_id` empty, so the new id collapses onto the old id) is a no-op. The write targets only `assignments[new_root]`. `logical_session_id` is a read fallback, never a second write key.
-- `on_session_open` calls `maybe_materialize_carryover` again as defense in depth.
+- On Webapp, Desktop, and TUI local open, `on_session_open` calls `sync_branch_carryover_and_refresh` before Turn 1. That materializes the child assignment and compares the copied `system_prompt` with the child's effective role section (empty when there is no role, a clear tombstone, or an invalid file). When the plugin-sections block already contains that rendered section verbatim and no other `# Session Role:` header differs, the warm prompt is left cached. When the copy is non-empty and stale, `request_prompt_refresh(session_id)` runs so Turn 1 rebuilds the prompt and keeps pinned tools. An empty stored prompt is left alone, because Turn 1 builds it fresh.
+- CLI, messaging gateway, and API warm branches do not fire `on_session_open` before Turn 1, so Turn 1 replays the parent's copied prompt verbatim (zero core patches). `on_session_end` then materializes `assignments[child_root]` and schedules a refresh when that copy is stale, so Turn 2+ gets the effective role. An in-memory set of `(plugin data directory, session_id)` pairs, cleared at 4,096 entries, limits each ordinary session to one check. Empty ids and fast-excluded delegated or fork turns are skipped.
 - `on_session_delete` prunes `deleted_ids` when that list is present, otherwise `[session_id]`, and skips `reason == "archive"`.
 
-A classic CLI `/new` that writes neither an `on_session_reset` payload with distinct old and new ids nor a `_reset_from` marker cannot carry a role. Closing that gap would require a core change, so it is accepted. Gateway `/new` that already fires `on_session_reset` with both ids, and any branch or reset row that stores `_branched_from` or `_reset_from`, still carry an explicit role on Turn 1.
+A classic CLI `/new` that writes neither an `on_session_reset` payload with distinct old and new ids nor a `_reset_from` marker cannot carry a role. Closing that gap would require a core change, so it is accepted. Gateway `/new` that already fires `on_session_reset` with both ids, and any branch or reset row that stores a parent marker, still carry an explicit role.
 
 ## Worker Rules & Write Authorization
 
 - Delegated subagents (`delegate_task` spawn, `action='continue'`, and post-resume compaction) and detached forks/side agents (`/btw`, `background_review` including routed forks, `/refine`, `/background`) NEVER receive the parent session's role.
 - **Mutating `session_role` actions (`write`, `create_session`, and cross-session `set`/`clear`) are allowed ONLY from operator-owned interactive sessions** (local `cli`/`tui`/`desktop`/`acp` sessions or authorized 1:1 DMs) — NEVER from delegated subagents, detached forks, group/channel chats, cron, kanban, webhook, or peer-inbound turns.
-- **Host-isolation parity (`plugins.isolation: host`):** Because module-level ContextVars are absent in the plugin host process, the `session_role` write gate checks BOTH gateway-proxied `ctx` methods (`ctx.in_delegated_child()`, `ctx.fork_origin()`, `ctx.turn_origin()`, `ctx.current_cron_execution()`, `ctx.session_source()` — forwarded to the calling turn's gateway ContextVars via `PluginHost._serve_ctx`, `hermes_cli/plugins_context.py:220-223, 421-460`) AND a structural SQLite `SessionRecord` check on the caller's `session_id` (`_delegate_from` at `tools/delegate_tool.py:382`, `lineage_kind`, `source`, `chat_type`). See [lld.md](lld.md) § 4.3 & § 5.
+- **Host-isolation parity (`plugins.isolation: host`):** Because module-level ContextVars are absent in the plugin host process, the `session_role` write gate checks BOTH gateway-proxied `ctx` methods (`ctx.in_delegated_child()`, `ctx.fork_origin()`, `ctx.turn_origin()`, `ctx.current_cron_execution()`, `ctx.session_source()` — forwarded to the calling turn's gateway ContextVars via `PluginHost._serve_ctx`, `hermes_cli/plugins_context.py:220-223, 421-460`) AND a structural SQLite `SessionRecord` check on the caller's `session_id` (`_delegate_from` at `tools/delegate_tool.py:382`, `lineage_kind`, `source`, `chat_type`). See [lld.md](lld.md) § 4.3 & § 5. As a bundled plugin, `hermes_cli/plugins_loader.py` loads `session-roles` in-process, so `require_operator` reads those context variables directly when `ctx` is absent. `validate_plugin_dir` still records the isolation audit as `host_ready`; that verdict does not move this bundled plugin into the plugin host.
 
 ## Risks
 
@@ -184,7 +188,7 @@ A classic CLI `/new` that writes neither an `on_session_reset` payload with dist
 |---|---|---|---|
 | Aggregate 8,000-char plugin section budget exceeded when other plugins also register prompt sections (`hermes_cli/plugins_dispatch.py:102, 682`) | Medium | Role section skipped if later alphabetically | Keep starter roles concise (measured starters: `project-owner` `3,421` body / `3,452` rendered with `548` chars headroom; `orchestrator` `2,591` body / `2,621` rendered with `1,379` chars headroom); warn in `show`/`write` if total active sections approach 8,000 chars; log clearly if skipped. |
 | User hand-edits `roles/<name>.md` externally past 4,000 chars or inserts a reserved persistence marker | Medium | Core `_render_prompt_section_text` would silently skip with a single warning | Prompt-section callback re-runs `validate_role_body` on every read: logs loudly at `ERROR`, returns `""` cleanly, and surfaces `invalid_reason` visibly in `/role show`, `/role list`, `hermes role list`, and `plugin.session-roles.state` so the UI/CLI never pretends the role is active. |
-| Turn 1 of `/branch` or canonical `/new` runs before `on_session_reset`, or a legacy `/branch` replays a copied `system_prompt` | High (by design) | Missing role on Turn 1, or a branch missing from later refresh sweeps | `maybe_materialize_carryover` inside `resolve_effective_role` writes the explicit assignment synchronously on Turn 1. `on_session_reset` and `on_session_open` repeat that write when core fires them. Classic CLI `/new` with neither a distinct reset payload nor `_reset_from` does not carry over. |
+| Warm `/branch` replays a copied `system_prompt` | High (by design; zero core patches) | Turn 1 can keep the parent's role text, including after a clear | Webapp/Desktop/TUI `on_session_open` refreshes a stale copy before Turn 1 and leaves a matching prompt cached. CLI/messaging/API Turn 1 replays the copy; `on_session_end` materializes the assignment and schedules refresh for Turn 2+. |
 | Stale role assignments accumulate for deleted sessions | Low | Tiny JSON growth + unnecessary no-op `request_prompt_refresh` | Hook `on_session_delete` (reading `deleted_ids` if present else `[session_id]`, skipping soft-archive `reason == "archive"`) to prune deleted lineage roots from `assignments.json`. |
 | Uninitialized messaging chat runs `/role <name>` before first turn (`session_id` is `None`) | Low | Confusing failure if unhandled | Detect `session_id is None` in `/role` handler and return a clear actionable message ("Send one message or run `/new` first so this chat has a session ID"). |
 
@@ -203,7 +207,7 @@ All five guardrails are disclosed explicitly with rationale, cost, and how to ch
 3. **Operator-owned interactive session write gate on `session_role`:**
    - *Why:* Prevents delegated subagents, detached forks (`background_review`, `/btw`), shared group/channel chats, and cron/kanban/webhook/peer automation turns from rewriting global role definitions or reassigning other sessions.
    - *Cost:* Automation turns, group chats, and subagents have read-only (`list`/`get`) access to `session_role`; because `ctx.turn_origin() is not None` is gated, writes are also refused on an operator session's `process_notification` or `delegation_result` callback turns (a safe default; human-initiated turns in the same operator session work normally). Role edits must be driven from a human-initiated turn in an operator local session (`cli`/`tui`/`desktop`/`acp`), an authorized 1:1 DM, `/role`, or the `hermes role` CLI.
-   - *How to change/remove:* Controlled by `_require_operator_interactive_session` in `plugins/session-roles/tool.py`; could be relaxed per-profile via plugin config in a future slice if an operator explicitly opts in.
+   - *How to change/remove:* Controlled by `require_operator` in `plugins/session-roles/tool.py`; could be relaxed per-profile via plugin config in a future slice if an operator explicitly opts in.
 4. **Role-name grammar (`^[a-z0-9][a-z0-9_-]{0,47}$`):**
    - *Why:* Guarantees safe single-segment filenames (no path traversal, spaces, or shell/slash parsing ambiguity) and keeps the `# Session Role: <name>\n\n` header bounded to at most 66 chars.
    - *Cost:* Role names must be 1–48 lowercase ASCII alphanumeric/hyphen/underscore characters starting with a letter or digit.

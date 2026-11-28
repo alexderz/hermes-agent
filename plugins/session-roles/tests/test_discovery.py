@@ -56,6 +56,7 @@ def test_enabled_plugin_registers_only_real_hooks(hermes_home, managers):
 
     assert ours("on_session_reset")
     assert ours("on_session_open")
+    assert ours("on_session_end")
     assert ours("on_session_delete")
     assert ours("on_session_branch") == []
     section = manager._system_prompt_sections["session-roles.role"]

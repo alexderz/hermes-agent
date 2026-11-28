@@ -9,7 +9,12 @@ from __future__ import annotations
 from typing import Any
 
 from .commands import handle_role_command, run_cli, setup_cli
-from .lifecycle import on_session_delete, on_session_open, on_session_reset
+from .lifecycle import (
+    on_session_delete,
+    on_session_end,
+    on_session_open,
+    on_session_reset,
+)
 from .resolver import render_section
 from .service import build_state
 from .tool import TOOL_SCHEMA, handle_session_role, install
@@ -55,4 +60,5 @@ def register(ctx: Any) -> None:
     ctx.register_rpc("state", rpc_state)
     ctx.register_hook("on_session_reset", on_session_reset)
     ctx.register_hook("on_session_open", on_session_open)
+    ctx.register_hook("on_session_end", on_session_end)
     ctx.register_hook("on_session_delete", on_session_delete)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -14,9 +15,13 @@ from .store import (
     display_roles_dir,
     explicit_entry,
     get_assignment,
-    put_assignment,
+    put_assignment_if_absent,
     read_role,
 )
+
+_SECTIONS_START = "<!-- hermes-plugin-sections:start -->"
+_SECTIONS_END = "<!-- hermes-plugin-sections:end -->"
+_ROLE_HEADER = re.compile(r"^# Session Role: .+$", re.MULTILINE)
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +93,17 @@ def _parent_marker(record: Any) -> str:
     if parent:
         return str(parent)
     config = getattr(record, "model_config", None) or {}
+    if not isinstance(config, Mapping):
+        config = {}
     marker = config.get("_branched_from") or config.get("_reset_from")
-    return str(marker) if marker else ""
+    if marker:
+        return str(marker)
+    kind = getattr(record, "lineage_kind", None)
+    if kind in (SessionLineageKind.BRANCH, SessionLineageKind.RESET):
+        fallback = getattr(record, "parent_session_id", None)
+        if fallback:
+            return str(fallback)
+    return ""
 
 
 def is_branch_or_reset(record: Any) -> bool:
@@ -110,13 +124,13 @@ def _copy_explicit(
         or not parent_entry.get("role")
     ):
         return None
-    existing = get_assignment(child_root)
-    if existing is not None:
-        return existing
     entry = explicit_entry(str(parent_entry["role"]))
-    put_assignment(child_root, entry)
-    emit_assignments(child_root, str(parent_entry["role"]))
-    return entry
+    stored, written = put_assignment_if_absent(child_root, entry)
+    if not stored:
+        return None
+    if written:
+        emit_assignments(child_root, str(stored.get("role") or parent_entry["role"]))
+    return stored
 
 
 def maybe_materialize_carryover(
@@ -143,6 +157,104 @@ def maybe_materialize_carryover(
         return _copy_explicit(get_assignment(parent_root), child_root)
 
     return call_with_persistence(work, persistence)
+
+
+def _sections_block(prompt: str) -> str | None:
+    start = prompt.find(_SECTIONS_START)
+    if start < 0:
+        return None
+    content = start + len(_SECTIONS_START)
+    end = prompt.find(_SECTIONS_END, content)
+    if end < 0:
+        return None
+    return prompt[content:end]
+
+
+def _at_section_boundary(tail: str) -> bool:
+    """True when ``tail`` ends the role section instead of continuing its body."""
+    rest = tail.lstrip(" \t")
+    if rest == "":
+        return True
+    if not rest.startswith("\n"):
+        return False
+    after = rest.lstrip("\n")
+    return after == "" or after.startswith("## ") or after.startswith("<!--")
+
+
+def _appears_verbatim(block: str, rendered: str) -> bool:
+    start = 0
+    while True:
+        index = block.find(rendered, start)
+        if index < 0:
+            return False
+        if _at_section_boundary(block[index + len(rendered) :]):
+            return True
+        start = index + 1
+
+
+def _prompt_matches_effective(prompt: str, rendered: str) -> bool:
+    """True when the stored prompt already matches the child's effective role."""
+    block = _sections_block(prompt)
+    if rendered:
+        if block is None or not _appears_verbatim(block, rendered):
+            return False
+        expected = rendered.split("\n", 1)[0]
+        headers = _ROLE_HEADER.findall(block)
+        return all(header == expected for header in headers)
+    if block is None:
+        return True
+    return "# Session Role:" not in block
+
+
+def _rendered_assignment(entry: dict[str, Any] | None) -> str:
+    if not entry or not entry.get("role"):
+        return ""
+    inspection = read_role(str(entry["role"]))
+    if not inspection.valid:
+        return ""
+    return inspection.rendered
+
+
+def sync_branch_carryover_and_refresh(
+    session_id: str, persistence: Any | None = None
+) -> None:
+    """Copy an explicit parent role and refresh a stale copied system prompt.
+
+    A matching stored prompt is left alone so the warm cache survives. An empty
+    stored prompt is also left alone: Turn 1 builds it from scratch.
+    """
+    if not session_id:
+        return
+
+    def work(db: Any) -> None:
+        try:
+            record = db.sessions.get(session_id)
+        except Exception:
+            logger.debug("session-roles carryover lookup failed", exc_info=True)
+            return
+        if record is None or _structurally_excluded(record):
+            return
+        if _parent_marker(record):
+            maybe_materialize_carryover(session_id, persistence=db)
+        if not is_branch_or_reset(record):
+            return
+        prompt = getattr(record, "system_prompt", None)
+        if not isinstance(prompt, str) or not prompt:
+            return
+        root = resolve_lineage_root(session_id, persistence=db)
+        rendered = _rendered_assignment(get_assignment(root))
+        if _prompt_matches_effective(prompt, rendered):
+            return
+        try:
+            db.sessions.request_prompt_refresh(session_id)
+        except Exception:
+            logger.error(
+                "session-roles prompt refresh request failed for %s",
+                session_id,
+                exc_info=True,
+            )
+
+    call_with_persistence(work, persistence)
 
 
 def _assignment_key(session_info: Mapping[str, Any], db: Any) -> str:
