@@ -1,0 +1,241 @@
+"""Effective role for one turn, including worker exclusion and branch carryover."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
+
+from persistence.conversation.sessions import SessionLineageKind
+
+from .events import emit_assignments
+from .lineage import call_with_persistence, resolve_lineage_root
+from .store import (
+    display_roles_dir,
+    explicit_entry,
+    get_assignment,
+    put_assignment,
+    read_role,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveRole:
+    name: str
+    source: str
+
+
+def _probe(ctx: Any, name: str, default: Any) -> Any:
+    if ctx is None:
+        return default
+    fn = getattr(ctx, name, None)
+    if not callable(fn):
+        return default
+    try:
+        return fn()
+    except Exception:
+        logger.debug("session-roles probe %s failed", name, exc_info=True)
+        return default
+
+
+def _delegated(ctx: Any) -> bool:
+    if ctx is not None:
+        return bool(_probe(ctx, "in_delegated_child", False))
+    from hermes_cli.plugin_session import in_delegated_child
+
+    return bool(in_delegated_child())
+
+
+def _fork(ctx: Any) -> bool:
+    if ctx is not None:
+        return bool(_probe(ctx, "fork_origin", ""))
+    from hermes_cli.plugin_session import fork_origin
+
+    return bool(fork_origin())
+
+
+def is_fast_excluded(session_info: Mapping[str, Any] | None, ctx: Any = None) -> bool:
+    """True for workers and detached forks. Does not touch persistence."""
+    info = session_info or {}
+    if info.get("platform") == "subagent":
+        return True
+    if _delegated(ctx):
+        return True
+    if _fork(ctx):
+        return True
+    return False
+
+
+def _structurally_excluded(record: Any) -> bool:
+    if record is None:
+        return False
+    if getattr(record, "source", None) == "subagent":
+        return True
+    if getattr(record, "lineage_kind", None) == SessionLineageKind.DELEGATE:
+        return True
+    config = getattr(record, "model_config", None) or {}
+    return bool(config.get("_delegate_from"))
+
+
+def _parent_marker(record: Any) -> str:
+    if record is None:
+        return ""
+    parent = getattr(record, "branched_from", None) or getattr(
+        record, "reset_from", None
+    )
+    if parent:
+        return str(parent)
+    config = getattr(record, "model_config", None) or {}
+    marker = config.get("_branched_from") or config.get("_reset_from")
+    return str(marker) if marker else ""
+
+
+def is_branch_or_reset(record: Any) -> bool:
+    if record is None:
+        return False
+    if _parent_marker(record):
+        return True
+    kind = getattr(record, "lineage_kind", None)
+    return kind in (SessionLineageKind.BRANCH, SessionLineageKind.RESET)
+
+
+def _copy_explicit(
+    parent_entry: dict[str, Any] | None, child_root: str
+) -> dict[str, Any] | None:
+    if (
+        not parent_entry
+        or parent_entry.get("source") != "explicit"
+        or not parent_entry.get("role")
+    ):
+        return None
+    existing = get_assignment(child_root)
+    if existing is not None:
+        return existing
+    entry = explicit_entry(str(parent_entry["role"]))
+    put_assignment(child_root, entry)
+    emit_assignments(child_root, str(parent_entry["role"]))
+    return entry
+
+
+def maybe_materialize_carryover(
+    session_id: str, persistence: Any | None = None
+) -> dict[str, Any] | None:
+    """Copy an explicit parent role onto a branch or reset child. Synchronous on Turn 1."""
+    if not session_id:
+        return None
+
+    def work(db: Any) -> dict[str, Any] | None:
+        try:
+            record = db.sessions.get(session_id)
+        except Exception:
+            logger.debug("session-roles carryover lookup failed", exc_info=True)
+            return None
+        parent = _parent_marker(record)
+        if not parent:
+            return None
+        child_root = resolve_lineage_root(session_id, persistence=db)
+        existing = get_assignment(child_root)
+        if existing is not None:
+            return existing
+        parent_root = resolve_lineage_root(parent, persistence=db)
+        return _copy_explicit(get_assignment(parent_root), child_root)
+
+    return call_with_persistence(work, persistence)
+
+
+def _assignment_key(session_info: Mapping[str, Any], db: Any) -> str:
+    conversation = str(session_info.get("conversation_id") or "").strip()
+    if conversation:
+        return conversation
+    session_id = str(session_info.get("session_id") or "").strip()
+    if not session_id:
+        return ""
+    return resolve_lineage_root(session_id, persistence=db)
+
+
+def resolve_effective_role(
+    session_info: Mapping[str, Any] | None,
+    *,
+    ctx: Any = None,
+    persistence: Any | None = None,
+    project_owner_resolver: Callable[[str], str | None] | None = None,
+) -> EffectiveRole | None:
+    info = dict(session_info or {})
+    if is_fast_excluded(info, ctx):
+        return None
+
+    def work(db: Any) -> EffectiveRole | None:
+        session_id = str(info.get("session_id") or "").strip()
+        record = None
+        if session_id:
+            try:
+                record = db.sessions.get(session_id)
+            except Exception:
+                logger.debug("session-roles session lookup failed", exc_info=True)
+                record = None
+        if _structurally_excluded(record):
+            return None
+        key = _assignment_key(info, db)
+        if not key:
+            return None
+        entry = get_assignment(key)
+        if entry is None and session_id:
+            entry = maybe_materialize_carryover(session_id, persistence=db)
+            if entry is None:
+                entry = get_assignment(key)
+        if entry is not None:
+            if not entry.get("role"):
+                return None
+            source = str(entry.get("source") or "explicit")
+            return EffectiveRole(name=str(entry["role"]), source=source)
+        if project_owner_resolver is not None:
+            owner = project_owner_resolver(key)
+            if owner:
+                return EffectiveRole(name=str(owner), source="project-owner")
+        return None
+
+    return call_with_persistence(work, persistence)
+
+
+def render_section(
+    session_info: Mapping[str, Any] | None,
+    *,
+    ctx: Any = None,
+    persistence: Any | None = None,
+    project_owner_resolver: Callable[[str], str | None] | None = None,
+) -> str:
+    """Prompt text for this turn, or ``""`` when no injectable role applies."""
+    try:
+        if is_fast_excluded(session_info, ctx):
+            return ""
+        role = resolve_effective_role(
+            session_info,
+            ctx=ctx,
+            persistence=persistence,
+            project_owner_resolver=project_owner_resolver,
+        )
+        if role is None:
+            return ""
+        inspection = read_role(role.name)
+        location = f"{display_roles_dir()}{role.name}.md"
+        if inspection.missing:
+            logger.error(
+                "Assigned role %r is missing at %s; skipping injection",
+                role.name,
+                location,
+            )
+            return ""
+        if not inspection.valid:
+            logger.error(
+                "Assigned role %r failed validation at %s: %s",
+                role.name,
+                location,
+                inspection.invalid_reason,
+            )
+            return ""
+        return inspection.rendered
+    except Exception:
+        logger.error("session-roles prompt render failed", exc_info=True)
+        return ""

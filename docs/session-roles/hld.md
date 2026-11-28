@@ -26,8 +26,9 @@ Today, there is no clean per-session behavioral role mechanism:
 6. **Strict worker & fork exclusion:** Delegated subagents (`delegate_task`, including `action='continue'` and post-resume compaction) and detached forks/side agents (`/btw`, `background_review` including routed forks, `/refine`, `/background`) NEVER inherit the parent chat's role.
 7. **Specialist create-and-tag:** One-step CLI and tool action to create a live, user-visible specialist session (omitting `source` so canonical `session.create` defaults to `"cli"`, never `"tool"`) and tag it with a role *before* its kickoff message is sent via intercom, so Turn 1 builds with the role already present and the session appears in every sidebar/picker.
 8. **`/new` and `/branch` carry-over:** Both `/new` and `/branch` preserve an explicit chat role; `/role off` clears it.
-9. **Glanceable visibility on narrow phone & desktop:** Compact trailing role label on tagged sidebar rows in `apps/desktop` (0.23 Webapp) via `SESSION_ROW_AREAS.trailing`, live-updated on role changes, plus `/role show` in chat (including touch devices without hover).
+9. **Glanceable visibility on narrow phone & desktop:** Borderless trailing 13px inline SVG plus a muted label (Variant C) on tagged sidebar rows in `apps/desktop` (0.23 Webapp) via `SESSION_ROW_AREAS.trailing`, live-updated on role changes, plus `/role show` in chat (including touch devices without hover).
 10. **Slice 2 Project UI resolver seam:** Cleanly order role resolution so Slice 2 can derive a project's owner role from `projects.owner_session_id` without schema rework, without copying derived ownership across `/branch`, and without clobbering manual role tags.
+11. **Freeform sidebar icons:** Built-in crown and dispatch marks for the starter roles, a hexagon fallback for every other role, and operator-supplied or model-generated 16×16 path icons stored in `role-meta.json` (never inside the role markdown, so the 4,000-char prompt budget stays untouched).
 
 ## Non-goals
 
@@ -55,7 +56,7 @@ See [comparables.md](comparables.md) for analysis of Claude Code subagents/outpu
 
 ## Architecture / Shape
 
-`session-roles` ships as an opt-in bundled Hermes plugin (`plugins/session-roles/`) with a tiny, generic, upstreamable core patch (2 focused seams totaling ~30 lines of Python plus hook catalog/doc rows, proved necessary below).
+`session-roles` ships as an opt-in bundled Hermes plugin (`plugins/session-roles/`). Worker exclusion, branch and reset carry-over, and the sidebar badge all live inside the plugin. No core file is modified.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -83,22 +84,23 @@ See [comparables.md](comparables.md) for analysis of Claude Code subagents/outpu
 │            └──────────────────┬─────────────────┘                         │
 │                               ▼                                           │
 │  ┌──────────────────────────────────────────────────────────────────────┐ │
-│  │ resolve_effective_role(session_info)                                 │ │
-│  │  0. Fast-path exclude via session_info strings (is_delegate=="1" /   │ │
-│  │     is_side_agent=="1" / fork_origin!="" / platform=="subagent") ->  │ │
-│  │     zero DB reads on workers/forks; plus ContextVar & off-loop DB    │ │
-│  │  1. Explicit chat assignment (load-bearing carryover materialization │ │
-│  │     if _branched_from/_reset_from hook has not finished yet)         │ │
-│  │  2. Optional project-owner resolver hook (no-op in Slice 1)          │ │
+│  │ resolve_effective_role(session_info, *, ctx)                    │ │
+│  │  0. Fast-path exclude, zero DB reads: platform=="subagent",         │ │
+│  │     ctx.in_delegated_child(), or non-empty ctx.fork_origin()        │ │
+│  │     (plugin_session fallback when ctx is absent)                    │ │
+│  │  1. Structural exclude: DELEGATE, _delegate_from, source subagent   │ │
+│  │  2. Explicit assignment, or synchronous maybe_materialize_carryover │ │
+│  │  3. Optional project-owner resolver hook (no-op in Slice 1)         │ │
 │  └────────────────────────────┬─────────────────────────────────────────┘ │
 │                               │                                           │
-│  Prompt Section Callback      │ Live Update & Lifecycle Hooks             │
+│  Prompt Section Callback      │ Live Update & Existing Hooks              │
 │  • session-roles.role         │ • write role -> tip walk ->               │
 │    (after_memory, <=4000)     │   persistence.sessions.request_prompt_    │
-│  • "" when unassigned or      │   refresh(tip) for every holder           │
-│    invalid (loud ERROR log +  │ • on_session_reset -> key new_root only   │
-│    surfaced invalid_reason)   │ • on_session_branch -> carry explicit role│
+│  • "" when unassigned,        │   refresh(tip) for every holder           │
+│    excluded, or invalid       │ • on_session_reset -> key new_root only   │
+│    (ERROR log + reason)       │ • on_session_open -> carryover fallback   │
 │                               │ • on_session_delete -> prune deleted_ids  │
+│                               │ • no on_session_branch (not a core hook)  │
 │                               │ • broadcast_plugin_event on change        │
 └───────────────────────────────┴───────────────────────────────────────────┘
 ```
@@ -121,7 +123,8 @@ All plugin state lives strictly inside the active profile's plugin data director
 | Artifact | Path | Owner | Format & Atomicity |
 |---|---|---|---|
 | Role definitions | `<HERMES_HOME>/plugin-data/session-roles/roles/<name>.md` | `plugins/session-roles/store.py` | UTF-8 markdown inside `0700` dir, temp file + `fsync` + `os.replace`, mode `0600`; TOCTOU-safe `os.O_RDONLY \| os.O_NOFOLLOW` + `fstat` regular-file reads |
-| Session assignments | `<HERMES_HOME>/plugin-data/session-roles/assignments.json` | `plugins/session-roles/store.py` | Versioned JSON (`schema_version: 1`), `fcntl.flock` sibling lock + `atomic_json_write(..., mode=0o600)` |
+| Session assignments | `<HERMES_HOME>/plugin-data/session-roles/assignments.json` | `plugins/session-roles/store.py` | Versioned JSON (`schema_version: 1`), `fcntl.flock` sibling lock, atomic `tmp -> fsync -> os.replace` at mode `0600`. `os.replace` replaces a symlink in place; the shared JSON helper is not used because it follows the link. |
+| Role icon metadata | `<HERMES_HOME>/plugin-data/session-roles/role-meta.json` | `plugins/session-roles/icons.py` | `{"schema_version": 1, "icons": {<role>: {paths, circles, color}}}`, sibling lock `.role-meta.json.lock`, same no-follow atomic write, mode `0600` |
 
 - **No cross-profile sharing:** Every read/write resolves `get_hermes_home()` dynamically at call time (never cached at import or `register()` time), matching Hermes's multi-profile invariant (`gateway/AGENTS.md` § Profile scope). User-facing path displays use `display_hermes_home()`.
 - **Clear tombstones:** Clearing a role via `/role off` records an explicit `null` tombstone on that conversation lineage (only needed if the session has a `_branched_from`/`_reset_from` parent, otherwise key removal suffices) so fallback lineage checks can never resurrect a cleared parent role.
@@ -132,8 +135,8 @@ Today `hermes_cli/projects_db.py:28-40` has **no** `owner_session_id` column on 
 
 Slice 1 implements one central resolution function, `resolve_effective_role(session_info, *, project_owner_resolver=None)`:
 
-1. **Worker & fork exclusion gate (always first, zero DB reads on fast path):** If delegate, side agent, or detached fork (`is_delegate=="1"`, `is_side_agent=="1"`, `fork_origin!=""`, `platform=="subagent"`, or ContextVar/off-loop DB check) -> return `None`.
-2. **Explicit chat assignment (Slice 1):** Look up `conversation_id` in `assignments.json` (with load-bearing `maybe_materialize_carryover` from `_branched_from`/`_reset_from` if the off-loop lifecycle hook hasn't landed yet). If assigned to `<role>`, return `EffectiveRole(name=<role>, source="explicit")`. If explicitly cleared (`role is None`), return `None` (blocks fallback).
+1. **Worker & fork exclusion gate (always first, zero DB reads on the fast path):** Return `None` when `session_info["platform"] == "subagent"`, when `ctx.in_delegated_child()` is true, or when `ctx.fork_origin()` is non-empty. When `ctx` is absent, the same two probes fall back to `hermes_cli.plugin_session`. A later structural check, only after a session row is loaded, also excludes `lineage_kind == DELEGATE`, a `_delegate_from` marker, and `source == "subagent"`. Prompt exclusion does not read `session_info["is_delegate"]`, `is_side_agent`, or `fork_origin` — the unpatched prompt callback does not supply those keys, and a foreground agent's empty fork origin must still receive its role.
+2. **Explicit chat assignment (Slice 1):** Look up `conversation_id` in `assignments.json`. If that key is missing, `maybe_materialize_carryover` runs synchronously inside `resolve_effective_role` and copies an explicit parent role from `_branched_from` or `_reset_from` before Turn 1 renders. If assigned to `<role>`, return `EffectiveRole(name=<role>, source="explicit")`. If explicitly cleared (`role is None`), return `None` (blocks fallback).
 3. **Project-owner resolver seam (Slice 2 hook; no-op in Slice 1):** Call optional `project_owner_resolver(conversation_id)` -> if this exact `conversation_id` is a project's `owner_session_id`, return `EffectiveRole(name=<project_owner_role>, source="project-owner")`.
 
 **Invariants preserved across Slice 1 -> Slice 2:**
@@ -142,34 +145,32 @@ Slice 1 implements one central resolution function, `resolve_effective_role(sess
 - **No `/branch` leak of derived ownership:** The `/branch` carry-over handler checks `source == "explicit"` — explicit chat roles copy across `/branch` (req 9), while Slice 2 project-derived ownership does **not** copy onto branched chats.
 - **No folder-wide inheritance:** `project_owner_resolver` matches ONLY exact `conversation_id == projects.owner_session_id`, never `cwd` or `project_folders`.
 
-## Minimal Core Patches (Proved Necessary)
+## Zero Core Patches
 
-Two tiny, generic, upstreamable core additions (~30 lines of Python plus hook catalog/doc updates) are strictly required where plugin-only mechanisms have verified gaps:
+The plugin registers only hooks that already exist in core `VALID_HOOKS`: `on_session_reset`, `on_session_open`, and `on_session_delete`. It does not register `on_session_branch`, and it does not change `agent/system_prompt.py`.
 
-### Core Patch 1 — Structural Delegate / Side-Agent / Fork Metadata in `_plugin_session_info` (~9 lines)
-- **File:** `agent/system_prompt.py:87-100`
-- **Proof why plugin-only is insufficient:**
-  - `tools/delegate_tool.py:365` sets `child._inherited_conversation_id = conversation_id(parent_agent)` and `agent/background_review.py:1117` sets `review_agent._inherited_conversation_id = conversation_id(agent)`. Therefore `session_info["conversation_id"]` in a delegate child or `background_review` fork IS the parent chat's `conversation_id`.
-  - `agent/background_review.py:1023-1047, 1067-1117` (`_fork_init_kwargs` / `build_cache_parity_fork`) leaves `side_agent` `False`, keeps the parent's `platform`, sets `_persist_disabled=True` (no SQLite `_delegate_from` row), and stamps `_turn_origin` (`:1101`) with `write_origin` (default `"background_review"`, or `"side_question"` for `/btw`). A routed review fork (`_routed=True`) rebuilds its own system prompt, so relying only on `side_agent` or `platform == "subagent"` would inject the parent's role into routed `background_review` forks.
-  - Under `plugins.isolation: host` (`hermes_cli/plugin_session.py:59-78, 129-142`), module-level ContextVars are absent inside the plugin host process. Stamping stringified flags directly into `_plugin_session_info` avoids any ContextVar dependency or DB read during prompt rendering.
-- **Patch (preserving `_plugin_session_info`'s `dict[str, str]` contract):** Add string-valued keys to `_plugin_session_info(agent)` (`agent/system_prompt.py:87-100`):
-  - `"is_delegate"`: `"1"` if `(getattr(agent, "platform", None) == "subagent" or int(getattr(agent, "_delegate_depth", 0) or 0) > 0 or bool(getattr(agent, "_subagent_id", None)))` else `""`
-  - `"is_side_agent"`: `"1"` if `getattr(agent, "side_agent", False)` else `""`
-  - `"fork_origin"`: `str(getattr(agent, "_turn_origin", "") or "")` ONLY (matching core's own fork detection at `agent/turn_facade.py:167-169`; `_memory_write_origin` MUST NOT be used as a fallback because `agent/agent_init.py:496` defaults `_memory_write_origin` to `"assistant_tool"` on every normal foreground agent, which would exclude every ordinary session)
-  - `"parent_session_id"`: `str(getattr(agent, "_parent_session_id", None) or "")`
-  - Existing plugins ignore additive string keys in `session_info`. Our plugin ALSO keeps defense-in-depth checks (`platform == "subagent"`, `in_delegated_child()`, `fork_origin()`, and off-loop SQLite `_delegate_from` / `SessionLineageKind.DELEGATE`).
+### Workers and detached forks
 
-### Core Patch 2 — Generic `on_session_branch` Hook & `on_session_reset` Parity (~20 lines + hook docs)
-- **Files:** `hermes_cli/plugins.py:113`, `hermes_cli/plugins_dispatch.py:42-57`, `hermes_cli/hooks.py:123-131`, `gateway/session_mutations.py:302`, `gateway/slash_commands_session.py:1362, 1440-1452`, `hermes_cli/cli_commands_mixin.py:788, 817`, `hermes_cli/cli_session_mixin.py:500, 658`, `website/docs/developer-guide/plugins/index.md` (per `hermes_cli/plugins.py:111`), `website/docs/user-guide/features/hooks.md`
-- **Proof why plugin-only is insufficient:**
-  - **Every `/branch` path fires ZERO plugin hooks today:** canonical v0.23 `session.mutate(operation='branch')` (`gateway/session_mutations.py:297-310`), gateway messaging `_handle_branch_command` (`gateway/slash_commands_session.py:1362-1463`), and classic CLI `_handle_branch_command` (`hermes_cli/cli_commands_mixin.py:759-821`) all write `_branched_from` without notifying plugins.
-    - On legacy gateway messaging `/branch` (`gateway/slash_commands_session.py:1421`) and classic CLI `/branch` (`hermes_cli/cli_commands_mixin.py:788-794`), core copies `parent.system_prompt` verbatim, so without a branch hook a plugin misses the branch during a central role update's `request_prompt_refresh` fan-out and cannot render the sidebar pill immediately.
-    - On canonical v0.23 `branch_in_transaction` (`persistence/sqlite/authority/_mutation_publish.py:124-127`), core passes `system_prompt=None` and copies only `system_prompt_hash`, so the branched child rebuilds its prompt on Turn 1. Firing `on_session_branch` immediately updates the sidebar pill and assignment store, while `maybe_materialize_carryover` inside `resolve_effective_role` guarantees Turn 1 prompt parity even if Turn 1 races ahead of the off-loop hook.
-  - **Two `/new` paths lack reset-source parity:** Gateway messaging `/new` (`gateway/slash_commands_session.py:267-270, 351`) ALREADY fires `on_session_reset(old_session_id=old_sid, new_session_id=new_sid)`. However, classic CLI `new_session` (`hermes_cli/cli_session_mixin.py:500-503, 658`) omits `old_session_id` from `on_session_reset` and writes no `_reset_from` marker, and canonical `session.mutate(operation='reset')` (`gateway/session_mutations.py:297-310`) fires no `on_session_reset` hook at all.
-- **Patch:**
-  1. Register generic `"on_session_branch"` in `VALID_HOOKS` (`hermes_cli/plugins.py:113`), add it to `_HOOK_TIMEOUT_BOUNDED_HOOKS` (`hermes_cli/plugins_dispatch.py:42-52`) and `_HOOK_CALL_IDENTITY_FIELDS` (`:55-57`, `("session_id",)`), add its sample payload in `hermes_cli/hooks.py:123-131`, and document it in `website/docs/developer-guide/plugins/index.md` and `website/docs/user-guide/features/hooks.md`. Fire it (off-loop, bounded, fail-open, under owning profile scope) with `session_id=new_sid, parent_session_id=parent_sid, platform=..., reason="branch"` at the 3 branch commit sites (`gateway/session_mutations.py:302`, `gateway/slash_commands_session.py:1440-1452` after `switch_session`, `hermes_cli/cli_commands_mixin.py:817` after `_sync_agent_to_session`).
-  2. Pass `old_session_id` / `new_session_id` in `hermes_cli/cli_session_mixin.py:500-503, 658`, and fire `on_session_reset` on `operation == 'reset' and applied` in `gateway/session_mutations.py:302` with `session_id=new_target, old_session_id=prev_target, new_session_id=new_target, logical_session_id=ref.session_id, reason="new_session"`. On reset, `session-roles` keys ONLY the new compression root (`new_root`) because superseded reset segments are excluded from listings (`persistence/sqlite/conversation/_store/local.py:147-166`).
-  - No plugin-specific logic enters core; both hooks are standard additive lifecycle surfaces usable by any plugin.
+`register(ctx)` closes the prompt-section callback over `ctx` and calls `resolve_effective_role(session_info, ctx=ctx)`. The fast path returns `""` with zero database reads when any of these is true:
+
+1. `session_info.get("platform") == "subagent"`.
+2. `ctx.in_delegated_child()` is true (`hermes_cli.plugin_session.in_delegated_child()` when `ctx` is absent).
+3. `ctx.fork_origin()` is non-empty (`hermes_cli.plugin_session.fork_origin()` when `ctx` is absent).
+
+`agent/turn_facade.py` binds `bind_detached_fork_origin` from `_turn_origin` on every turn, so routed and unrouted `background_review` forks and `/btw` forks have a non-empty `fork_origin()` under `plugins.isolation: host`. A normal foreground agent leaves `_turn_origin` unset, so `fork_origin()` is `""` and the role is injected. `_memory_write_origin` is not a fork signal: it defaults to `"assistant_tool"` on ordinary agents. The unpatched `_plugin_session_info` dict is not consulted for `is_delegate`, `is_side_agent`, or `fork_origin`.
+
+When a session row is loaded, the resolver also returns `None` if `lineage_kind == SessionLineageKind.DELEGATE`, `model_config["_delegate_from"]` is set, or `source == "subagent"`. That structural check runs only after the fast path, so workers that never have a row still skip the database.
+
+### `/branch` and `/new` without a branch hook
+
+Carry-over does not wait for a hook that core does not fire.
+
+- `maybe_materialize_carryover`, called synchronously from `resolve_effective_role` on Turn 1, copies an explicit parent role (`source == "explicit"` and a truthy role) onto the child's lineage root when the row has `_branched_from` or `_reset_from`, then broadcasts `assignments.changed`. Slice 2 roles with `source != "explicit"` are not copied.
+- `on_session_reset` does the same write when core fires it. Viewer close (`new_session_id` empty, so the new id collapses onto the old id) is a no-op. The write targets only `assignments[new_root]`. `logical_session_id` is a read fallback, never a second write key.
+- `on_session_open` calls `maybe_materialize_carryover` again as defense in depth.
+- `on_session_delete` prunes `deleted_ids` when that list is present, otherwise `[session_id]`, and skips `reason == "archive"`.
+
+A classic CLI `/new` that writes neither an `on_session_reset` payload with distinct old and new ids nor a `_reset_from` marker cannot carry a role. Closing that gap would require a core change, so it is accepted. Gateway `/new` that already fires `on_session_reset` with both ids, and any branch or reset row that stores `_branched_from` or `_reset_from`, still carry an explicit role on Turn 1.
 
 ## Worker Rules & Write Authorization
 
@@ -183,7 +184,7 @@ Two tiny, generic, upstreamable core additions (~30 lines of Python plus hook ca
 |---|---|---|---|
 | Aggregate 8,000-char plugin section budget exceeded when other plugins also register prompt sections (`hermes_cli/plugins_dispatch.py:102, 682`) | Medium | Role section skipped if later alphabetically | Keep starter roles concise (measured starters: `project-owner` `3,421` body / `3,452` rendered with `548` chars headroom; `orchestrator` `2,591` body / `2,621` rendered with `1,379` chars headroom); warn in `show`/`write` if total active sections approach 8,000 chars; log clearly if skipped. |
 | User hand-edits `roles/<name>.md` externally past 4,000 chars or inserts a reserved persistence marker | Medium | Core `_render_prompt_section_text` would silently skip with a single warning | Prompt-section callback re-runs `validate_role_body` on every read: logs loudly at `ERROR`, returns `""` cleanly, and surfaces `invalid_reason` visibly in `/role show`, `/role list`, `hermes role list`, and `plugin.session-roles.state` so the UI/CLI never pretends the role is active. |
-| Turn 1 of a canonical `/branch` or `/new` races ahead of off-loop `on_session_branch`/`on_session_reset`, or legacy `/branch` replays copied `system_prompt` | High (by design) | Missing role on Turn 1 or missed refresh sweep | `maybe_materialize_carryover` inside `resolve_effective_role` is load-bearing for Turn 1 parity before off-loop hooks finish; `on_session_branch` / `on_session_reset` materialize at commit for immediate sidebar pills and future refresh sweeps, with `on_session_open` / `state` RPC fallback. |
+| Turn 1 of `/branch` or canonical `/new` runs before `on_session_reset`, or a legacy `/branch` replays a copied `system_prompt` | High (by design) | Missing role on Turn 1, or a branch missing from later refresh sweeps | `maybe_materialize_carryover` inside `resolve_effective_role` writes the explicit assignment synchronously on Turn 1. `on_session_reset` and `on_session_open` repeat that write when core fires them. Classic CLI `/new` with neither a distinct reset payload nor `_reset_from` does not carry over. |
 | Stale role assignments accumulate for deleted sessions | Low | Tiny JSON growth + unnecessary no-op `request_prompt_refresh` | Hook `on_session_delete` (reading `deleted_ids` if present else `[session_id]`, skipping soft-archive `reason == "archive"`) to prune deleted lineage roots from `assignments.json`. |
 | Uninitialized messaging chat runs `/role <name>` before first turn (`session_id` is `None`) | Low | Confusing failure if unhandled | Detect `session_id is None` in `/role` handler and return a clear actionable message ("Send one message or run `/new` first so this chat has a session ID"). |
 
@@ -207,7 +208,7 @@ All five guardrails are disclosed explicitly with rationale, cost, and how to ch
    - *Why:* Guarantees safe single-segment filenames (no path traversal, spaces, or shell/slash parsing ambiguity) and keeps the `# Session Role: <name>\n\n` header bounded to at most 66 chars.
    - *Cost:* Role names must be 1–48 lowercase ASCII alphanumeric/hyphen/underscore characters starting with a letter or digit.
    - *How to change/remove:* Single regex constant `ROLE_NAME_RE` in `plugins/session-roles/store.py` (adjusting max length only changes header headroom).
-5. **Reserved role names (`off`, `none`, `clear`, `show`, `list`, `help`):**
-   - *Why:* Prevents role filenames from colliding with `/role` slash subcommands (`/role off`, `/role show`, `/role list`).
-   - *Cost:* Those six words cannot be used as role names.
+5. **Reserved role names (`off`, `none`, `clear`, `show`, `list`, `help`, `icon`):**
+   - *Why:* Prevents role filenames from colliding with `/role` slash subcommands (`/role off`, `/role show`, `/role list`, `/role icon`).
+   - *Cost:* Those seven words cannot be used as role names.
    - *How to change/remove:* Single frozenset `RESERVED_ROLE_NAMES` in `plugins/session-roles/store.py` (only removable if `/role` subcommands are prefixed, e.g., `--show`).

@@ -1,0 +1,10 @@
+name: session-roles
+version: 0.1.0
+description: "Named behavioral roles for operator chats, with a sidebar badge and live prompt refresh when a role changes."
+author: "Nous Research"
+provides_tools:
+  - session_role
+provides_hooks:
+  - on_session_reset
+  - on_session_open
+  - on_session_delete

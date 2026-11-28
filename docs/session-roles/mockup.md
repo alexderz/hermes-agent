@@ -13,16 +13,26 @@ All three variants plug exclusively into `apps/desktop`'s existing `SESSION_ROW_
 
 | Variant | Slot Used | Structural Form | Narrow Phone (390px) Rendering | Desktop (>= 820px) Rendering | Long-Title Behavior |
 |---|---|---|---|---|---|
-| **Variant A — Compact trailing jewel-tone pill** *(Recommended)* | `SESSION_ROW_AREAS.trailing` | Rounded pill (`border-radius: 999px`) right-aligned after the `flex-1` title, before hover actions (`⋯`). Deep jewel-tone surface tint + crisp high-contrast label text + subtle 1px border. | `owner` (teal pill) · `orch` (amethyst pill) · custom slug clamped to `max-width: 72px` | `project-owner` · `orchestrator` (up to `max-width: 112px`) | Title retains `min-width: 0; flex: 1` and truncates cleanly with `…`; pill uses `flex-shrink: 0` so it never squashes or wraps. |
+| **Variant A — Compact trailing jewel-tone pill** | `SESSION_ROW_AREAS.trailing` | Rounded pill (`border-radius: 999px`) right-aligned after the `flex-1` title, before hover actions (`⋯`). Deep jewel-tone surface tint + crisp high-contrast label text + subtle 1px border. | `owner` (teal pill) · `orch` (amethyst pill) · custom slug clamped to `max-width: 72px` | `project-owner` · `orchestrator` (up to `max-width: 112px`) | Title retains `min-width: 0; flex: 1` and truncates cleanly with `…`; pill uses `flex-shrink: 0`. Rejected: the filled chip is heavier than the row's existing type and fights the dark sidebar. |
 | **Variant B — Compact leading short badge** | `SESSION_ROW_AREAS.leading` | Compact square-rounded mono tag (`border-radius: 4px`) placed *before* the chat title, immediately after the status dot. | `[PO]` / `[ORCH]` leading tag before `Payments API — Owner` | `[PO]` / `[ORCH]` leading tag before title | Pushes the start of every tagged chat title rightward, breaking vertical left-edge title alignment between tagged chats (`Payments API — Owner`) and untagged chats (`Scratch Chat`). |
-| **Variant C — Inline trailing muted label with colored dot** | `SESSION_ROW_AREAS.trailing` | Borderless muted text with a 6px jewel-tone indicator dot inline at the right edge of the row. | `● owner` · `● orch` in muted secondary ink | `● project-owner` · `● orchestrator` | Preserves left alignment, but the trailing dot competes visually with the leading live status dot (`SessionStatusDot`) and has lower scan contrast on dark phone screens in bright light. |
+| **Variant C — Borderless trailing 13px icon + muted label** *(Shipped)* | `SESSION_ROW_AREAS.trailing` | Borderless `inline-flex` row: a 13×13 inline SVG (`viewBox="0 0 16 16"`, `fill="none"`, `stroke="currentColor"`, round caps and joins) and a muted 11.5px / 500 label, `gap: 4px`, `lineHeight: 1`, `flexShrink: 0`, `minWidth: 0`. No filled chip and no status-dot duplicate. | `owner` beside the crown · `orch` beside the dispatch mark · custom slug clamped to `maxWidth: 72px` | `project-owner` · `orchestrator` · custom slug clamped to `maxWidth: 112px` | Title retains `min-width: 0; flex: 1` and truncates with `…`. The icon and label do not wrap. |
 
-### Recommendation: **Variant A (Compact trailing jewel-tone pill)**
+### Recommendation: **Variant C (borderless 13px icon + muted label)**
 
-1. **Preserves left-edge title scanning:** Every chat title starts on the exact same vertical axis whether tagged or untagged (`Scratch Chat` aligns cleanly beneath `Payments API — Owner`).
-2. **Zero collision with core's leading status dot:** `apps/desktop` already places `SessionStatusDot` (green unread / pulsing working dot) at the leading edge (`session-row.tsx:513`). Putting a colored pill on the trailing edge avoids double-dot confusion (unlike Variant C) and avoids indenting titles (unlike Variant B).
-3. **Graceful on 390px phone screens:** In `session-row.tsx:534-578`, the title wrapper already has `min-w-0 flex-1` and `SESSION_ROW_AREAS.trailing` sits immediately after it. A 42–56px trailing pill (`owner` / `orch`) leaves ~260px+ for the chat title on a 390px viewport with zero horizontal overflow.
-4. **Accessible contrast, non-color cue & touch discoverability:** Every pill pairs a jewel-tone fill/border with explicit text (`owner`, `orch`, or full slug) plus `aria-label="Role: <name>"` and a hover/focus `<Tip label="Role: <name>">` on pointer devices. Because touch devices lack hover, phone users inspect an abbreviated or truncated full role name via `/role show` (and the `/role <name>` chat confirmation).
+Variant A keeps left-edge alignment and avoids the leading status dot, but a filled jewel pill is visually louder than a role needs to be on a 390px row. Variant B indents tagged titles. An earlier Variant C sketch used a 6px colored dot (`● owner`); that dot collides with `SessionStatusDot` and was not shipped.
+
+The shipped Variant C keeps the trailing slot and replaces the dot with a stroke icon:
+
+1. **`project-owner` — classic line crown** (icon `#2dd4bf`, label `#94d2cb`, `strokeWidth="1.6"`). One path: `M2.2 12.5h11.6l1-7.2-3.3 2.5L8 3.2 4.5 7.8 1.2 5.3l1 7.2z`.
+2. **`orchestrator` — three-way dispatch fan-out** (icon `#c084fc`, label `#c9a7eb`, `strokeWidth="1.55"`). One filled circle at `(3, 8)` radius `1.6` (`fill="currentColor"`, `stroke="none"`) plus the six arrow paths `M4.6 8h9.2`, `M4.3 7.1L13 3.2`, `M4.3 8.9L13 12.8`, `M11.6 6.2L13.8 8l-2.2 1.8`, `M10.7 2.5l2.5.6-.8 2.4`, `M10.7 13.5l2.5-.6-.8-2.4`.
+3. **Every other role — hexagon fallback** (icon `#38bdf8`, label `#9dc5dc`, `strokeWidth="1.55"`) until a valid custom icon exists: `M8 2l5.2 3v6L8 14l-5.2-3V5L8 2z`.
+
+Custom icons are path geometry only (`jsx('path')` and `jsx('circle')`, never `dangerouslySetInnerHTML`). An invalid spec falls back to the hexagon. Palette names are `teal`, `amethyst`, `sapphire`, `emerald`, `amber`, and `rose` (rose icon `#fb7185` / label `#f6a6b2` is also the invalid-role `!`).
+
+1. **Preserves left-edge title scanning:** Every chat title starts on the same vertical axis whether tagged or untagged.
+2. **No second status dot:** The mark is a 13px stroke icon in the trailing slot, after the title, not a leading dot.
+3. **Fits a 390px row:** Narrow labels are `owner`, `orch`, or a custom slug clamped to 72px. The title wrapper keeps `min-w-0 flex-1`.
+4. **Text is always present:** `aria-label="Role: <name>"` and `<Tip label="Role: <name>">`. Touch devices inspect the full name with `/role show`. An invalid file shows `!` plus the short label and `<Tip label="Role <name> invalid: <invalid_reason>">`.
 
 ---
 
@@ -35,7 +45,7 @@ All three variants plug exclusively into `apps/desktop`'s existing `SESSION_ROW_
    - `/role off` clear confirmation
    - Conversational central update ("Update the orchestrator role to …") with atomic write (`2,639 body + 30 header = 2,669 / 4,000 rendered chars`) + holder refresh summary
    - Loud oversized write refusal (`4,186 chars = 4,156 body + 30 header > 4,000 max, +186 chars`) confirming disk state is untouched
-3. **CLI & Tool (`hermes role ...` / `session_role`):** `hermes role list`, `hermes role create-session --role orchestrator --title "Payments API — Billing Migration"`, and `session_role(action="create_session", name="orchestrator", ...)`.
+3. **CLI & Tool (`hermes role ...` / `session_role`):** `hermes role list`, `hermes role seed`, `hermes role icon reviewer magnifying glass`, `hermes role create-session --role orchestrator --title "Payments API — Billing Migration"`, and `session_role(action="create_session", name="orchestrator", ...)`.
 
 ---
 
@@ -61,5 +71,6 @@ All three variants plug exclusively into `apps/desktop`'s existing `SESSION_ROW_
 | **Empty (no roles assigned)** | Every row renders `null` — sidebar looks 100% identical to stock Hermes (zero empty placeholders or dashed boxes). | `/role show` -> `No role assigned to this session.` `/role list` -> `No roles defined yet in <display_hermes_home()>/plugin-data/session-roles/roles/.` (formatted via `display_hermes_home()`, never a hardcoded `~/.hermes` string). |
 | **Loading (initial RPC fetch)** | Renders `null` until `plugin.session-roles.state` resolves (no skeleton jitter inside narrow 390px rows). | N/A (slash commands resolve synchronously on the owner). |
 | **Error (RPC unreachable / plugin disabled)** | Fails open: renders `null` on every row and never breaks session clicking or navigation. | `/role` or `hermes role` returns a plain one-line diagnostic naming the failure; never fails silently. |
-| **Validation error (write > 4,000 chars / invalid name / reserved marker)** | Existing pills stay unchanged (nothing mutated). | Loud plain-text error showing exact rendered char count, header size, overshoot, and confirming disk state is untouched. |
-| **Externally broken role file (hand-edited > 4,000 chars or reserved marker)** | Renders a warning pill (`! <short>`) with `invalid_reason` in `<Tip>` and `aria-label` instead of pretending the role is active. | Logs loudly at `ERROR`, skips prompt injection cleanly, and surfaces `INVALID (not injected): <reason>` in `/role show`, `/role list`, and `hermes role list`. |
+| **Validation error (write > 4,000 chars / invalid name / reserved marker / invalid explicit icon)** | Existing badges stay unchanged (nothing mutated). An invalid explicit icon is refused before `<name>.md` is written. | Loud plain-text error showing exact rendered char count, header size, overshoot, and confirming disk state is untouched. |
+| **Externally broken role file (hand-edited > 4,000 chars or reserved marker)** | Renders a rose `!` and the short label with `invalid_reason` in `<Tip>` and `aria-label` instead of pretending the role is active. | Logs loudly at `ERROR`, skips prompt injection cleanly, and surfaces `INVALID (not injected): <reason>` in `/role show`, `/role list`, and `hermes role list`. |
+| **Missing or invalid custom icon** | Renders the sapphire hexagon and the role label. The role text is still injected when the markdown is valid. | `/role icon <name> reset` clears an override. Generation failure leaves the hexagon and still saves the role. |

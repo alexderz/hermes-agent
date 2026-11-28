@@ -19,24 +19,24 @@ High-level experience: who does what, how every journey feels across phone Webap
 ### Journey 1 — Tag a Chat with a Role (`/role <name>`)
 - **Happy path:** The operator opens `Payments API — Owner`, types `/role project-owner`, and hits send.
   - Chat immediately renders an inline system confirmation: `Role set to project-owner (explicit). Takes effect on the next turn.` (Or `Role set to project-owner (explicit; active on Turn 1).` on a brand-new session with 0 turns.)
-  - Within ~100ms (via live gateway event), the sidebar row for `Payments API — Owner` displays its compact trailing pill `owner` (or `project-owner` on wide screens, with full role name in tooltip on pointer devices and via `/role show` on touch devices).
+  - Within ~100ms (via live gateway event), the sidebar row for `Payments API — Owner` displays a borderless trailing crown icon and the muted label `owner` (or `project-owner` on wide screens, with the full role name in a tooltip on pointer devices and via `/role show` on touch devices).
   - On the next user message, the session rebuilds its system prompt once with `project-owner.md` injected after memory. Subsequent turns stay prompt-cache warm.
 - **Failure — unknown role:** Typing `/role nonexistent` leaves the current assignment untouched and replies: `Unknown role 'nonexistent'. Available roles: orchestrator, project-owner. Run /role list to inspect.`
 - **Failure — uninitialized messaging chat:** If typed in a messaging chat that has no session ID yet, replies clearly: `This chat does not have a session yet. Send a message or run /new first, then run /role <name>.`
 
 ### Journey 2 — Scan Tagged Chats on Narrow Phone Sidebar (390px)
 - **Happy path:** The operator opens the sidebar drawer on a 390px phone screen.
-  - `Payments API — Owner` shows a crisp compact jewel-tone pill on the right (`owner`), `Payments API — Billing Migration` shows `orch` (`orchestrator` on wider widths), `Home Lab — Owner` shows `owner`, and `Scratch Chat` shows **no** pill at all (zero visual clutter for untagged chats).
-  - Long titles like `Payments API — Billing Migration & Invoice Reconcile` truncate gracefully with `…` on the title while the trailing role pill stays legible and never wraps or causes horizontal overflow.
+  - `Payments API — Owner` shows a 13px teal crown and the muted label `owner`, `Payments API — Billing Migration` shows the amethyst dispatch mark and `orch` (`orchestrator` on wider widths), `Home Lab — Owner` shows the crown and `owner`, and `Scratch Chat` shows nothing at all (zero visual clutter for untagged chats).
+  - Long titles like `Payments API — Billing Migration & Invoice Reconcile` truncate gracefully with `…` on the title while the trailing icon and label stay legible and never wrap or cause horizontal overflow.
   - **Touch inspection:** Because phones lack hover tooltips, tapping into the chat and running `/role show` (plus the chat confirmation printed when `/role <name>` was set) is how touch users inspect an abbreviated (`owner`, `orch`) or truncated custom role's full name and text.
-- **Failure — backend temporarily unreachable:** Sidebar rows render cleanly with no role pills (fail-open; never crashes or blocks clicking any session).
+- **Failure — backend temporarily unreachable:** Sidebar rows render cleanly with no role badges (fail-open; never crashes or blocks clicking any session).
 
 ### Journey 3 — Inspect Role in Chat (`/role show`, `/role list`)
 - **Happy path (`/role show`):** Shows the active role name, source (`explicit`), exact character count vs. ceiling (e.g., `3,421 body + 31 header = 3,452 / 4,000 chars (max body: 3,969)`), and the role text (or `No role assigned to this session.` when untagged).
 - **Happy path (`/role list`):** Lists all defined roles in the active profile with character count, ceiling headroom, holder count, and a `← active` marker on the current chat's role.
 - **Failure — externally hand-edited role file broke validation:** If a user manually edited `roles/project-owner.md` outside Hermes so it now exceeds 4,000 rendered chars or contains a reserved marker, the plugin logs at `ERROR`, skips injection cleanly, and surfaces the exact problem visibly instead of pretending the role is active:
   - `/role show` prints: `Role: project-owner (source: explicit) — INVALID (not injected): rendered section is 4,186 chars (body 4,155 + header 31) > 4,000 max (+186 chars). Trim at least 186 chars and run a role write or edit the file.`
-  - `/role list`, `hermes role list`, and `plugin.session-roles.state` flag the role with its exact `invalid_reason` (and the desktop pill displays a warning state rather than a normal active badge).
+  - `/role list`, `hermes role list`, and `plugin.session-roles.state` flag the role with its exact `invalid_reason` (and the sidebar shows a rose `!` plus the short label rather than the normal icon).
 
 ### Journey 4 — Centrally Update a Role from Chat (Atomic Write + Next-Turn Refresh)
 - **Happy path:** In an operator-owned interactive chat (local CLI/TUI/Desktop or authorized 1:1 DM), the operator says: *"Update the orchestrator role to require a rollback note in every Build handoff."*
@@ -51,16 +51,16 @@ High-level experience: who does what, how every journey feels across phone Webap
 - **Failure — called from non-operator context (delegate, fork, group chat, or automation):** Refused with a plain permission error before touching disk (`"Role writes are allowed only from operator-owned interactive sessions."`).
 
 ### Journey 5 — Carry Over Across `/new` and `/branch`, Clear with `/role off`
-- **Happy path (`/branch`):** The operator branches `Payments API — Billing Migration` (tagged `orchestrator`). The new branch immediately carries the explicit `orchestrator` assignment, displays the pill in the sidebar right away, builds Turn 1 with `orchestrator` active (even if Turn 1 races ahead of the off-loop branch hook), and is included in future central role updates.
+- **Happy path (`/branch`):** The operator branches `Payments API — Billing Migration` (tagged `orchestrator`). The new branch carries the explicit `orchestrator` assignment. Turn 1 materializes that assignment synchronously from the branch parent marker, the sidebar shows the dispatch icon as soon as state is read, and the branch is included in future central role updates. A project-derived role that is not an explicit assignment is not copied.
 - **Happy path (`/new`):** The operator runs `/new` inside a tagged chat. The fresh conversation retains the explicit role on Turn 1 without having to re-run `/role <name>`.
-- **Happy path (`/role off`):** Typing `/role off` clears the role on this chat only (leaving parent/sibling branches untouched), removes the sidebar pill immediately, and queues a next-turn prompt refresh so the role block disappears on the next turn. Running `/role off` on a branched chat records an explicit clear so the parent's role never leaks back.
+- **Happy path (`/role off`):** Typing `/role off` clears the role on this chat only (leaving parent/sibling branches untouched), removes the sidebar badge on the next state read, and queues a next-turn prompt refresh so the role block disappears on the next turn. Running `/role off` on a branched or reset chat records an explicit clear so the parent's role never leaks back. A root chat deletes the assignment key instead.
 
 ### Journey 6 — Create and Tag a Specialist Session Before Intercom Kickoff
 - **Happy path:** A Project Owner chat (or operator in CLI) needs a new `orchestrator` chat for a feature before sending its kickoff brief:
   - CLI: `hermes role create-session --role orchestrator --title "Payments API — Billing Migration" --cwd ~/code/payments-api`
   - Agent tool: `session_role(action="create_session", name="orchestrator", title="Payments API — Billing Migration", cwd="~/code/payments-api")`
   - Creates a normal user-visible session (omitting `source` so canonical `session.create` defaults to `"cli"`, never hidden `"tool"`), tags the returned durable `session_id` with `orchestrator`, and returns `{"ok": true, "session_id": "...", "title": "...", "role": "orchestrator"}`.
-  - The session immediately appears in `session.list` and the `apps/desktop` sidebar with its `orch` pill.
+  - The session immediately appears in `session.list` and the `apps/desktop` sidebar with its `orch` badge.
   - The caller immediately sends the kickoff message via intercom; Turn 1 builds with `orchestrator.md` already in the system prompt — zero un-roled first turn, zero wasted cache break.
 - **Failure — unknown role or gateway not running:** Fails fast before creating any orphan session (validates role first; if gateway is offline, reports `Gateway owner is not running for this profile; no session was created.`).
 
@@ -90,28 +90,33 @@ High-level experience: who does what, how every journey feels across phone Webap
 ## High-Level UX per Surface
 
 ### Narrow Phone Webapp (`apps/desktop`, 390px)
-- **Sidebar row (flat & card modes):** Compact trailing pill in `SESSION_ROW_AREAS.trailing` (Variant A — recommended in [mockup.md](mockup.md)).
+- **Sidebar row (flat & card modes):** Borderless trailing mark in `SESSION_ROW_AREAS.trailing` (Variant C — locked in [mockup.md](mockup.md)).
+  - Layout: `display: inline-flex`, `alignItems: center`, `gap: 4px`, `fontSize: 11.5px`, `fontWeight: 500`, `lineHeight: 1`, `flexShrink: 0`, `minWidth: 0`. The icon is a 13×13 inline SVG (`viewBox="0 0 16 16"`).
   - Responsive switch via a `window.matchMedia('(max-width: 420px)')` hook in `desktop/plugin.js`:
-    - `project-owner` -> deep teal tint (`#0d3b3e` bg / `#5eead4` text / `#115e59` border), compact text `owner` at `<= 420px` or `project-owner` on wide desktop, full name in `<Tip label="Role: project-owner">` and `aria-label="Role: project-owner"`.
-    - `orchestrator` -> deep indigo/amethyst tint (`#2e1f4d` bg / `#c4b5fd` text / `#5b21b6` border), compact text `orch` at `<= 420px` or `orchestrator` on wide desktop.
-    - Custom user roles -> deterministic muted slate/peacock jewel tint with the role's short slug (clamped to `max-width: 72px` with ellipsis at `<= 420px` so titles always retain >= 60% of row width).
-    - Invalid externally-edited role -> amber/ruby warning pill (`! <short>`) with `aria-label="Role <name> invalid: <reason>"` so the UI never pretends an uninjected role is active.
-  - Color is NEVER the sole indicator — every badge carries legible text.
+    - `project-owner` -> classic line crown, icon `#2dd4bf`, label `#94d2cb`. Narrow label `owner`. Wide label `project-owner`.
+    - `orchestrator` -> three-way dispatch fan-out, icon `#c084fc`, label `#c9a7eb`. Narrow label `orch`. Wide label `orchestrator`.
+    - Custom roles -> validated freeform paths from `role-meta.json`, or the sapphire hexagon (`#38bdf8` / `#9dc5dc`) when no valid custom icon is stored. Narrow slug clamps to `maxWidth: 72px` with ellipsis. Wide slug clamps to `maxWidth: 112px`.
+    - Invalid externally-edited role -> rose `!` (`#fb7185`) plus the short label, with `<Tip label="Role <name> invalid: <invalid_reason>">` and the same `aria-label`.
+  - A valid badge uses `<Tip label="Role: <name>">` and `aria-label="Role: <name>"`.
+  - Color is never the sole indicator — every badge carries legible text.
   - Touch devices lack hover, so `/role show` (and the `/role <name>` chat confirmation) is how phone users inspect an abbreviated or truncated full role name.
-  - Untagged chats render `null` (zero DOM nodes, zero padding shift).
+  - Untagged chats, the loading state, and RPC errors render `null` (zero DOM nodes).
 - **In-chat `/role` output:** Concise plain system message lines; never dumps walls of raw JSON.
+- **`/role icon`:** `/role icon <name>` draws a fresh icon from the role name and markdown. `/role icon <name> <hint>` uses the hint as the motif. `/role icon <name> path <d> [| <d> ...]` and `/role icon <name> {json}` save geometry without calling a model. `/role icon <name> reset` clears the override. Icons never live inside `<name>.md`.
 
 ### Desktop Webapp / Electron (`apps/desktop`, >= 820px)
-- Same `SESSION_ROW_AREAS.trailing` contribution, showing the full role slug (`project-owner`, `orchestrator`) up to `max-width: 112px` before hover actions (`⋯`).
+- Same `SESSION_ROW_AREAS.trailing` contribution, showing the full role slug (`project-owner`, `orchestrator`, or a custom slug up to `maxWidth: 112px`) before hover actions (`⋯`).
 - Instant live updates via gateway events `plugin.session-roles.assignments.changed` and `plugin.session-roles.roles.changed` (no page reload needed).
 
 ### CLI (`hermes role ...`)
 - `hermes role list [--json]` — tabular list: `ROLE`, `CHARS`, `SESSIONS`, `STATUS` (`ok` or `INVALID: <reason>`).
-- `hermes role show <name> [--json]` — prints metadata header (including exact body + header char count and any validation error) + markdown body.
-- `hermes role write <name> (--file <path> | --stdin)` — validates ceiling, writes atomically, refreshes all holders, prints count of refreshed sessions.
+- `hermes role show <name> [--json]` — prints metadata header (including exact body + header char count, icon source, and any validation error) + markdown body.
+- `hermes role write <name> (--file <path> | --stdin) [--icon-json <json> | --icon-hint <text> | --no-auto-icon] [--json]` — validates the ceiling (and an explicit icon, before the markdown write), writes atomically, refreshes all holders, and prints the refreshed-session count. Omitting an icon on a non-builtin role that has none yet attempts freeform generation. A generation failure still saves the role and leaves the hexagon fallback.
+- `hermes role icon <name> [--hint <text> | --path <d> ... | --color <c> | --reset] [--json]` — generates, saves, or clears the sidecar icon and broadcasts `roles.changed`.
+- `hermes role seed [--force] [--json]` — copies the bundled `project-owner` and `orchestrator` starters into the profile `roles/` directory. Existing files stay unless `--force` is set. A fresh profile has an empty `roles/` directory until seed or write.
 - `hermes role set <session-id-or-title> <role>` — assigns role to a session's durable lineage root and requests next-turn refresh on its tip.
 - `hermes role clear <session-id-or-title>` — clears role and requests next-turn refresh on its tip.
-- `hermes role create-session --role <name> --title <title> [--cwd <dir>] [--model <m>] [--json]` — validates role, calls `session.create` (human-visible default source), tags the new durable lineage root immediately, prints `session_id`.
+- `hermes role create-session --role <name> --title <title> [--cwd <dir>] [--model <m>] [--provider <p>] [--json]` — validates role, calls `session.create` (human-visible default source), tags the new durable lineage root immediately, prints `session_id`.
 
 ---
 
@@ -119,7 +124,7 @@ High-level experience: who does what, how every journey feels across phone Webap
 
 - Borrowed Claude Code's `/output-style` simplicity for `/role <name>` / `/role off` and single-markdown-file storage.
 - Borrowed Zed's non-intrusive per-thread badge posture rather than Cursor's multi-rule stacking drawer.
-- Kept Hermes's existing dark peacock/jewel-tone visual language and `SESSION_ROW_AREAS` slot ownership so core owns row layout, drag handles, hover menus, and selection states.
+- Kept Hermes's dark jewel-tone ink for the 13px marks (teal, amethyst, sapphire, and the rest of the six-color palette) and `SESSION_ROW_AREAS` slot ownership so core owns row layout, drag handles, hover menus, and selection states. The shipped row is borderless (Variant C), not a filled pill.
 
 ---
 
@@ -127,6 +132,6 @@ High-level experience: who does what, how every journey feels across phone Webap
 
 - No modal role editor or rich-text UI in Slice 1 (edits happen conversationally or via markdown files).
 - No role picker dropdown in the chat composer (slash command `/role <name>` is fast and uniform across phone, desktop, CLI, and messaging).
-- No stacking multiple badges on one sidebar row (one role per session = at most one pill).
+- No stacking multiple badges on one sidebar row (one role per session = at most one icon and label).
 - No automatic role assignment based on working directory or git repository.
 - No Project UI owner-badge wiring yet (deferred cleanly to Slice 2 via the `resolve_effective_role` seam).
