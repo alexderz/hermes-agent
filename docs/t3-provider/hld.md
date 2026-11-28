@@ -113,7 +113,7 @@ See [comparables.md](comparables.md) — covers Hermes `codex_app_server`, `fran
 - **Trust boundary & auth:**
   - Strictly rejects missing or invalid `Authorization: Bearer <token>` (`401`, constant-time comparison) against per-host tokens stored in `0600` files.
   - Enforces DNS-rebinding / `Host` header allowlisting for the configured VPN/mesh address only.
-  - **Slice 1 tool allowlist (default):** Stateless/read-mostly tools (`skills_list`, `skill_view`, `web_search`, `web_extract`, `vision_analyze`, `image_generate`, `text_to_speech`) plus explicit-ID coordination tools (`intercom` send/check, board/task updates by ID). Excludes `memory` writes, shell execution, and local filesystem read/write tools over the network boundary until explicitly widened after Security Gate review.
+  - **Slice 1 tool allowlist (default):** Strict 5-tool read-only/stateless set (`skills_list`, `skill_view`, `web_search`, `web_extract`, and URL-restricted `vision_analyze` accepting only `http(s)://` and `data:`). Excludes `memory` writes, shell/file tools, `text_to_speech`, `image_generate`, `intercom`, and `kanban_*` over the network boundary until per-spawn scoped claims are designed in Slice 2.
 - **Hosting mode (settled in Spec):** Either hosted in-process inside `hermes-gateway` (giving full gateway tool context) or as a dedicated systemd user service that initializes the full allowlisted toolset cleanly.
 
 ### Component 4 — Stock T3 `*-hermes` provider instances & host shims
@@ -136,7 +136,7 @@ See [comparables.md](comparables.md) — covers Hermes `codex_app_server`, `fran
 - **Hermes session transcripts & thread bindings:** Stored in Hermes's existing SQLite session store (`state.db`). Each T3-backed Hermes session persists its T3 binding metadata (`host`, `environmentId`, `t3ThreadId`, `providerInstanceId`, `model`, `lastEventSequence`) so multi-turn chats, restarts, and reconnect catch-up (`threadHistory` + stream resume) bind back to the same T3 thread.
 - **Plugin configuration:** Stored in Hermes profile config (`config.yaml` / `<HERMES_HOME>/plugin-data/t3-provider/`) with non-secret host aliases, endpoints, and instance mappings.
 - **Credentials (never in git, vault, or `settings.json`):**
-  - Paired T3 client session token: `<HERMES_HOME>/plugin-data/t3-provider/client-token` (`0600`).
+  - Paired T3 client session tokens: `<HERMES_HOME>/plugin-data/t3-provider/tokens/<host>.json` (`0600`, dir `0700`).
   - `hermes-tools` per-host Bearer tokens: `0600` token store on the primary host and one `0600` token file per remote host read only by the spawn wrapper.
 - **Design & code records:** Architecture/design docs and code in git (`integrate/t3-provider`); operational topology, asks, rulings, and review artifacts in the private project vault; work state in Linear.
 
