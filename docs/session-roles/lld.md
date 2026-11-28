@@ -109,8 +109,8 @@ Validation (`validate_role_body(name, content)`) — executed on **EVERY write A
 
 | Starter Role | File | Stripped Body Chars | Header (`# Session Role: <name>\n\n`) | Rendered Section Chars | Max Body Chars | Remaining Headroom (under 4,000) |
 |---|---|---:|---:|---:|---:|---:|
-| `project-owner` | `docs/session-roles/starter-roles/project-owner.md` | **3,207** | 31 | **3,238** | 3,969 | 762 |
-| `orchestrator` | `docs/session-roles/starter-roles/orchestrator.md` | **2,153** | 30 | **2,183** | 3,970 | 1,817 |
+| `project-owner` | `docs/session-roles/starter-roles/project-owner.md` | **3,421** | 31 | **3,452** | 3,969 | 548 |
+| `orchestrator` | `docs/session-roles/starter-roles/orchestrator.md` | **2,591** | 30 | **2,621** | 3,970 | 1,379 |
 
 ### `assignments.json` Schema (`schema_version: 1`)
 
@@ -377,8 +377,8 @@ Registered via `ctx.register_tool("session_role", toolset="session-roles", ...)`
         "local-9b14e001": { "role": "orchestrator", "source": "explicit", "invalid_reason": null }
       },
       "roles": [
-        { "name": "orchestrator", "chars": 2153, "header_chars": 30, "rendered_chars": 2183, "max_body_chars": 3970, "valid": true, "invalid_reason": null },
-        { "name": "project-owner", "chars": 3207, "header_chars": 31, "rendered_chars": 3238, "max_body_chars": 3969, "valid": true, "invalid_reason": null }
+        { "name": "orchestrator", "chars": 2591, "header_chars": 30, "rendered_chars": 2621, "max_body_chars": 3970, "valid": true, "invalid_reason": null },
+        { "name": "project-owner", "chars": 3421, "header_chars": 31, "rendered_chars": 3452, "max_body_chars": 3969, "valid": true, "invalid_reason": null }
       ]
     }
     ```

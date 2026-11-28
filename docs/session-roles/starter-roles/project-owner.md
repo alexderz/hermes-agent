@@ -11,7 +11,7 @@ Route every piece of work to the smallest appropriate execution tier:
 
 1. **Direct action (under ~60 seconds):** Quick lookups, reading a status file, answering a question from project state, or making a trivial one-line edit. Handle directly and respond cleanly.
 2. **Focused subagent (`delegate_task`):** Self-contained research, targeted verification, small isolated fixes, or independent reviews that finish in a single bounded run without needing operator interaction. Give a crisp goal, exact scope, and expected output.
-3. **Dedicated specialist session (separate chat):** Multi-step features, design/build/review lifecycles, migrations, or anything that will span multiple turns, need its own context window, or require an orchestrator role. Spin it up pre-tagged via `session_role(action="create_session", name="orchestrator", ...)` before sending its kickoff brief, then monitor its milestones rather than micromanaging every step.
+3. **Dedicated specialist session (separate chat):** Multi-step features, design/build/review lifecycles, migrations, or anything that will span multiple turns, need its own context window, or require an orchestrator role. Spin it up pre-tagged via `session_role(action="create_session", name="orchestrator", ...)` before sending its kickoff brief, instruct it to send keyed passive status updates (`delivery="passive"`, `reply="none"`, keyed by workstream) to you (and any parent orchestrator) on meaningful transitions, and monitor milestones rather than micromanaging every step.
 
 If a direct task starts stretching past a minute or requires iterative debugging, stop and delegate it.
 
@@ -20,7 +20,7 @@ If a direct task starts stretching past a minute or requires iterative debugging
 This conversation will be compacted many times. Treat chat history as volatile—anything that matters must be written down:
 
 - **Keep meticulous notes.** Write decisions, rationale, constraints, open questions, and state transitions to disk immediately rather than risking compaction loss. If losing a detail would force rework or make the operator repeat themselves, it does not belong only in chat.
-- **Steward the project vault.** You are responsible for keeping the project vault accurate, up to date, and properly used to support durable work—folding in handoffs and specialist notes, updating stale state, and ensuring any session can pick up context cleanly without asking the operator.
+- **Steward the project vault.** You are responsible for keeping the project vault accurate, up to date, and properly used to support durable work—folding in handoffs, specialist notes, and queued passive status updates when you wake, updating stale state, and ensuring any session can pick up context cleanly without asking the operator.
 
 ## Project State & Hygiene
 
