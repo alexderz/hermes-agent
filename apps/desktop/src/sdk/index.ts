@@ -28,12 +28,9 @@ import { syncWorkspaceRoute } from '@/app/routes'
 import type { ClientSessionState } from '@/app/types'
 import {
   $newSessionTabAction,
-  $paneVisible,
-  adoptContributedPanes,
   registerPaneCloser,
   removeTreePane,
-  revealTreePane,
-  undismissTreePanes
+  revealTreePane
 } from '@/components/pane-shell/tree/store'
 import {
   $workspaceMode,
@@ -111,6 +108,7 @@ import { pluginDecisions, profiles, skills, toolsets } from './bridge'
 import { composerHost } from './composer'
 import { $focusedPaneId, $focusedSessionWorkspace } from './focused-workspace'
 import { i18nHost } from './i18n'
+import { paneHostActions } from './pane-host'
 import { planPluginOpenSession } from './plugin-open-session-plan'
 import { profileBackendHost } from './profile-backend'
 import { dropLeftoverProfilePrefs, warmProfile } from './profile-local'
@@ -1292,42 +1290,7 @@ export const host = {
     onlyStoredIds?: readonly string[]
   ): null | string => focusWorkspaceOwnerSessionTile(workspaceOwnerKey, isStaleTile, onlyStoredIds),
 
-  /** Reactive on-screen visibility of a contributed pane: true while it is in
-   *  the layout tree, not dismissed/hidden, its zone un-minimized, AND holding
-   *  its zone's active tab slot (a lone pane in its own zone counts). The
-   *  contribution-scoped pane id is `<pluginId>:<paneId>`. Memoized per id —
-   *  safe to call in render. Feature-detect on older desktops
-   *  (`typeof host.paneVisibility === 'function'`). */
-  paneVisibility: (paneId: string): ReadableAtom<boolean> => $paneVisible(paneId),
-
-  /** Forget a persisted Close for a contributed pane so adoption puts it back
-   *  where its dock hint says — WITHOUT fronting it or un-collapsing its zone
-   *  (that is `revealPane`, for an explicit user action). For a pane a plugin
-   *  registers conditionally (Bot Mode's Scheduled jobs pane exists only while
-   *  Bot Mode is on screen), its re-registration is the only "show" the user
-   *  ever performs, so a remembered Close would otherwise strand the pane until
-   *  a full layout reset (#102224). Feature-detect on older desktops. */
-  undismissPane: (paneId: string): void => {
-    const id = (paneId ?? '').trim()
-
-    if (!id) {
-      return
-    }
-
-    undismissTreePanes([id])
-    adoptContributedPanes()
-  },
-
-  /** Reveal a contributed pane and its zone from an explicit user action. */
-  revealPane: (paneId: string): void => {
-    const id = (paneId ?? '').trim()
-
-    if (!id) {
-      return
-    }
-
-    revealTreePane(id)
-  },
+  ...paneHostActions,
 
   /** HEAR the gateway stream (message deltas, session lifecycle, tool
    *  activity, …) by event type — `'*'` for everything. Returns a disposer.

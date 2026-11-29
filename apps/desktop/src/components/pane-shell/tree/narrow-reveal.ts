@@ -29,3 +29,11 @@ export function requestNarrowReveal(hasSlot: boolean, paneId: string): void {
     window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: paneId, mode: 'open' } }))
   }
 }
+
+/** Toggle a narrow slide-over drawer: open when closed or on a sibling tab,
+ *  close when this pane is already pinned open. */
+export function requestNarrowToggle(hasSlot: boolean, paneId: string): void {
+  if (typeof window !== 'undefined' && hasSlot && $narrowViewport.get()) {
+    window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: paneId, mode: 'toggle' } }))
+  }
+}

@@ -96,6 +96,7 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
   const gateway = atom('open')
   const paneVisible = atom(false)
   const revealPane = vi.fn()
+  const togglePane = vi.fn()
   const undismissPane = vi.fn()
 
   const hostAdapter: QuestionsHost = {
@@ -104,6 +105,7 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
     paneVisibility: () => paneVisible,
     request: vi.fn(),
     revealPane,
+    togglePane,
     undismissPane
   }
 
@@ -118,6 +120,7 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
     registrations,
     rest,
     revealPane,
+    togglePane,
     undismissPane
   }
 }
@@ -200,7 +203,8 @@ describe('register', () => {
     expect(titlebar.label).toBe('Questions')
 
     titlebar.onSelect?.()
-    expect(env.revealPane).toHaveBeenCalledWith(FULL_PANE)
+    expect(env.togglePane).toHaveBeenCalledWith(FULL_PANE)
+    expect(env.revealPane).not.toHaveBeenCalled()
 
     const pane = env.registrations.get('panes\u0000questions')
 

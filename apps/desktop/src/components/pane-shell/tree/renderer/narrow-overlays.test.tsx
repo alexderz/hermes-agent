@@ -13,6 +13,7 @@ import { $connection } from '@/store/session'
 import { stubResizeObserver } from '@/test/jsdom'
 
 import { findGroupOfPane, group, removePane, split } from '../model'
+import { toggleTreePane } from '../pane-toggle'
 import {
   $activePresetId,
   $collapsedTreeSides,
@@ -526,5 +527,79 @@ describe('explicit pane reveal', () => {
     expect(listener).not.toHaveBeenCalled()
     expect(findGroupOfPane($layoutTree.get()!, 'files')?.active).toBe('files')
     window.removeEventListener(PANE_TOGGLE_REVEAL_EVENT, listener)
+  })
+
+  it('toggles the narrow drawer open on first call, switches from a sibling, and closes on second call', () => {
+    asNativeDesktop()
+    registerPane(
+      'files',
+      'Files',
+      { closeBehavior: 'dismiss', collapsible: true, narrowRevealWhenHidden: true, placement: 'right' },
+      'file tree'
+    )
+    registerPane('review', 'Review', { collapsible: true, placement: 'right' }, 'review body')
+    $layoutTree.set(
+      split(
+        'row',
+        [
+          group(['sessions', 'bots'], { id: 'nav' }),
+          group(['workspace'], { id: 'main' }),
+          group(['files', 'review'], { id: 'tools' })
+        ],
+        [1, 5, 2]
+      )
+    )
+
+    render(<NarrowOverlays />)
+    const overlay = (id: string) => globalThis.document.querySelector(`[data-narrow-overlay="${id}"]`)
+
+    expect(overlay('files')).toBeNull()
+
+    act(() => toggleTreePane('files'))
+    expect(overlay('files')).not.toBeNull()
+
+    act(() => toggleTreePane('files'))
+    expect(overlay('files')).toBeNull()
+
+    act(() => revealTreePane('review'))
+    expect(overlay('review')).not.toBeNull()
+
+    act(() => toggleTreePane('files'))
+    expect(overlay('files')).not.toBeNull()
+
+    act(() => toggleTreePane('files'))
+    expect(overlay('files')).toBeNull()
+  })
+
+  it('toggles a wide docked pane closed when visible and reopens it on the next call', () => {
+    asNativeDesktop()
+    $narrowViewport.set(false)
+    registerPane(
+      'session-questions:questions',
+      'Questions',
+      { closeBehavior: 'dismiss', collapsible: true, placement: 'right' },
+      'questions body'
+    )
+    $layoutTree.set(
+      split(
+        'row',
+        [
+          group(['sessions', 'bots'], { id: 'nav' }),
+          group(['workspace'], { id: 'main' }),
+          group(['session-questions:questions'], { id: 'tools' })
+        ],
+        [1, 5, 2]
+      )
+    )
+
+    expect(findGroupOfPane($layoutTree.get()!, 'session-questions:questions')).not.toBeNull()
+
+    act(() => toggleTreePane('session-questions:questions'))
+    expect(findGroupOfPane($layoutTree.get()!, 'session-questions:questions')).toBeNull()
+
+    act(() => toggleTreePane('session-questions:questions'))
+    expect(findGroupOfPane($layoutTree.get()!, 'session-questions:questions')?.active).toBe(
+      'session-questions:questions'
+    )
   })
 })

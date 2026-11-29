@@ -70,6 +70,7 @@ export interface QuestionsHost {
   paneVisibility: (paneId: string) => ReadableAtom<boolean>
   request?: <T>(method: string, params: Record<string, unknown>) => Promise<T>
   revealPane?: (paneId: string) => void
+  togglePane?: (paneId: string) => void
   undismissPane?: (paneId: string) => void
 }
 
@@ -252,7 +253,7 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
   }
 
   const syncTitlebar = () => {
-    const data = titlebarTool(paneVisible, () => openPane())
+    const data = titlebarTool(paneVisible, () => togglePane())
     const signature = titlebarSignature(data)
 
     if (signature === titlebarSign) {
@@ -365,6 +366,22 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
     } else {
       void loaded.then(reveal)
     }
+  }
+
+  const togglePane = () => {
+    if (disposed) {
+      return
+    }
+
+    if (!adapter.togglePane) {
+      openPane()
+
+      return
+    }
+
+    closeDetail()
+    sync()
+    adapter.togglePane(FULL_PANE_ID)
   }
 
   disposers.push(
@@ -520,6 +537,7 @@ const plugin: HermesPlugin = {
         typeof host.paneVisibility === 'function' ? paneId => host.paneVisibility(paneId) : () => invisiblePane,
       request: host.request,
       revealPane: typeof host.revealPane === 'function' ? paneId => host.revealPane(paneId) : undefined,
+      togglePane: typeof host.togglePane === 'function' ? paneId => host.togglePane(paneId) : undefined,
       undismissPane: typeof host.undismissPane === 'function' ? paneId => host.undismissPane(paneId) : undefined
     })
   }
