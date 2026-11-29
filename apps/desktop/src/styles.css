@@ -1493,7 +1493,8 @@ button,
   user-select: text;
 }
 
-[data-slot='aui_user-message-root'] [data-slot='aui_user-touch-edit'] {
+[data-slot='aui_user-message-root'] [data-slot='aui_user-touch-edit'],
+[data-slot='aui_user-message-root'] [data-slot='aui_message-time'] {
   -webkit-user-select: none;
   user-select: none;
 }
@@ -2558,6 +2559,23 @@ button[data-slot='aui_msg-reactions']:not(:focus-visible) {
   box-shadow: none;
 }
 
+/* Message timestamps in the action bar are metadata rather than dimmed icon
+   controls: keep tertiary ink at full strength and allow truncation before
+   pushing touch action buttons off narrow screens. */
+[data-slot='aui_msg-actions'] button[data-slot='aui_message-time'] {
+  opacity: 1;
+  color: var(--ui-text-tertiary);
+  padding-inline: 0.125rem;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+[data-slot='aui_msg-actions'] button[data-slot='aui_message-time']:hover,
+[data-slot='aui_msg-actions'] button[data-slot='aui_message-time'][aria-expanded='true'] {
+  color: var(--color-foreground);
+  opacity: 1;
+}
+
 /* A landed reaction is content, not a dimmed affordance — emoji render at
    full strength everywhere, always (color dim would gray them anyway; they're
    glyphs, not icons). */
@@ -2647,6 +2665,15 @@ button[data-slot='aui_msg-reactions'] svg {
   html[data-hermes-desktop-host='browser'] [data-slot='aui_msg-actions'] .aui-message-actions-touch button {
     min-width: 2.75rem;
     min-height: 2.75rem;
+  }
+
+  html[data-hermes-desktop-host='browser']
+    [data-slot='aui_msg-actions']
+    .aui-message-actions-touch
+    button[data-slot='aui_message-time'] {
+    min-width: 0;
+    min-height: 2.75rem;
+    padding-inline: 0.375rem;
   }
 
   html[data-hermes-desktop-host='browser'] button[data-slot='aui_msg-reactions'] {

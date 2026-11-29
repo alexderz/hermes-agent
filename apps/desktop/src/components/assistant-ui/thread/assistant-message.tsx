@@ -31,7 +31,7 @@ import {
   messageContentText,
   pickPrimaryPreviewTarget
 } from '@/components/assistant-ui/thread/content'
-import { MessageHoverTime } from '@/components/assistant-ui/thread/message-hover-time'
+import { InlineNoticeTimestamp, MessageHoverTime } from '@/components/assistant-ui/thread/message-hover-time'
 import { MESSAGE_PARTS_COMPONENTS } from '@/components/assistant-ui/thread/message-parts'
 import { ReactionPicker } from '@/components/assistant-ui/thread/message-reactions'
 import { ResponseMessageIds } from '@/components/assistant-ui/thread/response-group'
@@ -204,9 +204,10 @@ function precedingAgentBody(messages: readonly { id: string; role: string }[], m
  *  every other delivery keeps today's "Replied to <sender>" row. */
 const InterAgentCollapsedNotice: FC<{ gist: string; sender: string }> = ({ gist, sender }) => (
   <div className="flex max-w-[min(86%,44rem)] flex-col gap-0.5 self-center px-2 py-0.5 text-[0.6875rem] leading-5 text-muted-foreground/60">
-    <span className="flex items-center justify-center gap-1.5">
+    <span className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0">
       <Codicon className="shrink-0 text-muted-foreground/55" name="arrow-small-right" size="0.8125rem" />
       <span className="wrap-anywhere">{gist ? 'Replied' : `Replied to ${sender}`}</span>
+      <InlineNoticeTimestamp />
     </span>
     <details className="self-center">
       {gist ? (
@@ -1450,10 +1451,10 @@ const AssistantActionBar: FC<MessageActionProps & { durationS?: number }> = ({
   )
 
   return (
-    <div className="relative flex w-full shrink-0 items-center justify-end gap-1.5">
+    <div className="relative flex w-full min-w-0 shrink-0 items-center justify-end gap-1.5">
       {durationS !== undefined && (
         <span
-          className="mr-auto select-none px-0.5 text-[0.6875rem] leading-5 tabular-nums text-muted-foreground"
+          className="mr-auto shrink-0 select-none whitespace-nowrap px-0.5 text-[0.6875rem] leading-5 tabular-nums text-muted-foreground"
           data-slot="aui_turn-duration"
           title={t.assistant.thread.turnDuration(formatElapsed(durationS))}
         >
@@ -1469,7 +1470,7 @@ const AssistantActionBar: FC<MessageActionProps & { durationS?: number }> = ({
           // invisible by default (opacity-0 + pointer-events-none, reveals on
           // hover), so keeping it mounted reserves stable layout height with
           // no visual change during streaming.
-          'relative flex flex-row items-center justify-end gap-1.5 py-1.5 opacity-0 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100'
+          'relative flex min-w-0 flex-row items-center justify-end gap-1.5 py-1.5 opacity-0 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100'
         }
         data-slot="aui_msg-actions"
       >
@@ -1492,7 +1493,8 @@ const AssistantActionBar: FC<MessageActionProps & { durationS?: number }> = ({
         {/* Mounted only on touch: each Radix menu root adds a document key
             listener, and the CSS already hides this cluster everywhere else. */}
         {touch && (
-          <div className="aui-message-actions-touch items-center justify-end gap-1">
+          <div className="aui-message-actions-touch min-w-0 items-center justify-end gap-1">
+            <MessageHoverTime className="mr-1 px-1.5" />
             {copyButton}
             <ActionsMenu
               ariaLabel={copy.moreActions}
