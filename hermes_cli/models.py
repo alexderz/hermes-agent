@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import threading
 import urllib.parse
@@ -1848,12 +1849,130 @@ def _provider_models_cache_path() -> Path:
     return get_hermes_home() / "provider_models_cache.json"
 
 
+def _catalog_file_part(label: str, path) -> str | None:
+    """``label@<content version>`` for one regular credential file; ``@missing`` when absent, None when unreadable or special."""
+    from utils import file_cache_version  # hashed every time: keys a disk cache later processes read
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return f"{label}@missing"
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        return f"{label}@{file_cache_version(path, always_digest=True)}"
+    except FileNotFoundError:
+        return f"{label}@missing"
+    except Exception:
+        return None
+
+
+def _oauth_external_profile(provider: str) -> Any | None:
+    """The profile behind *provider* when it owns an external sign-in (``auth_type="oauth_external"``).
+
+    Such a provider declares where its own session lives and which non-secret configuration defines its
+    catalog. The generic fingerprint's ``auth.json`` and vendor credential files belong to OTHER
+    providers' logins, so hashing them here discards this provider's cached models on every unrelated
+    token refresh.
+
+    The opt-out needs a DECLARED catalog identity: an ``oauth_external`` profile that declares neither
+    ``catalog_credential_files`` nor ``catalog_fingerprint`` keeps its session in the generic
+    ``auth.json``, so it must stay on the generic branch (dropping it would pin its fingerprint and
+    serve a stale catalog after every re-login).
+    """
+    try:
+        from providers import get_provider_profile
+        profile = get_provider_profile(provider)
+    except Exception:
+        return None
+    if profile is None or profile.auth_type != "oauth_external":
+        return None
+    declares_catalog_identity = bool(profile.catalog_credential_files) or callable(
+        profile.catalog_fingerprint
+    )
+    return profile if declares_catalog_identity else None
+
+
+def _is_regular_file(path: Path) -> bool:
+    """True for a regular file (a symlink to one counts); a special entry or a stat error reads False.
+
+    The fingerprint opens what it hashes and ``open()`` on a FIFO blocks until a writer appears, so a
+    socket, FIFO, device or broken symlink in a credential path must never be hashed.
+    """
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError:
+        return False
+
+
+def _credential_directory_parts(path: Path) -> list[str]:
+    """``<name>@<version>`` for each regular non-hidden child of a declared credential directory.
+
+    ``@empty`` when no such child exists, ``@unreadable`` when the directory cannot be listed: an
+    unreadable or special-filled credential directory must never raise out of the fingerprint.
+    """
+    try:
+        children = sorted(path.iterdir(), key=lambda child: child.name)
+    except OSError:
+        return [f"{path}@unreadable"]
+    parts: list[str] = []
+    for child in children:
+        if child.name.startswith(".") or not _is_regular_file(child):
+            continue
+        part = _catalog_file_part(child.name, child)
+        if part is not None:
+            parts.append(part)
+    return parts or [f"{path}@empty"]
+
+
+def _oauth_external_catalog_parts(profile: Any) -> list[str]:
+    """Fingerprint parts for an ``oauth_external`` profile's declared catalog identity.
+
+    ``catalog_credential_files`` (``~`` allowed; relative paths resolve under the Hermes home) are hashed
+    like any other credential file — a directory by its sorted non-hidden regular children, so a re-paired
+    host token busts the cache while a rotated token for another host does not.
+    ``catalog_fingerprint()`` adds the provider's own non-secret scope (hosts, endpoints, instance maps).
+
+    Hashing is a cheap, non-blocking read: an unreadable path becomes ``@unreadable``, a missing one
+    ``@missing``, and a special file (FIFO/socket/device) is skipped rather than opened.
+    """
+    from hermes_constants import get_hermes_home
+
+    parts: list[str] = []
+    for rel in profile.catalog_credential_files:
+        path = Path(os.path.expanduser(rel))
+        if not path.is_absolute():
+            path = get_hermes_home() / path
+        try:
+            is_dir = path.is_dir()
+        except OSError:
+            parts.append(f"{path}@unreadable")
+            continue
+        if is_dir:
+            parts += _credential_directory_parts(path)
+        elif _is_regular_file(path):
+            part = _catalog_file_part(str(path), path)
+            if part is not None:
+                parts.append(part)
+        elif not path.exists():
+            parts.append(f"{path}@missing")
+    if callable(profile.catalog_fingerprint):
+        try:
+            parts.append(f"catalog_fp={profile.catalog_fingerprint()}")
+        except Exception:
+            logger.debug("catalog_fingerprint() failed for %s", profile.name, exc_info=True)
+    return parts
+
+
 def _credential_fingerprint(provider: str) -> str:
     """Short hash of the credentials ``provider_model_ids(provider)`` would see right now.
 
     API-key providers include their configured values and credential-file mtimes. Codex uses the
     stable principal selected by its read-only resolver: routine token and pool-state writes must
-    not discard an account-scoped catalog, while a real account switch must invalidate it.
+    not discard an account-scoped catalog, while a real account switch must invalidate it. An
+    ``oauth_external`` provider hashes only what its own profile declares (its credential files and
+    ``catalog_fingerprint``), so another provider's login refresh leaves its catalog alone.
     """
     import hashlib
 
@@ -1911,13 +2030,11 @@ def _credential_fingerprint(provider: str) -> str:
         ]
 
     def _mtime_part(label: str, path) -> None:
-        from utils import file_cache_version  # hashed every time: keys a disk cache later processes read
-        try:
-            parts.append(f"{label}@{file_cache_version(path, always_digest=True)}")
-        except FileNotFoundError:
-            parts.append(f"{label}@missing")
-        except Exception:
-            pass
+        part = _catalog_file_part(label, path)
+        if part is not None:
+            parts.append(part)
+
+    oauth_external_profile = _oauth_external_profile(provider) if process_profile is None else None
 
     if provider == "openai-codex":
         from hermes_cli.codex_models import codex_catalog_credential_identity
@@ -1927,6 +2044,10 @@ def _credential_fingerprint(provider: str) -> str:
         for rel in process_profile.catalog_credential_files:
             path = os.path.expanduser(rel)
             _mtime_part(path, path)
+    elif oauth_external_profile is not None:
+        # Only the files this provider declares: an unrelated provider's auth.json refresh must not
+        # discard this catalog.
+        parts += _oauth_external_catalog_parts(oauth_external_profile)
     else:
         try:
             from hermes_constants import get_hermes_home

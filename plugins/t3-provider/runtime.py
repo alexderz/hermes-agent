@@ -876,18 +876,24 @@ async def _run_turn_async(
 
         assert projector is not None and thread_id
 
-        # Stream events until terminal run state, interrupt grace expiry, or turn timeout.
-        turn_deadline = time.monotonic() + config.turn_timeout_s
+        # Stream events until terminal run state, interrupt grace expiry, or (only when configured) the
+        # turn deadline. An unset ``turn_timeout_s`` means no wall-clock bound: a long delegated build
+        # waits as long as it needs to, and only an interrupt still gets the grace window.
+        turn_deadline = (
+            None if config.turn_timeout_s is None else time.monotonic() + config.turn_timeout_s
+        )
         stream_error: Exception | None = None
 
         while not projector.is_terminal:
             now = time.monotonic()
-            remaining = turn_deadline - now
+            remaining = None if turn_deadline is None else turn_deadline - now
             if ctrl.interrupt_requested and ctrl.interrupt_sent_at is not None:
                 grace_remaining = (ctrl.interrupt_sent_at + _INTERRUPT_GRACE_TIMEOUT_S) - now
-                remaining = min(remaining, grace_remaining)
-            if remaining <= 0:
-                if ctrl.interrupt_requested:
+                remaining = grace_remaining if remaining is None else min(remaining, grace_remaining)
+            if remaining is not None and remaining <= 0:
+                # Interrupt grace expired — end the turn cleanly. A None bound is not a deadline either:
+                # formatting it (``f"{None:.1f}s"``) would raise TypeError inside the timeout path.
+                if ctrl.interrupt_requested or config.turn_timeout_s is None:
                     break
                 ctrl.mark_receive_loop_exited()
                 _persist_binding(thread_id, projector.last_sequence)
@@ -909,7 +915,9 @@ async def _run_turn_async(
                     await p
 
             if not done:
-                if ctrl.interrupt_requested:
+                # The wait ended because a wake/interrupt fired or the grace window closed, or no
+                # wall-clock bound is configured: never raise, and never format a None bound.
+                if ctrl.interrupt_requested or config.turn_timeout_s is None:
                     break
                 ctrl.mark_receive_loop_exited()
                 _persist_binding(thread_id, projector.last_sequence)

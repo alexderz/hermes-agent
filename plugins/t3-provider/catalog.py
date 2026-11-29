@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 import threading
@@ -58,6 +59,7 @@ __all__ = [
     "extract_ready_t3_models",
     "fetch_t3_picker_models",
     "t3_account_status",
+    "t3_catalog_fingerprint",
 ]
 
 logger = logging.getLogger(__name__)
@@ -206,6 +208,31 @@ def t3_account_status() -> dict[str, Any]:
         "expires_at": expires_iso,
         "has_refresh_token": False,
     }
+
+
+def t3_catalog_fingerprint() -> str:
+    """Stable, network-free identity of the catalog scope this home's T3 configuration opens.
+
+    Adding a host, pointing one at a different URL, pinning a different ``environment_id`` or remapping
+    an instance changes which ``t3/<host>/<provider>/<model>`` targets the picker can offer, so the
+    cached catalog must miss. Token values never enter it: they live in the credential files the
+    provider profile hashes instead.
+    """
+    config = load_t3_provider_config(_load_raw_config())
+    payload = {
+        "primary_url": config.primary_url,
+        "local_host_alias": config.local_host_alias,
+        "hosts": {
+            alias: {
+                "url": host_cfg.url or "",
+                "environment_id": host_cfg.environment_id or "",
+                "instance_map": dict(sorted(host_cfg.instance_map.items())),
+            }
+            for alias, host_cfg in config.hosts.items()
+        },
+        "instance_map": dict(sorted(config.instance_map.items())),
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def _provider_sort_key(provider_key: str) -> tuple[int, str]:

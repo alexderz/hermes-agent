@@ -24,7 +24,10 @@ t3_provider:
   runtime_mode: "full-access"
   hidden_tag: "hermes-managed"
   connect_timeout_s: 15
-  turn_timeout_s: 600
+  # Optional wall-clock cap on one delegated turn, in seconds. Unset (the default) means no cap:
+  # a long build runs until the harness finishes it or you interrupt it (Ctrl-C still applies the
+  # 5s interrupt grace window and stops the T3 thread).
+  # turn_timeout_s: 3600
   reconnect_max_attempts: 3
   reconnect_window_s: 15
   # Optional overrides for default `<provider>-hermes` instance IDs:

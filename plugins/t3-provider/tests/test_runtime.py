@@ -825,6 +825,145 @@ def test_turn_timeout_stops_thread_persists_binding_and_propagates_timeout(tmp_p
     assert binding["last_sequence"] == 4
 
 
+def test_turn_without_a_wall_clock_timeout_completes_a_stalled_stream(tmp_path: Path) -> None:
+    """No default deadline: a stream that stays quiet for as long as the work takes still finishes."""
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+    assert cfg.turn_timeout_s is None
+    started = threading.Event()
+    release = threading.Event()
+
+    async def _stalled_stream(_thread_id: str):
+        yield {"kind": "event", "sequence": 1, "event": {"type": "run.updated", "payload": {"runId": "run-slow", "status": "running"}}}
+        started.set()
+        # Hold the turn open until the test releases it: no deadline may fire in the meantime.
+        await asyncio.get_running_loop().run_in_executor(None, release.wait)
+        yield {"kind": "event", "sequence": 2, "event": {"type": "turn-item.updated", "payload": {"type": "assistant_message", "itemId": "m1", "text": "Built it"}}}
+        yield {"kind": "event", "sequence": 3, "event": {"type": "run.updated", "payload": {"runId": "run-slow", "status": "completed"}}}
+
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda u, *, access_token, **kw: ScriptedT3Client(
+            u,
+            access_token=access_token,
+            calls=calls,
+            stream_fn=_stalled_stream,
+            launched_thread_id="thr-slow-1",
+        ),
+        session_id="sess-slow",
+    )
+    timer = threading.Timer(0.2, release.set)
+    timer.start()
+    try:
+        res = run_t3_delegated_turn(
+            agent,
+            user_message="Long build",
+            original_user_message="Long build",
+            messages=[{"role": "user", "content": "Long build"}],
+            effective_task_id="task-slow",
+        )
+    finally:
+        release.set()
+        timer.cancel()
+    assert started.is_set()
+    assert res["completed"] is True
+    assert res["final_response"] == "Built it"
+    # Nothing bounded the turn: no timeout stop was sent and no timeout error surfaced.
+    assert [payload for name, payload in calls if name == "stop_thread"] == []
+    assert res["error"] is None
+    binding = agent._sessions.get_model_config_value("sess-slow", T3_BINDING_KEY)
+    assert binding["thread_id"] == "thr-slow-1"
+
+
+def test_explicit_turn_timeout_from_config_still_stops_a_stalled_turn(tmp_path: Path) -> None:
+    """A configured positive bound keeps the old hard deadline, stop call and timeout error."""
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig.from_dict({"primary_url": "http://127.0.0.1:3773", "local_host_alias": "primary", "turn_timeout_s": 0.05})
+    assert cfg.turn_timeout_s == 0.05
+
+    async def _hanging_stream(_thread_id: str):
+        yield {"kind": "event", "sequence": 1, "event": {"type": "run.updated", "payload": {"runId": "run-bound", "status": "running"}}}
+        await asyncio.Event().wait()
+
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda u, *, access_token, **kw: ScriptedT3Client(
+            u,
+            access_token=access_token,
+            calls=calls,
+            stream_fn=_hanging_stream,
+            launched_thread_id="thr-bound-1",
+        ),
+        session_id="sess-bound",
+    )
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="Hang",
+        original_user_message="Hang",
+        messages=[{"role": "user", "content": "Hang"}],
+        effective_task_id="task-bound",
+    )
+    assert res["completed"] is False
+    assert "timed out" in (res["error"] or "").lower()
+    assert [payload for name, payload in calls if name == "stop_thread"] == [
+        {"thread_id": "thr-bound-1", "reason": "hermes_turn_timeout"}
+    ]
+
+
+def test_interrupt_grace_still_bounds_a_turn_without_a_turn_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no wall-clock bound, an interrupt still ends the turn once the grace window closes."""
+    import runtime as t3_runtime
+
+    monkeypatch.setattr(t3_runtime, "_INTERRUPT_GRACE_TIMEOUT_S", 0.05)
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+    agent_holder: list[FakeAgent] = []
+
+    async def _stream_ignoring_interrupt(_thread_id: str):
+        yield {"kind": "event", "sequence": 1, "event": {"type": "run.updated", "payload": {"runId": "run-grace", "status": "running"}}}
+        agent_holder[0].interrupt()
+        await asyncio.Event().wait()
+
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda u, *, access_token, **kw: ScriptedT3Client(
+            u,
+            access_token=access_token,
+            calls=calls,
+            stream_fn=_stream_ignoring_interrupt,
+            launched_thread_id="thr-grace-1",
+        ),
+        session_id="sess-grace",
+    )
+    agent_holder.append(agent)
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="Interrupt me",
+        original_user_message="Interrupt me",
+        messages=[{"role": "user", "content": "Interrupt me"}],
+        effective_task_id="task-grace",
+    )
+    assert res["interrupted"] is True
+    assert res["completed"] is False
+    assert res["exit_reason"] == "interrupted"
+    # The grace window ended the turn; the wall-clock timeout path never ran.
+    assert [payload for name, payload in calls if name == "stop_thread"] == [
+        {"thread_id": "thr-grace-1", "reason": "hermes_interrupt"}
+    ]
+
+
 def test_stream_error_stops_thread_persists_binding_and_propagates_error(tmp_path: Path) -> None:
     from rpc_client import T3ConnectionError
 

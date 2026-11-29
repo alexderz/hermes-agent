@@ -37,7 +37,7 @@ def test_provider_config_defaults() -> None:
     assert cfg.instance_map == {}
     assert cfg.hosts == {}
     assert cfg.connect_timeout_s > 0
-    assert cfg.turn_timeout_s > 0
+    assert cfg.turn_timeout_s is None
     assert cfg.reconnect_max_attempts == 3
     assert cfg.reconnect_window_s == 15.0
     assert cfg.known_hosts() == ("local",)
@@ -99,6 +99,28 @@ def test_provider_config_from_nested_and_direct_dict() -> None:
 def test_provider_config_validation_errors(bad_cfg: dict) -> None:
     with pytest.raises(T3ConfigError):
         T3ProviderConfig.from_dict(bad_cfg)
+
+
+def test_turn_timeout_is_opt_in() -> None:
+    """Unset means no wall-clock turn bound: a long delegated build is work, not a hang."""
+    assert T3ProviderConfig().turn_timeout_s is None
+    assert load_t3_provider_config(None).turn_timeout_s is None
+    assert T3ProviderConfig.from_dict({}).turn_timeout_s is None
+    assert T3ProviderConfig.from_dict({"turn_timeout_s": None}).turn_timeout_s is None
+    assert T3ProviderConfig.from_dict({"turn_timeout_s": 0}).turn_timeout_s is None
+    assert T3ProviderConfig.from_dict({"turn_timeout_s": 0.0}).turn_timeout_s is None
+    assert T3ProviderConfig.from_dict({"turn_timeout_s": 300}).turn_timeout_s == 300.0
+    assert T3ProviderConfig.from_dict({"turn_timeout_s": 12.5}).turn_timeout_s == 12.5
+    assert T3ProviderConfig.from_dict({"t3_provider": {"turn_timeout_s": 90}}).turn_timeout_s == 90.0
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [-5, -0.5, True, False, "300", float("nan"), float("inf"), float("-inf")],
+)
+def test_turn_timeout_rejects_invalid_values(bad_value: object) -> None:
+    with pytest.raises(T3ConfigError):
+        T3ProviderConfig.from_dict({"turn_timeout_s": bad_value})
 
 
 def test_token_store_path_and_permissions_on_write_and_read(tmp_path: Path) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import importlib.util
+import json
 import sys
 import time
 from pathlib import Path
@@ -339,6 +340,135 @@ def test_oauth_external_profile_appears_in_picker_and_oauth_card(monkeypatch, tm
 
         mcs.CANONICAL_PROVIDERS[:] = [p for p in mcs.CANONICAL_PROVIDERS if p.slug != "fake-ext-oauth"]
         mcs._canonical_slugs.discard("fake-ext-oauth")
+
+
+def test_catalog_fingerprint_tracks_scope_and_carries_no_token(monkeypatch) -> None:
+    """The picker-cache fingerprint moves exactly when the configured catalog scope moves."""
+    base_cfg = {
+        "primary_url": "http://127.0.0.1:3773",
+        "local_host_alias": "primary",
+        "hosts": {"peer-b": {"url": "https://peer-b.example.test", "environment_id": "env-b"}},
+        "instance_map": {"codex": "codex-hermes", "omp": "omp-hermes"},
+    }
+    monkeypatch.setattr(t3_catalog, "_load_raw_config", lambda: {"t3_provider": base_cfg})
+    baseline = t3_catalog.t3_catalog_fingerprint()
+    assert json.loads(baseline)["primary_url"] == "http://127.0.0.1:3773"
+    assert json.loads(baseline)["hosts"]["peer-b"]["environment_id"] == "env-b"
+
+    # Stable across reads and across key order in the YAML mapping.
+    reordered = dict(reversed(list(base_cfg.items())))
+    monkeypatch.setattr(t3_catalog, "_load_raw_config", lambda: {"t3_provider": reordered})
+    assert t3_catalog.t3_catalog_fingerprint() == baseline
+
+    changed_cfgs = [
+        # A host pointed at another URL, re-pinned to another environment, added, or removed.
+        {**base_cfg, "hosts": {"peer-b": {"url": "https://peer-b2.example.test", "environment_id": "env-b"}}},
+        {**base_cfg, "hosts": {"peer-b": {"url": "https://peer-b.example.test", "environment_id": "env-b2"}}},
+        {**base_cfg, "hosts": {**base_cfg["hosts"], "peer-c": "https://peer-c.example.test"}},
+        {**base_cfg, "hosts": {}},
+        # An instance remap decides which harness models can appear at all.
+        {**base_cfg, "instance_map": {"codex": "codex-other", "omp": "omp-hermes"}},
+        {**base_cfg, "primary_url": "http://127.0.0.1:3999"},
+        {**base_cfg, "local_host_alias": "here"},
+    ]
+    seen = {baseline}
+    for changed in changed_cfgs:
+        monkeypatch.setattr(t3_catalog, "_load_raw_config", lambda cfg=changed: {"t3_provider": cfg})
+        fingerprint = t3_catalog.t3_catalog_fingerprint()
+        assert fingerprint not in seen
+        seen.add(fingerprint)
+
+    # Never a secret: host environment ids and URLs only.
+    assert "t3tok" not in baseline and "access_token" not in baseline
+
+
+def test_credential_fingerprint_ignores_unrelated_logins_and_tracks_t3_scope(monkeypatch, tmp_path) -> None:
+    """An unrelated provider's auth.json refresh must not invalidate the T3 model catalog.
+
+    Regression: the generic fingerprint hashed auth.json, credentials.json and every vendor
+    credential file, so any login refresh anywhere discarded the T3 picker cache.
+    """
+    import hermes_cli.models_catalog_static as mcs
+    from hermes_cli import models as core_models
+    from providers import register_provider, unregister_provider
+
+    plugin = importlib.import_module(_PKG)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = {
+        "primary_url": "http://127.0.0.1:3773",
+        "local_host_alias": "primary",
+        "hosts": {"peer-a": {"url": "https://peer-a.example.test", "environment_id": "env-a"}},
+    }
+    monkeypatch.setattr(t3_catalog, "_load_raw_config", lambda: {"t3_provider": cfg})
+
+    slugs_before = {p.slug for p in mcs.CANONICAL_PROVIDERS}
+    register_provider(plugin.T3_PROVIDER_PROFILE)
+    try:
+        assert plugin.T3_PROVIDER_PROFILE.catalog_fingerprint is t3_catalog.t3_catalog_fingerprint
+        assert plugin.T3_PROVIDER_PROFILE.catalog_credential_files == ("plugin-data/t3-provider/tokens",)
+
+        baseline = core_models._credential_fingerprint("t3")
+
+        # Routine token rotation and pool-counter writes for OTHER providers touch every file the
+        # generic branch hashes. None of them is this provider's catalog identity.
+        for rel in ("auth.json", "credentials.json", ".codex/auth.json", ".claude/.credentials.json"):
+            path = tmp_path / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps({"credential_pool": {"other-provider": [{"access_token": "rotated-token-value"}]}}),
+                encoding="utf-8",
+            )
+        assert core_models._credential_fingerprint("t3") == baseline
+
+        # Pairing this provider's own host token does change it.
+        store = T3ClientTokenStore(hermes_home=tmp_path)
+        store.save(
+            "primary",
+            T3TokenRecord(
+                access_token="t3tok-paired-one",
+                expires_at=time.time() + 3600,
+                environment_id="env-primary",
+                base_url="http://127.0.0.1:3773",
+            ),
+        )
+        after_pair = core_models._credential_fingerprint("t3")
+        assert after_pair != baseline
+
+        # Re-pairing rewrites that same file, which must invalidate again.
+        store.save(
+            "primary",
+            T3TokenRecord(
+                access_token="t3tok-paired-two",
+                expires_at=time.time() + 7200,
+                environment_id="env-primary",
+                base_url="http://127.0.0.1:3773",
+            ),
+        )
+        after_repair = core_models._credential_fingerprint("t3")
+        assert after_repair not in {baseline, after_pair}
+
+        # A catalog-scope change (a newly configured host) also invalidates.
+        monkeypatch.setattr(
+            t3_catalog,
+            "_load_raw_config",
+            lambda: {
+                "t3_provider": {
+                    **cfg,
+                    "hosts": {**cfg["hosts"], "peer-b": "https://peer-b.example.test"},
+                }
+            },
+        )
+        assert core_models._credential_fingerprint("t3") not in {baseline, after_pair, after_repair}
+
+        # Token values never reach the config fingerprint.
+        rendered = t3_catalog.t3_catalog_fingerprint()
+        assert "t3tok-paired-one" not in rendered and "t3tok-paired-two" not in rendered
+    finally:
+        unregister_provider("t3", expected=plugin.T3_PROVIDER_PROFILE)
+        # Registration admits an unknown provider to the canonical table; drop the test's row again.
+        mcs.CANONICAL_PROVIDERS[:] = [p for p in mcs.CANONICAL_PROVIDERS if p.slug in slugs_before]
+        mcs._canonical_slugs.intersection_update(slugs_before)
 
 
 def test_run_coro_bounded_enforces_hard_deadline_on_cancellation_resistant_work():

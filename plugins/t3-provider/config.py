@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -47,7 +48,9 @@ DEFAULT_LOCAL_HOST_ALIAS = "local"
 DEFAULT_RUNTIME_MODE = "full-access"
 DEFAULT_HIDDEN_TAG = "hermes-managed"
 DEFAULT_CONNECT_TIMEOUT_S = 15.0
-DEFAULT_TURN_TIMEOUT_S = 600.0
+# No wall-clock turn bound by default: a long delegated build is legitimate work, not a hang. A
+# positive value restores a hard deadline; interrupt grace always applies on top of either.
+DEFAULT_TURN_TIMEOUT_S: float | None = None
 DEFAULT_RECONNECT_MAX_ATTEMPTS = 3
 DEFAULT_RECONNECT_WINDOW_S = 15.0
 
@@ -117,6 +120,20 @@ def _parse_positive_float(value: Any, name: str, default: float) -> float:
     if result <= 0:
         raise T3ConfigError(f"t3_provider.{name} must be > 0, got {result}")
     return result
+
+
+def _parse_optional_positive_float(value: Any, name: str) -> float | None:
+    """``None``/``0`` mean "no bound"; a positive finite number sets one; anything else is invalid."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise T3ConfigError(f"t3_provider.{name} must be a positive number, 0 or null, got {value!r}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise T3ConfigError(f"t3_provider.{name} must be finite, got {value!r}")
+    if result < 0:
+        raise T3ConfigError(f"t3_provider.{name} must be >= 0 or null, got {result}")
+    return result or None
 
 
 def _parse_positive_int(value: Any, name: str, default: int) -> int:
@@ -194,7 +211,7 @@ class T3ProviderConfig:
     instance_map: dict[str, str] = field(default_factory=dict)
     hosts: dict[str, T3HostConfig] = field(default_factory=dict)
     connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S
-    turn_timeout_s: float = DEFAULT_TURN_TIMEOUT_S
+    turn_timeout_s: float | None = DEFAULT_TURN_TIMEOUT_S
     reconnect_max_attempts: int = DEFAULT_RECONNECT_MAX_ATTEMPTS
     reconnect_window_s: float = DEFAULT_RECONNECT_WINDOW_S
 
@@ -245,8 +262,8 @@ class T3ProviderConfig:
         connect_timeout_s = _parse_positive_float(
             section.get("connect_timeout_s"), "connect_timeout_s", DEFAULT_CONNECT_TIMEOUT_S
         )
-        turn_timeout_s = _parse_positive_float(
-            section.get("turn_timeout_s"), "turn_timeout_s", DEFAULT_TURN_TIMEOUT_S
+        turn_timeout_s = _parse_optional_positive_float(
+            section.get("turn_timeout_s"), "turn_timeout_s"
         )
         reconnect_max_attempts = _parse_positive_int(
             section.get("reconnect_max_attempts"), "reconnect_max_attempts", DEFAULT_RECONNECT_MAX_ATTEMPTS

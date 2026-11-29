@@ -734,6 +734,10 @@ class ProviderProfile:
     static_models: tuple = field(default=(), kw_only=True)
     # Credential files (``~`` allowed) whose mtime is folded into every cached catalog's fingerprint.
     catalog_credential_files: tuple = field(default=(), kw_only=True)
+    # ``catalog_fingerprint() -> str``: network-free identity of the provider's configured catalog scope
+    # (hosts, endpoints, instance maps) folded into that same fingerprint, so a config change invalidates
+    # the cached model list. Return only non-secret configuration; it is not persisted verbatim.
+    catalog_fingerprint: Callable[[], str] | None = field(default=None, kw_only=True)
 
     def probe_models(
         self, *, base_url: str, api_key: str | None = None, timeout: float = 5.0,

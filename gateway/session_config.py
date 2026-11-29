@@ -236,6 +236,12 @@ async def model_options(connection, ref, params):
         from gateway.run import _profile_runtime_scope
         from hermes_cli.inventory import load_picker_context, build_model_options_payload
         with _profile_runtime_scope(Path(connection.authority.profile_id)):
+            try:
+                from hermes_cli.plugins import discover_plugins
+
+                discover_plugins()  # idempotent; a standalone provider plugin registers its profile here
+            except Exception:
+                pass
             ctx = load_picker_context()
             selected = provider
             if selected == 'custom':

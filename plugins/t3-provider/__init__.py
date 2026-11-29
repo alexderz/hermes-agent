@@ -10,12 +10,22 @@ from providers import register_provider, unregister_provider
 from providers.base import ProviderProfile
 
 try:
-    from .catalog import T3_ACCOUNT_CARD, fetch_t3_picker_models, t3_account_status
+    from .catalog import (
+        T3_ACCOUNT_CARD,
+        fetch_t3_picker_models,
+        t3_account_status,
+        t3_catalog_fingerprint,
+    )
     from .cli import handle_t3_command, setup_t3_parser
     from .config import DEFAULT_PRIMARY_URL
     from .runtime import close_t3_session, run_t3_delegated_turn
 except ImportError:  # pragma: no cover - direct / standalone import
-    from catalog import T3_ACCOUNT_CARD, fetch_t3_picker_models, t3_account_status  # type: ignore[no-redef]
+    from catalog import (  # type: ignore[no-redef]
+        T3_ACCOUNT_CARD,
+        fetch_t3_picker_models,
+        t3_account_status,
+        t3_catalog_fingerprint,
+    )
     from cli import handle_t3_command, setup_t3_parser  # type: ignore[no-redef]
     from config import DEFAULT_PRIMARY_URL  # type: ignore[no-redef]
     from runtime import close_t3_session, run_t3_delegated_turn  # type: ignore[no-redef]
@@ -42,6 +52,10 @@ T3_PROVIDER_PROFILE = ProviderProfile(
     account_card=dict(T3_ACCOUNT_CARD),
     account_status=t3_account_status,
     picker_catalog=fetch_t3_picker_models,
+    # Paired host tokens are this provider's own credentials; the config fingerprint covers host /
+    # environment / instance scope, so neither an unrelated login refresh nor a re-pair is ignored.
+    catalog_credential_files=("plugin-data/t3-provider/tokens",),
+    catalog_fingerprint=t3_catalog_fingerprint,
 )
 
 
