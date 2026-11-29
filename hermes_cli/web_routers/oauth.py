@@ -720,6 +720,10 @@ async def list_oauth_providers(profile: Optional[str] = None):
     """Every OAuth-capable provider with current status (token_preview is the last
     N chars, never the full token; disconnect_command only for external providers)."""
     def _run():
+        with contextlib.suppress(Exception):
+            from hermes_cli.plugins import discover_plugins
+
+            discover_plugins()  # idempotent; loads standalone provider plugins enabled in config
         providers = []
         for p in _build_oauth_catalog():
             status = _resolve_provider_status(p["id"], p.get("status_fn"))

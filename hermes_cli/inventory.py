@@ -780,10 +780,12 @@ def _filter_explicit_provider_rows(rows: list[dict], ctx: ConfigContext) -> list
             # wrote an enabled preset into RAW config (the DEFAULT_CONFIG preset must not show MoA).
             return _raw_config_has_enabled_moa_preset()
         return (
-            # Anthropic OAuth (device flow / Claude Code) and external-process CLIs (ACP agents) are
-            # deliberate sign-ins that leave no trace in config/env; keep the rows discovery accepted.
+            # Anthropic OAuth (device flow / Claude Code), external-process CLIs (ACP agents),
+            # and paired oauth_external plugins are deliberate sign-ins that leave no trace in
+            # config/env; keep the rows discovery accepted.
             (slug == "anthropic" and _anthropic_oauth_credentials_present())
             or _external_process_signed_in(slug)
+            or _oauth_external_signed_in(slug)
             or is_provider_explicitly_configured(slug)
         )
 
@@ -798,6 +800,23 @@ def _external_process_signed_in(slug: str) -> bool:
         pconfig = PROVIDER_REGISTRY.get(slug)
         return bool(pconfig and pconfig.auth_type == "external_process"
                     and get_external_process_provider_status(slug).get("auth_verified"))
+    except Exception:
+        return False
+
+
+def _oauth_external_signed_in(slug: str) -> bool:
+    """True when an ``oauth_external`` provider profile reports ``logged_in`` via ``account_status()``."""
+    try:
+        from providers import get_provider_profile
+
+        prof = get_provider_profile(slug)
+        if prof is None or getattr(prof, "auth_type", "") != "oauth_external":
+            return False
+        status_fn = getattr(prof, "account_status", None)
+        if callable(status_fn):
+            res = status_fn()
+            return bool(isinstance(res, dict) and res.get("logged_in"))
+        return False
     except Exception:
         return False
 

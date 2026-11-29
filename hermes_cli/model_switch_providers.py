@@ -649,6 +649,21 @@ def _discover_endpoint_models(
     return None, False
 
 
+def _oauth_external_has_creds(slug: str) -> bool:
+    """True when an ``oauth_external`` provider profile reports ``logged_in`` via ``account_status()``."""
+    try:
+        from providers import get_provider_profile
+
+        prof = get_provider_profile(slug)
+        status_fn = getattr(prof, "account_status", None) if prof is not None else None
+        if callable(status_fn):
+            res = status_fn()
+            return bool(isinstance(res, dict) and res.get("logged_in"))
+    except Exception as exc:
+        logger.debug("External-OAuth account_status check failed for %s: %s", slug, exc)
+    return False
+
+
 def _collect_authed_provider_slugs(
     models_dev_data: dict, curated: dict[str, list[str]], excluded: list[str]) -> list[str]:
     """Quick-scan which providers have credentials, without fetching model lists.
@@ -690,7 +705,12 @@ def _collect_authed_provider_slugs(
         cp_config = PROVIDER_REGISTRY.get(cp.slug)
         has_creds = bool(
             cp_config and cp_config.api_key_env_vars and _any_env(cp_config.api_key_env_vars, _scoped_key_env))
-        if has_creds or _auth_store_has_provider(cp.slug) or _pool_usable(cp.slug):
+        if (
+            has_creds
+            or _auth_store_has_provider(cp.slug)
+            or _pool_usable(cp.slug)
+            or (cp_config is not None and cp_config.auth_type == "oauth_external" and _oauth_external_has_creds(cp.slug))
+        ):
             _emit(cp.slug, cp.slug)
 
     # Nous excluded: its picker branch builds from the curated list and never reads the
@@ -977,6 +997,8 @@ def _lap_canonical_rows(b: _PickerBuild) -> None:
                 has_creds = bool(get_external_process_provider_status(cp.slug).get("configured"))
             except Exception as exc:
                 logger.debug("External-process check failed for %s: %s", cp.slug, exc)
+        if not has_creds and cp_config is not None and cp_config.auth_type == "oauth_external":
+            has_creds = _oauth_external_has_creds(cp.slug)
         if not has_creds:
             continue
         if _is_aws_sdk(cp_config):

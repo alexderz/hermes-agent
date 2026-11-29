@@ -184,6 +184,12 @@ async def get_model_options(
             # block 15s on a models.dev cache miss, and _profile_scope's RLock held across
             # that starves concurrent /api/config and freezes the server.
             with _config_profile_scope(profile):
+                try:
+                    from hermes_cli.plugins import discover_plugins
+
+                    discover_plugins()  # idempotent; loads standalone provider plugins enabled in config
+                except Exception:
+                    pass
                 return build_model_options_payload(
                     load_picker_context(), explicit_only=bool(explicit_only),
                     include_unconfigured=bool(include_unconfigured), refresh=bool(refresh))
@@ -441,6 +447,12 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
             # catalog fetches / endpoint probes are network I/O, so they run BEFORE the lock;
             # only load→apply→save holds it.
             with _profile_scope(body.profile or profile):
+                try:
+                    from hermes_cli.plugins import discover_plugins
+
+                    discover_plugins()
+                except Exception:
+                    pass
                 prepared = (_prepare_main_assignment(load_config(), provider, model, base_url, api_key)
                             if scope == "main" else None)
                 with CONFIG_MUTATION_LOCK:

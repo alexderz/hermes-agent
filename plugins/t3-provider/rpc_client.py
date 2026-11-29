@@ -830,6 +830,11 @@ class T3RpcClient:
         result = await self.request("server.getSettings", {}, timeout=timeout)
         return result if isinstance(result, dict) else {}
 
+    async def server_get_config(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """Call ``server.getConfig`` (server capabilities, providers, and live model lists)."""
+        result = await self.request("server.getConfig", {}, timeout=timeout)
+        return result if isinstance(result, dict) else {}
+
     async def projects_list(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         """Call ``projects.list`` and normalize the list shape."""
         raw = await self.request("projects.list", {}, timeout=timeout)
