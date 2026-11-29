@@ -125,6 +125,8 @@ The plugin builds the row dicts. The seam does not parse T3.
 
 **Size:** about 350 lines of core, no schema change, no desktop change. The earlier ~300-line seam grows by the deferred-flush registry and the authority call beside `executing.pop`.
 
+**Measured today (Trial 1):** `append_to_transcript` returns `None`, and `load_transcript` returns display rows with no `id`, so the seam cannot learn a row id from either call. `has_platform_message_id(session_id, "t3:<id>")` already answers correctly for stored and absent ids, so the seam can dedupe without the new return value; the return value is still wanted so a `persisted_turn` can name the ids it just wrote, which is why it stays in the core patch.
+
 **Upstreamable:** yes. The seam's arguments are a session id and transcript message dicts. It contains no T3 type, no thread id, and no tag. A fork can carry it if upstream declines.
 
 ### What this design leaves alone
@@ -162,7 +164,7 @@ On each `getThreadProjection` (a stream item only causes this read):
 2. If the id is absent, do not invent a cursor. Reconcile every id in the array against `platform_message_id` and the origin ledger, then set the watermark to the last id that this walk is allowed to pass.
 3. A user row whose assistant row is not yet in the array stops the walk. The watermark does not move past it. See the next subsection for when that pair is stored, and for a finished turn that never gains assistant text.
 
-Array order is the order T3 returned. It is not a sort key. The plugin converts T3 `createdAt` to epoch seconds before `append_to_transcript`. The writer keeps a timestamp only when `coerce_epoch` accepts it (`persistence/sqlite/conversation/_store/rules.py:180-198`): a number, a numeric string, or a `datetime`, inside `0 .. 4_200_000_000` seconds (`EPOCH_MIN` / `EPOCH_MAX`, `persistence/sqlite/conversation/_store/rules.py:174-176`). `_coerce_timestamp` (`persistence/sqlite/conversation/_store/messages_sql.py:95-100`) replaces anything else with the store clock. An ISO string fails `float()` and is replaced. A millisecond epoch sits above that window and is replaced the same way. `gateway/session_transcript.py:71-82` only copies a caller timestamp through, or leaves it unset. It is not the acceptance check. The wire format of T3 `createdAt` is **unverified**. Trial 3 records it.
+Array order is the order T3 returned. It is not a sort key. The plugin converts T3 `createdAt` to epoch seconds before `append_to_transcript`. The writer keeps a timestamp only when `coerce_epoch` accepts it (`persistence/sqlite/conversation/_store/rules.py:180-198`): a number, a numeric string, or a `datetime`, inside `0 .. 4_200_000_000` seconds (`EPOCH_MIN` / `EPOCH_MAX`, `persistence/sqlite/conversation/_store/rules.py:174-176`). `_coerce_timestamp` (`persistence/sqlite/conversation/_store/messages_sql.py:95-100`) replaces anything else with the store clock. An ISO string fails `float()` and is replaced. A millisecond epoch sits above that window and is replaced the same way. `gateway/session_transcript.py:71-82` only copies a caller timestamp through, or leaves it unset. It is not the acceptance check. Trial 2 measured the wire format: T3 `createdAt` is **ISO-8601 with milliseconds and a trailing `Z`** (`2026-11-29T22:36:17.294Z`), so `coerce_epoch` rejects it as-is. The plugin converts it to epoch seconds before the call; storing it unconverted would silently replace it with the store clock.
 
 Whether `messages[]` is itself append-only, and whether a later projection rewrites `text` on an existing id, is **unverified**. Trial 3 measures it. If the same id grows, the walk waits until a later projection shows that assistant id with the same text, and does not store the user row while the text can still change.
 
@@ -176,20 +178,19 @@ Three checks, in order:
 
 The desktop can also paint a live bubble and a stored row for the same turn. `persisted_turn.row_ids` is how it drops the live copy (`apps/desktop/src/app/chat/transcript-receipt-turns.ts:14-20`). The seam always sends that receipt when it publishes, and each receipt is exactly one T3 turn.
 
-### Run-id discriminator (hypothesis)
+### Author discriminator (resolved by Trial 2)
 
-`message.dispatch` sends `createdBy="user"` and `creationSource="web"` (`plugins/t3-provider/rpc_client.py:1028-1029`). A live sample of a gateway-dispatched message showed the same pair. Those two fields do not separate a Hermes dispatch from a prompt typed in T3.
+`message.dispatch` sends `createdBy="user"` and `creationSource="web"` (`plugins/t3-provider/rpc_client.py`:1028-1029), and a live sample of a gateway-dispatched message showed the same pair, so those fields separate nothing.
 
-The only candidate on the row is `runId`. Today the plugin reads run ids only in memory, to ignore runs that already existed when a Hermes turn started (`plugins/t3-provider/runtime.py:346-357`, `plugins/t3-provider/runtime.py:731-732`). The only durable run id a finished Hermes turn records is the single `run_id` `finalize_turn` returns (`plugins/t3-provider/projector.py:929`), copied onto the turn result as `t3_run_id` (`plugins/t3-provider/runtime.py:1007`). That one id is not, by itself, the skip set. A steer sends `dispatchMode: {type: steer_active, targetRunId}` (`plugins/t3-provider/rpc_client.py:1019-1022`, `plugins/t3-provider/runtime.py:481-484`). Whether that steer stays on the live run is **unverified**. If it does, skipping only `t3_run_id` can miss the run whose assistant text Hermes already stored, or skipping every run Hermes has ever seen can drop the operator's earlier T3 prompt on that run.
+Trial 2 settled it on a disposable thread: **the message id is the discriminator.** `launchThread` and `message.dispatch` both accept a `messageId` the plugin mints (`plugins/t3-provider/rpc_client.py`:941, `plugins/t3-provider/rpc_client.py`:1027), and T3 stores that id verbatim in `messages[]`. In the trial both dispatched ids were present exactly as sent, and each dispatch started a new run. A steer shares a run with the turn it steers, so run ids are the weaker key and are not used.
 
-Trial 2 defines the skip set. Until that probe, the LLD does not freeze a rule. The binding key reserved for the set is `t3_binding.projected_run_ids`. The provisional contents, which Trial 2 replaces or keeps, are:
+The skip set is therefore:
 
-- On launch and on `message.dispatch`, persist the `messageId` this plugin minted (`plugins/t3-provider/rpc_client.py:941`, `plugins/t3-provider/rpc_client.py:1027`) in `t3_binding.origin_message_ids`. A `messages[]` row with that id is never mirrored.
-- When a Hermes turn finishes, copy `t3_run_id` into `projected_run_ids` only if Trial 2 shows that this turn's projector stored that run's assistant text. A `steer_active` does not by itself add `targetRunId`. Trial 2 is what shows whether a reused run belongs in the set.
-- An assistant `messages[]` row whose `runId` is in the skip set Trial 2 defines is never mirrored.
-- Every other `messages[]` row in the suffix is T3-originated and is eligible for the per-turn append below.
+- On launch and on every `message.dispatch`, persist the `messageId` this plugin minted in `t3_binding.origin_message_ids`.
+- A `messages[]` row whose id is in that set is never mirrored.
+- Every other row in the suffix walk is T3-originated and eligible for the per-turn append below.
 
-Ids already behind the watermark are dropped from `origin_message_ids` so the JSON stays the size of the gap, not the size of the thread's whole life. `projected_run_ids` is pruned the same way once every message with that run id is behind the watermark.
+Ids already behind the watermark are dropped from `origin_message_ids`, so the JSON stays the size of the gap rather than the size of the thread's whole life. No run-id ledger is kept; `projected_run_ids` is dropped from the design.
 
 ### When a user row is stored
 
@@ -240,7 +241,7 @@ One paired client per host, one `subscribeThread` per bound session. The client 
 
 ### While the gateway is up
 
-A stream item (`snapshot` or `event`) only wakes `getThreadProjection`. The mirror does not append from the stream item. The `messages[]` suffix walk is the only append set. `messages[]` on the snapshot stays **unverified** until Trial 3, so the snapshot is not the catch-up source. The one-way turn already re-reads the projection at the end of a turn (`plugins/t3-provider/runtime.py:962-971`).
+A stream item (`snapshot` or `event`) only wakes `getThreadProjection`. The mirror does not append from the stream item. The `messages[]` suffix walk is the only append set. Trial 3 measured that a `subscribeThread` snapshot **does** carry `projection.messages` (both rows of a run that had completed with no subscriber), so the snapshot is a valid catch-up source on T3 `0.1.14-nightly`; the mirror still walks `getThreadProjection` for uniformity, and the snapshot item's only sequence field is `snapshotSequence` (no `sequence`, none in the projection), so `last_sequence` cannot come from it. The one-way turn already re-reads the projection at the end of a turn (`plugins/t3-provider/runtime.py:962-971`).
 
 Each ready T3-originated turn is one `ingest_external_turn` call. If a viewer stream exists on the post-reroute session, that call publishes one `message.start` / `message.complete` pair whose `persisted_turn` is that prompt plus its rows, then `session.info` with `running: false`. The open Webapp shows the session busy for that pair and then the stored rows. Token deltas are not forwarded. Sending `message.delta` sets `sawAssistantPayload`, and the desktop then skips the stored-history hydrate that is what brings in the user row (`apps/desktop/src/app/session/hooks/use-message-stream/index.ts:1156-1178`). Whether start-then-complete with no deltas actually paints both rows is **unverified** end to end. Trial 1 is the proof. `bindReceiptUserRows` only stamps ids onto user bubbles that are already on screen (`apps/desktop/src/app/session/hooks/use-message-stream/receipt-user-rows.ts:26-44`). It does not create the prompt.
 
@@ -358,6 +359,17 @@ Growth: `origin_message_ids` holds one id per Hermes turn that catch-up has not 
 `hide_threads` lives in plugin config next to `hidden_tag` (`plugins/t3-provider/config.py:204-217`, `plugins/t3-provider/plugin.yaml` `config_keys`). Default false.
 
 ## Trial plan
+
+**Run 2026-11-29 (disposable, under the operator's trial permission). Outcomes:**
+
+- **Trial 1 (paint):** partly measured. In a scratch home, `append_to_transcript` stored both rows with the exact timestamps and `platform_message_id`s we sent, `has_platform_message_id` answered correctly for a stored and an absent id, and `SessionEvents.publish` delivered `message.start` (seq 1), `message.complete` (seq 2, with `persisted_turn.row_ids` equal to the stored ids) and `session.info` (seq 3) to an attached viewer transport. **Still unverified:** the desktop repaint from those frames with no delta — the worktree had no desktop dependencies, so its receipt tests did not run here. This is the first build item.
+- **Trial 2 (discriminator):** resolved. Message ids are the skip key; authorship fields separate nothing; `createdAt` is ISO-8601 with milliseconds.
+- **Trial 3 (gap and snapshot):** resolved. A run completed with no subscriber was fully present in both `getThreadProjection` and the later `subscribeThread` snapshot (`projection.messages`, 2 rows). Two subscriptions on one client remain unverified.
+- **Trial 4 (tags):** resolved. An untagged thread has `tags: null`; `thread.tag.set` sets and clears correctly.
+- **Teardown:** `thread.archive`, `thread.delete` and `project` `project.delete` all returned `ok`; the disposable project and both threads are gone.
+
+Details and raw values: the chunk's private vault, `sessions/t3-two-way-sync/trial/results.md`.
+
 
 Disposable only: one throwaway T3 project and thread, one disposable Hermes home, a separate client token at mode `0600`. No live T3 settings, no live Hermes home, no gateway restart on the primary host. The four probes below are the load-bearing ones. Anything marked unverified in this HLD that is not in this list stays unverified until the LLD names it.
 
