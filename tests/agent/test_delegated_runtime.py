@@ -874,3 +874,60 @@ class TestPluginContextRegistration:
             mod_name, _, attr = entry.partition(":")
             mod = importlib.import_module(mod_name)
             assert hasattr(mod, attr), entry
+
+    def test_resolve_runtime_provider_lazily_discovers_standalone_plugin_provider(self, monkeypatch):
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        from providers import register_provider, unregister_provider
+        from providers.base import ProviderProfile
+
+        spec = DelegatedRuntimeSpec(api_mode="lazy_plugin_delegated", run_turn=_dummy_turn)
+        profile = ProviderProfile(
+            name="lazy_delegated_prov",
+            api_mode="lazy_plugin_delegated",
+            display_name="Lazy Delegated",
+            base_url="https://delegated.example.invalid",
+            auth_type="oauth_external",
+        )
+        calls = []
+
+        def fake_discover_plugins(force: bool = False):
+            calls.append(force)
+            register_provider(profile)
+            register_delegated_runtime(spec)
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", fake_discover_plugins)
+        try:
+            rt = resolve_runtime_provider(requested="lazy_delegated_prov")
+            assert calls == [False]
+            assert rt["provider"] == "lazy_delegated_prov"
+            assert rt["api_mode"] == "lazy_plugin_delegated"
+            assert rt["api_key"] == ""
+            assert rt["base_url"] == "https://delegated.example.invalid"
+            assert rt["source"] == "delegated_runtime"
+        finally:
+            unregister_delegated_runtime("lazy_plugin_delegated", expected=spec)
+            unregister_provider("lazy_delegated_prov", expected=profile)
+
+    def test_raise_if_declared_key_missing_skips_delegated_runtime(self, monkeypatch):
+        from hermes_cli.runtime_provider_missing_key import (
+            NO_KEY_PLACEHOLDER,
+            raise_if_declared_key_missing,
+        )
+
+        spec = DelegatedRuntimeSpec(api_mode="skip_key_check_delegated", run_turn=_dummy_turn)
+        register_delegated_runtime(spec)
+        try:
+            monkeypatch.setattr("agent.secret_scope.serves_routed_profile", lambda: True)
+            # Should not raise even for a custom-shaped runtime carrying NO_KEY_PLACEHOLDER.
+            raise_if_declared_key_missing(
+                "custom",
+                {
+                    "provider": "custom",
+                    "api_mode": "skip_key_check_delegated",
+                    "api_key": NO_KEY_PLACEHOLDER,
+                    "base_url": "https://delegated.example.invalid",
+                },
+                {"base_url": "https://delegated.example.invalid", "key_env": "MISSING_KEY"},
+            )
+        finally:
+            unregister_delegated_runtime("skip_key_check_delegated", expected=spec)

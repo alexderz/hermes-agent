@@ -95,7 +95,12 @@ def raise_if_declared_key_missing(requested_provider: Optional[str], runtime: di
     from agent.secret_scope import serves_routed_profile
     if runtime.get("provider") != "custom" or runtime.get("api_key") != NO_KEY_PLACEHOLDER:
         return
-    if str(explicit_api_key or "").strip() or runtime.get("api_mode") in _KEYLESS_API_MODES:
+    from agent.delegated_runtime import is_delegated_runtime
+    if (
+        str(explicit_api_key or "").strip()
+        or runtime.get("api_mode") in _KEYLESS_API_MODES
+        or is_delegated_runtime(runtime.get("api_mode"))
+    ):
         return
     if not serves_routed_profile():
         return

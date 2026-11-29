@@ -429,6 +429,60 @@ def test_ensure_runtime_credentials_records_quota_vs_bad_key(monkeypatch, tmp_pa
     assert bad_shell._credentials_rate_limited is False
 
 
+def test_ensure_runtime_credentials_allows_keyless_delegated_https(monkeypatch):
+    """Plugin delegated runtimes authenticate via their own token store and carry empty api_key."""
+    from agent.delegated_runtime import (
+        DelegatedRuntimeSpec,
+        register_delegated_runtime,
+        unregister_delegated_runtime,
+    )
+    from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
+
+    spec = DelegatedRuntimeSpec(
+        api_mode="cli_keyless_delegated",
+        run_turn=lambda *_a, **_kw: {"final_response": "ok", "completed": True},
+    )
+    register_delegated_runtime(spec)
+    try:
+        class _DummyCLI(CLIAgentSetupMixin):
+            def __init__(self):
+                self.requested_provider = "cli_delegated"
+                self._explicit_api_key = None
+                self._explicit_base_url = None
+                self.model = "cli_delegated/local/omp/test"
+                self.api_mode = None
+                self.provider = None
+                self.acp_command = None
+                self.acp_args = []
+                self.api_key = None
+                self.base_url = None
+                self.agent = None
+                self._fallback_model = []
+                self.reasoning_config = None
+                self._explicit_reasoning_config = None
+
+            def _normalize_model_for_provider(self, _resolved_provider):
+                return False
+
+        monkeypatch.setattr(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            lambda **_kw: {
+                "provider": "cli_delegated",
+                "api_mode": "cli_keyless_delegated",
+                "base_url": "https://delegated.example.invalid",
+                "api_key": "",
+                "source": "delegated_runtime",
+            },
+        )
+        shell = _DummyCLI()
+        assert shell._ensure_runtime_credentials() is True
+        assert shell.api_mode == "cli_keyless_delegated"
+        assert shell.api_key == ""
+        assert shell.base_url == "https://delegated.example.invalid"
+    finally:
+        unregister_delegated_runtime("cli_keyless_delegated", expected=spec)
+
+
 
 
 

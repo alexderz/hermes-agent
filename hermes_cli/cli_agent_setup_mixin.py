@@ -296,13 +296,19 @@ class CLIAgentSetupMixin:
         api_key = runtime.get("api_key")
         base_url = runtime.get("base_url")
         resolved_provider = runtime.get("provider", "openrouter")
+        resolved_api_mode = runtime.get("api_mode", self.api_mode)
         resolved_routing = (
-            resolved_provider, runtime.get("api_mode", self.api_mode), runtime.get("command"),
+            resolved_provider, resolved_api_mode, runtime.get("command"),
             list(runtime.get("args") or []))
         # A callable api_key is a bearer-token provider (Azure Entra ID): the OpenAI SDK
         # invokes it per request, so skip string validation / placeholder substitution.
+        # Delegated runtimes (e.g. codex_app_server, plugin delegated runtimes) authenticate
+        # with their own backend store and intentionally carry an empty api_key.
         if not callable(api_key) and not (isinstance(api_key, str) and api_key):
-            if _keyless_custom_base(base_url):
+            from agent.delegated_runtime import is_delegated_runtime
+            if is_delegated_runtime(resolved_api_mode):
+                api_key = ""
+            elif _keyless_custom_base(base_url):
                 # Placeholder key so the SDK doesn't reject the keyless local endpoint.
                 api_key = "no-key-required"
                 logger.debug(
