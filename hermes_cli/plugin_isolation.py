@@ -48,6 +48,7 @@ HOST_UNSUPPORTED_CTX_METHODS: dict[str, str] = {
     "post_message": "the returned handle is bound to the gateway's event loop and live adapter",
     "apost_message": "the returned handle is bound to the gateway's event loop and live adapter",
     "fork_session": "the returned handle tracks a fork thread of the live session agent in the Hermes process",
+    "register_delegated_runtime": "delegated runtimes execute full conversation turns in-process against the live AIAgent",
 }
 
 # Registered in-process only; skipped (with a warning, the plugin still loads) inside the host
