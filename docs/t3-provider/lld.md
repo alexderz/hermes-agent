@@ -86,7 +86,7 @@ class T3ModelRoute:
     host: str              # e.g. "local", "primary", or peer alias (lowercase [a-z0-9-])
     provider: str          # logical provider (e.g. "antigravity", "omp", "grok", "codex", "claude", "opencode")
     instance_id: str       # T3 providerInstanceId (default f"{provider}-hermes", overridable per host)
-    model: str             # provider-native model ID (may contain '/', e.g. "cheaperinference/deepseek-v4.1-flash-1017")
+    model: str             # provider-native model ID (may contain '/', e.g. "openrouter/deepseek-v4.1-flash")
     raw: str
 ```
 

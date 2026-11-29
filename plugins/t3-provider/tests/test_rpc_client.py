@@ -465,7 +465,7 @@ async def test_ws_ticket_upgrade_ping_pong_and_typed_rpcs() -> None:
             launched = await client.launch_thread(
                 project_id=proj_id,
                 instance_id="omp-hermes",
-                model="cheaperinference/deepseek-v4.1-flash-1017",
+                model="openrouter/deepseek-v4.1-flash",
                 text="hello",
                 thread_id="thr-1",
             )

@@ -37,19 +37,19 @@ def test_three_part_shorthand_with_and_without_t3_prefix() -> None:
 
 def test_shorthand_preserves_slashes_inside_model_id() -> None:
     route = parse_t3_model_route(
-        "t3/omp/cheaperinference/deepseek-v4.1-flash-1017",
+        "t3/omp/openrouter/deepseek-v4.1-flash",
         local_host_alias="primary",
         known_hosts=("primary", "peer-1"),
     )
     assert route.host == "primary"
     assert route.provider == "omp"
     assert route.instance_id == "omp-hermes"
-    assert route.model == "cheaperinference/deepseek-v4.1-flash-1017"
+    assert route.model == "openrouter/deepseek-v4.1-flash"
 
 
 def test_four_part_explicit_host_with_known_hosts_and_nested_model() -> None:
     route = parse_t3_model_route(
-        "t3/peer-1/omp/cheaperinference/deepseek-v4.1-flash-1017",
+        "t3/peer-1/omp/openrouter/deepseek-v4.1-flash",
         local_host_alias="primary",
         known_hosts=("primary", "peer-1"),
     )
@@ -57,8 +57,8 @@ def test_four_part_explicit_host_with_known_hosts_and_nested_model() -> None:
         host="peer-1",
         provider="omp",
         instance_id="omp-hermes",
-        model="cheaperinference/deepseek-v4.1-flash-1017",
-        raw="t3/peer-1/omp/cheaperinference/deepseek-v4.1-flash-1017",
+        model="openrouter/deepseek-v4.1-flash",
+        raw="t3/peer-1/omp/openrouter/deepseek-v4.1-flash",
     )
 
 

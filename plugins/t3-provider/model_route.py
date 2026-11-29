@@ -4,7 +4,7 @@ Supports both 4-part explicit-host routes and 3-part local shorthand routes:
 - ``t3/<host>/<provider>/<model>`` (or ``<host>/<provider>/<model>``)
 - ``t3/<provider>/<model>`` (or ``<provider>/<model>``), defaulting host to
   ``local_host_alias`` and preserving ``/`` inside provider-native model IDs
-  (for example ``cheaperinference/deepseek-v4.1-flash-1017``).
+  (for example ``openrouter/deepseek-v4.1-flash``).
 """
 
 from __future__ import annotations
