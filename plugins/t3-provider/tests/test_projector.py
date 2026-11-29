@@ -467,3 +467,75 @@ def test_resolved_approval_item_does_not_flag_approval_blocked(resolved_status: 
     assert res.completed is True
     assert res.error is None
     assert res.exit_reason == "completed"
+
+
+def test_assistant_message_turn_item_and_message_event_deduplicate_by_message_id() -> None:
+    """T3 emits both turn-item.updated (with messageId) and message.updated (with id); never double-emit."""
+    deltas: list[str] = []
+    proj = T3EventProjector(stream_callback=deltas.append)
+    proj.feed({
+        "kind": "event",
+        "sequence": 1,
+        "event": {"type": "run.started", "payload": {"runId": "r-dedup"}},
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 2,
+        "event": {
+            "type": "turn-item.updated",
+            "payload": {
+                "item": {
+                    "id": "turn-item:provider:codex:msg-1",
+                    "type": "assistant_message",
+                    "messageId": "msg-1",
+                    "text": "Hello ",
+                }
+            },
+        },
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 3,
+        "event": {
+            "type": "message.updated",
+            "payload": {
+                "message": {
+                    "id": "msg-1",
+                    "role": "assistant",
+                    "text": "Hello world",
+                }
+            },
+        },
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 4,
+        "event": {
+            "type": "turn-item.completed",
+            "payload": {
+                "item": {
+                    "id": "turn-item:provider:codex:msg-1",
+                    "type": "assistant_message",
+                    "messageId": "msg-1",
+                    "text": "Hello world",
+                }
+            },
+        },
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 5,
+        "event": {"type": "run.completed", "payload": {"runId": "r-dedup"}},
+    })
+    res = proj.finalize_turn()
+    assert res.completed is True
+    assert res.final_response == "Hello world"
+    assert "".join(deltas) == "Hello world"
+
+
+def test_sanitize_preview_preserves_skills_list_while_redacting_sk_keys() -> None:
+    assert sanitize_preview("hermes_skills_list") == "hermes_skills_list"
+    assert sanitize_preview("Run mcp_hermes-tools_skills_list") == "Run mcp_hermes-tools_skills_list"
+    assert "sk-1234567890abcdef" not in (sanitize_preview("key sk-1234567890abcdef") or "")
+    assert "sk_live_1234567890" not in (sanitize_preview("key sk_live_1234567890") or "")
+

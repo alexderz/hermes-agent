@@ -132,7 +132,7 @@ Bundled helper assets live under `plugins/t3-provider/assets/`:
    - `__TOKEN_FILE__`: `/home/t3user/.config/t3/hermes-tools.token` (`0600`, owned by T3 user)
    - `__REAL_BIN__`: absolute path to the real harness binary (e.g. `/usr/local/bin/codex`)
    - `__HERMES_TOOLS_URL__`: `http://100.64.0.10:8765/mcp` (or `https://hermes-tools.example.internal/mcp`)
-2. For ACP harnesses (`antigravity-hermes`, `grok-hermes`), wrap `acp_mcp_shim.py` with `HERMES_SHIM_REAL_BIN`, `HERMES_TOOLS_URL`, and `HERMES_TOOLS_TOKEN_FILE` set in the wrapper environment.
+2. For ACP harnesses (`antigravity-hermes`, `grok-hermes`), wrap `acp_mcp_shim.py` with `HERMES_SHIM_REAL_BIN`, `HERMES_TOOLS_URL`, and `HERMES_TOOLS_TOKEN_FILE` set in the wrapper environment. Keep the wrapper basename matching what T3 expects (e.g. `agy` for Antigravity). Note that T3 isolates Antigravity OAuth profiles per `instanceId`, so sign in once to `antigravity-hermes` in T3 Settings before delegating turns to it. Because the ACP HTTP `mcpServers` schema carries the Bearer header on `session/new`, Antigravity CLI persists that header inside its own `0700` `userdata/providers/antigravity/<hash>/antigravity-acp/conversations/*.db` store (never in T3 `settings.json`, `statev2.sqlite`, or logs); keep that directory `0700` and revoke/rotate tokens with `hermes t3 tools-token revoke` if a host profile is ever exposed.
 3. For `omp-hermes`, pass `--extension /path/to/hermes-mcp-ext.ts` in the T3 instance's launch arguments.
 4. Add `"hermes-managed"` to `hiddenThreadTags` in T3's server settings so delegated Hermes threads stay hidden from your primary interactive sidebar.
 

@@ -103,7 +103,7 @@ _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _FALLBACK_SECRET_RE = re.compile(
     r"(?i)((?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]*_)?(?:token|api[_-]?key|password|secret)\s*[:=]\s*|(?:^|[^A-Za-z0-9_])bearer\s+)([^\s,\"'&;]+)"
 )
-_FALLBACK_PREFIX_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])(?:sk|ghp|gho|xoxb|xoxp|AIza)[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])")
+_FALLBACK_PREFIX_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])(?:sk[-_]|ghp_|gho_|xoxb-|xoxp-|AIza)[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])")
 
 
 def _normalize_type(raw: Any) -> str:
@@ -552,7 +552,7 @@ class T3EventProjector:
         role = _normalize_type(msg.get("role") or "assistant")
         if role != "assistant":
             return
-        msg_id = str(msg.get("itemId") or msg.get("id") or payload.get("messageId") or "assistant_msg")
+        msg_id = str(msg.get("messageId") or msg.get("id") or payload.get("messageId") or msg.get("itemId") or "assistant_msg")
         text = _extract_text_field(msg)
         if not text:
             return
@@ -592,7 +592,8 @@ class T3EventProjector:
         item_id = str(turn_item.get("itemId") or turn_item.get("id") or "")
 
         if item_type == "assistant_message":
-            key = item_id or "assistant_default"
+            # T3 links assistant_message turn items and message.* events via messageId.
+            key = str(turn_item.get("messageId") or item_id or "assistant_default")
             text = _extract_text_field(turn_item)
             if text or key in self._assistant_texts:
                 self._ingest_assistant_text(key, text, emit_callbacks=emit_callbacks)
@@ -788,7 +789,7 @@ class T3EventProjector:
                 text = _extract_text_field(last_msg)
                 if text:
                     existing_combined = "\n\n".join(t for t in self._assistant_texts.values() if t.strip())
-                    key = str(last_msg.get("itemId") or last_msg.get("id") or "projection_assistant")
+                    key = str(last_msg.get("messageId") or last_msg.get("id") or last_msg.get("itemId") or "projection_assistant")
                     if not existing_combined:
                         self._ingest_assistant_text(key, text, emit_callbacks=False)
                     elif len(text) > len(existing_combined) and text.startswith(existing_combined):
