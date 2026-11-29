@@ -475,8 +475,11 @@ def determine_api_mode(provider: str, base_url: str = "", model: str = "") -> st
         if pdef.transport in TRANSPORT_TO_API_MODE:
             return TRANSPORT_TO_API_MODE[pdef.transport]
         # A plugin profile's transport IS its api_mode when a plugin registered that dialect.
+        from agent.delegated_runtime import is_delegated_runtime
         from agent.transports import registered_api_modes
-        return pdef.transport if pdef.transport in registered_api_modes() else "chat_completions"
+        if pdef.transport in registered_api_modes() or is_delegated_runtime(pdef.transport):
+            return pdef.transport
+        return "chat_completions"
     if provider == "bedrock":
         return "bedrock_converse"
     return "chat_completions"
