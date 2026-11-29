@@ -5,6 +5,7 @@
 - Plugin: `plugins/t3-provider/` plus one small generic gateway ingest seam
 - Related: [comparables.md](comparables.md)
 - Date: `2026-11-29`
+- Status: **accepted at the HLD gate on 2026-11-29** (D5 amended to include the status row); Spec next
 
 ---
 
@@ -196,7 +197,12 @@ A stream item never appends. It wakes `getThreadProjection`. The suffix walk the
 
 A user row is stored only in the same call as its assistant row, and only when that assistant row is already in `messages[]` with non-empty `text`. While the assistant id is absent, the user row stays out of the transcript and the watermark stops in front of it. If Trial 3 shows that `text` on an assistant id can still change, the same hold applies until a later projection repeats that id and that text. The user row is not written while the assistant id or its text can still change.
 
-A finished turn that never gains assistant text is different. If a later projection shows the next `messages[]` row is another user row, or shows an assistant row for this turn whose `text` is empty, the unanswered user row is considered and not stored, and the watermark moves past it. Storing it would leave a user row that the next prompt cannot follow with an assistant row.
+A finished turn that never gains assistant text is different. If a later projection shows the next
+`messages[]` row is another user row, or shows an assistant row for this turn whose `text` is empty,
+the attempt is still stored, as two rows: the user row, then one assistant-role status row (see
+"Status row" below). Storing the user row alone would leave a user/user wedge that the next model
+read fuses (`gateway/session_transcript.py:649-653`, `session_rules/turns.py:1304-1331`); the status
+row keeps an assistant role between prompts and makes the outcome visible in Hermes.
 
 `load_transcript` applies alternation repair on the model read (`gateway/session_transcript.py:649-653`; the comment at `gateway/session_transcript.py:650` says this heals a durable user/user wedge). That read calls `repair_message_sequence` (`persistence/sqlite/conversation/_store/messages.py:1650-1656`). The user pass merges consecutive plain-text user rows into one and joins their content with a blank line (`session_rules/turns.py:1304-1331`). The stored rows are not rewritten. The display resume read asks for `repair_alternation=False` (`persistence/sqlite/conversation/_store/messages.py:1681-1683`), so this fusion is the model replay, not a claim about the Webapp's stored-row paint. This design does not add a repair pass. It avoids the wedge: the lone user row is not stored. D5 records what the operator sees instead.
 
@@ -218,7 +224,9 @@ For each accepted `messages[]` row that the per-turn rule stores:
 
 `display_kind` is left unset, so the row is an ordinary chat bubble. `display_metadata` is stripped before a model call (`agent/message_metadata.py:48-56`), so the next Hermes turn sees normal user and assistant text. The Webapp does not render `t3_origin` in Slice 1. The field is there so a later paint can show "typed in T3" without a migration.
 
-An assistant row with empty `text` is not appended, and neither is its user row (see above). A tool-only turn therefore leaves no bubble in Hermes. D5 is that choice.
+The status row uses the same shape with `role: assistant`, the fixed one-line text described under "Harness error", `platform_message_id` `t3:<turn message id>:status`, and `display_metadata` `{t3_origin: {message_id, thread_id, run_id, status}}`. Its timestamp is the turn's last event time converted the same way.
+
+An assistant row with empty `text` is not appended as a bubble. When a terminal run produced no assistant text, the user row is appended together with the status row (see above), so no user row is ever stored without an assistant row after it.
 
 ## Lifecycle
 
@@ -282,7 +290,17 @@ A not-found error is the one the turn path already classifies (`plugins/t3-provi
 
 ### Harness error
 
-With D5 accepted, a run that contributes no assistant text contributes no rows. The unanswered user row is considered and not stored, so the model read does not later fuse it into the next prompt. The operator sees nothing new in Hermes for that turn. The failure itself stays in T3.
+A run that ends `failed`, `interrupted` or `cancelled`, or ends completed with no assistant text,
+stores two rows: the user row, then one assistant-role status row. The status row is one line of
+plain text chosen from a fixed set: `T3 run failed: <first line of the harness error>`,
+`T3 run was interrupted`, `T3 run was cancelled`, `T3 run finished without a reply`. It carries the
+same `platform_message_id` scheme with a `:status` suffix so a replay cannot duplicate it, and the
+same converted timestamp as the turn. It is plain assistant text, not a tool row and not a new event
+type: the Webapp paints it as the turn's reply, and the model read sees an assistant turn between two
+user turns, so the next prompt cannot be fused into this one. An interrupted run that already
+produced assistant text stores that text and no status row (the interruption is visible in T3 and as
+the missing tail). A tool-only turn that completed with no text is the fourth case and is stored the
+same way as a failure, because the operator asked for the outcome to be visible.
 
 ## Visibility and the tag
 
@@ -409,7 +427,10 @@ Disposable only: one throwaway T3 project and thread, one disposable Hermes home
 
 ## Decisions for the operator
 
-Answer by number. Each recommendation is what the build will do if you accept it.
+Answered by the operator on 2026-11-29 through the Questions pane: **D1 accepted, D2 accepted, D3 accepted,
+D4 deferred (tool cards follow later), D5 amended to choice 3 (status row in Slice 1), D6 accepted,
+D7 accepted.** The sections below keep the recommendation each decision carried and record what the
+answer changed.
 
 ### D1. Where the mirror runs
 
@@ -437,9 +458,14 @@ Answer by number. Each recommendation is what the build will do if you accept it
 
 ### D5. Run-status row
 
-**Recommendation:** out of Slice 1. No extra row for failed, interrupted, or cancelled. A turn with no assistant text is not stored at all, including its user row.
+**Operator answer (2026-11-29, choice 3):** in Slice 1, with tool cards still deferred. A terminal
+run that produced no assistant text stores the prompt plus one assistant-role status row, so a
+failure or an interruption is visible in Hermes instead of leaving a prompt with nothing after it.
 
-**Downside:** a harness failure or a tool-only turn that stored no assistant text is absent from Hermes, not a prompt followed by silence. Storing the user row alone would leave a user/user wedge, and the next model read would fuse that prompt into the following user message (`gateway/session_transcript.py:649-653`, `session_rules/turns.py:1304-1331`). The failure stays visible in T3. A later slice can append one status row, which keeps an assistant role between user rows, without a migration.
+**Downside:** the status row is plain assistant text, so the Webapp paints it like a reply; its
+wording ("T3 run failed: …", "T3 run was interrupted", "T3 run was cancelled", "T3 run finished
+without a reply") is ours to tune, and the harness's full error stays in T3. A turn that produced
+partial assistant text and was then interrupted stores that text and no status row.
 
 ### D6. Session identity groundwork
 
