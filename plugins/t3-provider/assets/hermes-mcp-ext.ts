@@ -1,0 +1,218 @@
+// Pi / Oh My Pi extension bridging authenticated Streamable HTTP `hermes-tools` MCP.
+// Zero external npm imports; reads HERMES_TOOLS_URL and HERMES_TOOLS_TOKEN from process.env.
+
+declare const process: { env: Record<string, string | undefined> };
+
+const MCP_PROTOCOL_VERSION = "2025-03-26";
+const MAX_TOOL_LIST_PAGES = 10;
+
+function fallbackSchema(Type: any): any {
+  return Type?.Unknown
+    ? Type.Unknown()
+    : Type?.Any
+      ? Type.Any()
+      : { type: "object", additionalProperties: true };
+}
+
+export function jsonSchemaToTypeBox(Type: any, schema: any): any {
+  if (!schema || typeof schema !== "object") {
+    return fallbackSchema(Type);
+  }
+  if (schema.type === "object" || schema.properties) {
+    if (typeof Type?.Object === "function") {
+      const props: Record<string, any> = {};
+      const req = new Set<string>(Array.isArray(schema.required) ? schema.required : []);
+      for (const [k, v] of Object.entries<any>(schema.properties || {})) {
+        const inner = jsonSchemaToTypeBox(Type, v);
+        if (req.has(k) || typeof Type?.Optional !== "function") {
+          props[k] = inner;
+        } else {
+          props[k] = Type.Optional(inner);
+        }
+      }
+      return Type.Object(props);
+    }
+    return fallbackSchema(Type);
+  }
+  if (schema.type === "string" && typeof Type?.String === "function") {
+    return Type.String({ description: schema.description });
+  }
+  if (schema.type === "integer" && typeof Type?.Integer === "function") {
+    return Type.Integer({ description: schema.description });
+  }
+  if (schema.type === "number" && typeof Type?.Number === "function") {
+    return Type.Number({ description: schema.description });
+  }
+  if (schema.type === "boolean" && typeof Type?.Boolean === "function") {
+    return Type.Boolean({ description: schema.description });
+  }
+  if (schema.type === "array" && typeof Type?.Array === "function") {
+    return Type.Array(jsonSchemaToTypeBox(Type, schema.items));
+  }
+  return fallbackSchema(Type);
+}
+
+function parseSseJsonRpc(body: string): any {
+  let lastParsed: any = null;
+  let dataLines: string[] = [];
+
+  const flushEvent = (): any => {
+    if (dataLines.length === 0) return null;
+    const payload = dataLines.join("\n").trim();
+    dataLines = [];
+    if (!payload) return null;
+    const parsed = JSON.parse(payload);
+    lastParsed = parsed;
+    if (parsed && (parsed.result !== undefined || parsed.error !== undefined)) {
+      return parsed;
+    }
+    return null;
+  };
+
+  for (const rawLine of body.split(/\r?\n/)) {
+    if (rawLine === "") {
+      const hit = flushEvent();
+      if (hit) return hit;
+      continue;
+    }
+    if (rawLine.startsWith("data:")) {
+      dataLines.push(rawLine.slice(5).trimStart());
+    }
+  }
+
+  const hit = flushEvent();
+  if (hit) return hit;
+  if (lastParsed !== null) return lastParsed;
+  throw new Error("hermes-tools SSE response contained no JSON-RPC payload");
+}
+
+function createMcpClient(url: string, token: string) {
+  let nextId = 1;
+  let sessionId: string | null = null;
+
+  async function rpc(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "Accept": "application/json, text/event-stream",
+      "Authorization": `Bearer ${token}`,
+    };
+    if (sessionId) {
+      headers["Mcp-Session-Id"] = sessionId;
+    }
+
+    const resp = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: nextId++,
+        method,
+        params,
+      }),
+    });
+
+    const returnedSessionId = resp.headers.get("mcp-session-id");
+    if (returnedSessionId) {
+      sessionId = returnedSessionId;
+    }
+
+    if (!resp.ok) {
+      throw new Error(`hermes-tools HTTP ${resp.status} during ${method}`);
+    }
+
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+    const text = await resp.text();
+    if (contentType.includes("text/event-stream")) {
+      return parseSseJsonRpc(text);
+    }
+    return JSON.parse(text);
+  }
+
+  return { rpc };
+}
+
+export default async function hermesToolsExtension(pi: any): Promise<void> {
+  const url = process.env.HERMES_TOOLS_URL?.trim();
+  const token = process.env.HERMES_TOOLS_TOKEN?.trim();
+  if (!url || !token) {
+    return;
+  }
+
+  const client = createMcpClient(url, token);
+
+  let tools: any[] = [];
+  try {
+    const initResp = await client.rpc("initialize", {
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: "hermes-mcp-ext", version: "1.0.0" },
+    });
+    if (initResp?.error) {
+      console.error(`hermes-mcp-ext: initialize failed (code=${initResp.error.code ?? "unknown"})`);
+      return;
+    }
+
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_TOOL_LIST_PAGES; page++) {
+      const listParams: Record<string, unknown> = cursor ? { cursor } : {};
+      const listed = await client.rpc("tools/list", listParams);
+      if (listed?.error) {
+        console.error(`hermes-mcp-ext: tools/list failed (code=${listed.error.code ?? "unknown"})`);
+        return;
+      }
+      const pageTools = Array.isArray(listed?.result?.tools) ? listed.result.tools : [];
+      tools.push(...pageTools);
+      cursor = typeof listed?.result?.nextCursor === "string" && listed.result.nextCursor
+        ? listed.result.nextCursor
+        : undefined;
+      if (!cursor) break;
+    }
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : "unknown error";
+    console.error(`hermes-mcp-ext: startup discovery failed (${message})`);
+    return;
+  }
+
+  const Type = pi.typebox?.Type ?? pi.typebox;
+
+  for (const tool of tools) {
+    if (!tool || typeof tool.name !== "string" || !tool.name) {
+      continue;
+    }
+    const remoteName: string = tool.name;
+    const toolName = `hermes_${remoteName}`;
+    pi.registerTool({
+      name: toolName,
+      label: `Hermes: ${remoteName}`,
+      description: tool.description || remoteName,
+      parameters: jsonSchemaToTypeBox(Type, tool.inputSchema),
+      loadMode: "essential",
+      mcpServerName: "hermes-tools",
+      mcpToolName: remoteName,
+      async execute(_toolCallId: string, params: Record<string, unknown>) {
+        try {
+          const res = await client.rpc("tools/call", {
+            name: remoteName,
+            arguments: params || {},
+          });
+          if (res?.error) {
+            return {
+              content: [{ type: "text", text: `Error: ${JSON.stringify(res.error)}` }],
+              isError: true,
+            };
+          }
+          const content = Array.isArray(res?.result?.content)
+            ? res.result.content
+            : [{ type: "text", text: JSON.stringify(res?.result ?? null) }];
+          return { content, isError: Boolean(res?.result?.isError) };
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : "unknown error";
+          return {
+            content: [{ type: "text", text: `Error: ${message}` }],
+            isError: true,
+          };
+        }
+      },
+    });
+  }
+}
