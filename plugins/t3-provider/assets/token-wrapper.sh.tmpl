@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Spawn wrapper template for T3 *-hermes provider instances
+# (e.g. codex-hermes, claude-hermes, omp-hermes, opencode-hermes).
+#
+# Placeholders to substitute when installing on a host:
+#   __TOKEN_FILE__        Absolute path to the per-host 0600 Bearer token file
+#                         owned by the T3 user account.
+#   __REAL_BIN__          Absolute path to the underlying harness binary.
+#   __HERMES_TOOLS_URL__  Authenticated hermes-tools Streamable HTTP endpoint
+#                         (leave empty if this instance does not use hermes-tools).
+#
+# Security invariants:
+#   - Keeps Bearer tokens out of T3 settings.json by loading __TOKEN_FILE__ at
+#     spawn time into HERMES_TOOLS_TOKEN.
+#   - Fails closed if __TOKEN_FILE__ is missing, not a regular file, empty, or
+#     has permissions wider than 0600 (group/other bits must be zero).
+#   - Unsets paid API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY)
+#     so subscription-backed harnesses never silently fall back to paid APIs.
+
+set -euo pipefail
+
+TOKEN_FILE="__TOKEN_FILE__"
+REAL_BIN="__REAL_BIN__"
+HERMES_TOOLS_URL="__HERMES_TOOLS_URL__"
+
+fail() {
+  printf 'token-wrapper: %s\n' "$1" >&2
+  exit 1
+}
+
+if [[ -z "$REAL_BIN" || "$REAL_BIN" != /* ]]; then
+  fail "REAL_BIN must be an absolute path"
+fi
+
+if [[ ! -f "$REAL_BIN" || ! -x "$REAL_BIN" ]]; then
+  fail "REAL_BIN is not an executable regular file"
+fi
+
+if [[ -n "$TOKEN_FILE" ]]; then
+  if [[ ! -f "$TOKEN_FILE" ]]; then
+    fail "token file missing or not a regular file: $TOKEN_FILE"
+  fi
+  if [[ ! -r "$TOKEN_FILE" ]]; then
+    fail "token file is not readable: $TOKEN_FILE"
+  fi
+
+  # Enforce permissions no wider than 0600 (group and other bits must be zero).
+  if ! mode="$(stat -c '%a' "$TOKEN_FILE" 2>/dev/null)"; then
+    mode="$(stat -f '%Lp' "$TOKEN_FILE" 2>/dev/null || true)"
+  fi
+  if [[ -z "$mode" || ! "$mode" =~ ^[0-7]{3,4}$ ]]; then
+    fail "unable to inspect permissions on token file: $TOKEN_FILE"
+  fi
+  if (( (8#$mode & 8#077) != 0 )); then
+    fail "token file permissions too permissive (mode=$mode, require <= 0600): $TOKEN_FILE"
+  fi
+
+  HERMES_TOOLS_TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
+  if [[ -z "$HERMES_TOOLS_TOKEN" ]]; then
+    fail "token file is empty: $TOKEN_FILE"
+  fi
+  export HERMES_TOOLS_TOKEN
+fi
+
+if [[ -n "$HERMES_TOOLS_URL" ]]; then
+  export HERMES_TOOLS_URL
+fi
+
+# Prevent subscription harnesses from silently falling back to paid API keys.
+unset OPENAI_API_KEY ANTHROPIC_API_KEY XAI_API_KEY
+
+exec "$REAL_BIN" "$@"
