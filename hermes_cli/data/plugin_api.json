@@ -340,6 +340,15 @@
         "tools:env_passthrough",
         "tools.env_passthrough:register_env_passthrough"
       ]
+    },
+    {
+      "source": "authenticated hermes-tools Streamable HTTP token store (agent/transports/hermes_tools_http.py)",
+      "entries": [
+        "agent.transports.hermes_tools_http:HTTP_EXPOSED_TOOLS",
+        "agent.transports.hermes_tools_http:create_host_token",
+        "agent.transports.hermes_tools_http:revoke_host_token",
+        "agent.transports.hermes_tools_http:list_host_tokens"
+      ]
     }
   ]
 }
