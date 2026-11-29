@@ -467,3 +467,132 @@ def test_resolved_approval_item_does_not_flag_approval_blocked(resolved_status: 
     assert res.completed is True
     assert res.error is None
     assert res.exit_reason == "completed"
+
+
+def test_assistant_message_turn_item_and_message_event_deduplicate_by_message_id() -> None:
+    """T3 emits both turn-item.updated (with messageId) and message.updated (with id); never double-emit."""
+    deltas: list[str] = []
+    proj = T3EventProjector(stream_callback=deltas.append)
+    proj.feed({
+        "kind": "event",
+        "sequence": 1,
+        "event": {"type": "run.started", "payload": {"runId": "r-dedup"}},
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 2,
+        "event": {
+            "type": "turn-item.updated",
+            "payload": {
+                "item": {
+                    "id": "turn-item:provider:codex:msg-1",
+                    "type": "assistant_message",
+                    "messageId": "msg-1",
+                    "text": "Hello ",
+                }
+            },
+        },
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 3,
+        "event": {
+            "type": "message.updated",
+            "payload": {
+                "message": {
+                    "id": "msg-1",
+                    "role": "assistant",
+                    "text": "Hello world",
+                }
+            },
+        },
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 4,
+        "event": {
+            "type": "turn-item.completed",
+            "payload": {
+                "item": {
+                    "id": "turn-item:provider:codex:msg-1",
+                    "type": "assistant_message",
+                    "messageId": "msg-1",
+                    "text": "Hello world",
+                }
+            },
+        },
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 5,
+        "event": {"type": "run.completed", "payload": {"runId": "r-dedup"}},
+    })
+    res = proj.finalize_turn()
+    assert res.completed is True
+    assert res.final_response == "Hello world"
+    assert "".join(deltas) == "Hello world"
+
+
+def test_sanitize_preview_preserves_skills_list_while_redacting_sk_keys() -> None:
+    assert sanitize_preview("hermes_skills_list") == "hermes_skills_list"
+    assert sanitize_preview("Run mcp_hermes-tools_skills_list") == "Run mcp_hermes-tools_skills_list"
+    assert "sk-1234567890abcdef" not in (sanitize_preview("key sk-1234567890abcdef") or "")
+    assert "sk_live_1234567890" not in (sanitize_preview("key sk_live_1234567890") or "")
+
+
+def test_two_distinct_explicit_message_ids_with_identical_text_are_both_preserved() -> None:
+    deltas: list[str] = []
+    proj = T3EventProjector(stream_callback=deltas.append)
+    proj.feed({"kind": "event", "sequence": 1, "event": {"type": "run.started", "payload": {"runId": "r-dup-text"}}})
+    proj.feed({
+        "kind": "event",
+        "sequence": 2,
+        "event": {"type": "message.updated", "payload": {"message": {"id": "msg-1", "role": "assistant", "text": "Done."}}},
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 3,
+        "event": {"type": "message.updated", "payload": {"message": {"id": "msg-2", "role": "assistant", "text": "Done."}}},
+    })
+    # Incoming message without an explicit messageId/id still deduplicates identical text.
+    proj.feed({
+        "kind": "event",
+        "sequence": 4,
+        "event": {"type": "message.updated", "payload": {"message": {"role": "assistant", "text": "Done."}}},
+    })
+    proj.feed({"kind": "event", "sequence": 5, "event": {"type": "run.completed", "payload": {"runId": "r-dup-text"}}})
+    res = proj.finalize_turn()
+    assert res.completed is True
+    assert res.final_response == "Done.\n\nDone."
+    assert deltas == ["Done.", "Done."]
+
+
+def test_redact_value_recurses_into_tuples_and_logs_debug_on_import_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import builtins
+    import logging
+    from projector import _redact_text, _redact_value
+
+    nested = {"items": ("Bearer secret-tuple-token-1234", ("password=tuple-pw-5678", 42))}
+    redacted = _redact_value(nested)
+    assert isinstance(redacted["items"], tuple)
+    assert isinstance(redacted["items"][1], tuple)
+    assert "secret-tuple-token-1234" not in str(redacted)
+    assert "tuple-pw-5678" not in str(redacted)
+    assert redacted["items"][1][1] == 42
+
+    real_import = builtins.__import__
+
+    def _block_redact(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "agent.redact":
+            raise ImportError("simulated missing agent.redact")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_redact)
+    with caplog.at_level(logging.DEBUG, logger="projector"):
+        out = _redact_text("Bearer fallback-secret-9999")
+    assert "fallback-secret-9999" not in out
+    assert any("agent.redact import failed" in rec.getMessage() for rec in caplog.records)
+

@@ -103,7 +103,7 @@ _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _FALLBACK_SECRET_RE = re.compile(
     r"(?i)((?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]*_)?(?:token|api[_-]?key|password|secret)\s*[:=]\s*|(?:^|[^A-Za-z0-9_])bearer\s+)([^\s,\"'&;]+)"
 )
-_FALLBACK_PREFIX_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])(?:sk|ghp|gho|xoxb|xoxp|AIza)[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])")
+_FALLBACK_PREFIX_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])(?:sk[-_]|ghp_|gho_|xoxb-|xoxp-|AIza)[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])")
 
 
 def _normalize_type(raw: Any) -> str:
@@ -130,10 +130,13 @@ def _redact_text(text: str) -> str:
     cleaned = text
     try:
         from agent.redact import redact_sensitive_text
-
-        cleaned = redact_sensitive_text(cleaned, force=True)
-    except Exception:
-        pass
+    except ImportError:
+        logger.debug("agent.redact import failed; falling back to built-in secret redaction", exc_info=True)
+    else:
+        try:
+            cleaned = redact_sensitive_text(cleaned, force=True)
+        except Exception:
+            logger.debug("agent.redact.redact_sensitive_text failed; using fallback secret redaction", exc_info=True)
     cleaned = _FALLBACK_SECRET_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _FALLBACK_PREFIX_SECRET_RE.sub("<redacted>", cleaned)
     return cleaned
@@ -147,6 +150,8 @@ def _redact_value(value: Any) -> Any:
         return {str(k): _redact_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_redact_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(v) for v in value)
     return value
 
 
@@ -552,12 +557,21 @@ class T3EventProjector:
         role = _normalize_type(msg.get("role") or "assistant")
         if role != "assistant":
             return
-        msg_id = str(msg.get("itemId") or msg.get("id") or payload.get("messageId") or "assistant_msg")
+        raw_explicit_id = msg.get("messageId") or msg.get("id") or payload.get("messageId")
+        explicit_id = str(raw_explicit_id).strip() if raw_explicit_id is not None and str(raw_explicit_id).strip() else ""
+        raw_item_id = msg.get("itemId")
+        item_id_str = str(raw_item_id).strip() if raw_item_id is not None and str(raw_item_id).strip() else ""
+        msg_id = explicit_id or item_id_str or "assistant_msg"
         text = _extract_text_field(msg)
         if not text:
             return
-        # Avoid duplicating text already tracked under a turn-item with identical content.
-        if msg_id not in self._assistant_texts and any(existing == text for existing in self._assistant_texts.values()):
+        # Only deduplicate by identical text when the incoming message lacks an explicit messageId/id,
+        # so two legitimately distinct identical replies in one turn are preserved.
+        if (
+            not explicit_id
+            and msg_id not in self._assistant_texts
+            and any(existing == text for existing in self._assistant_texts.values())
+        ):
             return
         self._ingest_assistant_text(msg_id, text, emit_callbacks=True)
 
@@ -592,7 +606,8 @@ class T3EventProjector:
         item_id = str(turn_item.get("itemId") or turn_item.get("id") or "")
 
         if item_type == "assistant_message":
-            key = item_id or "assistant_default"
+            # T3 links assistant_message turn items and message.* events via messageId.
+            key = str(turn_item.get("messageId") or item_id or "assistant_default")
             text = _extract_text_field(turn_item)
             if text or key in self._assistant_texts:
                 self._ingest_assistant_text(key, text, emit_callbacks=emit_callbacks)
@@ -788,7 +803,7 @@ class T3EventProjector:
                 text = _extract_text_field(last_msg)
                 if text:
                     existing_combined = "\n\n".join(t for t in self._assistant_texts.values() if t.strip())
-                    key = str(last_msg.get("itemId") or last_msg.get("id") or "projection_assistant")
+                    key = str(last_msg.get("messageId") or last_msg.get("id") or last_msg.get("itemId") or "projection_assistant")
                     if not existing_combined:
                         self._ingest_assistant_text(key, text, emit_callbacks=False)
                     elif len(text) > len(existing_combined) and text.startswith(existing_combined):

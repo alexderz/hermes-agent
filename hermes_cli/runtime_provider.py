@@ -1284,6 +1284,32 @@ def _raise_for_credentialless_bare_custom(requested_provider: str, runtime: dict
     )
 
 
+def _resolve_delegated_runtime_provider(
+    provider: str, requested_provider: str, explicit_base_url: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Resolve a plugin-registered delegated-runtime provider without demanding an API key."""
+    from agent.delegated_runtime import is_builtin_delegated_runtime, is_delegated_runtime
+    try:
+        from providers import get_provider_profile
+        profile = get_provider_profile(provider)
+    except Exception:
+        return None
+    if profile is None:
+        return None
+    mode = getattr(profile, "api_mode", None)
+    if not (isinstance(mode, str) and is_delegated_runtime(mode) and not is_builtin_delegated_runtime(mode)):
+        return None
+    base_url = (explicit_base_url or getattr(profile, "base_url", "") or "").strip().rstrip("/")
+    return _runtime(
+        provider,
+        mode.strip().lower(),
+        base_url,
+        "",
+        source="delegated_runtime",
+        requested_provider=requested_provider,
+    )
+
+
 def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model):
     """Ladder rungs 2-8, yielded lazily so each is evaluated only when the previous one returned
     nothing; the last rung (OpenRouter / bare-custom fallback) always yields a runtime."""
@@ -1316,6 +1342,8 @@ def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, targe
         yield _minimax_oauth_runtime(provider, requested_provider)
     if _is_external_process_provider(provider):
         yield _resolve_external_process_runtime(provider, requested_provider)
+    if (delegated_rt := _resolve_delegated_runtime_provider(provider, requested_provider, explicit_base_url)) is not None:
+        yield delegated_rt
     if provider == "anthropic":
         yield _anthropic_env_runtime(requested_provider, model_cfg, target_model)
     if provider == "bedrock":

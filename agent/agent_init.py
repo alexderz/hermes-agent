@@ -274,6 +274,24 @@ _EXPLICIT_API_MODES = {
 }
 
 
+def _provider_delegated_api_mode(provider_name: str) -> Optional[str]:
+    """Return the registered delegated-runtime ``api_mode`` declared by *provider_name*'s profile, else None."""
+    from agent.delegated_runtime import is_delegated_runtime
+    with suppress(Exception):
+        from providers import get_provider_profile
+        profile = get_provider_profile(provider_name)
+        mode = getattr(profile, "api_mode", None)
+        if isinstance(mode, str) and mode.strip() and is_delegated_runtime(mode):
+            return mode.strip().lower()
+    return None
+
+
+def _is_external_delegated_runtime(api_mode: Optional[str]) -> bool:
+    """True for plugin-registered delegated runtimes (not built-in ``codex_app_server``)."""
+    from agent.delegated_runtime import is_builtin_delegated_runtime, is_delegated_runtime
+    return bool(api_mode and is_delegated_runtime(api_mode) and not is_builtin_delegated_runtime(api_mode))
+
+
 def _resolve_api_mode(agent, api_mode, provider_name, base_url):
     """Set ``agent.api_mode`` (and provider rewrites) — ordered ladder, first match wins."""
     from hermes_cli.providers import is_actual_route
@@ -288,6 +306,12 @@ def _resolve_api_mode(agent, api_mode, provider_name, base_url):
         # A provider plugin's own dialect (``register_transport`` or ``register_delegated_runtime``)
         # is as explicit as the in-tree modes; rewriting it to chat_completions silently dropped it.
         agent.api_mode = api_mode
+    elif (
+        api_mode is None
+        and agent.provider
+        and (_delegated_profile_mode := _provider_delegated_api_mode(agent.provider)) is not None
+    ):
+        agent.api_mode = _delegated_profile_mode
     elif agent.provider in {"openai-codex", "xai", "xai-oauth"}:
         agent.api_mode = "codex_responses"
     elif provider_name is None and host == "chatgpt.com" and "/backend-api/codex" in url:
@@ -940,6 +964,14 @@ def _build_client(agent, api_key, base_url, fallback_model):
         _init_moa_client(agent, api_key)
     elif agent.api_mode == "bedrock_converse":
         _init_bedrock_client(agent, base_url)
+    elif _is_external_delegated_runtime(agent.api_mode):
+        agent.client = None
+        agent._client_kwargs = {}
+        agent.api_key = api_key or ""
+        if base_url:
+            agent.base_url = base_url
+        if not agent.quiet_mode:
+            print(f"🤖 AI Agent initialized with model: {agent.model} (delegated runtime: {agent.api_mode})")
     else:
         _init_openai_client(agent, api_key, base_url, fallback_model, _provider_timeout)
 

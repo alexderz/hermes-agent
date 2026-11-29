@@ -1,0 +1,18 @@
+name: t3-provider
+version: 0.1.0
+description: "Delegated-loop provider for T3 Code (local and peer coding harnesses via Effect-RPC v2)."
+author: "Nous Research"
+kind: standalone
+capabilities:
+  - delegated_runtime
+config_keys:
+  - t3_provider.primary_url
+  - t3_provider.local_host_alias
+  - t3_provider.runtime_mode
+  - t3_provider.hidden_tag
+  - t3_provider.instance_map
+  - t3_provider.hosts
+  - t3_provider.connect_timeout_s
+  - t3_provider.turn_timeout_s
+  - t3_provider.reconnect_max_attempts
+  - t3_provider.reconnect_window_s
