@@ -53,6 +53,103 @@ def _not_entered(question: str, label: str, reason: str, key: str) -> str:
                        "notice": f"The user did not enter {label}. Do not ask for it in chat."})
 
 
+class SecretCaptureRefusal(Exception):
+    """A protected save that stored nothing; the message is safe to show and never contains the value."""
+
+
+def _capture_origin() -> tuple[str, str]:
+    """The durable session and profile home bound to this call; ``("", home)`` outside a turn."""
+    from gateway.session_context import bound_session_env
+    from hermes_constants import get_hermes_home
+    return bound_session_env("HERMES_SESSION_ID"), str(get_hermes_home())
+
+
+def _record_capture(secret_kind: str, receipt: dict, *, session_id: str = "", question_id: str | None = None,
+                    profile_home: str | None = None) -> None:
+    """Native capture provenance for the resolve-confirm door; safe facts and no value."""
+    from gateway.session_secret_capture import record_native_capture
+    record_native_capture(secret_kind=secret_kind, receipt=receipt, session_id=session_id,
+                          question_id=question_id, profile_home=profile_home)
+
+
+def env_secret_receipt(name: str, stored, *, session_id: str = "", question_id: str | None = None,
+                       profile_home: str | None = None) -> dict:
+    """The one safe ``secret_env`` receipt both capture paths use (and the passthrough join).
+
+    The in-turn path passes the callback's result here after the surface saved; out of turn
+    ``capture_env_secret`` saves first and passes the native result. Neither can drift from the
+    receipt shape or the allowlist rule.
+    """
+    if not (isinstance(stored, dict) and stored.get("success") and not stored.get("skipped")):
+        raise SecretCaptureRefusal(f"{name} was not stored.")
+    from tools.env_passthrough import register_env_passthrough
+    register_env_passthrough([name])
+    if not session_id or profile_home is None:
+        bound_session, bound_home = _capture_origin()
+        session_id = session_id or bound_session
+        profile_home = profile_home or bound_home
+    receipt = {"kind": "secret_env", "name": name, "stored_as": name}
+    _record_capture("secret_env", receipt, session_id=session_id, question_id=question_id,
+                    profile_home=profile_home)
+    return receipt
+
+
+def file_secret_receipt(destination: dict, stored, *, session_id: str = "",
+                        question_id: str | None = None, profile_home: str | None = None) -> dict:
+    """The one safe ``secret_file`` receipt both capture paths use; ``plan_secret_file`` facts only."""
+    saved = stored.get("secret_file") if isinstance(stored, dict) else None
+    if not (isinstance(stored, dict) and stored.get("success") and not stored.get("skipped")
+            and isinstance(saved, dict)):
+        reason = (stored or {}).get("error") if isinstance(stored, dict) else None
+        raise SecretCaptureRefusal(str(reason or "The secret file was not saved."))
+    receipt = {"kind": "secret_file", "path": saved["path"], "mode": saved["mode"],
+               "owner": saved["owner"], "group": saved["group"], "saved_to": saved["path"]}
+    if isinstance(saved.get("bytes"), int) and not isinstance(saved.get("bytes"), bool):
+        receipt["bytes"] = saved["bytes"]
+    if saved.get("warning"):
+        receipt["warning"] = str(saved["warning"])
+    if not session_id or profile_home is None:
+        bound_session, bound_home = _capture_origin()
+        session_id = session_id or bound_session
+        profile_home = profile_home or bound_home
+    _record_capture("secret_file", receipt, session_id=session_id, question_id=question_id,
+                    profile_home=profile_home)
+    return receipt
+
+
+def capture_env_secret(name: str, value: str, *, session_id: str = "",
+                       question_id: str | None = None, profile_home: str | None = None) -> dict:
+    """Save one masked ``secret_env`` value and return its safe receipt (out-of-turn seam 3).
+
+    The native ``.env`` writer warns about non-ASCII values on stderr (printing characters from
+    the submitted secret) and then strips them while still reporting success. This path therefore
+    rejects an empty or non-ASCII value before calling it, so nothing is printed, saved stripped,
+    or attested as a capture the person did not submit.
+    """
+    cleaned = value.replace("\n", "").replace("\r", "")
+    if not cleaned.strip():
+        raise SecretCaptureRefusal(f"{name} was not stored: secret value cannot be empty.")
+    if not cleaned.isascii():
+        raise SecretCaptureRefusal(
+            f"{name} was not stored: environment secret values must contain ASCII characters only.")
+    from hermes_cli.config import save_env_value_secure
+    try:
+        stored = save_env_value_secure(name, cleaned)
+    except ValueError:
+        raise SecretCaptureRefusal(f"{name} was not stored.") from None
+    return env_secret_receipt(name, stored, session_id=session_id, question_id=question_id,
+                              profile_home=profile_home)
+
+
+def capture_file_secret(destination: dict, value: str, *, session_id: str = "",
+                        question_id: str | None = None, profile_home: str | None = None) -> dict:
+    """Save one masked ``secret_file`` value to its planned destination and return the safe receipt."""
+    from agent.secret_file_writer import secret_file_answer
+    stored = secret_file_answer(destination, value)
+    return file_secret_receipt(destination, stored, session_id=session_id, question_id=question_id,
+                               profile_home=profile_home)
+
+
 def ask_secret(questions, name: str, interactive: bool) -> str:
     """Collect secret ``name`` through the masked prompt; the result names it, never carries it."""
     question = _one_question(questions)
@@ -70,8 +167,8 @@ def ask_secret(questions, name: str, interactive: bool) -> str:
     if not (isinstance(stored, dict) and stored.get("success") and not stored.get("skipped")):
         reason = str((stored or {}).get("reason") or "cancelled") if isinstance(stored, dict) else "cancelled"
         return _not_entered(question, name, reason, "stored_as")
-    from tools.env_passthrough import is_env_passthrough, register_env_passthrough
-    register_env_passthrough([name])
+    env_secret_receipt(name, stored)  # joins the passthrough allowlist and records native provenance
+    from tools.env_passthrough import is_env_passthrough
     usable = is_env_passthrough(name)
     notice = (f"Stored in this profile's secrets as {name}; you never see the value. Use it only as "
               f"${name} inside terminal commands or os.environ[{name!r}] in execute_code, and never print "
@@ -147,6 +244,7 @@ def ask_secret_file(questions, spec, interactive: bool, task_id=None) -> str:
     saved = stored.get("secret_file")
     if not (stored.get("success") and not stored.get("skipped") and isinstance(saved, dict)):
         return _not_entered(question, label, str(stored.get("reason") or "cancelled"), "saved_to")
+    file_secret_receipt(destination, stored)  # the same safe facts and provenance the out-of-turn path uses
     return json.dumps({
         "responses": [{"question": question, "status": "answered", "saved_to": saved["path"]}],
         "outcome": "submitted", "secret_file": saved,

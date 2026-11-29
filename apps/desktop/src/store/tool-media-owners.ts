@@ -255,7 +255,11 @@ export function refreshToolMediaOwners(): void {
 $agentPlugins.listen(refreshToolMediaOwners)
 
 /** The agent package a contribution's plugin is the desktop half of (`plugin:<id>` →
- *  its record's `packageName`); null for standalone desktop plugins and core. */
+ *  its record's packageName, else the id of a BUNDLED plugin — the whole package,
+ *  never a copied half, so Electron stamps no `packageName` on it). Null while the
+ *  plugin is not loaded, and for standalone desktop plugins and core. The
+ *  ownership check stays on the backend's list: an id here is only a candidate
+ *  key, and a tool that list does not credit to it is still refused. */
 export function packageOfContributionSource(source: string | undefined): null | string {
   if (!source?.startsWith('plugin:')) {
     return null
@@ -263,5 +267,9 @@ export function packageOfContributionSource(source: string | undefined): null | 
 
   const record = $pluginRecords.get()[source.slice('plugin:'.length)]
 
-  return record?.status === 'loaded' ? desktopPackageName(record) : null
+  if (record?.status !== 'loaded') {
+    return null
+  }
+
+  return desktopPackageName(record) ?? (record.kind === 'bundled' ? record.id : null)
 }

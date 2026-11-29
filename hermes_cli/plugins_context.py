@@ -9,6 +9,7 @@ a patch on ``hermes_cli.plugins.<name>`` reaches ctx methods as it did when the 
 from __future__ import annotations
 
 import asyncio
+import os
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
@@ -413,6 +414,43 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         from hermes_cli.plugins_injection import inject_plugin_message
         return inject_plugin_message(self, content, role, session_key=session_key, origin=origin)
 
+    # ── owner question batches (gateway/session_owner_batch.py) ─────────────────────────────────
+    # One hidden, queued owner input per committed question batch. Outside a gateway process every
+    # door refuses or no-ops: no store is opened and no warning is logged by register().
+
+    def _owner_batch_profile_home(self) -> str:
+        return str(self._manager.home_path)
+
+    async def admit_owner_batch(self, session_id: str, request_id: str, text: str) -> dict[str, Any]:
+        """Queue one hidden owner input on *session_id* under the host owner (``session:submit``
+        only). *request_id* is the batch's press id and stays the same on every retry. Returns
+        ``{"ok": True, "receipt": {...}}`` or ``{"ok": False, "reason": ...}``; outside a gateway
+        process the reason is ``no_authority``."""
+        from gateway.session_owner_batch import admit_owner_batch
+        return await admit_owner_batch(session_id, request_id, text,
+                                       profile_home=self._owner_batch_profile_home())
+
+    def owner_batch_status(self, session_id: str, request_id: str) -> Optional[dict[str, Any]]:
+        """The native ``(status, outcome)`` of a batch's admission, with its epoch, or ``None``."""
+        from gateway.session_owner_batch import admission_record
+        return admission_record(session_id, request_id,
+                                profile_home=self._owner_batch_profile_home())
+
+    async def resolve_owner_batch_unknown(self, session_id: str, request_id: str) -> dict[str, Any]:
+        """Clear an operator-acknowledged ``unknown`` batch through the native verb, no second admit."""
+        from gateway.session_owner_batch import resolve_unknown_batch
+        return await resolve_unknown_batch(session_id, request_id,
+                                           profile_home=self._owner_batch_profile_home())
+
+    def register_owner_batch_notify(self, callback: Callable[[str], None]) -> Optional[PluginRegistration]:
+        """Register the one in-process callback told when a queued admission leaves the queue.
+        Returns ``None`` outside a gateway process."""
+        from gateway.session_owner_batch import register_capacity_notify
+        release = register_capacity_notify(callback, profile_home=self._owner_batch_profile_home())
+        if release is None:
+            return None
+        return self._track("owner_batch_notify", self.plugin_id, release)
+
     def session_cwd(self) -> str:
         """The calling session's recorded cwd, never the gateway's own (``plugin_session``)."""
         from hermes_cli.plugin_session import context_cwd
@@ -485,6 +523,43 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         except Exception:
             return False
         return (_facade()._plugin_settings_entry(cfg, self.plugin_id) or {}).get("allow_gateway_injection") is True
+
+    # ── session questions: protected secret capture ──────────────────────────
+
+    def register_secret_question_confirmer(self, confirmer: Callable) -> Optional[PluginRegistration]:
+        """Capture-time door: answer whether this session still has an open secret question.
+
+        The confirmer is called in process as ``confirmer(profile_home, session_id, question_id)``
+        and returns that question's public facts (``{secret_kind, secret_facts}``) or ``None``. The
+        secret value is never an argument. A process without the gateway has no viewer socket to
+        serve, so this is a silent no-op (``None``) there: ``plugins validate`` and plain CLI/TUI
+        loads must neither warn nor fail.
+        """
+        if not callable(confirmer):
+            raise self._refuse("a secret question confirmer that is not callable")
+        if os.environ.get("_HERMES_GATEWAY") != "1":
+            return None
+        from gateway.session_secret_capture import register_capture_confirmer
+        release = register_capture_confirmer(
+            f"{self.plugin_id}:{id(confirmer)}", confirmer, profile_home=self._manager.home_path)
+        return self._track("secret_question_confirmer", getattr(confirmer, "__qualname__", "confirmer"), release)
+
+    def confirm_secret_question_receipt(
+        self, *, session_id: str, question_id: str, secret_kind: str,
+        secret_facts: Mapping | None, staged_receipt: Mapping | None = None,
+    ) -> Optional[dict]:
+        """Native resolve-confirm door: safe facts for this exact question, or ``None``.
+
+        Succeeds when a safe receipt is already staged on this question, when native recorded an
+        exact protected capture of it (seam 3), or when one unconsumed native clarify save for this
+        session carries the same NAME/planned path. A shared NAME alone never resolves another open
+        question; nothing here reads a secret value or ``.env``.
+        """
+        from gateway.session_secret_capture import confirm_native_receipt
+        from hermes_constants import get_hermes_home
+        return confirm_native_receipt(
+            profile_home=get_hermes_home(), session_id=session_id, question_id=question_id,
+            secret_kind=secret_kind, secret_facts=secret_facts, staged_receipt=staged_receipt)
 
     @_serialized_replacement
     def register_cli_command(

@@ -83,6 +83,7 @@ RESTART_WAIT_WS_METHODS = frozenset({
     "session.info", "session.list", "prompt.submit", "prompt.receipt", "prompt.lookup_admission",
     "session.interrupt",
     "approval.pending", "approval.received", "approval.respond", "clarify.respond", "clarify.lock",
+    "secret.capture",
 })
 
 

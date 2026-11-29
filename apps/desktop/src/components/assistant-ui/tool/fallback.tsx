@@ -41,10 +41,13 @@ import { FadeText } from '@/components/ui/fade-text'
 import { FileTypeIcon } from '@/components/ui/file-type-icon'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { ToolIcon } from '@/components/ui/tool-icon'
+import { $registryVersion } from '@/contrib/registry'
 import { useI18n } from '@/i18n'
 import { connectorCalls, mcpTargets } from '@/lib/connector-tools'
 import { PrettyLink, LinkifiedText as SharedLinkifiedText, urlSlugTitleLabel } from '@/lib/external-link'
 import { AlertCircle, CheckCircle2 } from '@/lib/icons'
+import { hasToolCardClaim } from '@/lib/tool-card-renderers'
+import { effectiveToolCall } from '@/lib/tool-media-renderers'
 import { toolResultRecord } from '@/lib/tool-result-metadata'
 import { useEnterAnimation } from '@/lib/use-enter-animation'
 import { cn } from '@/lib/utils'
@@ -1074,13 +1077,20 @@ const ToolRun: FC<PropsWithChildren<{ endIndex: number; startIndex: number }>> =
 }
 
 // The name the run splitter classifies a part by: connector and MCP calls are cards, and so is set_theme
-// reached through the tool_call bridge (a reloaded transcript).
+// reached through the tool_call bridge (a reloaded transcript). A tool a plugin claims for its own
+// card keeps its real name too, so the summary cannot fold the card away.
 function toolGroupKey(toolName: string, args: ToolCallMessagePartProps['args']): string {
   if (connectorCalls(toolName, args).length || mcpTargets(toolName, args).length) {
     return CONNECTION_CARD_KEY
   }
 
-  return setThemeCall(toolName, args) ? SET_THEME_TOOL : toolName
+  if (setThemeCall(toolName, args)) {
+    return SET_THEME_TOOL
+  }
+
+  const resolved = toolName === 'tool_call' && args ? effectiveToolCall({ args, toolName }).toolName : toolName
+
+  return resolved && hasToolCardClaim(resolved) ? resolved : toolName
 }
 
 /**
@@ -1100,6 +1110,9 @@ export const ToolGroupSlot: FC<PropsWithChildren<{ endIndex: number; startIndex:
   startIndex
 }) => {
   const showToolActivity = useStore($showToolActivity)
+  // A claim registered after mount must re-split the group at once: the split
+  // reads the registry, so the registry's version is its other input.
+  const cardClaims = useStore($registryVersion)
 
   // Joined rather than returned as an array: assistant-ui compares selector
   // results with `Object.is` and re-runs them on every store update, so a
@@ -1111,7 +1124,8 @@ export const ToolGroupSlot: FC<PropsWithChildren<{ endIndex: number; startIndex:
       .join('\u0000')
   )
 
-  const items = useMemo(() => splitRunItems(toolNameKey.split('\u0000')), [toolNameKey])
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- `cardClaims` is the registry version
+  const items = useMemo(() => splitRunItems(toolNameKey.split('\u0000')), [toolNameKey, cardClaims])
   const rows = Children.toArray(children)
 
   // The run scaffold ("Explored N files") is part of the tool feed and follows

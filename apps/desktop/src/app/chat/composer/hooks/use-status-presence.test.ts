@@ -1,6 +1,8 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+import { STATUS_STACK_AREAS } from '@/app/chat/composer/contrib'
+import { registry } from '@/contrib/registry'
 import { $composerActionsBySession } from '@/store/composer-actions'
 import { $previewStatusBySession } from '@/store/preview-status'
 import { $sessionControlBySession, type SessionControlEntry } from '@/store/session-control'
@@ -180,6 +182,125 @@ describe('useSessionStatusPresence', () => {
     })
 
     expect(result.current).toBe(false)
+  })
+
+  it('follows a status-stack row claim as it registers, clears, and resubscribes', () => {
+    const { result } = renderHook(() => useSessionStatusPresence(SID))
+    expect(result.current).toBe(false)
+
+    let present = false
+
+    const claim = (subscribe?: (onChange: () => void) => () => void) =>
+      registry.register({
+        area: STATUS_STACK_AREAS.rows,
+        data: { present: () => present, render: () => null, subscribe },
+        id: 'questions:row',
+        source: 'plugin:questions'
+      })
+
+    const first = claim()
+
+    act(() => {
+      present = true
+      first()
+    })
+
+    expect(result.current).toBe(false)
+
+    const second = claim()
+
+    act(() => second())
+
+    let notify: (() => void) | null = null
+
+    const third = claim(onChange => {
+      notify = onChange
+
+      return () => {
+        notify = null
+      }
+    })
+
+    act(() => {
+      present = true
+      notify?.()
+    })
+
+    expect(result.current).toBe(true)
+
+    act(() => {
+      present = false
+      notify?.()
+    })
+    expect(result.current).toBe(false)
+
+    act(() => third())
+    expect(notify).toBeNull()
+  })
+
+  it('claims a row only for the session present() names', () => {
+    const disposers = [
+      registry.register({
+        area: STATUS_STACK_AREAS.rows,
+        data: { present: (sessionId: null | string) => sessionId === 's-a', render: () => null },
+        id: 'questions:row'
+      })
+    ]
+
+    try {
+      const mine = renderHook(() => useSessionStatusPresence('s-a'))
+      const other = renderHook(() => useSessionStatusPresence('s-b'))
+      const draft = renderHook(() => useSessionStatusPresence(null))
+
+      act(() => {})
+      expect(mine.result.current).toBe(true)
+      expect(other.result.current).toBe(false)
+      expect(draft.result.current).toBe(false)
+    } finally {
+      disposers.forEach(dispose => dispose())
+    }
+  })
+
+  it('counts a throwing present() or subscribe() as absent and ignores a contribution with no render', () => {
+    const { result } = renderHook(() => useSessionStatusPresence(SID))
+
+    const disposers = [
+      registry.register({
+        area: STATUS_STACK_AREAS.rows,
+        data: {
+          present: () => {
+            throw new Error('boom')
+          },
+          render: () => null
+        },
+        id: 'broken:row'
+      }),
+      registry.register({
+        area: STATUS_STACK_AREAS.rows,
+        data: {
+          present: () => false,
+          render: () => null,
+          subscribe: () => {
+            throw new Error('boom')
+          }
+        },
+        id: 'broken:subscribe'
+      }),
+      registry.register({ area: STATUS_STACK_AREAS.rows, data: { present: () => true }, id: 'half:row' })
+    ]
+
+    try {
+      act(() => {})
+
+      const quiet = renderHook(() => useSessionStatusPresence(SID))
+
+      act(() => {})
+
+      expect(result.current).toBe(false)
+      expect(quiet.result.current).toBe(false)
+    } finally {
+      disposers.forEach(dispose => dispose())
+    }
   })
 
   it('returns true when session control entry has only an error', () => {

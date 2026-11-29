@@ -117,7 +117,7 @@ _PROFILE_IMPLICIT = frozenset({'session.create', 'session.list', 'session.info',
                                'prompt.steer_queued', 'prompt.replace_queued',
                                'session.interrupt', 'session.events.since', 'session.mutate', 'session.stats',
                                'session.account_usage',
-                               'approval.respond', 'clarify.respond'})
+                               'approval.respond', 'clarify.respond', 'secret.capture'})
 
 
 def display_projection(history, profile_home, image_urls=True):
@@ -268,7 +268,8 @@ class AuthorityConnection:
                     'prompt.cancel': self.cancel,
                     'prompt.resolve_unknown': self.resolve_unknown,
                     'session.interrupt': self.interrupt, 'session.events.since': self.events_since,
-                    'approval.respond': self.respond, 'clarify.respond': self.respond_clarify}
+                    'approval.respond': self.respond, 'clarify.respond': self.respond_clarify,
+                    'secret.capture': self.capture_secret}
         from gateway.session_busy_controls import handlers as busy_handlers
         handlers.update(busy_handlers(self))
         from gateway.session_queued_controls import handlers as queued_handlers
@@ -1032,6 +1033,10 @@ class AuthorityConnection:
             raise AuthorityRefusal("invalid_params")
         return await self.authority.respond(self.actor, ref, params["execution_generation"],
             params["prompt_id"], {"answer": params["answer"]}, kind="clarify")
+
+    async def capture_secret(self, ref, params):
+        from gateway.session_secret_capture import capture_out_of_turn
+        return await capture_out_of_turn(self, ref, params)
 
     async def close(self):
         for sibling in self._siblings.values():

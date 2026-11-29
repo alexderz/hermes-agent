@@ -8,6 +8,8 @@
  * rather than inside either one.
  */
 
+import { hasToolCardClaim } from './tool-card-renderers'
+
 const FILE_EDIT_TOOL_NAMES = new Set(['edit_file', 'patch', 'write_file'])
 
 /** Renders a diff — the deliverable of the turn, and the one card whose cost scales. */
@@ -30,6 +32,10 @@ export function isFileEditTool(toolName: string): boolean {
 //
 // Everything else is ephemeral activity — reads, searches, commands — which is
 // what a run summarizes and what the live ticker cycles through.
+//
+// A `transcript.toolCards` claim is a card too: the plugin draws the chip that
+// IS the result of its own tool, so `display.tool_progress` must not fold it
+// into the run's summary line.
 const CARD_TOOL_NAMES = [
   'clarify',
   'delegate_task',
@@ -50,7 +56,12 @@ export function isCardToolName(toolName: string): toolName is CardToolName {
 export const CONNECTION_CARD_KEY = 'manage_connections:card'
 
 export function isCardTool(toolName: string): boolean {
-  return isCardToolName(toolName) || toolName === CONNECTION_CARD_KEY || isFileEditTool(toolName)
+  return (
+    isCardToolName(toolName) ||
+    toolName === CONNECTION_CARD_KEY ||
+    isFileEditTool(toolName) ||
+    hasToolCardClaim(toolName)
+  )
 }
 
 // Activity tools that render nothing at all: `todo` parts are hoisted to a

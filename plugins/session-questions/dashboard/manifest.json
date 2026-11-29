@@ -1,0 +1,8 @@
+{
+  "name": "session-questions",
+  "label": "Questions",
+  "description": "Durable per-session questions: read, stage, submit, and withdraw from the Questions pane.",
+  "version": "0.1.0",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}

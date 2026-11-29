@@ -3,7 +3,7 @@ Schema, validation and a thin dispatcher; the UI lives in a platform-provided
 callback (cli.py, gateway/run.py, tui_gateway)."""
 
 import json
-from typing import Callable, Dict, List, Optional
+from typing import Callable, List, Optional
 
 MAX_CHOICES = 4  # the UI always appends an "Other (type your answer)" row
 MAX_QUESTIONS = 5  # independent questions per call
@@ -236,6 +236,26 @@ CLARIFY_SCHEMA = {
         "required": ["questions"],
     },
 }
+
+
+def clarify_question_base_v1() -> dict[str, object]:
+    """The versioned clarify base a plugin may validate against.
+
+    Reads the live ``MAX_QUESTIONS`` / ``MAX_CHOICES`` and the live schema, so a plugin never keeps
+    a second copy of the limits or of the field names. ``recommended`` is presentation (the first
+    choice), not a base field; plugin extensions are not part of this object either.
+    """
+    question_schema = CLARIFY_SCHEMA["parameters"]["properties"]["questions"]
+    item = question_schema["items"]
+    base_fields = tuple(item["properties"])
+    return {
+        "version": 1,
+        "max_questions": MAX_QUESTIONS,
+        "max_choices": MAX_CHOICES,
+        "fields": base_fields,
+        "required": tuple(item.get("required", ())),
+    }
+
 
 # --- Registry ---
 from tools.registry import registry, tool_error

@@ -9,6 +9,14 @@ export const STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right
  *  runs once per registration, not once per route. Page-owned controls that
  *  should exist only while a page is up go to `WORKSPACE_PAGE_HEADER_AREA`. */
 export const TITLEBAR_AREAS = { center: 'titleBar.center', left: 'titleBar.left', right: 'titleBar.right' } as const
+/** Add one row to the status card above the composer queue. `present()` is
+ *  evaluated during render; a false answer adds no section, so the card
+ *  collapses exactly as before. */
+export {
+  STATUS_STACK_AREAS,
+  type StatusStackRowContribution,
+  type StatusStackRowProps
+} from '@/app/chat/composer/contrib'
 /** Which session a composer belongs to, read from inside a `composer.top` contribution: the
  *  main composer and every tile's answer for their own session, so a banner can tell whose
  *  chat it sits above. */
@@ -31,6 +39,14 @@ export {
   type KanbanCardBadgeTone,
   type KanbanCardBoard
 } from '@/contrib/kanban-card-badges'
+/** Draw your package's OWN tool calls as a transcript card, before the generic
+ *  tool row and outside run summaries (ownership is checked against the
+ *  backend's tool registry). */
+export {
+  TOOL_CARD_RENDERER_AREA,
+  type ToolCardRendererContribution,
+  type ToolCardRendererProps
+} from '@/lib/tool-card-renderers'
 /** Draw the `MEDIA:` files your package's OWN tools produced, in place of the
  *  built-in player (ownership is checked against the backend's tool registry). */
 export {

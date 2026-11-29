@@ -1,0 +1,8 @@
+name: session-questions
+version: "0.1.0"
+description: "Durable per-session questions registered by the model and answered out of turn in the Questions pane. Registration, resolve and withdraw never block the turn or admit an owner input."
+author: "Hermes Agent contributors"
+provides_tools:
+  - session_question_register
+  - session_question_resolve
+  - session_question_withdraw

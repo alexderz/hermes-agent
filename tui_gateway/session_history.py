@@ -21,6 +21,18 @@ def _bridged_tool_labels(name: str, args: dict) -> list[dict]:
     return [label.as_payload() for label in tool_labels_for_call(name, args)]
 
 
+def _resolved_tool_name(name: str, args: dict) -> str:
+    """The tool a bridged ``tool_call`` row really ran; every other row is its own name."""
+    if name != "tool_call":
+        return name
+    calls = args.get("calls")
+    if isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict):
+        inner = calls[0].get("name")
+        if isinstance(inner, str) and inner:
+            return inner
+    return name
+
+
 def _active_image_routing_identity(agent: Any) -> tuple[str, str]:
     """Return the live provider/model, falling back before agent startup."""
     from agent.auxiliary_client import _read_main_model, _read_main_provider
@@ -335,11 +347,14 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             name = tc_name or m.get("tool_name") or "tool"
             args = tc_args or {}
             # `context` is an 80-char preview; ship args so a full-call renderer isn't truncated.
+            # A bridged `tool_call` row is named by the tool it really ran here.
+            resolved = _resolved_tool_name(name, args)
             labels = _bridged_tool_labels(name, args)
             messages.append({"role": "tool", "name": name, "context": _tool_ctx(name, args),
-                             # Edit cards and settled clarify cards need the original result; other
-                             # tool outputs remain omitted from this compact display projection.
-                             **({"content": m.get("content")} if name in {"write_file", "patch", "skill_manage", "clarify"} else {}),
+                             # Edit cards and settled clarify cards need the original result, and the
+                             # register card needs its compact id receipt (ids/states only, never
+                             # question bodies or secrets); other tool outputs stay omitted.
+                             **({"content": m.get("content")} if resolved in {"write_file", "patch", "skill_manage", "clarify", "session_question_register"} else {}),
                              **{key: m[key] for key in ("tool_call_id", "timestamp", "display_metadata")
                                 if m.get(key) is not None},
                              **({"args": args} if args else {}), **({"labels": labels} if labels else {})})

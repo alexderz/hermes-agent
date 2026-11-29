@@ -1,0 +1,1031 @@
+/**
+ * This window's Questions state. The store after a route read is the source of
+ * truth for open questions, drafts, receipts, and batch receipts; Include
+ * marks, the open detail, the conflict notice, and the press memory are window
+ * memory that dies on reload. Nothing here polls: a read happens on focus, on
+ * a scoped session event, on an explicit retry, and once for an uncertain press.
+ *
+ * Secret values never enter this module. `captureSecret` passes the caller's
+ * value straight to the native RPC and stores only the projected safe receipt.
+ */
+
+import { randomUuid } from '@hermes/plugin-sdk'
+import { atom } from 'nanostores'
+
+import {
+  type ApiResult,
+  type BatchSummary,
+  projectSafeReceipt,
+  type QuestionRow,
+  type QuestionsApi,
+  type SecretCaptureResult,
+  type SubmitPayload
+} from './api'
+
+export const RECOMMENDED_LABEL = '(Recommended)'
+
+export type StatusView =
+  | {
+      kind:
+        | 'delivery-unknown'
+        | 'needs-entry'
+        | 'no-entry'
+        | 'nothing-sent'
+        | 'open'
+        | 'queued'
+        | 'receipt'
+        | 'sending'
+        | 'sent'
+        | 'staged'
+        | 'steering'
+        | 'waiting'
+        | 'withdrawn'
+    }
+  | { kind: 'resolved'; source?: string }
+  | { kind: 'stopped'; outcome: string }
+
+export interface SessionState {
+  batchForQuestion: Record<string, string>
+  batches: Record<string, BatchSummary>
+  inFlight: BatchSummary | null
+  rows: QuestionRow[]
+  status: 'error' | 'idle' | 'loading' | 'ready'
+}
+
+export interface PressState {
+  id: string
+  questionIds: string[]
+  state: 'sending' | 'unknown'
+}
+
+export interface Stage {
+  other: string
+  selected: string[]
+}
+
+const emptySession = (): SessionState => ({
+  batchForQuestion: {},
+  batches: {},
+  inFlight: null,
+  rows: [],
+  status: 'idle'
+})
+
+export const $canCapture = atom<boolean>(false)
+export const $conflict = atom<null | string[]>(null)
+export const $detailId = atom<null | string>(null)
+export const $detailSnapshot = atom<null | QuestionRow>(null)
+export const $detailStatus = atom<'error' | 'idle' | 'loading' | 'ready'>('idle')
+export const $draftBusy = atom<Record<string, boolean>>({})
+export const $focusedSession = atom<null | string>(null)
+export const $focusRow = atom<null | string>(null)
+export const $includes = atom<ReadonlySet<string>>(new Set())
+export const $localDrafts = atom<Record<string, string>>({})
+export const $notice = atom<'nothing-sent' | 'unavailable' | null>(null)
+export const $press = atom<null | PressState>(null)
+export const $sessions = atom<Record<string, SessionState>>({})
+
+const $knownWordings = atom<Record<string, string>>({})
+
+let api: null | QuestionsApi = null
+const draftTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const draftGen = new Map<string, number>()
+const loadTokens: Record<string, number> = {}
+let detailToken = 0
+let storeEpoch = 0
+
+export function bindQuestionsApi(next: QuestionsApi): void {
+  api = next
+  $canCapture.set(next.canCaptureSecret())
+}
+
+function requireApi(): QuestionsApi {
+  if (!api) {
+    throw new Error('Questions API is not bound')
+  }
+
+  return api
+}
+
+function patchSession(sessionId: string, update: (state: SessionState) => SessionState): void {
+  if (!api) {
+    return
+  }
+
+  const current = $sessions.get()
+  const state = current[sessionId] ?? emptySession()
+
+  $sessions.set({ ...current, [sessionId]: update(state) })
+}
+
+function rememberWordings(rows: readonly QuestionRow[]): void {
+  if (rows.length === 0) {
+    return
+  }
+
+  const current = $knownWordings.get()
+  const next = { ...current }
+
+  for (const row of rows) {
+    next[row.id] = row.question
+  }
+
+  $knownWordings.set(next)
+}
+
+function setSnapshot(row: QuestionRow): void {
+  rememberWordings([row])
+  $detailSnapshot.set(row)
+}
+
+function mergeQuestion(row: QuestionRow): void {
+  if (!api) {
+    return
+  }
+
+  rememberWordings([row])
+  patchSession(row.session_id, state => ({
+    ...state,
+    rows:
+      row.state === 'open'
+        ? state.rows.some(existing => existing.id === row.id)
+          ? state.rows.map(existing => (existing.id === row.id ? row : existing))
+          : [...state.rows, row]
+        : state.rows.filter(existing => existing.id !== row.id)
+  }))
+
+  if ($detailSnapshot.get()?.id === row.id) {
+    $detailSnapshot.set(row)
+  }
+
+  if (row.state !== 'open') {
+    const includes = new Set($includes.get())
+
+    includes.delete(row.id)
+    $includes.set(includes)
+  }
+}
+
+function removeRows(ids: readonly string[]): void {
+  const gone = new Set(ids)
+
+  patchAllSessions(state => ({ ...state, rows: state.rows.filter(row => !gone.has(row.id)) }))
+
+  const includes = new Set($includes.get())
+
+  ids.forEach(id => includes.delete(id))
+  $includes.set(includes)
+}
+
+function patchAllSessions(update: (state: SessionState) => SessionState): void {
+  const current = $sessions.get()
+  const next: Record<string, SessionState> = {}
+
+  for (const [sessionId, state] of Object.entries(current)) {
+    next[sessionId] = update(state)
+  }
+
+  $sessions.set(next)
+}
+
+function rememberBatch(batch: BatchSummary): void {
+  patchAllSessions(state => {
+    const batches = { ...state.batches, [batch.id]: batch }
+    const batchForQuestion = { ...state.batchForQuestion }
+
+    for (const questionId of batch.question_ids) {
+      batchForQuestion[questionId] = batch.id
+    }
+
+    const inFlight =
+      batch.state === 'committed' || batch.state === 'accepted' || batch.state === 'unknown'
+        ? batch
+        : state.inFlight?.id === batch.id
+          ? null
+          : state.inFlight
+
+    return { ...state, batchForQuestion, batches, inFlight }
+  })
+}
+
+export function sessionState(sessionId: null | string): SessionState | undefined {
+  return sessionId ? $sessions.get()[sessionId] : undefined
+}
+
+export function focusedState(): SessionState | undefined {
+  return sessionState($focusedSession.get())
+}
+
+export function rowFor(questionId: string): QuestionRow | null {
+  for (const state of Object.values($sessions.get())) {
+    const row = state.rows.find(candidate => candidate.id === questionId)
+
+    if (row) {
+      return row
+    }
+  }
+
+  const snapshot = $detailSnapshot.get()
+
+  return snapshot?.id === questionId ? snapshot : null
+}
+
+export function bareChoice(choice: string): string {
+  return choice.endsWith(RECOMMENDED_LABEL)
+    ? choice.slice(0, -RECOMMENDED_LABEL.length).trim()
+    : choice
+}
+
+function parseMulti(draft: string): null | string[] {
+  try {
+    const parsed = JSON.parse(draft)
+
+    return Array.isArray(parsed) && parsed.every(value => typeof value === 'string') ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/** Split a stored draft back into the controls the detail shows: the selected
+ *  bare choices and the Other/free-text remainder. A multi-select draft is the
+ *  JSON array the clarify card also writes; anything else is text. */
+export function readStage(row: QuestionRow, draft: string): Stage {
+  if (row.choices.length === 0) {
+    return { other: draft, selected: [] }
+  }
+
+  const bare = row.choices.map(bareChoice)
+  const bareDraft = bareChoice(draft)
+
+  if (!row.multi_select) {
+    return bare.includes(bareDraft)
+      ? { other: '', selected: [bareDraft] }
+      : { other: draft, selected: [] }
+  }
+
+  const values = parseMulti(draft)
+
+  if (!values) {
+    return { other: draft, selected: [] }
+  }
+
+  const normalized = values.map(bareChoice)
+  const selected = normalized.filter(value => bare.includes(value))
+  const other = normalized.filter(value => !bare.includes(value)).join(', ')
+
+  return { other, selected }
+}
+
+export function draftForRow(row: QuestionRow): string {
+  return $localDrafts.get()[row.id] ?? row.draft ?? ''
+}
+
+export function answerReady(row: QuestionRow, draft = draftForRow(row)): boolean {
+  if (row.secret_kind) {
+    return Boolean(row.safe_receipt)
+  }
+
+  const stage = readStage(row, draft)
+
+  return stage.selected.length > 0 || stage.other.trim().length > 0
+}
+
+export function answerForRow(row: QuestionRow): null | string {
+  if (row.secret_kind) {
+    return null
+  }
+
+  const draft = draftForRow(row)
+  const stage = readStage(row, draft)
+
+  if (row.choices.length > 0 && row.multi_select) {
+    const combined = [...stage.selected.map(bareChoice), ...(stage.other.trim() ? [stage.other.trim()] : [])]
+
+    return combined.length > 0 ? JSON.stringify(combined) : null
+  }
+
+  if (row.choices.length > 0) {
+    return stage.selected.length > 0 ? bareChoice(stage.selected[0]) : stage.other.trim() || null
+  }
+
+  return draft.trim() || null
+}
+
+export function formatDraft(row: QuestionRow, draft = draftForRow(row)): string {
+  if (!row.choices.length || !row.multi_select) {
+    const stage = readStage(row, draft)
+
+    return stage.selected.length > 0 ? bareChoice(stage.selected[0]) : draft
+  }
+
+  const stage = readStage(row, draft)
+
+  return [...stage.selected.map(bareChoice), ...(stage.other.trim() ? [stage.other.trim()] : [])].join(', ')
+}
+
+/** The stored draft text for a staged control state. Multi-select is the JSON
+ *  array the clarify card also writes; single-select is the bare choice. */
+export function stageText(row: QuestionRow, stage: Stage): string {
+  if (row.choices.length === 0) {
+    return stage.other
+  }
+
+  if (!row.multi_select) {
+    return stage.selected[0] ?? stage.other
+  }
+
+  const combined = [...stage.selected.map(bareChoice), ...(stage.other.trim() ? [stage.other.trim()] : [])]
+
+  return combined.length > 0 ? JSON.stringify(combined) : ''
+}
+
+export function batchStatus(batch: BatchSummary | null | undefined): null | StatusView {
+  if (!batch) {
+    return null
+  }
+
+  switch (batch.state) {
+    case 'accepted':
+      if (batch.native_outcome === 'steering') {
+        return { kind: 'steering' }
+      }
+
+      if (batch.native_status === 'queued') {
+        return { kind: 'queued' }
+      }
+
+      if (batch.native_status === 'started') {
+        return { kind: 'sent' }
+      }
+
+      return { kind: 'waiting' }
+
+    case 'cancelled':
+      return null
+
+    case 'committed':
+      return { kind: 'waiting' }
+
+    case 'delivered':
+      return { kind: 'sent' }
+
+    case 'refused':
+      return { kind: 'nothing-sent' }
+
+    case 'stopped':
+      return { kind: 'stopped', outcome: batch.native_outcome || 'stopped' }
+
+    case 'unknown':
+      return { kind: 'delivery-unknown' }
+
+    default:
+      return { kind: 'waiting' }
+  }
+}
+
+/** Whether an in-flight summary still needs the row, badge, or pane. A batch
+ *  the native receipt calls `started` (or terminal `completed`) is `Sent`: it
+ *  leaves the open list's in-flight line and the openers' presence. */
+export function batchStillOutstanding(batch: BatchSummary | null | undefined): boolean {
+  const status = batchStatus(batch)
+
+  return Boolean(status && status.kind !== 'sent')
+}
+
+export function questionStatus(row: QuestionRow, batch: BatchSummary | null | undefined): StatusView {
+  if (row.state === 'resolved') {
+    return { kind: 'resolved', source: row.settlement_source ?? undefined }
+  }
+
+  if (row.state === 'withdrawn') {
+    return { kind: 'withdrawn' }
+  }
+
+  if (row.state === 'submitted') {
+    return batchStatus(batch) ?? { kind: 'waiting' }
+  }
+
+  if (row.secret_kind) {
+    if (row.safe_receipt) {
+      return { kind: 'receipt' }
+    }
+
+    return { kind: $canCapture.get() ? 'needs-entry' : 'no-entry' }
+  }
+
+  return row.draft?.trim() ? { kind: 'staged' } : { kind: 'open' }
+}
+
+export function statusForRow(row: QuestionRow): StatusView {
+  const state = sessionState(row.session_id)
+  const batchId = state?.batchForQuestion[row.id]
+  const batch = batchId ? state?.batches[batchId] : state?.inFlight
+
+  return questionStatus(row, batch)
+}
+
+export function detailRow(): QuestionRow | null {
+  const id = $detailId.get()
+  const snapshot = $detailSnapshot.get()
+
+  if (!id) {
+    return null
+  }
+
+  if (snapshot?.id === id) {
+    const live = rowFor(id)
+
+    return live ?? snapshot
+  }
+
+  return rowFor(id)
+}
+
+export function setFocusedSession(sessionId: null | string): Promise<void> {
+  if ($focusedSession.get() === sessionId) {
+    return Promise.resolve()
+  }
+
+  $focusedSession.set(sessionId)
+  $detailId.set(null)
+  $detailSnapshot.set(null)
+  $detailStatus.set('idle')
+  $includes.set(new Set())
+  $conflict.set(null)
+  $notice.set(null)
+  $press.set(null)
+
+  return sessionId ? refreshSession(sessionId) : Promise.resolve()
+}
+
+export async function refreshSession(sessionId = $focusedSession.get()): Promise<void> {
+  if (!sessionId || !api) {
+    return
+  }
+
+  const epoch = storeEpoch
+  const token = (loadTokens[sessionId] ?? 0) + 1
+
+  loadTokens[sessionId] = token
+  patchSession(sessionId, state => ({ ...state, status: state.status === 'ready' ? 'ready' : 'loading' }))
+
+  try {
+    const result = await requireApi().list(sessionId)
+
+    if (epoch !== storeEpoch || loadTokens[sessionId] !== token) {
+      return
+    }
+
+    if (result.status !== 200 || !result.data.ok || !Array.isArray(result.data.questions)) {
+      patchSession(sessionId, state => ({ ...state, status: 'error' }))
+
+      return
+    }
+
+    const questions = result.data.questions
+    const inFlight = result.data.in_flight ?? null
+
+    rememberWordings(questions)
+    patchSession(sessionId, state => {
+      const batches = { ...state.batches }
+      const batchForQuestion = { ...state.batchForQuestion }
+
+      if (inFlight) {
+        batches[inFlight.id] = inFlight
+
+        for (const questionId of inFlight.question_ids) {
+          batchForQuestion[questionId] = inFlight.id
+        }
+      }
+
+      return { batches, batchForQuestion, inFlight, rows: questions, status: 'ready' }
+    })
+
+    if ($detailId.get()) {
+      void refreshDetail()
+    }
+
+    reconcileUnknownPress(sessionId)
+  } catch {
+    if (loadTokens[sessionId] === token) {
+      patchSession(sessionId, state => ({ ...state, status: 'error' }))
+    }
+  }
+}
+
+export async function refreshDetail(): Promise<void> {
+  const id = $detailId.get()
+
+  if (!id || !api) {
+    return
+  }
+
+  const epoch = storeEpoch
+  const token = ++detailToken
+
+  if (!$detailSnapshot.get()) {
+    $detailStatus.set('loading')
+  }
+
+  try {
+    const result = await requireApi().get(id)
+
+    if (epoch !== storeEpoch || token !== detailToken || $detailId.get() !== id) {
+      return
+    }
+
+    if (result.status === 200 && result.data.ok && result.data.question) {
+      setSnapshot(result.data.question)
+      $detailStatus.set('ready')
+
+      return
+    }
+
+    $detailStatus.set('error')
+  } catch {
+    if (token === detailToken) {
+      $detailStatus.set('error')
+    }
+  }
+}
+
+export function openQuestion(questionId: string): void {
+  const row = rowFor(questionId)
+
+  $detailId.set(questionId)
+  $detailStatus.set('loading')
+
+  if (row) {
+    setSnapshot(row)
+  }
+
+  void refreshDetail()
+}
+
+export function closeDetail(): void {
+  const id = $detailId.get()
+
+  $detailId.set(null)
+  $detailSnapshot.set(null)
+  $detailStatus.set('idle')
+
+  if (id) {
+    $focusRow.set(id)
+  }
+}
+
+function clearDraftTimer(questionId: string): void {
+  const timer = draftTimers.get(questionId)
+
+  if (timer) {
+    clearTimeout(timer)
+    draftTimers.delete(questionId)
+  }
+}
+
+function setDraftBusy(questionId: string, busy: boolean): void {
+  const current = $draftBusy.get()
+
+  if (busy) {
+    $draftBusy.set({ ...current, [questionId]: true })
+
+    return
+  }
+
+  if (questionId in current) {
+    const next = { ...current }
+
+    delete next[questionId]
+    $draftBusy.set(next)
+  }
+}
+
+async function saveDraftNow(questionId: string): Promise<void> {
+  const written = $localDrafts.get()[questionId]
+
+  if (written === undefined || !api) {
+    return
+  }
+
+  clearDraftTimer(questionId)
+
+  const epoch = storeEpoch
+  const generation = draftGen.get(questionId) ?? 0
+  const current = () => epoch === storeEpoch && (draftGen.get(questionId) ?? 0) === generation
+
+  try {
+    const result = await requireApi().saveDraft(questionId, written.trim() ? written : null)
+
+    if (!current()) {
+      return
+    }
+
+    if (result.status === 503 || result.data?.error === 'busy') {
+      setDraftBusy(questionId, true)
+
+      return
+    }
+
+    setDraftBusy(questionId, false)
+
+    if (result.status === 200 && result.data.ok && result.data.question) {
+      mergeQuestion(result.data.question)
+
+      // Fall through to the server row: a later shared draft then shows
+      // immediately instead of this window's completed local copy.
+      const local = $localDrafts.get()[questionId]
+
+      if (local === written) {
+        const next = { ...$localDrafts.get() }
+
+        delete next[questionId]
+        $localDrafts.set(next)
+      }
+
+      return
+    }
+
+    void refreshSession()
+  } catch {
+    if (current()) {
+      setDraftBusy(questionId, false)
+    }
+  }
+}
+
+export function stageDraft(questionId: string, value: string): void {
+  draftGen.set(questionId, (draftGen.get(questionId) ?? 0) + 1)
+  $localDrafts.set({ ...$localDrafts.get(), [questionId]: value })
+
+  const row = rowFor(questionId)
+
+  if (row && !answerReady(row, value)) {
+    const includes = new Set($includes.get())
+
+    if (includes.delete(questionId)) {
+      $includes.set(includes)
+    }
+  }
+
+  clearDraftTimer(questionId)
+  draftTimers.set(questionId, setTimeout(() => void saveDraftNow(questionId), 250))
+}
+
+export function flushDraft(questionId: string): void {
+  void saveDraftNow(questionId)
+}
+
+export function toggleInclude(questionId: string, next: boolean): void {
+  const row = rowFor(questionId)
+  const includes = new Set($includes.get())
+
+  if (next) {
+    if (!row || !answerReady(row)) {
+      return
+    }
+
+    includes.add(questionId)
+  } else {
+    includes.delete(questionId)
+  }
+
+  $includes.set(includes)
+}
+
+function applySubmitSuccess(ids: readonly string[], batch: BatchSummary | undefined): void {
+  if (batch) {
+    rememberBatch(batch)
+  }
+
+  removeRows(ids)
+  $press.set(null)
+  $notice.set(null)
+
+  const snapshot = $detailSnapshot.get()
+
+  if (snapshot && ids.includes(snapshot.id)) {
+    $detailSnapshot.set({ ...snapshot, state: 'submitted' })
+  }
+}
+
+/** A scoped read settles an uncertain press once its snapshot is no longer a
+ *  set of still-open questions with no batch. Until then it stays unknown. */
+function reconcileUnknownPress(sessionId: string): void {
+  const press = $press.get()
+
+  if (!press || press.state !== 'unknown' || $focusedSession.get() !== sessionId) {
+    return
+  }
+
+  const state = $sessions.get()[sessionId]
+
+  if (!state) {
+    return
+  }
+
+  const unresolved = press.questionIds.some(
+    questionId => state.rows.some(row => row.id === questionId) && !state.batchForQuestion[questionId]
+  )
+
+  if (!unresolved) {
+    $press.set(null)
+  }
+}
+
+function applyConflict(ids: readonly string[], settled: readonly string[]): void {
+  const known = $knownWordings.get()
+  const wordings = (settled.length > 0 ? settled : ids).map(id => known[id] ?? id)
+
+  if (settled.length > 0) {
+    removeRows(settled)
+  }
+
+  $conflict.set(wordings)
+  $press.set(null)
+  $notice.set(null)
+}
+
+function noteUncertainPress(pressId: string, ids: readonly string[], sessionId: null | string): void {
+  $press.set({ id: pressId, questionIds: [...ids], state: 'unknown' })
+
+  if (sessionId) {
+    // One owner-state read for this attempt; reconcileUnknownPress clears the
+    // block once the questions are gone or covered by a batch.
+    void refreshSession(sessionId)
+  }
+}
+
+function applyRefusal(
+  result: ApiResult<SubmitPayload>,
+  ids: readonly string[],
+  pressId: string,
+  sessionId: null | string
+): void {
+  const data = result.data ?? {}
+  const settled = Array.isArray(data.settled_question_ids) ? data.settled_question_ids : []
+
+  if (data.error === 'admission_conflict' || data.kind === 'conflict' || settled.length > 0) {
+    applyConflict(ids, settled)
+
+    return
+  }
+
+  if (data.error === 'not_yet_knowable' || data.kind === 'pending') {
+    noteUncertainPress(pressId, ids, sessionId)
+
+    return
+  }
+
+  if (data.error === 'authority_unavailable') {
+    $press.set(null)
+    $notice.set('unavailable')
+
+    return
+  }
+
+  if (data.error === 'nothing_sent' || data.error === 'store_busy' || result.status === 503) {
+    $press.set(null)
+    $notice.set('nothing-sent')
+
+    return
+  }
+
+  if (result.status === 400) {
+    $press.set(null)
+    $notice.set('nothing-sent')
+
+    return
+  }
+
+  noteUncertainPress(pressId, ids, sessionId)
+}
+
+async function submitIds(ids: readonly string[]): Promise<void> {
+  if (!api) {
+    return
+  }
+
+  const epoch = storeEpoch
+  const sessionId = $focusedSession.get()
+  const state = focusedState()
+  const press = $press.get()
+  const blocked = new Set(press?.state === 'unknown' ? press.questionIds : [])
+
+  const rows = (state?.rows ?? []).filter(
+    row => ids.includes(row.id) && row.state === 'open' && !blocked.has(row.id)
+  )
+
+  const questionIds: string[] = []
+  const answers: Record<string, string> = {}
+
+  for (const row of rows) {
+    if (row.secret_kind) {
+      if (row.safe_receipt) {
+        questionIds.push(row.id)
+      }
+
+      continue
+    }
+
+    const answer = answerForRow(row)
+
+    if (answer) {
+      questionIds.push(row.id)
+      answers[row.id] = answer
+    }
+  }
+
+  if (questionIds.length === 0) {
+    return
+  }
+
+  const pressId = randomUuid()
+
+  $press.set({ id: pressId, questionIds, state: 'sending' })
+  $notice.set(null)
+
+  try {
+    const result = await requireApi().submit(pressId, questionIds, answers)
+
+    if (epoch !== storeEpoch) {
+      return
+    }
+
+    if (result.status === 200 && result.data.ok) {
+      applySubmitSuccess(questionIds, result.data.batch ?? undefined)
+
+      return
+    }
+
+    applyRefusal(result, questionIds, pressId, sessionId)
+  } catch {
+    if (epoch === storeEpoch) {
+      noteUncertainPress(pressId, questionIds, sessionId)
+    }
+  }
+}
+
+export function submitOne(questionId: string): void {
+  void submitIds([questionId])
+}
+
+export function submitSelected(): void {
+  const state = focusedState()
+  const includes = $includes.get()
+  const press = $press.get()
+  const blocked = new Set(press?.state === 'unknown' ? press.questionIds : [])
+
+  const ids = (state?.rows ?? [])
+    .filter(row => includes.has(row.id) && answerReady(row) && !blocked.has(row.id))
+    .map(row => row.id)
+
+  void submitIds(ids)
+}
+
+export function dismissConflict(): void {
+  $conflict.set(null)
+}
+
+export async function withdrawQuestion(questionId: string): Promise<void> {
+  if (!api) {
+    return
+  }
+
+  const epoch = storeEpoch
+
+  try {
+    const result = await requireApi().withdraw(questionId)
+
+    if (epoch !== storeEpoch) {
+      return
+    }
+
+    if (result.status === 200 && result.data.ok && result.data.question) {
+      mergeQuestion(result.data.question)
+
+      if ($detailSnapshot.get()?.id === questionId) {
+        $detailSnapshot.set(result.data.question)
+      }
+
+      return
+    }
+
+    void refreshDetail()
+  } catch {
+    void refreshDetail()
+  }
+}
+
+export async function stageReceipt(
+  questionId: string,
+  receipt: Record<string, unknown>
+): Promise<boolean> {
+  if (!api) {
+    return false
+  }
+
+  const epoch = storeEpoch
+
+  try {
+    const result = await requireApi().stageReceipt(questionId, receipt)
+
+    if (epoch !== storeEpoch) {
+      return false
+    }
+
+    if (result.status === 200 && result.data.ok && result.data.question) {
+      mergeQuestion(result.data.question)
+
+      return true
+    }
+  } catch {
+    return false
+  }
+
+  return false
+}
+
+function isUnsupportedCapture(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+
+  return /not available|unsupported|unknown method|method not found|gateway unavailable/i.test(message)
+}
+
+/** One protected capture: the value goes to the native method only; the plugin
+ *  stores the projected safe receipt on the still-open question. */
+export async function captureSecret(
+  row: QuestionRow,
+  value: string
+): Promise<'cancelled' | 'refused' | 'staged' | 'unavailable'> {
+  if (!api || !api.canCaptureSecret()) {
+    $canCapture.set(false)
+
+    return 'unavailable'
+  }
+
+  const sessionId = $focusedSession.get() ?? row.session_id
+  const epoch = storeEpoch
+  let result: SecretCaptureResult
+
+  try {
+    result = await api.captureSecret(sessionId, row.id, value)
+  } catch (error) {
+    if (epoch !== storeEpoch) {
+      return 'cancelled'
+    }
+
+    if (isUnsupportedCapture(error)) {
+      $canCapture.set(false)
+
+      return 'unavailable'
+    }
+
+    return 'cancelled'
+  }
+
+  if (epoch !== storeEpoch) {
+    return 'cancelled'
+  }
+
+  const receipt = projectSafeReceipt(row.secret_kind, row.secret_facts, result)
+
+  if (Object.keys(receipt).length === 0) {
+    return 'refused'
+  }
+
+  return (await stageReceipt(row.id, receipt)) ? 'staged' : 'refused'
+}
+
+export function retryList(): void {
+  void refreshSession()
+}
+
+export function disposeQuestionsStore(): void {
+  storeEpoch += 1
+  detailToken += 1
+  draftTimers.forEach(timer => clearTimeout(timer))
+  draftTimers.clear()
+  draftGen.clear()
+  Object.keys(loadTokens).forEach(sessionId => delete loadTokens[sessionId])
+  api = null
+  resetQuestionsState()
+}
+
+/** Clear every window-memory atom. Called on unload and by component tests so
+ *  one window's questions cannot leak into the next. */
+export function resetQuestionsState(): void {
+  $canCapture.set(false)
+  $conflict.set(null)
+  $detailId.set(null)
+  $detailSnapshot.set(null)
+  $detailStatus.set('idle')
+  $draftBusy.set({})
+  $focusedSession.set(null)
+  $focusRow.set(null)
+  $includes.set(new Set())
+  $localDrafts.set({})
+  $notice.set(null)
+  $press.set(null)
+  $sessions.set({})
+  $knownWordings.set({})
+}

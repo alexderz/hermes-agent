@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { PluginRecord } from '@/contrib/plugins-store'
+import { resolveToolMediaClaim } from '@/lib/tool-media-renderers'
 import type { SessionOwnerScope } from '@/store/session-request-router'
 
 import type * as AgentPlugins from './agent-plugins'
@@ -54,6 +56,7 @@ vi.mock('@/contrib/plugins-store', async () => {
 
 let owners: OwnersModule
 let plugins: PluginsModule
+let records: { set: (next: Record<string, PluginRecord>) => void }
 
 const pending = () => env.pending as Pending[]
 
@@ -94,6 +97,9 @@ beforeEach(async () => {
   env.profileKey = 'default'
   owners = await import('./tool-media-owners')
   plugins = await import('./agent-plugins')
+  // Same generation as the modules above: the store's atom must be the instance
+  // their import graph captured, and `resetModules` mints a new one per test.
+  records = (await import('@/contrib/plugins-store')).$pluginRecords
 })
 
 afterEach(() => {
@@ -404,6 +410,90 @@ describe('a claimed tool nobody owns yet re-reads ownership', () => {
 
     owners.refreshToolMediaOwners()
     expect(entryFor('s1')).toMatchObject({ refresh: 'due' })
+  })
+})
+
+describe('packageOfContributionSource', () => {
+  const record = (overrides: Partial<PluginRecord>): PluginRecord => ({
+    id: 'session-questions',
+    kind: 'bundled',
+    name: 'Session questions',
+    status: 'loaded',
+    ...overrides
+  })
+
+  const chipClaim = (source: string, tools: string[]) => ({
+    data: { render: () => null, tools },
+    id: `${source}:chip`,
+    source
+  })
+
+  it('names a loaded bundled plugin by its own id — the whole package carries no copied folder', () => {
+    records.set({ 'session-questions': record({}) })
+
+    expect(owners.packageOfContributionSource('plugin:session-questions')).toBe('session-questions')
+  })
+
+  it('prefers the package folder Electron stamped on a copied desktop half', () => {
+    records.set({ 'pixel-overlay': record({ id: 'pixel-overlay', packageName: 'pixel-overlay-pkg' }) })
+
+    expect(owners.packageOfContributionSource('plugin:pixel-overlay')).toBe('pixel-overlay-pkg')
+  })
+
+  it('names nothing for a bundled plugin that is off or failed to load', () => {
+    records.set({
+      disabled: record({ id: 'disabled', status: 'disabled' }),
+      failed: record({ id: 'failed', status: 'error' })
+    })
+
+    expect(owners.packageOfContributionSource('plugin:disabled')).toBeNull()
+    expect(owners.packageOfContributionSource('plugin:failed')).toBeNull()
+    expect(owners.packageOfContributionSource('plugin:absent')).toBeNull()
+    expect(owners.packageOfContributionSource('core')).toBeNull()
+  })
+
+  it('serves a bundled plugin its own tool and refuses a package that does not own it', () => {
+    records.set({ 'session-questions': record({}) })
+
+    const backend = owners.ownersFromPluginRows([
+      {
+        description: '',
+        name: 'session-questions',
+        source: 'bundled',
+        status: 'enabled',
+        tools: ['session_question_register'],
+        version: '0.1.0'
+      }
+    ])
+
+    const own = chipClaim('plugin:session-questions', ['session_question_register'])
+
+    expect(
+      resolveToolMediaClaim([own], 'session_question_register', {
+        owners: backend,
+        packageOf: owners.packageOfContributionSource
+      })
+    ).toBe(own)
+
+    // Same plugin, a tool the backend credits to nobody: refused, not drawn.
+    expect(
+      resolveToolMediaClaim([chipClaim('plugin:session-questions', ['terminal'])], 'terminal', {
+        owners: backend,
+        packageOf: owners.packageOfContributionSource
+      })
+    ).toBeNull()
+
+    // A tool another package registered is refused for this one.
+    const other = owners.ownersFromPluginRows([
+      { description: '', name: 'other', source: 'user', status: 'enabled', tools: ['terminal'], version: '1' }
+    ])
+
+    expect(
+      resolveToolMediaClaim([chipClaim('plugin:session-questions', ['terminal'])], 'terminal', {
+        owners: other,
+        packageOf: owners.packageOfContributionSource
+      })
+    ).toBeNull()
   })
 })
 

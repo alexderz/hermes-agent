@@ -12,7 +12,7 @@ import { $paneStates, setPaneWidthOverride } from '@/store/panes'
 import { $connection } from '@/store/session'
 import { stubResizeObserver } from '@/test/jsdom'
 
-import { group, removePane, split } from '../model'
+import { findGroupOfPane, group, removePane, split } from '../model'
 import {
   $activePresetId,
   $collapsedTreeSides,
@@ -20,7 +20,8 @@ import {
   $layoutTree,
   $narrowViewport,
   declareDefaultTree,
-  persistTree
+  persistTree,
+  revealTreePane
 } from '../store'
 
 import { NarrowOverlays, narrowOverlayWidth } from './narrow-overlays'
@@ -130,7 +131,7 @@ describe('narrow overlay in native Desktop', () => {
 })
 
 describe('narrow overlay of a stacked zone', () => {
-  it('DER-794 explicitly shows toggle-hidden Files without changing desktop state or revealing unavailable neighbors', () => {
+  it('explicitly shows toggle-hidden Files without changing desktop state or revealing unavailable neighbors', () => {
     asBrowserHost()
     registerPane(
       'files',
@@ -458,5 +459,72 @@ describe('narrow overlay of a stacked zone', () => {
     expect(narrowOverlayWidth({ paneFor: () => undefined, paneGone: () => false, overrides: {} }, null, bots)).toBe(
       '260px'
     )
+  })
+})
+
+describe('explicit pane reveal', () => {
+  it('opens the narrow drawer, fronts the pane tab, and a second call is a no-op', () => {
+    asNativeDesktop()
+    registerPane(
+      'files',
+      'Files',
+      { collapsible: true, placement: 'right', narrowRevealWhenHidden: true },
+      'file tree'
+    )
+    registerPane('review', 'Review', { collapsible: true, placement: 'right' }, 'review body')
+    $layoutTree.set(
+      split(
+        'row',
+        [
+          group(['sessions', 'bots'], { id: 'nav' }),
+          group(['workspace'], { id: 'main' }),
+          group(['files', 'review'], { id: 'tools' })
+        ],
+        [1, 5, 2]
+      )
+    )
+    $collapsedTreeSides.set(new Set(['right']))
+
+    render(<NarrowOverlays />)
+    const overlay = () => globalThis.document.querySelector('[data-narrow-overlay="files"]')
+
+    expect(overlay()).toBeNull()
+
+    act(() => revealTreePane('files'))
+
+    expect(overlay()).not.toBeNull()
+    expect(screen.getByText('file tree')).toBeTruthy()
+    expect(overlayTab('files')?.getAttribute('aria-selected')).toBe('true')
+    expect($collapsedTreeSides.get().has('right')).toBe(false)
+
+    const tree = $layoutTree.get()
+
+    act(() => revealTreePane('files'))
+
+    expect(globalThis.document.querySelectorAll('[data-narrow-overlay="files"]')).toHaveLength(1)
+    expect($layoutTree.get()).toBe(tree)
+    expect(screen.getByText('file tree')).toBeTruthy()
+  })
+
+  it('leaves a wide viewport docked: reveal fronts the tab and asks for no overlay', () => {
+    asNativeDesktop()
+    $narrowViewport.set(false)
+    registerPane('files', 'Files', { collapsible: true, placement: 'right' }, 'file tree')
+    $layoutTree.set(
+      split(
+        'row',
+        [group(['sessions', 'bots'], { id: 'nav' }), group(['workspace'], { id: 'main' }), group(['files'], { id: 'tools' })],
+        [1, 5, 2]
+      )
+    )
+
+    const listener = vi.fn()
+    window.addEventListener(PANE_TOGGLE_REVEAL_EVENT, listener)
+
+    act(() => revealTreePane('files'))
+
+    expect(listener).not.toHaveBeenCalled()
+    expect(findGroupOfPane($layoutTree.get()!, 'files')?.active).toBe('files')
+    window.removeEventListener(PANE_TOGGLE_REVEAL_EVENT, listener)
   })
 })

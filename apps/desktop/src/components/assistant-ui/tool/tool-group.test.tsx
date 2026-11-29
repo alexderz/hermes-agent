@@ -1,11 +1,16 @@
 import { type ThreadMessage } from '@assistant-ui/react'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { $pluginRecords } from '@/contrib/plugins-store'
+import { registry } from '@/contrib/registry'
+import { TOOL_CARD_RENDERER_AREA } from '@/lib/tool-card-renderers'
 import { $displayTimestamps } from '@/store/display-timestamps'
 import { clearAllPrompts, setApprovalRequest } from '@/store/prompts'
 import { $activeSessionId } from '@/store/session'
+import { $showToolActivity } from '@/store/tool-activity'
 import { clearDismissedToolRows } from '@/store/tool-dismiss'
+import { $toolMediaOwners, toolMediaOwnerKey } from '@/store/tool-media-owners'
 import { $toolDisclosureStates } from '@/store/tool-view'
 
 import { stubThreadEnvironment, stubThreadViewportSize, ThreadRuntime } from '../test-utils'
@@ -624,5 +629,113 @@ describe('tool lifecycle timestamps', () => {
     expect(timestamps).toContain(
       formatTimelineRange(createdAt.getTime() / 1000 + 20, createdAt.getTime() / 1000 + 23.5)
     )
+  })
+})
+
+// A tool whose plugin draws its own transcript card is the deliverable of its
+// call, exactly like a diff: the run around it may summarize, it may not.
+describe('a tool a plugin claims for its own card', () => {
+  const CLAIMED = 'question_chip'
+  const CLAIM_ARGS = { question_id: 'q-1' }
+  const disposers: (() => void)[] = []
+
+  // The claim lands AFTER mount: the split has to follow the registry.
+  const claim = () =>
+    disposers.push(
+      registry.register({
+        area: TOOL_CARD_RENDERER_AREA,
+        data: { render: () => <div data-testid="question-chip">question chip</div>, tools: [CLAIMED] },
+        id: 'questions:card',
+        source: 'plugin:questions'
+      })
+    )
+
+  function claimedRunMessage(): ThreadMessage {
+    return {
+      id: 'assistant-claimed-run',
+      role: 'assistant',
+      content: [
+        {
+          type: 'tool-call',
+          toolCallId: 'read-7',
+          toolName: 'read_file',
+          args: { path: '/repo/src/wiring.tsx' },
+          argsText: JSON.stringify({ path: '/repo/src/wiring.tsx' }),
+          completedAt: createdAt.getTime() / 1000 + 21,
+          result: { content: 'export const Wiring = () => null' }
+        },
+        {
+          type: 'tool-call',
+          toolCallId: 'chip-1',
+          toolName: 'tool_call',
+          args: { calls: [{ arguments: CLAIM_ARGS, name: CLAIMED }] },
+          argsText: JSON.stringify({ calls: [{ arguments: CLAIM_ARGS, name: CLAIMED }] }),
+          completedAt: createdAt.getTime() / 1000 + 22,
+          result: { registered: ['q-1'] }
+        },
+        {
+          type: 'tool-call',
+          toolCallId: 'term-7',
+          toolName: 'terminal',
+          args: { command: 'ls -la' },
+          argsText: JSON.stringify({ command: 'ls -la' }),
+          completedAt: createdAt.getTime() / 1000 + 23.5,
+          result: { exit_code: 0 }
+        }
+      ],
+      status: { type: 'complete', reason: 'stop' },
+      createdAt,
+      metadata: {
+        unstable_state: null,
+        unstable_annotations: [],
+        unstable_data: [],
+        steps: [],
+        custom: {}
+      }
+    } as unknown as ThreadMessage
+  }
+
+  beforeEach(() => {
+    $pluginRecords.set({
+      questions: { id: 'questions', kind: 'disk', name: 'Questions', packageName: 'questions', status: 'loaded' }
+    })
+    $toolMediaOwners.set({
+      [toolMediaOwnerKey('sess-1')]: {
+        owners: new Map([['questions', { tools: new Set([CLAIMED]) }]]),
+        request: 1,
+        status: 'ready'
+      }
+    })
+  })
+
+  afterEach(() => {
+    disposers.splice(0).forEach(dispose => dispose())
+    $showToolActivity.set(true)
+    $pluginRecords.set({})
+    $toolMediaOwners.set({})
+  })
+
+  it.each([true, false])('keeps a bridged claimed tool outside the run summary with tool progress %s', async shown => {
+    $showToolActivity.set(shown)
+
+    const { container } = render(<GroupHarness message={claimedRunMessage()} />)
+
+    act(() => claim())
+
+    await waitFor(() => expect(screen.getByTestId('question-chip')).toBeTruthy())
+
+    expect(screen.getByTestId('question-chip').closest('[data-tool-summary]')).toBeNull()
+
+    const summaries = container.querySelectorAll('[data-tool-summary]')
+    const rows = container.querySelectorAll('[data-tool-row]')
+
+    if (shown) {
+      // Each single activity call is its own row around the chip; neither is
+      // folded into the other's summary.
+      expect(summaries.length + rows.length).toBe(2)
+    } else {
+      // With the feed off, only the chip's card is on screen.
+      expect(summaries.length + rows.length).toBe(0)
+    }
   })
 })
