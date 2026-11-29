@@ -74,6 +74,23 @@ _COMPLETED_TOOL_STATUSES: frozenset[str] = frozenset({
     "aborted",
 })
 _ERROR_TOOL_STATUSES: frozenset[str] = frozenset({"failed", "error", "errored"})
+_RESOLVED_APPROVAL_STATUSES: frozenset[str] = frozenset({
+    "approved",
+    "completed",
+    "resolved",
+    "accepted",
+    "answered",
+    "succeeded",
+    "success",
+    "done",
+})
+_DENIED_APPROVAL_STATUSES: frozenset[str] = frozenset({
+    "denied",
+    "rejected",
+    "cancelled",
+    "aborted",
+    "declined",
+})
 
 EMPTY_COMPLETION_REAUTH_HINT = (
     "T3 run completed with empty assistant output and no tool calls. "
@@ -82,10 +99,11 @@ EMPTY_COMPLETION_REAUTH_HINT = (
 )
 
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+# Matches env-var style secrets (OPENAI_API_KEY=..., GITHUB_TOKEN=...) and key:value / Bearer forms.
 _FALLBACK_SECRET_RE = re.compile(
-    r"(?i)(\b(?:bearer|token|api[_-]?key|password|secret)\s*[:=]?\s*)([^\s,\"'&;]+)"
+    r"(?i)((?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]*_)?(?:token|api[_-]?key|password|secret)\s*[:=]\s*|(?:^|[^A-Za-z0-9_])bearer\s+)([^\s,\"'&;]+)"
 )
-_FALLBACK_PREFIX_SECRET_RE = re.compile(r"\b(?:sk|ghp|gho|xoxb|xoxp|AIza)[A-Za-z0-9_-]{8,}\b")
+_FALLBACK_PREFIX_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])(?:sk|ghp|gho|xoxb|xoxp|AIza)[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])")
 
 
 def _normalize_type(raw: Any) -> str:
@@ -105,13 +123,11 @@ def deterministic_call_id(item_id: str) -> str:
     return f"t3_{digest}"
 
 
-def sanitize_preview(text: str | None, *, max_len: int = 160) -> str | None:
-    """Redact obvious secret patterns, normalize whitespace, and truncate a tool preview."""
-    if not isinstance(text, str):
-        return None
-    cleaned = text.strip()
-    if not cleaned:
-        return None
+def _redact_text(text: str) -> str:
+    """Scrub secret patterns from text without collapsing newlines or truncating."""
+    if not text:
+        return text
+    cleaned = text
     try:
         from agent.redact import redact_sensitive_text
 
@@ -120,6 +136,28 @@ def sanitize_preview(text: str | None, *, max_len: int = 160) -> str | None:
         pass
     cleaned = _FALLBACK_SECRET_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _FALLBACK_PREFIX_SECRET_RE.sub("<redacted>", cleaned)
+    return cleaned
+
+
+def _redact_value(value: Any) -> Any:
+    """Recursively scrub secret patterns from tool argument structures."""
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, Mapping):
+        return {str(k): _redact_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    return value
+
+
+def sanitize_preview(text: str | None, *, max_len: int = 160) -> str | None:
+    """Redact obvious secret patterns, normalize whitespace, and truncate a tool preview."""
+    if not isinstance(text, str):
+        return None
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    cleaned = _redact_text(cleaned)
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > max_len:
         return cleaned[: max_len - 1] + "…"
@@ -346,6 +384,7 @@ class T3EventProjector:
         # Sequence of events preserving relative order of tools vs assistant text.
         self._timeline: list[tuple[str, str]] = []  # ("tool" | "assistant", item_id)
         self._emitted_blocks: set[str] = set()
+        self._unresolved_blocks: dict[str, str] = {}
 
     @property
     def is_terminal(self) -> bool:
@@ -568,26 +607,45 @@ class T3EventProjector:
 
         if item_type in INTERACTIVE_BLOCK_ITEM_TYPES:
             block_key = f"{item_type}:{item_id}"
+            status = _normalize_type(turn_item.get("status"))
+            detail = sanitize_preview(
+                _extract_text_field(turn_item)
+                or str(turn_item.get("title") or turn_item.get("prompt") or "")
+            ) or "interactive response required"
+            if status in _RESOLVED_APPROVAL_STATUSES or (force_complete and status not in _DENIED_APPROVAL_STATUSES):
+                self._unresolved_blocks.pop(block_key, None)
+                self.approval_error = next(reversed(self._unresolved_blocks.values()), None) if self._unresolved_blocks else None
+                return
+            if status in _DENIED_APPROVAL_STATUSES:
+                self._unresolved_blocks.pop(block_key, None)
+                self.approval_error = next(reversed(self._unresolved_blocks.values()), None) if self._unresolved_blocks else None
+                denied_key = f"{block_key}:denied"
+                if denied_key not in self._emitted_blocks:
+                    self._emitted_blocks.add(denied_key)
+                    denied_msg = f"T3 {item_type} was {status} ({detail})."
+                    self.diagnostics.append(denied_msg)
+                    logger.warning("%s", denied_msg)
+                    if emit_callbacks:
+                        _call_guarded(self._warning_callback, "warning_callback", denied_msg)
+                return
+            msg = (
+                f"Unattended T3 builder blocked on {item_type} ({detail}). "
+                "Configure runtime_mode='full-access' or respond in T3."
+            )
+            self._unresolved_blocks[block_key] = msg
+            self.approval_error = msg
             if block_key not in self._emitted_blocks:
                 self._emitted_blocks.add(block_key)
-                detail = sanitize_preview(
-                    _extract_text_field(turn_item)
-                    or str(turn_item.get("title") or turn_item.get("prompt") or "")
-                ) or "interactive response required"
-                msg = (
-                    f"Unattended T3 builder blocked on {item_type} ({detail}). "
-                    "Configure runtime_mode='full-access' or respond in T3."
-                )
                 self.diagnostics.append(msg)
-                self.approval_error = msg
                 logger.warning("%s", msg)
-                _call_guarded(self._warning_callback, "warning_callback", msg)
-                _call_guarded(
-                    self._status_callback,
-                    "status_callback",
-                    item_type,
-                    {"message": msg, "item_id": item_id},
-                )
+                if emit_callbacks:
+                    _call_guarded(self._warning_callback, "warning_callback", msg)
+                    _call_guarded(
+                        self._status_callback,
+                        "status_callback",
+                        item_type,
+                        {"message": msg, "item_id": item_id},
+                    )
             return
 
         if _is_tool_item_type(item_type, turn_item):
@@ -607,7 +665,8 @@ class T3EventProjector:
     ) -> None:
         key = item_id or f"tool_{len(self._tools) + 1}"
         call_id = deterministic_call_id(item_id or key)
-        name, args, preview = _extract_tool_metadata(turn_item, item_type)
+        name, raw_args, preview = _extract_tool_metadata(turn_item, item_type)
+        args = _redact_value(raw_args)
         status = _normalize_type(turn_item.get("status"))
         is_done = force_complete or (status in _COMPLETED_TOOL_STATUSES)
 
@@ -645,8 +704,8 @@ class T3EventProjector:
 
         if is_done and not tracked.completed:
             tracked.completed = True
-            result_text, is_error = _extract_tool_result(turn_item, item_type)
-            tracked.result_text = result_text
+            raw_result_text, is_error = _extract_tool_result(turn_item, item_type)
+            tracked.result_text = _redact_text(raw_result_text)
             tracked.is_error = is_error
             raw_ms = turn_item.get("durationMs")
             if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) and raw_ms >= 0:
@@ -775,15 +834,13 @@ class T3EventProjector:
             turn_messages.append(assistant_tool_msg)
             turn_messages.append(tool_result_msg)
 
-        if final_text or not turn_messages:
+        if final_text:
             final_msg: dict[str, Any] = {"role": "assistant", "content": final_text}
             if reasoning_combined and not reasoning_attached:
                 final_msg["reasoning"] = reasoning_combined
             turn_messages.append(final_msg)
-        else:
-            # Tool calls ran without trailing assistant text; close on assistant role
-            # so a subsequent user message preserves strict alternation.
-            turn_messages.append({"role": "assistant", "content": ""})
+        elif reasoning_combined and not reasoning_attached:
+            turn_messages.append({"role": "assistant", "content": "", "reasoning": reasoning_combined})
 
         if not base_messages:
             return turn_messages
@@ -828,6 +885,12 @@ class T3EventProjector:
         elif status == "failed":
             completed = False
             error = self._run_error or self.approval_error or "T3 run failed"
+        elif status in ACTIVE_RUN_STATUSES:
+            completed = False
+            error = self._run_error or self.approval_error or (
+                f"T3 run did not reach a terminal state (status={status})"
+            )
+            exit_reason = f"incomplete_{status}"
         elif self.approval_error and not final_text:
             completed = False
             error = self.approval_error

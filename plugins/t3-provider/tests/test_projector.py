@@ -339,3 +339,131 @@ def test_failed_run_and_guarded_callbacks_and_helpers() -> None:
     assert deterministic_call_id("abc-123") == "t3_abc-123"
     assert deterministic_call_id("").startswith("t3_")
     assert "sk-1234567890abcdef" not in (sanitize_preview("key=sk-1234567890abcdef") or "")
+
+
+@pytest.mark.parametrize("active_status", ["preparing", "starting", "running"])
+def test_finalize_turn_non_terminal_status_not_marked_completed(active_status: str) -> None:
+    proj = T3EventProjector()
+    proj.feed({
+        "kind": "event",
+        "sequence": 1,
+        "event": {"type": "run.updated", "payload": {"runId": "r-live", "status": active_status}},
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 2,
+        "event": {
+            "type": "turn-item.updated",
+            "payload": {"type": "assistant_message", "itemId": "a1", "text": "Partial output"},
+        },
+    })
+    res = proj.finalize_turn()
+    assert res.completed is False
+    assert res.interrupted is False
+    assert res.exit_reason == f"incomplete_{active_status}"
+    assert res.error is not None and active_status in res.error
+
+
+def test_env_var_secret_redaction_across_preview_args_and_tool_results() -> None:
+    tool_events: list[tuple[Any, ...]] = []
+    proj = T3EventProjector(
+        tool_progress_callback=lambda *a, **kw: tool_events.append((a, kw)),
+    )
+    cmd = "OPENAI_API_KEY=canary-openai-secret GITHUB_TOKEN=canary-gh-secret env"
+    proj.feed({
+        "kind": "event",
+        "sequence": 1,
+        "event": {"type": "run.updated", "payload": {"runId": "r-sec", "status": "running"}},
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 2,
+        "event": {
+            "type": "turn-item.updated",
+            "payload": {
+                "type": "command_execution",
+                "itemId": "sec1",
+                "command": cmd,
+                "status": "completed",
+                "exitCode": 0,
+                "aggregatedOutput": "OPENAI_API_KEY=canary-openai-secret\nGITHUB_TOKEN=canary-gh-secret",
+            },
+        },
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 3,
+        "event": {"type": "run.updated", "payload": {"runId": "r-sec", "status": "completed"}},
+    })
+
+    started_args, _ = tool_events[0]
+    _, completed_kw = tool_events[1]
+    # Preview, tool args, and tool result callback must all be redacted.
+    assert "canary-openai-secret" not in (started_args[2] or "")
+    assert "canary-gh-secret" not in (started_args[2] or "")
+    assert "canary-openai-secret" not in json.dumps(started_args[3])
+    assert "canary-gh-secret" not in json.dumps(started_args[3])
+    assert "canary-openai-secret" not in (completed_kw.get("result") or "")
+    assert "canary-gh-secret" not in (completed_kw.get("result") or "")
+
+    res = proj.finalize_turn()
+    assert res.completed is True
+    # Tool-only turn with no trailing assistant text should not append a spurious empty assistant message.
+    assert len(res.messages) == 2
+    assert res.messages[0]["role"] == "assistant"
+    assert res.messages[1]["role"] == "tool"
+    serialized_msgs = json.dumps(res.messages)
+    assert "canary-openai-secret" not in serialized_msgs
+    assert "canary-gh-secret" not in serialized_msgs
+
+
+@pytest.mark.parametrize("resolved_status", ["approved", "completed", "denied"])
+def test_resolved_approval_item_does_not_flag_approval_blocked(resolved_status: str) -> None:
+    proj = T3EventProjector()
+    proj.feed({
+        "kind": "event",
+        "sequence": 1,
+        "event": {"type": "run.updated", "payload": {"runId": "r-ap", "status": "running"}},
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 2,
+        "event": {
+            "type": "turn-item.updated",
+            "payload": {"type": "approval_request", "itemId": "ap-9", "title": "Run tests?", "status": "pending"},
+        },
+    })
+    assert proj.approval_error is not None
+    proj.feed({
+        "kind": "event",
+        "sequence": 3,
+        "event": {
+            "type": "turn-item.updated",
+            "payload": {"type": "approval_request", "itemId": "ap-9", "title": "Run tests?", "status": resolved_status},
+        },
+    })
+    assert proj.approval_error is None
+    proj.feed({
+        "kind": "event",
+        "sequence": 4,
+        "event": {
+            "type": "turn-item.updated",
+            "payload": {
+                "type": "command_execution",
+                "itemId": "c-ap",
+                "command": "pytest",
+                "status": "completed",
+                "exitCode": 0,
+                "aggregatedOutput": "ok",
+            },
+        },
+    })
+    proj.feed({
+        "kind": "event",
+        "sequence": 5,
+        "event": {"type": "run.updated", "payload": {"runId": "r-ap", "status": "completed"}},
+    })
+    res = proj.finalize_turn()
+    assert res.completed is True
+    assert res.error is None
+    assert res.exit_reason == "completed"

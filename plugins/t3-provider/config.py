@@ -443,15 +443,13 @@ class T3ClientTokenStore:
 
     def _ensure_secure_dir(self) -> None:
         if self._tokens_dir.exists() or self._tokens_dir.is_symlink():
-            if self._tokens_dir.is_symlink():
-                raise T3TokenStorePermissionError(
-                    f"Refusing symlinked token directory: {self._tokens_dir}"
-                )
-            os.chmod(self._tokens_dir, 0o700)
+            # Refuse an existing directory with permissions wider than 0700
+            # instead of silently loosening/mutating operator permissions.
+            self._assert_dir_permissions()
         else:
             self._tokens_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(self._tokens_dir, 0o700)
-        self._assert_dir_permissions()
+            self._assert_dir_permissions()
 
     def save(self, host: str, record: T3TokenRecord) -> Path:
         """Atomically write a token record with 0700 directory and 0600 file permissions."""

@@ -165,6 +165,26 @@ def test_token_store_refuses_wider_dir_permissions_on_read(tmp_path: Path, bad_d
         os.chmod(store.tokens_dir, 0o700)
 
 
+def test_token_store_save_refuses_existing_wider_dir_without_chmodding(tmp_path: Path) -> None:
+    store = T3ClientTokenStore(hermes_home=tmp_path)
+    store.tokens_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(store.tokens_dir, 0o755)
+    rec = T3TokenRecord(
+        access_token="tok-no-chmod",
+        expires_at=time.time() + 3600,
+        environment_id="env-1",
+        base_url="http://127.0.0.1:3773",
+    )
+    try:
+        with pytest.raises(T3TokenStorePermissionError):
+            store.save("primary", rec)
+        # Directory permissions must remain untouched (0o755) and no token file written.
+        assert stat.S_IMODE(os.lstat(store.tokens_dir).st_mode) == 0o755
+        assert not store.token_path("primary").exists()
+    finally:
+        os.chmod(store.tokens_dir, 0o700)
+
+
 def test_token_store_refuses_symlinks(tmp_path: Path) -> None:
     store = T3ClientTokenStore(hermes_home=tmp_path)
     store.tokens_dir.mkdir(parents=True, exist_ok=True)

@@ -196,7 +196,8 @@ class _MockT3WsServer:
         self.interrupts_received: list[str] = []
         self.pair_client_calls: int = 0
         self.drop_first_stream_after_chunk: bool = False
-        self.project_conflict_mode: str | None = None  # "metadata" | "regex" | "list"
+        self.always_drop_stream_after_chunk: bool = False
+        self.project_conflict_mode: str | None = None  # "metadata" | "regex" | "regex_401" | "list"
         self.reject_upgrade_status: int | None = None
         self.rpc_unauthorized_method: str | None = None
         self.peer_links_payload: Any = []
@@ -268,7 +269,12 @@ class _MockT3WsServer:
                             },
                         },
                     }))
-                elif self.project_conflict_mode == "regex":
+                elif self.project_conflict_mode in {"regex", "regex_401"}:
+                    conflict_pid = (
+                        "proj-hermes-a401b2c3"
+                        if self.project_conflict_mode == "regex_401"
+                        else "proj-existing-regex"
+                    )
                     await ws.send(json.dumps({
                         "_tag": "Exit",
                         "requestId": rid,
@@ -278,7 +284,7 @@ class _MockT3WsServer:
                                 "_tag": "Fail",
                                 "error": {
                                     "_tag": "ProjectConflictError",
-                                    "message": "Workspace already belongs to project proj-existing-regex.",
+                                    "message": f"Workspace already belongs to project {conflict_pid}.",
                                 },
                             },
                         },
@@ -352,8 +358,10 @@ class _MockT3WsServer:
                         {"kind": "synchronized"},
                     ],
                 }))
-                if self.drop_first_stream_after_chunk and self._stream_connects == 1:
-                    await asyncio.sleep(0.02)
+                if self.always_drop_stream_after_chunk or (
+                    self.drop_first_stream_after_chunk and self._stream_connects == 1
+                ):
+                    await asyncio.sleep(0.01)
                     await ws.close(code=1011, reason="simulated_drop")
                     return
                 await ws.send(json.dumps({
@@ -699,3 +707,45 @@ async def test_peer_links_pair_client_serialized_url_pinned_and_no_secret_logs(
     assert "SUPER-SECRET-BOOTSTRAP-CRED" not in all_logs
     assert "PEER-ACCESS-TOKEN-1" not in all_logs
     assert "PEER-ACCESS-TOKEN-2" not in all_logs
+    warning_logs = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("pin mismatch" in msg.lower() for msg in warning_logs)
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_conflict_id_containing_401_not_misclassified_as_auth_error() -> None:
+    server = _MockT3WsServer()
+    server.project_conflict_mode = "regex_401"
+    async with _run_mock_ws_server(server) as base_url, _ticket_http_client() as http_client:
+        async with T3RpcClient(base_url, "tok", http_client=http_client) as client:
+            pid = await client.ensure_project("/tmp/demo-repo")
+            assert pid == "proj-hermes-a401b2c3"
+
+
+@pytest.mark.asyncio
+async def test_subscribe_stream_reconnect_ceiling_stops_repeated_connect_then_drop() -> None:
+    server = _MockT3WsServer()
+    server.always_drop_stream_after_chunk = True
+    async with _run_mock_ws_server(server) as base_url, _ticket_http_client() as http_client:
+        async with T3RpcClient(
+            base_url,
+            "tok",
+            http_client=http_client,
+            reconnect_max_attempts=3,
+            reconnect_window_s=10.0,
+            reconnect_base_delay_s=0.01,
+        ) as client:
+            with pytest.raises(T3ConnectionError, match="reconnect ceiling exceeded"):
+                _ = [it async for it in client.subscribe_thread("thr-flapping")]
+    # Initial connection + 3 reconnects = 4 total connections, then ceiling tripped.
+    assert len(server.connections) == 4
+
+
+@pytest.mark.asyncio
+async def test_connect_refused_after_explicit_close() -> None:
+    server = _MockT3WsServer()
+    async with _run_mock_ws_server(server) as base_url, _ticket_http_client() as http_client:
+        client = T3RpcClient(base_url, "tok", http_client=http_client)
+        await client.connect()
+        await client.close()
+        with pytest.raises(T3ConnectionError, match="closed"):
+            await client.connect()

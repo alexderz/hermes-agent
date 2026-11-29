@@ -82,12 +82,14 @@ _PROJECT_CONFLICT_RE = re.compile(r"already belongs to project\s+([^\s.\"']+)(?:
 _AUTH_ERROR_KEYWORDS = (
     "unauthorized",
     "unauthenticated",
+    "auth_invalid",
+    "invalid_grant",
     "invalid token",
     "token expired",
     "expired token",
     "authentication failed",
-    "401",
 )
+_AUTH_HTTP_STATUS_RE = re.compile(r"(?i)\bhttp\s+(?:401|403)\b")
 
 
 class T3RpcError(RuntimeError):
@@ -371,8 +373,11 @@ def _is_auth_failure(error_tag: str | None, message: str, error_data: Mapping[st
     status = error_data.get("status") or error_data.get("statusCode")
     if status in {401, 403}:
         return True
-    combined = f"{error_tag or ''} {message}".lower()
-    return any(kw in combined for kw in _AUTH_ERROR_KEYWORDS)
+    combined = f"{error_tag or ''} {message}"
+    combined_lower = combined.lower()
+    if any(kw in combined_lower for kw in _AUTH_ERROR_KEYWORDS):
+        return True
+    return bool(_AUTH_HTTP_STATUS_RE.search(combined))
 
 
 def _extract_ws_status_code(exc: BaseException) -> int | None:
@@ -508,11 +513,16 @@ class T3RpcClient:
         return ws_url, {"Authorization": f"Bearer {token}"}
 
     async def connect(self) -> None:
-        """Establish the WebSocket connection and start the Effect-RPC v2 reader loop."""
+        """Establish the WebSocket connection and start the Effect-RPC v2 reader loop.
+
+        Refuses to reconnect after an explicit ``close()`` call; create a new
+        ``T3RpcClient`` instance instead.
+        """
         async with self._connect_lock:
-            if self._ws is not None and not self._closed:
+            if self._closed:
+                raise T3ConnectionError("T3 RPC client has been closed and cannot be reconnected")
+            if self._ws is not None:
                 return
-            self._closed = False
             ws_url, headers = await self._build_ws_target()
             try:
                 connect_kwargs: dict[str, Any] = {
@@ -742,6 +752,7 @@ class T3RpcClient:
         if self._ws is None:
             await self.connect()
 
+        reconnect_timestamps: list[float] = []
         while True:
             rid = self._alloc_id()
             q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -797,6 +808,15 @@ class T3RpcClient:
             if disconnected:
                 if self._closed:
                     return
+                now = time.monotonic()
+                cutoff = now - self.reconnect_window_s
+                reconnect_timestamps = [ts for ts in reconnect_timestamps if ts >= cutoff]
+                if len(reconnect_timestamps) >= self.reconnect_max_attempts:
+                    raise T3ConnectionError(
+                        f"T3 stream {method} reconnect ceiling exceeded "
+                        f"({self.reconnect_max_attempts} disconnects within {self.reconnect_window_s:.1f}s)"
+                    )
+                reconnect_timestamps.append(now)
                 await self._reconnect_bounded()
                 continue
             return
@@ -1087,8 +1107,15 @@ class T3RpcClient:
                     )
                     if cached is not None:
                         return cached
-                except (T3TokenPinMismatchError, T3TokenExpiredError):
-                    # Pin changed or token expired -> re-pair below.
+                except T3TokenPinMismatchError:
+                    logger.warning(
+                        "Cached T3 peer token pin mismatch for host=%s environment_id=%s; re-pairing against %s",
+                        save_alias,
+                        environment_id,
+                        target_url,
+                    )
+                except T3TokenExpiredError:
+                    # Token expired -> re-pair below.
                     pass
                 except T3TokenStorePermissionError:
                     raise
