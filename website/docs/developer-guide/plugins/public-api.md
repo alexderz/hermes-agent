@@ -233,8 +233,6 @@ with a name allows that one name only.
 | `tools` | `env_passthrough` | session-questions plugin § owner-batch admission and env passthrough |
 | `tools.env_passthrough` | `register_env_passthrough` | session-questions plugin § owner-batch admission and env passthrough |
 | `agent.delegated_runtime` | `DelegatedRuntimeSpec` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
-| `agent.delegated_runtime` | `register_delegated_runtime` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
-| `agent.delegated_runtime` | `unregister_delegated_runtime` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
 | `agent.delegated_runtime` | `get_delegated_runtime` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
 | `agent.delegated_runtime` | `is_delegated_runtime` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
 | `agent.delegated_runtime` | `registered_delegated_api_modes` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |

@@ -345,8 +345,6 @@
       "source": "delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py)",
       "entries": [
         "agent.delegated_runtime:DelegatedRuntimeSpec",
-        "agent.delegated_runtime:register_delegated_runtime",
-        "agent.delegated_runtime:unregister_delegated_runtime",
         "agent.delegated_runtime:get_delegated_runtime",
         "agent.delegated_runtime:is_delegated_runtime",
         "agent.delegated_runtime:registered_delegated_api_modes",

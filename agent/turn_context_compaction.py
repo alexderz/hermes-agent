@@ -232,7 +232,7 @@ def _delegated_runtime_skips_auto_compaction(agent: Any) -> bool:
             ).lower()
             in {"native", "off"}
         )
-    return spec.owns_authoritative_thread or not spec.supports_hermes_compaction
+    return not spec.supports_hermes_compaction
 
 
 _codex_native_auto_compaction = _delegated_runtime_skips_auto_compaction

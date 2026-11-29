@@ -160,17 +160,71 @@ class TestRegistry:
         assert get_delegated_runtime("sample_delegated") is None
         assert unregister_delegated_runtime("sample_delegated") is False
 
-    def test_builtin_cannot_be_overwritten_without_replace(self):
+    def test_builtin_cannot_be_replaced_or_unregistered(self):
+        builtin = get_delegated_runtime("codex_app_server")
+        assert builtin is not None
         spec = DelegatedRuntimeSpec(api_mode="codex_app_server", run_turn=_dummy_turn)
         with pytest.raises(ValueError, match="Built-in delegated runtime"):
             register_delegated_runtime(spec)
+        with pytest.raises(ValueError, match="Built-in delegated runtime"):
+            register_delegated_runtime(spec, replace=True)
+        with pytest.raises(ValueError, match="Built-in delegated runtime"):
+            unregister_delegated_runtime("codex_app_server")
+        with pytest.raises(ValueError, match="Built-in delegated runtime"):
+            unregister_delegated_runtime("CODEX_APP_SERVER", expected=builtin)
+        assert get_delegated_runtime("codex_app_server") is builtin
+
+    @pytest.mark.parametrize(
+        "core_mode",
+        ["chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"],
+    )
+    def test_cannot_register_core_non_delegated_api_modes(self, core_mode):
+        spec = DelegatedRuntimeSpec(api_mode=core_mode, run_turn=_dummy_turn)
+        with pytest.raises(ValueError, match="Core API mode"):
+            register_delegated_runtime(spec)
+        with pytest.raises(ValueError, match="Core API mode"):
+            register_delegated_runtime(spec, replace=True)
+        assert get_delegated_runtime(core_mode) is None
+
+    def test_mutual_exclusion_with_registered_transports(self, cleanup_modes):
+        from agent import transports as transports_mod
+        from agent.transports import register_transport
+
+        class _DummyTransport:
+            pass
+
+        # 1. Delegated runtime cannot claim an api_mode already registered as a transport.
+        custom_transport_mode = "plugin_custom_wire_transport"
+        register_transport(custom_transport_mode, _DummyTransport)
+        try:
+            with pytest.raises(ValueError, match="already registered as a transport"):
+                register_delegated_runtime(
+                    DelegatedRuntimeSpec(api_mode=custom_transport_mode, run_turn=_dummy_turn)
+                )
+            assert get_delegated_runtime(custom_transport_mode) is None
+        finally:
+            transports_mod._REGISTRY.pop(custom_transport_mode, None)
+
+        # 2. Transport cannot claim an api_mode already registered as a delegated runtime.
+        with pytest.raises(ValueError, match="already registered as a delegated runtime"):
+            register_transport("codex_app_server", _DummyTransport)
+
+        cleanup_modes(DelegatedRuntimeSpec(api_mode="custom_delegated_exclusive", run_turn=_dummy_turn))
+        with pytest.raises(ValueError, match="already registered as a delegated runtime"):
+            register_transport("custom_delegated_exclusive", _DummyTransport)
+        assert "custom_delegated_exclusive" not in transports_mod._REGISTRY
 
     def test_thread_safety(self):
         errors: list[Exception] = []
+        stop = threading.Event()
 
         def _worker(idx: int) -> None:
             mode = f"concurrent_delegated_{idx}"
-            spec = DelegatedRuntimeSpec(api_mode=mode, run_turn=_dummy_turn)
+            spec = DelegatedRuntimeSpec(
+                api_mode=mode,
+                run_turn=_dummy_turn,
+                close_session=lambda agent: setattr(agent, f"_closed_{idx}", True),
+            )
             try:
                 for _ in range(25):
                     register_delegated_runtime(spec)
@@ -183,11 +237,22 @@ class TestRegistry:
             finally:
                 unregister_delegated_runtime(mode, expected=spec)
 
+        def _closer() -> None:
+            try:
+                while not stop.is_set():
+                    close_delegated_runtime_sessions(SimpleNamespace())
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        closer = threading.Thread(target=_closer)
+        closer.start()
         threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
+        stop.set()
+        closer.join()
         assert errors == []
 
 
@@ -479,12 +544,39 @@ class TestTraitsAndLifecycle:
             DelegatedRuntimeSpec(
                 api_mode="delegated_hermes_compact",
                 run_turn=_dummy_turn,
-                owns_authoritative_thread=False,
+                owns_authoritative_thread=True,
                 supports_hermes_compaction=True,
             )
         )
         assert _delegated_runtime_skips_auto_compaction(SimpleNamespace(api_mode="delegated_owns_thread")) is True
         assert _delegated_runtime_skips_auto_compaction(SimpleNamespace(api_mode="delegated_hermes_compact")) is False
+
+        # Prepared compaction uses the exact same supports_hermes_compaction trait.
+        from agent.prepared_compaction import PreparedCompaction
+
+        mgr = PreparedCompaction()
+        comp = SimpleNamespace(
+            _micro_compact_enabled=False,
+            awaiting_real_usage_after_compression=False,
+            _fallback_compression_streak=0,
+            last_prompt_tokens=900,
+            threshold_tokens=1000,
+            _summary_failure_cooldown_until=0.0,
+        )
+        blocked_agent = SimpleNamespace(
+            api_mode="delegated_owns_thread",
+            compression_enabled=True,
+            _persist_disabled=False,
+            codex_responses_native_compaction=False,
+        )
+        allowed_agent = SimpleNamespace(
+            api_mode="delegated_hermes_compact",
+            compression_enabled=True,
+            _persist_disabled=False,
+            codex_responses_native_compaction=False,
+        )
+        assert mgr._blocked(blocked_agent, comp, "cli") is True
+        assert mgr._blocked(allowed_agent, comp, "cli") is False
         assert _codex_native_auto_compaction(
             SimpleNamespace(api_mode="codex_app_server", codex_app_server_auto_compaction="native")
         ) is True
@@ -757,14 +849,16 @@ class TestPluginContextRegistration:
         with pytest.raises(ValueError, match="built-in delegated runtime"):
             ctx.register_delegated_runtime(codex_override)
 
+        core_override = DelegatedRuntimeSpec(api_mode="chat_completions", run_turn=_dummy_turn)
+        with pytest.raises(ValueError, match="Core API mode"):
+            ctx.register_delegated_runtime(core_override)
+
     def test_published_plugin_api_entries_resolve(self):
         root = Path(__file__).resolve().parents[2]
         data = json.loads((root / "hermes_cli" / "data" / "plugin_api.json").read_text(encoding="utf-8-sig"))
         entries = {entry for group in data["groups"] for entry in group["entries"]}
         expected = {
             "agent.delegated_runtime:DelegatedRuntimeSpec",
-            "agent.delegated_runtime:register_delegated_runtime",
-            "agent.delegated_runtime:unregister_delegated_runtime",
             "agent.delegated_runtime:get_delegated_runtime",
             "agent.delegated_runtime:is_delegated_runtime",
             "agent.delegated_runtime:registered_delegated_api_modes",
@@ -773,6 +867,9 @@ class TestPluginContextRegistration:
             "agent.turn_recovery:activate_delegated_runtime_fallback",
         }
         assert expected.issubset(entries)
+        # Direct mutators stay private so plugins must go through capability-gated ctx.register_delegated_runtime.
+        assert "agent.delegated_runtime:register_delegated_runtime" not in entries
+        assert "agent.delegated_runtime:unregister_delegated_runtime" not in entries
         for entry in expected:
             mod_name, _, attr = entry.partition(":")
             mod = importlib.import_module(mod_name)

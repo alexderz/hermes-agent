@@ -4008,18 +4008,17 @@ def compress_context(
                 agent, messages, system_message, commit_fence=commit_fence, attempt=attempt, approx_tokens=approx_tokens,
                 task_id=task_id, force=force,
             )
-        if delegated_spec.owns_authoritative_thread or not delegated_spec.supports_hermes_compaction:
-            if not delegated_spec.supports_hermes_compaction:
-                logger.info(
-                    "Skipping Hermes context compression for delegated runtime %s (owns_authoritative_thread=%s)",
-                    delegated_spec.api_mode, delegated_spec.owns_authoritative_thread,
-                )
-                _emit_bypassed_attempt_telemetry(
-                    agent, attempt.started_at, commit_status="skipped",
-                    failure_class="delegated_runtime_unsupported",
-                    approx_tokens=approx_tokens, route=delegated_spec.api_mode, attempt_seed=attempt.seed,
-                )
-                return messages, _existing_system_prompt(agent, system_message)
+        if not delegated_spec.supports_hermes_compaction:
+            logger.info(
+                "Skipping Hermes context compression for delegated runtime %s (owns_authoritative_thread=%s)",
+                delegated_spec.api_mode, delegated_spec.owns_authoritative_thread,
+            )
+            _emit_bypassed_attempt_telemetry(
+                agent, attempt.started_at, commit_status="skipped",
+                failure_class="delegated_runtime_unsupported",
+                approx_tokens=approx_tokens, route=delegated_spec.api_mode, attempt_seed=attempt.seed,
+            )
+            return messages, _existing_system_prompt(agent, system_message)
 
     # All automatic entrypoints honor compressor cooldown/breaker state; hygiene's
     # fresh AIAgent loads the persisted streak via bind_session_state() first.

@@ -38,7 +38,10 @@ class DelegatedRuntimeSpec:
             authoritative conversation thread (Hermes's local transcript is a
             projection).
         supports_hermes_compaction: Whether Hermes's built-in context
-            compressor may summarize/rewrite messages for this runtime.
+            compressor, preflight auto-compaction, and prepared compaction may
+            summarize/rewrite messages for this runtime. Defaults to ``False``
+            (Hermes compaction is skipped consistently across all compaction
+            entry points).
         refuses_checkpoint_required: Whether ``compression.checkpoint_required``
             must fail closed because the runtime compacts its own thread
             without exposing a pre-compaction transcript boundary.
@@ -49,7 +52,16 @@ class DelegatedRuntimeSpec:
             runtime and must either be routed via ``auxiliary.background_review``
             or skipped.
         close_session: Optional teardown callback ``(agent) -> None`` invoked
-            from ``AIAgent.release_clients()`` and ``AIAgent.close()``.
+            from ``AIAgent.release_clients()`` and ``AIAgent.close()``. Because
+            teardown iterates all registered runtimes, implementations MUST be
+            fast, idempotent no-ops when ``agent`` does not hold a session owned
+            by this runtime.
+
+    Note:
+        Delegated runtimes that install interrupt/steer hooks via
+        :func:`agent.interrupt_control.register_delegated_interrupt_hooks`
+        should always invoke the returned disposer in a ``finally`` block when
+        the turn ends.
     """
 
     api_mode: str
@@ -91,6 +103,9 @@ class DelegatedRuntimeSpec:
 _LOCK = threading.RLock()
 _REGISTRY: dict[str, DelegatedRuntimeSpec] = {}
 _BUILTIN_API_MODES: frozenset[str] = frozenset({"codex_app_server"})
+_CORE_NON_DELEGATED_API_MODES: frozenset[str] = frozenset(
+    {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"}
+)
 
 
 def _normalize_mode(api_mode: Any) -> Optional[str]:
@@ -100,25 +115,40 @@ def _normalize_mode(api_mode: Any) -> Optional[str]:
     return normalized or None
 
 
+def _register_builtin_delegated_runtime(spec: DelegatedRuntimeSpec) -> None:
+    """Internal helper used only at module initialization for built-in runtimes."""
+    with _LOCK:
+        _REGISTRY[spec.api_mode] = spec
+
+
 def register_delegated_runtime(
     spec: DelegatedRuntimeSpec, *, replace: bool = False
 ) -> DelegatedRuntimeSpec:
     """Register a :class:`DelegatedRuntimeSpec` under ``spec.api_mode``.
 
     Raises ``TypeError`` if *spec* is not a :class:`DelegatedRuntimeSpec`, or
-    ``ValueError`` if ``spec.api_mode`` is already registered and ``replace`` is
-    ``False`` (or if attempting to replace a built-in runtime).
+    ``ValueError`` if ``spec.api_mode`` is a built-in delegated runtime, a core
+    non-delegated API mode, already registered as a transport, or already
+    registered as a delegated runtime when ``replace`` is ``False``.
     """
     if not isinstance(spec, DelegatedRuntimeSpec):
         raise TypeError("spec must be a DelegatedRuntimeSpec instance")
     mode = spec.api_mode
+    if mode in _BUILTIN_API_MODES:
+        raise ValueError(f"Built-in delegated runtime {mode!r} cannot be registered or replaced")
+    if mode in _CORE_NON_DELEGATED_API_MODES:
+        raise ValueError(f"Core API mode {mode!r} cannot be registered as a delegated runtime")
+    from agent.transports import registered_api_modes
+
+    transport_modes = {
+        m.strip().lower() for m in registered_api_modes() if isinstance(m, str) and m.strip()
+    }
+    if mode in transport_modes:
+        raise ValueError(f"API mode {mode!r} is already registered as a transport")
     with _LOCK:
         existing = _REGISTRY.get(mode)
-        if existing is not None:
-            if mode in _BUILTIN_API_MODES and not replace:
-                raise ValueError(f"Built-in delegated runtime {mode!r} cannot be overwritten")
-            if not replace:
-                raise ValueError(f"Delegated runtime {mode!r} is already registered")
+        if existing is not None and not replace:
+            raise ValueError(f"Delegated runtime {mode!r} is already registered")
         _REGISTRY[mode] = spec
     return spec
 
@@ -128,13 +158,15 @@ def unregister_delegated_runtime(
 ) -> bool:
     """Remove *api_mode* from the delegated-runtime registry.
 
-    When *expected* is given, removal only proceeds if the registered spec is
-    that exact object (identity-safe plugin unload). Returns ``True`` if an
-    entry was removed.
+    Refuses built-in delegated runtimes with ``ValueError``. When *expected* is
+    given, removal only proceeds if the registered spec is that exact object
+    (identity-safe plugin unload). Returns ``True`` if an entry was removed.
     """
     mode = _normalize_mode(api_mode)
     if mode is None:
         return False
+    if mode in _BUILTIN_API_MODES:
+        raise ValueError(f"Built-in delegated runtime {mode!r} cannot be unregistered")
     with _LOCK:
         current = _REGISTRY.get(mode)
         if current is None:
@@ -260,7 +292,7 @@ _CODEX_APP_SERVER_SPEC = DelegatedRuntimeSpec(
     close_session=_close_codex_app_server_session,
 )
 
-register_delegated_runtime(_CODEX_APP_SERVER_SPEC)
+_register_builtin_delegated_runtime(_CODEX_APP_SERVER_SPEC)
 
 
 __all__ = [

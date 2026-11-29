@@ -379,7 +379,7 @@ class PreparedCompaction:
         from agent.delegated_runtime import get_delegated_runtime
         _delegated_spec = get_delegated_runtime(getattr(agent, "api_mode", None))
         if (
-            (_delegated_spec is not None and (_delegated_spec.owns_authoritative_thread or not _delegated_spec.supports_hermes_compaction))
+            (_delegated_spec is not None and not _delegated_spec.supports_hermes_compaction)
             or getattr(agent, "codex_responses_native_compaction", False)
             or getattr(compressor, "_micro_compact_enabled", False)
         ):
