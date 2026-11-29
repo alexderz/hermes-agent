@@ -341,20 +341,36 @@ def test_oauth_external_profile_appears_in_picker_and_oauth_card(monkeypatch, tm
         mcs._canonical_slugs.discard("fake-ext-oauth")
 
 
-def test_run_coro_bounded_does_not_block_on_hung_worker_thread():
-    """When called from an active event loop, a hung worker must not pin the caller past timeout."""
-    import concurrent.futures
+def test_run_coro_bounded_enforces_hard_deadline_on_cancellation_resistant_work():
+    """Both sync and active-loop callers return promptly even when a worker ignores cancellation."""
+    import threading
 
-    async def _hang_forever() -> None:
-        await asyncio.sleep(30)
+    release = threading.Event()
 
-    async def _call_from_running_loop() -> float:
+    async def _uninterruptible_block() -> None:
+        # Blocking wait inside the coroutine cannot be interrupted by asyncio task cancellation.
+        release.wait(timeout=10.0)
+
+    try:
+        # 1. No-running-loop path.
         started = time.monotonic()
         try:
-            t3_catalog._run_coro_bounded(_hang_forever(), timeout_s=0.15)
-        except (TimeoutError, concurrent.futures.TimeoutError):
+            t3_catalog._run_coro_bounded(_uninterruptible_block(), timeout_s=0.1)
+            raise AssertionError("expected TimeoutError")
+        except TimeoutError:
             pass
-        return time.monotonic() - started
+        assert time.monotonic() - started < 1.5
 
-    elapsed = asyncio.run(_call_from_running_loop())
-    assert elapsed < 2.0
+        # 2. Active-event-loop path.
+        async def _call_from_running_loop() -> float:
+            t0 = time.monotonic()
+            try:
+                t3_catalog._run_coro_bounded(_uninterruptible_block(), timeout_s=0.1)
+                raise AssertionError("expected TimeoutError")
+            except TimeoutError:
+                pass
+            return time.monotonic() - t0
+
+        assert asyncio.run(_call_from_running_loop()) < 1.5
+    finally:
+        release.set()

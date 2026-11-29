@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import contextlib
 import logging
 import re
+import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -428,25 +428,47 @@ async def _collect_t3_models_async(
 
 
 def _run_coro_bounded(coro: Any, timeout_s: float) -> Any:
-    """Run an async coroutine synchronously with a hard wall-clock bound.
+    """Run an async coroutine synchronously on a daemon thread with a hard wall-clock bound.
 
-    Uses ``wait=False, cancel_futures=True`` when offloading to a worker pool so a
-    stuck socket or unresponsive thread can never pin the caller past ``timeout_s``.
+    Applies the same caller-side deadline whether or not the caller already owns an
+    event loop, schedules task cancellation if the deadline expires, and uses a daemon
+    thread so cancellation-resistant I/O can never pin the caller or interpreter exit.
     """
-    async def _wrapped() -> Any:
-        return await asyncio.wait_for(coro, timeout=timeout_s)
+    done = threading.Event()
+    state: dict[str, Any] = {"value": None, "error": None, "loop": None, "task": None}
 
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(_wrapped())
+    def _worker() -> None:
+        loop = asyncio.new_event_loop()
+        state["loop"] = loop
+        asyncio.set_event_loop(loop)
+        task: asyncio.Task[Any] | None = None
+        try:
+            task = loop.create_task(coro)
+            state["task"] = task
+            state["value"] = loop.run_until_complete(asyncio.wait_for(task, timeout=timeout_s))
+        except BaseException as exc:
+            state["error"] = exc
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    loop.run_until_complete(asyncio.wait_for(task, timeout=0.5))
+            with contextlib.suppress(Exception):
+                loop.close()
+            done.set()
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="t3-catalog")
-    fut = pool.submit(asyncio.run, _wrapped())
-    try:
-        return fut.result(timeout=timeout_s + 0.5)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    thread = threading.Thread(target=_worker, name="t3-catalog", daemon=True)
+    thread.start()
+    if not done.wait(timeout=timeout_s + 0.5):
+        loop = state.get("loop")
+        task = state.get("task")
+        if loop is not None and task is not None:
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(task.cancel)
+        raise TimeoutError(f"T3 catalog query exceeded hard timeout of {timeout_s:.1f}s")
+    if state["error"] is not None:
+        raise state["error"]
+    return state["value"]
 
 
 def fetch_t3_picker_models(force_refresh: bool = False) -> list[str] | None:
