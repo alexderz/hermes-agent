@@ -6,7 +6,7 @@
  * payload, and closing submits and withdraws nothing.
  */
 
-import { Badge, Button, ErrorState, Input, Skeleton, Textarea, useValue } from '@hermes/plugin-sdk'
+import { Badge, Button, Codicon, ErrorState, Input, Skeleton, Textarea, useValue } from '@hermes/plugin-sdk'
 import { type KeyboardEvent, useEffect, useRef } from 'react'
 
 import type { QuestionRow } from './api'
@@ -23,19 +23,21 @@ import {
   $sessions,
   answerReady,
   bareChoice,
+  batchIdsWith,
   closeDetail,
   detailRow,
   flushDraft,
+  nextQuestionId,
   questionStatus,
   readStage,
   RECOMMENDED_LABEL,
   refreshDetail,
+  saveAndNext,
   type Stage,
   stageDraft,
   stageText,
   type StatusView,
-  submitOne,
-  toggleInclude,
+  submitWithCurrent,
   withdrawQuestion
 } from './store'
 
@@ -300,45 +302,57 @@ function DetailHeader({
 }
 
 function DetailFooter({
-  included,
+  hasNext,
   onBack,
-  onInclude,
-  onSubmit,
-  question,
+  onNext,
+  onSend,
   ready,
+  sendCount,
   sending
 }: {
-  included: boolean
+  hasNext: boolean
   onBack: () => void
-  onInclude: (next: boolean) => void
-  onSubmit: () => void
-  question: string
+  onNext: () => void
+  onSend: () => void
   ready: boolean
+  sendCount: number
   sending: boolean
 }) {
+  const sendLabel = sending
+    ? text.status.sending
+    : ready
+      ? sendCount > 1
+        ? text.detail.saveAndSendCount(sendCount)
+        : text.detail.saveAndSend
+      : sendCount > 0
+        ? text.detail.sendBatchCount(sendCount)
+        : text.detail.saveAndSend
+
   return (
     <div className="shrink-0 border-t border-(--ui-stroke-secondary) p-3">
-      <label className="flex items-center gap-2 text-xs">
-        <input
-          aria-label={`Include in next submit: ${question}`}
-          checked={included}
-          className="size-3.5 accent-primary"
-          disabled={!ready}
-          onChange={event => onInclude(event.target.checked)}
-          type="checkbox"
-        />
-        {text.detail.include}
-        {!ready ? <span className="text-muted-foreground">{text.detail.noAnswer}</span> : null}
-      </label>
-      <div className="mt-2 flex items-center gap-2">
-        <Button onClick={onBack} size="sm" type="button" variant="secondary">
-          {text.detail.backToList}
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <Button onClick={onBack} size="sm" type="button" variant="ghost">
+          <Codicon name="close" size="0.8125rem" />
+          {text.detail.backAction}
         </Button>
-        <Button disabled={!ready || sending} onClick={onSubmit} size="sm" type="button">
-          {sending ? text.status.sending : text.detail.submit}
+        {hasNext ? (
+          <Button disabled={!ready || sending} onClick={onNext} size="sm" type="button" variant="secondary">
+            <Codicon name="save" size="0.8125rem" />
+            {text.detail.nextAction}
+          </Button>
+        ) : null}
+        <Button className="ml-auto" disabled={sendCount === 0 || sending} onClick={onSend} size="sm" type="button">
+          <Codicon name="send" size="0.8125rem" />
+          {sendLabel}
         </Button>
       </div>
-      <p className="mt-1 text-xs text-muted-foreground">{text.detail.submitHelper}</p>
+      <p className="mt-1.5 text-xs text-muted-foreground">
+        {!ready && sendCount === 0
+          ? text.detail.noAnswer
+          : hasNext
+            ? text.detail.submitHelper
+            : text.detail.submitHelperLast}
+      </p>
     </div>
   )
 }
@@ -383,11 +397,11 @@ function handleChoiceKeys(
 export function QuestionDetail() {
   const sessions = useValue($sessions)
   const localDrafts = useValue($localDrafts)
-  const includes = useValue($includes)
   const detailStatus = useValue($detailStatus)
   const snapshot = useValue($detailSnapshot)
   const press = useValue($press)
   const focused = useValue($focusedSession)
+  useValue($includes)
   useValue($canCapture)
 
   const row = detailRow()
@@ -409,9 +423,15 @@ export function QuestionDetail() {
   const draft = localDrafts[row.id] ?? row.draft ?? ''
   const stage = readStage(row, draft)
   const ready = answerReady(row, draft)
-  const included = includes.has(row.id)
-  const sending = press?.state === 'sending' && press.questionIds.includes(row.id)
+  const sending = press?.state === 'sending'
   const open = row.state === 'open'
+  const hasNext = open && nextQuestionId(row.id) !== null
+  const sendCount = open ? batchIdsWith(row.id).length : 0
+
+  const handleBack = () => {
+    flushDraft(row.id)
+    closeDetail()
+  }
 
   const setStage = (next: Stage) => {
     stageDraft(row.id, stageText(row, next))
@@ -447,7 +467,7 @@ export function QuestionDetail() {
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="questions-detail" onKeyDown={onKeyDown}>
       <DetailHeader
-        onBack={closeDetail}
+        onBack={handleBack}
         onWithdraw={() => void withdrawQuestion(row.id)}
         open={open}
         openCount={openCount}
@@ -484,12 +504,12 @@ export function QuestionDetail() {
 
       {open ? (
         <DetailFooter
-          included={included}
-          onBack={closeDetail}
-          onInclude={next => toggleInclude(row.id, next)}
-          onSubmit={() => submitOne(row.id)}
-          question={row.question}
+          hasNext={hasNext}
+          onBack={handleBack}
+          onNext={() => saveAndNext(row.id)}
+          onSend={() => submitWithCurrent(row.id)}
           ready={ready}
+          sendCount={sendCount}
           sending={sending}
         />
       ) : null}

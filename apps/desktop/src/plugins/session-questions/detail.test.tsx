@@ -8,6 +8,7 @@ import {
   $detailId,
   $detailSnapshot,
   $focusedSession,
+  $includes,
   $sessions,
   bindQuestionsApi,
   disposeQuestionsStore,
@@ -123,23 +124,26 @@ describe('the detail renders the stored snapshot whole', () => {
     render(<QuestionDetail />)
 
     expect(screen.getByText('Select all that apply')).toBeTruthy()
-    expect(screen.getAllByRole('checkbox')).toHaveLength(4)
+    expect(screen.getAllByRole('checkbox')).toHaveLength(3)
   })
 })
 
-describe('Include', () => {
-  it('starts disabled and enables once a real answer is staged', async () => {
+describe('detail footer actions', () => {
+  it('replaces the include checkbox with Back and Save & Send when only one question is open', async () => {
     mount(question({ id: 'q1' }))
     render(<QuestionDetail />)
 
-    const include = screen.getByRole('checkbox', { name: /Include in next submit/ }) as HTMLInputElement
+    expect(screen.queryByRole('checkbox', { name: /Include in next submit/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Next' })).toBeNull()
 
-    expect(include.disabled).toBe(true)
+    const send = screen.getByRole('button', { name: 'Save & Send' }) as HTMLButtonElement
+
+    expect(send.disabled).toBe(true)
     expect(screen.getByText('No answer yet')).toBeTruthy()
 
     fireEvent.change(screen.getByPlaceholderText('Type your answer…'), { target: { value: 'Postgres' } })
 
-    await waitFor(() => expect(include.disabled).toBe(false))
+    await waitFor(() => expect(send.disabled).toBe(false))
     await waitFor(() => expect(api.saveDraft).toHaveBeenCalled())
   })
 
@@ -164,15 +168,107 @@ describe('Include', () => {
     await waitFor(() => expect(api.saveDraft).toHaveBeenCalledWith('q1', '["A","C"]'))
   })
 
-  it('does not stage a whitespace-only answer', () => {
+  it('does not enable Save & Send for a whitespace-only answer', () => {
     mount(question({ id: 'q1' }))
     render(<QuestionDetail />)
 
     fireEvent.change(screen.getByPlaceholderText('Type your answer…'), { target: { value: '   ' } })
 
-    const include = screen.getByRole('checkbox', { name: /Include in next submit/ }) as HTMLInputElement
+    const send = screen.getByRole('button', { name: 'Save & Send' }) as HTMLButtonElement
 
-    expect(include.disabled).toBe(true)
+    expect(send.disabled).toBe(true)
+  })
+
+  it('walks through Next to add to the batch, hides Next on the last question, and Save & Send sends the whole batch', async () => {
+    const rows = [
+      question({ choices: ['A1', 'A2'], id: 'q1', question: 'First?' }),
+      question({ choices: ['B1', 'B2'], id: 'q2', question: 'Second?' }),
+      question({ choices: ['C1', 'C2'], id: 'q3', question: 'Third?' }),
+      question({ choices: ['D1', 'D2'], id: 'q4', question: 'Fourth?' })
+    ]
+
+    const submit = vi.fn(async (_pressId: string, questionIds: string[]) => ({
+      data: {
+        batch: {
+          id: 'b-all',
+          native_outcome: '',
+          native_status: '',
+          question_ids: questionIds,
+          refusal: null,
+          state: 'committed'
+        },
+        ok: true
+      },
+      status: 200
+    }))
+
+    api = fakeApi({
+      saveDraft: vi.fn(async (id: string, draft: null | string) => ({
+        data: { ok: true, question: { ...(rows.find(row => row.id === id) ?? rows[0]), draft } },
+        status: 200
+      })),
+      submit
+    })
+    bindQuestionsApi(api)
+
+    $focusedSession.set('s')
+    $sessions.set({ s: session(rows) })
+    $detailId.set('q1')
+    $detailSnapshot.set(rows[0])
+
+    render(<QuestionsPane />)
+
+    // Q1 -> Next adds q1 to batch and opens q2.
+    expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(screen.getAllByRole('radio')[0])
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+
+    expect($includes.get().has('q1')).toBe(true)
+    expect($detailId.get()).toBe('q2')
+    expect(screen.getByRole('heading').textContent).toBe('Second?')
+
+    // Q2 -> Next adds q2 and opens q3.
+    fireEvent.click(screen.getAllByRole('radio')[1])
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    expect($detailId.get()).toBe('q3')
+
+    // Q3 -> Next adds q3 and opens q4.
+    fireEvent.click(screen.getAllByRole('radio')[0])
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    expect($detailId.get()).toBe('q4')
+
+    // On Q4 (last remaining question): Next is hidden; before answering, Send (3) is available.
+    expect(screen.queryByRole('button', { name: 'Next' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Send (3)' })).toBeTruthy()
+
+    // Picking an option on Q4 switches to Save & Send (4) and sends q1..q4 together.
+    fireEvent.click(screen.getAllByRole('radio')[1])
+    const sendAll = screen.getByRole('button', { name: 'Save & Send (4)' })
+
+    fireEvent.click(sendAll)
+
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
+    expect(submit).toHaveBeenCalledWith(expect.any(String), ['q1', 'q2', 'q3', 'q4'], {
+      q1: 'A1',
+      q2: 'B2',
+      q3: 'C1',
+      q4: 'D2'
+    })
+  })
+
+  it('Back flushes a staged option and returns to the list without submitting', async () => {
+    const row = question({ choices: ['Postgres', 'SQLite'], id: 'q1' })
+
+    mount(row)
+    render(<QuestionsPane />)
+
+    fireEvent.click(screen.getAllByRole('radio')[1])
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+
+    expect(screen.queryByTestId('questions-detail')).toBeNull()
+    expect(api.saveDraft).toHaveBeenCalledWith('q1', 'SQLite')
+    expect(api.submit).not.toHaveBeenCalled()
+    expect(api.withdraw).not.toHaveBeenCalled()
   })
 })
 
@@ -262,24 +358,24 @@ describe('closing and settlement', () => {
     expect(api.submit).not.toHaveBeenCalled()
   })
 
-  it('Back to list closes the detail and leaves the question open', () => {
+  it('Back closes the detail and leaves the question open', () => {
     const row = question({ id: 'q1' })
 
     mount(row)
     render(<QuestionDetail />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Back to list' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }))
 
     expect(screen.queryByTestId('questions-detail')).toBeNull()
     expect($sessions.get().s.rows[0].state).toBe('open')
     expect(api.withdraw).not.toHaveBeenCalled()
   })
 
-  it('does not offer Submit this question without an answer', () => {
+  it('does not offer Save & Send without an answer', () => {
     mount(question({ id: 'q1' }))
     render(<QuestionDetail />)
 
-    const submit = screen.getByRole('button', { name: 'Submit this question' }) as HTMLButtonElement
+    const submit = screen.getByRole('button', { name: 'Save & Send' }) as HTMLButtonElement
 
     expect(submit.disabled).toBe(true)
     fireEvent.click(submit)

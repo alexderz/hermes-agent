@@ -869,6 +869,62 @@ export function submitOne(questionId: string): void {
   void submitIds([questionId])
 }
 
+export function nextQuestionId(currentId: string): null | string {
+  const rows = focusedState()?.rows ?? []
+  const includes = $includes.get()
+  const press = $press.get()
+  const blocked = new Set(press?.state === 'unknown' ? press.questionIds : [])
+  const index = rows.findIndex(row => row.id === currentId)
+  const ordered = index >= 0 ? [...rows.slice(index + 1), ...rows.slice(0, index)] : rows
+
+  const candidate = ordered.find(
+    row => row.id !== currentId && row.state === 'open' && !includes.has(row.id) && !blocked.has(row.id)
+  )
+
+  return candidate?.id ?? null
+}
+
+export function batchIdsWith(currentId: string): string[] {
+  const rows = focusedState()?.rows ?? []
+  const includes = $includes.get()
+  const press = $press.get()
+  const blocked = new Set(press?.state === 'unknown' ? press.questionIds : [])
+
+  return rows
+    .filter(
+      row =>
+        row.state === 'open' &&
+        !blocked.has(row.id) &&
+        answerReady(row) &&
+        (includes.has(row.id) || row.id === currentId)
+    )
+    .map(row => row.id)
+}
+
+export function saveAndNext(currentId: string): void {
+  const row = rowFor(currentId)
+
+  if (!row || row.state !== 'open' || !answerReady(row)) {
+    return
+  }
+
+  flushDraft(currentId)
+  toggleInclude(currentId, true)
+
+  const nextId = nextQuestionId(currentId)
+
+  if (nextId) {
+    openQuestion(nextId)
+  } else {
+    closeDetail()
+  }
+}
+
+export function submitWithCurrent(currentId: string): void {
+  flushDraft(currentId)
+  void submitIds(batchIdsWith(currentId))
+}
+
 export function submitSelected(): void {
   const state = focusedState()
   const includes = $includes.get()

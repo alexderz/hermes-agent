@@ -724,7 +724,7 @@ test.describe('questions pane on the real chain', () => {
 
     const promptsBefore = (await readMockPrompts(fixture.mockUrl)).length
 
-    await detail(page).getByRole('button', { name: 'Submit this question' }).click()
+    await detail(page).getByRole('button', { name: 'Save & Send' }).click()
 
     await expect
       .poll(async () => (await ownerInputs(fixture.mockUrl)).length, { timeout: 60_000 })
