@@ -34,6 +34,8 @@ import {
   readThreadScrollResizeMetrics,
   resetPublishedThreadScroll,
   saveThreadScrollPosition,
+  shouldPinThreadViewportShrink,
+  shouldPreserveBottomOnViewportGrow,
   shouldReapplyFrozenThreadScrollOffset,
   THREAD_SCROLL_BOTTOM,
   type ThreadScrollState,
@@ -542,7 +544,14 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // spring can't tell live-token growth from a session-switch bulk relayout, and
   // chasing the latter reads as the view scrolling to random spots before
   // settling. Its refs hang off our own DOM so the sticky human bubbles survive.
-  const { scrollRef, contentRef, isAtBottom, scrollToBottom, stopScroll } = useStickToBottom({
+  const {
+    scrollRef,
+    contentRef,
+    isAtBottom,
+    scrollToBottom,
+    stopScroll,
+    state: stickToBottomState
+  } = useStickToBottom({
     initial: 'instant',
     resize: 'instant',
     targetScrollTop: resolveThreadScrollTarget
@@ -913,56 +922,142 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       return
     }
 
-    // use-stick-to-bottom follows a content resize on the next animation frame,
-    // so a busy streamed turn can grow the content before that callback runs:
-    // the viewport paints at the stale scrollTop, visibly drifting up before
-    // the re-pin (#118482). The RO leg closes that frame, synchronously before
-    // paint.
+    // use-stick-to-bottom follows a content resize on the next animation frame
+    // and never observes scrollRef.current. A busy streamed turn can therefore
+    // paint a frame at the stale scrollTop (#118482), a viewport shrink (mobile
+    // soft keyboard opening) leaves scrollTop frozen above the new bottom, and
+    // a viewport grow (keyboard closing) clamps scrollTop downward so
+    // use-stick-to-bottom's 1ms scroll check misreads it as a user scroll-up.
     const resizeMetrics = () => readThreadScrollResizeMetrics(el, clearanceRef.current)
 
     // ponytail: previous-metrics precision is load-bearing — the predicate must
     // see the frame BEFORE the growth, so a scroll event (which also writes it)
     // can't leave a stale gap that makes a mid-stream resize look like growth.
     let previousResizeMetrics = resizeMetrics()
+    let pendingGrowShield = 0
+    let activeGrowShield = 0
+    let growShieldTimer: number | null = null
 
-    const update = () => {
-      previousResizeMetrics = resizeMetrics()
-      liveScrollStateRef.current = threadScrollStateFromMetrics(el)
+    const clearGrowShieldTimer = () => {
+      if (growShieldTimer !== null) {
+        window.clearTimeout(growShieldTimer)
+        growShieldTimer = null
+      }
     }
 
-    const onResize = () => {
+    // Tell use-stick-to-bottom's 1ms handleScroll check to ignore a downward
+    // scrollTop clamp caused by the viewport growing, for both scroll-before-RO
+    // and RO-before-scroll event orderings.
+    const shieldViewportGrowClamp = (delta: number) => {
+      if (stickToBottomState.resizeDifference === 0) {
+        stickToBottomState.resizeDifference = delta
+        activeGrowShield = delta
+        clearGrowShieldTimer()
+        growShieldTimer = window.setTimeout(() => {
+          growShieldTimer = null
+          pendingGrowShield = 0
+
+          if (stickToBottomState.resizeDifference === delta) {
+            stickToBottomState.resizeDifference = 0
+          }
+
+          if (activeGrowShield === delta) {
+            activeGrowShield = 0
+          }
+        }, 1)
+      }
+    }
+
+    const canPinViewport = () =>
+      (loadSettledRef.current || loadTargetRef.current.kind === 'bottom') &&
+      !el.hasAttribute('data-editing') &&
+      !hasTranscriptTextSelection(el)
+
+    const syncViewportResize = (fromResizeObserver: boolean) => {
       const nextResizeMetrics = resizeMetrics()
 
-      // Same transcript-only metric as the restore loop: a composer-only resize
-      // (every keystroke) grows the clearance spacer, not the rows, so it is
-      // distinguishable from streamed content. The pre-growth metrics hold the
-      // reader's position, so a reader who scrolled up is never yanked back
-      // (#108941); use-stick-to-bottom stays the single scroll owner otherwise.
-      // An open inline edit holds the viewport (beginEditHold), so its growing
-      // bubble is never followed.
-      if (
-        isRunningRef.current &&
-        !el.hasAttribute('data-editing') &&
-        shouldReapplyFrozenThreadScrollOffset(THREAD_SCROLL_BOTTOM, true, previousResizeMetrics, nextResizeMetrics) &&
-        threadScrollStateFromMetrics({ ...previousResizeMetrics, scrollTop: el.scrollTop }).kind === 'bottom' &&
-        !hasTranscriptTextSelection(el)
-      ) {
-        el.scrollTop = threadScrollTargetTop(THREAD_SCROLL_BOTTOM, nextResizeMetrics)
+      if (canPinViewport()) {
+        // Same transcript-only metric as the restore loop: a composer-only
+        // resize (every keystroke) grows the clearance spacer, not the rows, so
+        // it is distinguishable from streamed content. The pre-resize metrics
+        // hold the reader's position, so a reader who scrolled up is never
+        // yanked back (#108941); an open inline edit (beginEditHold) and a
+        // non-collapsed transcript selection hold the viewport too.
+        const shouldPinStreamGrowth =
+          fromResizeObserver &&
+          isRunningRef.current &&
+          shouldReapplyFrozenThreadScrollOffset(THREAD_SCROLL_BOTTOM, true, previousResizeMetrics, nextResizeMetrics) &&
+          threadScrollStateFromMetrics({ ...previousResizeMetrics, scrollTop: el.scrollTop }).kind === 'bottom'
+
+        const shouldPinShrink = shouldPinThreadViewportShrink(previousResizeMetrics, nextResizeMetrics, el.scrollTop)
+
+        if (shouldPinStreamGrowth || shouldPinShrink) {
+          const targetTop = threadScrollTargetTop(THREAD_SCROLL_BOTTOM, nextResizeMetrics)
+
+          if (el.scrollTop !== targetTop) {
+            const previousScrollTop = el.scrollTop
+            el.scrollTop = targetTop
+
+            if (el.scrollTop < previousScrollTop) {
+              stickToBottomState.ignoreScrollToTop = el.scrollTop
+              stickToBottomState.lastScrollTop = el.scrollTop
+            }
+          }
+        } else if (
+          shouldPreserveBottomOnViewportGrow(
+            previousResizeMetrics,
+            { ...nextResizeMetrics, scrollTop: el.scrollTop },
+            liveScrollStateRef.current
+          )
+        ) {
+          const delta = nextResizeMetrics.clientHeight - previousResizeMetrics.clientHeight
+
+          if (fromResizeObserver) {
+            // RO fired before the browser's clamp scroll event: mark this
+            // clamped scrollTop so handleScroll recognizes it when it arrives.
+            stickToBottomState.ignoreScrollToTop = el.scrollTop
+            stickToBottomState.lastScrollTop = el.scrollTop
+            pendingGrowShield = 0
+          } else {
+            // Scroll fired before RO: remember the delta in case a no-op
+            // content ResizeObserver clears resizeDifference to 0 before the
+            // 1ms handleScroll timeout runs.
+            pendingGrowShield = delta
+          }
+
+          shieldViewportGrowClamp(delta)
+        } else if (fromResizeObserver && pendingGrowShield !== 0) {
+          const delta = pendingGrowShield
+          pendingGrowShield = 0
+          shieldViewportGrowClamp(delta)
+        }
+      } else if (fromResizeObserver) {
+        pendingGrowShield = 0
       }
 
       previousResizeMetrics = nextResizeMetrics
       liveScrollStateRef.current = threadScrollStateFromMetrics(el)
     }
 
+    const update = () => syncViewportResize(false)
+    const onResize = () => syncViewportResize(true)
+
     el.addEventListener('scroll', update, { passive: true })
     const observer = new ResizeObserver(onResize)
     observer.observe(content)
+    observer.observe(el)
 
     return () => {
+      clearGrowShieldTimer()
+
+      if (activeGrowShield !== 0 && stickToBottomState.resizeDifference === activeGrowShield) {
+        stickToBottomState.resizeDifference = 0
+      }
+
       el.removeEventListener('scroll', update)
       observer.disconnect()
     }
-  }, [contentRef, paneVisible, scrollRef])
+  }, [contentRef, paneVisible, scrollRef, stickToBottomState])
 
   // Persist the live position on app close, so a reading position survives a
   // quit without a session switch (the switch cleanup below only runs on

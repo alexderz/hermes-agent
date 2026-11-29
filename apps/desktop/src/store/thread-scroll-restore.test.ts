@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  shouldPinThreadViewportShrink,
+  shouldPreserveBottomOnViewportGrow,
   shouldReapplyFrozenThreadScrollOffset,
   threadScrollTargetTop,
   threadScrollTranscriptHeight
@@ -54,5 +56,105 @@ describe('shouldReapplyFrozenThreadScrollOffset', () => {
     const next = { clearanceHeight: 120, clientHeight: 600, scrollHeight: 5600 }
 
     expect(shouldReapplyFrozenThreadScrollOffset(OFFSET, false, previous, next)).toBe(false)
+  })
+})
+
+describe('shouldPinThreadViewportShrink', () => {
+  it('returns true when viewport shrinks while parked at bottom, including short overflowing threads', () => {
+    expect(
+      shouldPinThreadViewportShrink(
+        { clientHeight: 750, scrollHeight: 5000 },
+        { clientHeight: 320, scrollHeight: 5000 },
+        4249
+      )
+    ).toBe(true)
+    expect(
+      shouldPinThreadViewportShrink(
+        { clientHeight: 750, scrollHeight: 750 },
+        { clientHeight: 320, scrollHeight: 500 },
+        0
+      )
+    ).toBe(true)
+  })
+
+  it('returns false for scrolled-up readers, unchanged/growing viewports, and zero-height layouts', () => {
+    expect(
+      shouldPinThreadViewportShrink(
+        { clientHeight: 750, scrollHeight: 5000 },
+        { clientHeight: 320, scrollHeight: 5000 },
+        3450
+      )
+    ).toBe(false)
+    expect(
+      shouldPinThreadViewportShrink(
+        { clientHeight: 750, scrollHeight: 5000 },
+        { clientHeight: 750, scrollHeight: 5168 },
+        4250
+      )
+    ).toBe(false)
+    expect(
+      shouldPinThreadViewportShrink(
+        { clientHeight: 320, scrollHeight: 5000 },
+        { clientHeight: 750, scrollHeight: 5000 },
+        4680
+      )
+    ).toBe(false)
+    expect(
+      shouldPinThreadViewportShrink(
+        { clientHeight: 750, scrollHeight: 5000 },
+        { clientHeight: 0, scrollHeight: 5000 },
+        4250
+      )
+    ).toBe(false)
+    expect(
+      shouldPinThreadViewportShrink(
+        { clientHeight: 0, scrollHeight: 5000 },
+        { clientHeight: 320, scrollHeight: 5000 },
+        0
+      )
+    ).toBe(false)
+  })
+})
+
+describe('shouldPreserveBottomOnViewportGrow', () => {
+  it('returns true only when viewport grew from a parked-at-bottom state and remains clamped at bottom', () => {
+    expect(
+      shouldPreserveBottomOnViewportGrow(
+        { clientHeight: 320 },
+        { clientHeight: 750, scrollHeight: 5000, scrollTop: 4250 },
+        BOTTOM
+      )
+    ).toBe(true)
+    expect(
+      shouldPreserveBottomOnViewportGrow(
+        { clientHeight: 320 },
+        { clientHeight: 750, scrollHeight: 750, scrollTop: 0 },
+        BOTTOM
+      )
+    ).toBe(true)
+  })
+
+  it('returns false when reader was scrolled up, scrolled away during grow, or layout height was zero', () => {
+    expect(
+      shouldPreserveBottomOnViewportGrow(
+        { clientHeight: 320 },
+        { clientHeight: 750, scrollHeight: 5000, scrollTop: 4250 },
+        OFFSET
+      )
+    ).toBe(false)
+    expect(
+      shouldPreserveBottomOnViewportGrow(
+        { clientHeight: 320 },
+        { clientHeight: 750, scrollHeight: 5000, scrollTop: 3500 },
+        BOTTOM
+      )
+    ).toBe(false)
+    expect(
+      shouldPreserveBottomOnViewportGrow(
+        { clientHeight: 0 },
+        { clientHeight: 750, scrollHeight: 5000, scrollTop: 4250 },
+        BOTTOM
+      )
+    ).toBe(false)
   })
 })
