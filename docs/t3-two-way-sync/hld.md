@@ -54,18 +54,21 @@ Operator (Hermes Webapp)                         Operator (T3 sidebar)
 |                                                                                 |
 |  [1] Bundled plugin plugins/t3-provider/                                        |
 |      resident subscribeThread while the gateway is up                           |
-|      reads messages[] from the snapshot / getThreadProjection                   |
-|      decides which rows are T3-originated (watermark + run-id hypothesis)       |
+|      a stream item only wakes orchestration.getThreadProjection                 |
+|      messages[] on the subscribeThread snapshot is unverified                   |
+|      the messages[] suffix walk is the only append set                          |
+|      one ctx.ingest_external_turn per ready T3 turn (watermark + hypothesis)    |
 |        |                                                                        |
-|        | ctx.ingest_external_turn(session_id, rows)                             |
 |        v                                                                        |
 |  [2] Generic seam (new, small, no T3 types)                                     |
-|      SessionStore.append_to_transcript                                          |
-|      if a viewer stream exists: message.start, message.complete                 |
-|      with persisted_turn, then session.info running:false                       |
+|      SessionStore.append_to_transcript (compression reroute)                    |
+|      publish on the session id the row was written to                           |
+|      message.start, message.complete with persisted_turn,                       |
+|      then session.info running:false                                            |
+|      deferred flush runs when authority clears executing                        |
 |        |                                                                        |
 |        v                                                                        |
-|  state.db transcript for that session                                           |
+|  state.db transcript for the post-reroute session                               |
 +---------------------------------------------|-----------------------------------+
                                               | existing paired WebSocket
                                               v
@@ -92,19 +95,19 @@ T3 stays the authority for what was said. Hermes's transcript stays append-only.
 
 `SessionStore.append_to_transcript` is the canonical writer (`gateway/session_transcript.py:160-168`). It follows compression reroutes, retries, and spools. The plugin context does not expose it.
 
-A viewer that did not submit the turn learns of it from `message.start`, then `message.complete` carrying `persisted_turn` (row ids), and `session.info` with `running: false` (`gateway/session_events.py:75-112`, `gateway/session_automation.py:400-410`, `gateway/session_authority.py:527-533`, `gateway/session_settlement_recovery.py:89-108`). The desktop uses `persisted_turn` to drop its live copy of a turn once the stored page holds those row ids (`apps/desktop/src/app/chat/transcript-receipt-turns.ts:14-20`). No new event type is required.
+A viewer that did not submit the turn is shown `message.start`, then `message.complete` carrying `persisted_turn`, then `session.info` with `running: false`. On a gateway turn, `message.complete.persisted_turn` is built by `_persisted_turn` (`gateway/run_turn_runner.py:97-113`). `SessionEvents.publish` is the publisher (`gateway/session_events.py:75-112`). `session.info` running state is the existing publish (`gateway/session_authority.py:527-533`). `gateway/session_automation.py:400-410` is `admission_display`: a `message.start` card for an automation descriptor, and `{}` for every other payload. It is the automation-card precedent only, not this receipt. The desktop drops its live copy of a turn once the stored page holds the receipt's row ids (`apps/desktop/src/app/chat/transcript-receipt-turns.ts:14-20`). That receipt is one prompt plus that turn's rows (`apps/desktop/src/app/chat/transcript-receipt-turns.ts:14-16`). No new event type is required. Whether start-then-complete with no `message.delta` paints both rows in an open Webapp is **unverified** end to end. Trial 1 is that proof.
 
 `publish_execution` is the wrong publisher. It drops the frame unless the session's executing generation matches (`gateway/session_authority.py:1110-1122`). The mirror must not start an execution. It calls `SessionEvents.publish` the same way the claim's `message.start` already does (`gateway/session_authority.py:1272-1279`).
 
 ### What the seam does
 
-One gateway function, reached only through a new `PluginContext` method (name in the LLD: `ingest_external_turn`):
+One gateway function, reached only through a new `PluginContext` method (name in the LLD: `ingest_external_turn`). The plugin makes **one call per T3 turn**, including during gap fill. A call's rows are that turn's prompt plus its assistant row, so `persisted_turn` matches the desktop's one-prompt-plus-its-rows shape (`apps/desktop/src/app/chat/transcript-receipt-turns.ts:14-16`). A whole-suffix catch-up is a series of those calls, in `messages[]` order, not one call.
 
-1. Resolve the session on the gateway's own store. `append_to_transcript` already follows the compression reroute (`gateway/session_transcript.py:160-177`).
-2. If that session's executing stamp is set (`gateway/session_authority.py:1276`, cleared at `gateway/session_authority.py:1401-1402`), write nothing and return `deferred`. See lifecycle for why.
+1. Resolve the session on the gateway's own store. `append_to_transcript` follows the compression reroute and returns the session id the row was written to (`gateway/session_transcript.py:160-177`). `load_transcript` follows the same tip (`gateway/session_transcript.py:637-647`).
+2. If that session's executing stamp is set (`gateway/session_authority.py:1276`, cleared at `gateway/session_authority.py:1401-1402`), keep this call's rows, return `deferred`, and leave the watermark unmoved. The seam has registered a one-shot flush for that session. See lifecycle for why, and for who runs the flush.
 3. For each message dict, skip it when `has_platform_message_id` is already true (`gateway/session_transcript.py:506-519`).
 4. Append through `append_to_transcript`. Today that call discards the row id `messages.append` returns (`gateway/session_transcript.py:443-454`, `persistence/sqlite/conversation/_store/messages.py:316-348`). The patch returns that id to the caller, or returns no id when the write was queued. Existing callers ignore the return value.
-5. When every appended row has an id, and that session has a live event stream, publish `message.start`, then `message.complete` with `text` set to the assistant text and `persisted_turn` naming `row_ids`, `user_row_id`, `user_row_ids`, `final_assistant_row_id`, `complete: true`, and `submission_id` set to the T3 message id. The receipt fields are the ones the desktop already reads (`agent/persisted_turn_receipt.py:42-64`, `apps/desktop/src/app/session/hooks/use-message-stream/receipt-user-rows.ts:10-21`). Then publish `session.info` with `running: false` (`gateway/session_authority.py:527-533`).
+5. When every appended row has an id, and the **post-reroute** session has a live event stream, publish `message.start`, `message.complete`, and `session.info` on that written session id. `message.complete` carries `text` set to the assistant text and `persisted_turn` naming `row_ids`, `user_row_id`, `user_row_ids`, `final_assistant_row_id`, `complete: true`, and `submission_id` set to the T3 user message id. Those are the fields `_persisted_turn` publishes (`gateway/run_turn_runner.py:97-113`) and the desktop reads (`apps/desktop/src/app/chat/transcript-receipt-turns.ts:14-16`, `apps/desktop/src/app/session/hooks/use-message-stream/receipt-user-rows.ts:10-21`). The seam fills the dict from the row ids it just wrote. It does not call `persisted_turn_receipt` (`agent/persisted_turn_receipt.py:42-64`), which assumes an agent-turn cursor. Then publish `session.info` with `running: false` (`gateway/session_authority.py:527-533`), still on the written session id.
 6. When the append returns no id, publish nothing. The plugin does not advance its watermark.
 
 The plugin builds the row dicts. The seam does not parse T3.
@@ -115,10 +118,11 @@ The plugin builds the row dicts. The seam does not parse T3.
 | --- | --- |
 | `hermes_cli/plugin_capabilities.py` | One capability id whose enforcing surface is the new method. Same shape as `delegated_runtime`, which has an empty legacy path because the method is the gate (`hermes_cli/plugin_capabilities.py:56-58`). |
 | `hermes_cli/plugins_context.py` | One method. Bundled plugins are trusted; any other plugin needs the grant. Copy the `delegated_runtime` check (`hermes_cli/plugins_context.py:1010-1040`). |
-| `gateway/session_external_turn.py` | New module. Append, and publish when a stream exists. About 200 lines. |
-| `gateway/session_transcript.py` | `append_to_transcript` returns the new row id, or no id when the row was queued (`gateway/session_transcript.py:160-168`, `gateway/session_transcript.py:443-454`). About 30 lines. |
+| `gateway/session_external_turn.py` | New module. Append, publish on the written session id, retain a deferred per-turn call, and expose the flush the authority invokes. About 230 lines. |
+| `gateway/session_authority.py` | After the only `executing.pop` (`gateway/session_authority.py:1401-1402`), once that `event_stream.lock` block has ended, call the seam's deferred flush for `ref.session_id`. The flush publishes, and `SessionEvents.publish` takes the stream lock (`gateway/session_events.py:77`), so the call stays outside the pop's `with` block. About 20 lines. |
+| `gateway/session_transcript.py` | `append_to_transcript` returns the new row id, or no id when the row was queued, and the session id it wrote (`gateway/session_transcript.py:160-177`, `gateway/session_transcript.py:443-454`). About 30 lines. |
 
-**Size:** about 300 lines of core, no schema change, no desktop change.
+**Size:** about 350 lines of core, no schema change, no desktop change. The earlier ~300-line seam grows by the deferred-flush registry and the authority call beside `executing.pop`.
 
 **Upstreamable:** yes. The seam's arguments are a session id and transcript message dicts. It contains no T3 type, no thread id, and no tag. A fork can carry it if upstream declines.
 
@@ -141,10 +145,7 @@ T3's thread log is the authority for what was said. Hermes stores an append-only
 
 The chat layer is `messages[]` on the thread projection. Each row the study recorded is `{id, role, runId, text, createdAt}` plus the fields the live sample also carried (`createdBy`, `creationSource`, `streaming`, `threadId`). There is **no sequence and no ordinal** on `messages[]`.
 
-The mirror reads that array from:
-
-- the `snapshot` item on `orchestration.subscribeThread`, which takes only `{threadId}` (`plugins/t3-provider/rpc_client.py:1036-1038`) and whose snapshot carries the whole projection (`plugins/t3-provider/projector.py:419-429`);
-- `orchestration.getThreadProjection`, which returns the same projection on demand (`plugins/t3-provider/rpc_client.py:1040-1043`).
+Until Trial 3, catch-up is `orchestration.getThreadProjection`, which returns the projection on demand (`plugins/t3-provider/rpc_client.py:1040-1043`). `orchestration.subscribeThread` takes only `{threadId}` (`plugins/t3-provider/rpc_client.py:1036-1038`). Whether that subscription's snapshot carries `messages[]` is **unverified**. The projector's snapshot handler reads sequence, `thread.tags`, `runs`, and `turnItems` (`plugins/t3-provider/projector.py:419-429` and the `runs` read that follows). It does not read `messages[]`. A snapshot item, like any other stream item, is only a wake: the mirror then calls `getThreadProjection`. The `messages[]` suffix walk is the only append set.
 
 `turnItems[]` and `visibleTurnItems[]` are the working layer (tool calls, reasoning, checkpoints). Slice 1 does not read them for transcript rows. The one-way projector already uses them during a Hermes turn (`plugins/t3-provider/projector.py:598-670`). D4 says whether a later slice mirrors them for a T3-typed turn.
 
@@ -154,61 +155,70 @@ Stream events carry `sequence`. The one-way projector dedupes with `event.sequen
 
 The watermark is the id of the last `messages[]` entry the mirror has **considered**, stored as `t3_binding.mirror_through_message_id`.
 
-On each snapshot or `getThreadProjection`:
+On each `getThreadProjection` (a stream item only causes this read):
 
 1. Find that id in `messages[]` and walk the suffix, in array order.
-2. If the id is absent, do not invent a cursor. Reconcile every id in the array against `platform_message_id` and the origin ledger, then set the watermark to the last id.
+2. If the id is absent, do not invent a cursor. Reconcile every id in the array against `platform_message_id` and the origin ledger, then set the watermark to the last id that this walk is allowed to pass.
+3. A user row whose assistant row is not yet in the array stops the walk. The watermark does not move past it. See the next subsection for when that pair is stored, and for a finished turn that never gains assistant text.
 
-Array order is the order T3 returned. `createdAt` is copied onto the Hermes row (`gateway/session_transcript.py:71-82` keeps a caller timestamp). It is not a sort key, because two rows can share a timestamp and the array is the log the operator sees in T3.
+Array order is the order T3 returned. It is not a sort key. The plugin converts T3 `createdAt` to epoch seconds before `append_to_transcript`. The writer keeps a timestamp only when `coerce_epoch` accepts it (`persistence/sqlite/conversation/_store/rules.py:180-198`): a number, a numeric string, or a `datetime`, inside `0 .. 4_200_000_000` seconds (`EPOCH_MIN` / `EPOCH_MAX`, `persistence/sqlite/conversation/_store/rules.py:174-176`). `_coerce_timestamp` (`persistence/sqlite/conversation/_store/messages_sql.py:95-100`) replaces anything else with the store clock. An ISO string fails `float()` and is replaced. A millisecond epoch sits above that window and is replaced the same way. `gateway/session_transcript.py:71-82` only copies a caller timestamp through, or leaves it unset. It is not the acceptance check. The wire format of T3 `createdAt` is **unverified**. Trial 3 records it.
 
-Whether `messages[]` is itself append-only, and whether a later snapshot rewrites `text` on an existing id, is **unverified**. Trial 3 measures it. If the same id grows, the append-only rule means the first write would freeze a partial. The LLD then waits for that id until a later snapshot shows the run's assistant row unchanged, and Trial 3 is what proves the wait is required.
+Whether `messages[]` is itself append-only, and whether a later projection rewrites `text` on an existing id, is **unverified**. Trial 3 measures it. If the same id grows, the walk waits until a later projection shows that assistant id with the same text, and does not store the user row while the text can still change.
 
 ### Duplicate avoidance
 
 Three checks, in order:
 
 1. **Suffix walk.** Ids at or before the watermark are not considered again.
-2. **`platform_message_id`.** Each mirrored row is stored with `platform_message_id` `t3:` plus the T3 message id. `has_platform_message_id` is a per-session probe (`persistence/sqlite/conversation/_store/messages.py:1888-1897`). A crash that replays the spool and then catch-up both see the row.
+2. **`platform_message_id`.** Each mirrored row is stored with `platform_message_id` `t3:` plus the T3 message id. `has_platform_message_id` is a per-session probe (`persistence/sqlite/conversation/_store/messages.py:1888-1897`). A crash that replays the spool and then catch-up both see the row. A flush that writes before the plugin walks again is considered the same way: the id is already stored, so the walk passes it.
 3. **Origin ledger.** Rows this Hermes session already stored through its own turn are considered and not appended. The discriminator is the next subsection.
 
-The desktop can also paint a live bubble and a stored row for the same turn. `persisted_turn.row_ids` is how it drops the live copy (`apps/desktop/src/app/chat/transcript-receipt-turns.ts:14-20`). The seam always sends that receipt when it publishes.
+The desktop can also paint a live bubble and a stored row for the same turn. `persisted_turn.row_ids` is how it drops the live copy (`apps/desktop/src/app/chat/transcript-receipt-turns.ts:14-20`). The seam always sends that receipt when it publishes, and each receipt is exactly one T3 turn.
 
 ### Run-id discriminator (hypothesis)
 
 `message.dispatch` sends `createdBy="user"` and `creationSource="web"` (`plugins/t3-provider/rpc_client.py:1028-1029`). A live sample of a gateway-dispatched message showed the same pair. Those two fields do not separate a Hermes dispatch from a prompt typed in T3.
 
-The only candidate on the row is `runId`. Today the plugin reads run ids only in memory, to ignore runs that already existed when a Hermes turn started (`plugins/t3-provider/runtime.py:346-357`, `plugins/t3-provider/runtime.py:731-732`). Nothing durable records them. A steer sends `dispatchMode: {type: steer_active, targetRunId}` (`plugins/t3-provider/rpc_client.py:1019-1022`, `plugins/t3-provider/runtime.py:481-484`). Whether that steer stays on the live run is **unverified**. If it does, "skip every message with a run id Hermes has seen" would also skip the operator's earlier T3 prompt on that run, or would copy the assistant text the Hermes turn already stored.
+The only candidate on the row is `runId`. Today the plugin reads run ids only in memory, to ignore runs that already existed when a Hermes turn started (`plugins/t3-provider/runtime.py:346-357`, `plugins/t3-provider/runtime.py:731-732`). The only durable run id a finished Hermes turn records is the single `run_id` `finalize_turn` returns (`plugins/t3-provider/projector.py:929`), copied onto the turn result as `t3_run_id` (`plugins/t3-provider/runtime.py:1007`). That one id is not, by itself, the skip set. A steer sends `dispatchMode: {type: steer_active, targetRunId}` (`plugins/t3-provider/rpc_client.py:1019-1022`, `plugins/t3-provider/runtime.py:481-484`). Whether that steer stays on the live run is **unverified**. If it does, skipping only `t3_run_id` can miss the run whose assistant text Hermes already stored, or skipping every run Hermes has ever seen can drop the operator's earlier T3 prompt on that run.
 
-Provisional rule, locked or replaced by Trial 2, not before:
+Trial 2 defines the skip set. Until that probe, the LLD does not freeze a rule. The binding key reserved for the set is `t3_binding.projected_run_ids`. The provisional contents, which Trial 2 replaces or keeps, are:
 
 - On launch and on `message.dispatch`, persist the `messageId` this plugin minted (`plugins/t3-provider/rpc_client.py:941`, `plugins/t3-provider/rpc_client.py:1027`) in `t3_binding.origin_message_ids`. A `messages[]` row with that id is never mirrored.
-- When a Hermes turn finishes, persist the run ids the projector actually folded into the transcript (`plugins/t3-provider/runtime.py:1007`, `plugins/t3-provider/projector.py:876-933`) in `t3_binding.projected_run_ids`. An assistant `messages[]` row with one of those run ids is never mirrored.
-- A `steer_active` does not by itself add the target run to `projected_run_ids`. The end-of-turn walk adds a run id only when this turn's projector stored that run's assistant text. Trial 2 is what shows whether a reused run is in that set.
-- Every other `messages[]` row in the suffix is T3-originated and is appended.
+- When a Hermes turn finishes, copy `t3_run_id` into `projected_run_ids` only if Trial 2 shows that this turn's projector stored that run's assistant text. A `steer_active` does not by itself add `targetRunId`. Trial 2 is what shows whether a reused run belongs in the set.
+- An assistant `messages[]` row whose `runId` is in the skip set Trial 2 defines is never mirrored.
+- Every other `messages[]` row in the suffix is T3-originated and is eligible for the per-turn append below.
 
 Ids already behind the watermark are dropped from `origin_message_ids` so the JSON stays the size of the gap, not the size of the thread's whole life. `projected_run_ids` is pruned the same way once every message with that run id is behind the watermark.
 
+### When a user row is stored
+
+A stream item never appends. It wakes `getThreadProjection`. The suffix walk then groups ready T3 turns and makes one `ingest_external_turn` call per turn.
+
+A user row is stored only in the same call as its assistant row, and only when that assistant row is already in `messages[]` with non-empty `text`. While the assistant id is absent, the user row stays out of the transcript and the watermark stops in front of it. If Trial 3 shows that `text` on an assistant id can still change, the same hold applies until a later projection repeats that id and that text. The user row is not written while the assistant id or its text can still change.
+
+A finished turn that never gains assistant text is different. If a later projection shows the next `messages[]` row is another user row, or shows an assistant row for this turn whose `text` is empty, the unanswered user row is considered and not stored, and the watermark moves past it. Storing it would leave a user row that the next prompt cannot follow with an assistant row.
+
+`load_transcript` applies alternation repair on the model read (`gateway/session_transcript.py:649-653`; the comment at `gateway/session_transcript.py:650` says this heals a durable user/user wedge). That read calls `repair_message_sequence` (`persistence/sqlite/conversation/_store/messages.py:1650-1656`). The user pass merges consecutive plain-text user rows into one and joins their content with a blank line (`session_rules/turns.py:1304-1331`). The stored rows are not rewritten. The display resume read asks for `repair_alternation=False` (`persistence/sqlite/conversation/_store/messages.py:1681-1683`), so this fusion is the model replay, not a claim about the Webapp's stored-row paint. This design does not add a repair pass. It avoids the wedge: the lone user row is not stored. D5 records what the operator sees instead.
+
 ### Order when the two sides overlap
 
-The transcript is append-only. Rows already stored stay where they are. A T3-originated row appended afterwards keeps its T3 `createdAt`. The mirror never rewrites history to match T3's array. In the overlap, the reading order in Hermes can differ from T3. That is accepted.
-
-`load_transcript` applies alternation repair on read (`gateway/session_transcript.py:649-653`). That is existing read behavior. This design does not add a repair pass.
+The transcript is append-only. Rows already stored stay where they are. A T3-originated row appended afterwards keeps the epoch seconds the plugin converted from T3 `createdAt`, when `coerce_epoch` accepts them. The mirror never rewrites history to match T3's array. In the overlap, the reading order in Hermes can differ from T3. That is accepted.
 
 ### Row shape
 
-For each accepted `messages[]` row:
+For each accepted `messages[]` row that the per-turn rule stores:
 
 | Hermes field | Value |
 | --- | --- |
 | `role` | `user` or `assistant`, copied from the T3 row |
 | `content` | `text` |
-| `timestamp` | T3 `createdAt`, when it parses as a time. Otherwise the store's clock (`gateway/session_transcript.py:71-82`) |
+| `timestamp` | Epoch seconds the plugin converted from T3 `createdAt`. `_coerce_timestamp` keeps it only when `coerce_epoch` accepts it (`persistence/sqlite/conversation/_store/messages_sql.py:95-100`, `persistence/sqlite/conversation/_store/rules.py:180-198`). An ISO string or a millisecond count is replaced by the store clock. |
 | `platform_message_id` | `t3:` + T3 message id |
 | `display_metadata` | `{t3_origin: {message_id, thread_id, run_id}}` |
 
 `display_kind` is left unset, so the row is an ordinary chat bubble. `display_metadata` is stripped before a model call (`agent/message_metadata.py:48-56`), so the next Hermes turn sees normal user and assistant text. The Webapp does not render `t3_origin` in Slice 1. The field is there so a later paint can show "typed in T3" without a migration.
 
-A T3 row with empty `text` is considered and not appended. A tool-only turn therefore leaves the user prompt and no assistant bubble. D5 is the decision to add a status row later.
+An assistant row with empty `text` is not appended, and neither is its user row (see above). A tool-only turn therefore leaves no bubble in Hermes. D5 is that choice.
 
 ## Lifecycle
 
@@ -218,29 +228,29 @@ The plugin starts the mirror from `register()` via `spawn_task` (`plugins/t3-pro
 
 On start, list session ids whose `model_config` contains `t3_binding` (`persistence/sqlite/conversation/_store/model_config.py:35-41`). Keep a binding that has `thread_id`, `host`, and `environment_id` (`plugins/t3-provider/runtime.py:778-791`). Do not create bindings for threads that have none. Slice 1 does not adopt T3-started threads.
 
-One paired client per host, one `subscribeThread` per bound thread. The client already multiplexes subscriptions on one socket (`plugins/t3-provider/rpc_client.py:746-759`). A binding whose host is a peer uses the same `peerLinks.pairClient` path a turn uses (`plugins/t3-provider/rpc_client.py:1063-1081`). `peerLinks.subscribeThread` remains the read-only fallback (`plugins/t3-provider/rpc_client.py:1163-1171`).
+One paired client per host, one `subscribeThread` per bound session. The client already stores streams by request id (`plugins/t3-provider/rpc_client.py:746-759`), so one socket holding two subscriptions looks capable. Whether the server keeps both healthy is **unverified**. Trial 3 includes that two-subscription check. A binding whose host is a peer uses the same `peerLinks.pairClient` path a turn uses (`plugins/t3-provider/rpc_client.py:1063-1081`). `peerLinks.subscribeThread` remains the read-only fallback (`plugins/t3-provider/rpc_client.py:1163-1171`).
 
 ### While the gateway is up
 
-The subscription's first snapshot is the catch-up. Later `event` items are the live path. The mirror re-reads with `getThreadProjection` when it needs the authoritative array (the one-way turn already does this at the end of a turn, `plugins/t3-provider/runtime.py:962-971`).
+A stream item (`snapshot` or `event`) only wakes `getThreadProjection`. The mirror does not append from the stream item. The `messages[]` suffix walk is the only append set. `messages[]` on the snapshot stays **unverified** until Trial 3, so the snapshot is not the catch-up source. The one-way turn already re-reads the projection at the end of a turn (`plugins/t3-provider/runtime.py:962-971`).
 
-A finished T3-originated turn is appended and, if a viewer stream exists, published as one `message.start` / `message.complete` pair. The open Webapp shows the session busy for that pair and then the stored rows. Token deltas are not forwarded. Sending `message.delta` sets `sawAssistantPayload`, and the desktop then skips the stored-history hydrate that is what brings in the user row (`apps/desktop/src/app/session/hooks/use-message-stream/index.ts:1156-1178`). Whether start-then-complete with no deltas actually paints both rows is **unverified** end to end. Trial 1 is the proof. `bindReceiptUserRows` only stamps ids onto user bubbles that are already on screen (`apps/desktop/src/app/session/hooks/use-message-stream/receipt-user-rows.ts:26-44`). It does not create the prompt.
+Each ready T3-originated turn is one `ingest_external_turn` call. If a viewer stream exists on the post-reroute session, that call publishes one `message.start` / `message.complete` pair whose `persisted_turn` is that prompt plus its rows, then `session.info` with `running: false`. The open Webapp shows the session busy for that pair and then the stored rows. Token deltas are not forwarded. Sending `message.delta` sets `sawAssistantPayload`, and the desktop then skips the stored-history hydrate that is what brings in the user row (`apps/desktop/src/app/session/hooks/use-message-stream/index.ts:1156-1178`). Whether start-then-complete with no deltas actually paints both rows is **unverified** end to end. Trial 1 is the proof. `bindReceiptUserRows` only stamps ids onto user bubbles that are already on screen (`apps/desktop/src/app/session/hooks/use-message-stream/receipt-user-rows.ts:26-44`). It does not create the prompt.
 
 If no viewer stream exists, the seam still appends. The next open of that session reads the store (`gateway/session_transcript.py:637-653`).
 
 ### Gateway restart
 
-Plugin `register()` runs, discovery runs, `getThreadProjection` runs, the suffix is appended. A viewer that reconnects after the append loads the stored transcript. Live events during the downtime are gone with the process; the projection is the catch-up. `spawn_task` does not survive the restart, and it does not need to.
+Plugin `register()` runs, discovery runs, `getThreadProjection` runs, and each ready turn in the suffix is appended as its own ingest call. A viewer that reconnects after the append loads the stored transcript. Live events during the downtime are gone with the process; the projection read is the catch-up. `spawn_task` does not survive the restart, and it does not need to.
 
 ### Hermes viewer reconnect
 
-The viewer asks for frames since its cursor (`gateway/session_events.py:114-124`). If the ring still has the mirror's `message.complete`, the viewer replays it. If the ring was evicted, `snapshot_required` is set and the viewer loads the transcript. The rows are already stored, so the reconnect does not depend on the ring. This is existing viewer behavior. Trial 1 includes a reconnect after the append.
+The viewer asks for frames since its cursor (`gateway/session_events.py:114-124`). If the ring still has the mirror's `message.complete`, the viewer replays it. If the ring was evicted, `snapshot_required` is set and the viewer loads the transcript. The rows are already stored, so the reconnect does not depend on the ring. This is existing viewer behavior. Trial 1 includes a reconnect after the append. That a viewer loads the transcript when `snapshot_required` is set is **unverified** beyond the flag itself (`gateway/session_events.py:126-138`).
 
 ### Offline gap
 
 `subscribeThread` reconnects inside the client's existing budget: `reconnect_max_attempts` (default 3) inside `reconnect_window_s` (default 15 seconds) (`plugins/t3-provider/config.py:54-55`, `plugins/t3-provider/rpc_client.py:644-674`, `plugins/t3-provider/rpc_client.py:808-820`). When that ceiling trips, the stream raises and this subscription ends. The mirror starts a new `subscribeThread` on the next pass of its task. That reuses the budget the turn client already has. It is not a new cap. Removing the re-arm means catch-up happens on gateway start and on the next Hermes turn only, and an idle session misses T3 turns until then.
 
-The new subscription's snapshot is the gap fill. There is no `since` parameter to resume from (`plugins/t3-provider/rpc_client.py:1036-1038`).
+The new subscription is a wake. Catch-up is `getThreadProjection`. There is no `since` parameter on `subscribeThread` (`plugins/t3-provider/rpc_client.py:1036-1038`). Gap fill still uses one `ingest_external_turn` call per ready T3 turn.
 
 ### Mid-turn
 
@@ -248,13 +258,15 @@ If the operator sends from Hermes while a T3 run is active, the existing turn st
 
 The mirror does not write into that turn's memory and does not take the turn lease. An ordinary append with no lease holder is allowed even while a lease is held (`persistence/sqlite/conversation/_store/messages.py:132-179` checks the lease only when a holder is passed or `reject_active_turn_lease` is set; `append_to_transcript` passes neither, `gateway/session_transcript.py:443-454`). Writing anyway would place T3 rows between the live turn's rows and would publish `message.start` into a stream the desktop treats as a new turn (`apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts:201-241`).
 
-So while `executing` is set for that session, the seam returns `deferred` and the watermark does not move. The plugin flushes when its own Hermes turn returns (it updates `projected_run_ids` first, then ingests) and on the next T3 event. The flushed rows append after whatever the Hermes turn stored, with their T3 timestamps. Reading order can differ from T3. Removing the deferral means deleting that one check, at the cost of interleaving and a second busy state on the open Webapp.
+So while `executing` is set for that session, the seam keeps the call's rows, returns `deferred`, and the watermark does not move. There is no hook on the pop today (`gateway/session_authority.py:1401-1402`). The core patch adds one: the seam's deferred flush runs after that pop, outside the `event_stream.lock` block. The Hermes turn writes `projected_run_ids` (as Trial 2 defines it) before it returns, so the flush sees the skip set. The flush then performs the append and the publish. If the session is executing again, the flush stays deferred. Deferred rows do not wait for the next T3 event. The next stream item is only a wake for a new projection read. No timer is added.
 
-A Hermes turn that is not the T3 runtime (for example an automation wake on the same session) also holds `executing`. The mirror stays deferred until that stamp clears or the next T3 event finds it clear. No timer is added.
+The flushed rows append after whatever the Hermes turn stored, with their converted T3 timestamps. Reading order can differ from T3. Removing the deferral means deleting that one check, at the cost of interleaving and a second busy state on the open Webapp.
+
+A Hermes turn that is not the T3 runtime (for example an automation wake on the same session) also holds `executing`. The same flush runs when that stamp clears.
 
 ### T3 server down
 
-The subscription hits the existing reconnect ceiling and the mirror retries as above. The operator sees the last rows that were successfully mirrored. Typing in T3 is visible in T3 immediately and in Hermes after the next successful snapshot. No dialog is added. The gateway log records the connection error the client already raises (`plugins/t3-provider/rpc_client.py:814-818`).
+The subscription hits the existing reconnect ceiling and the mirror retries as above. The operator sees the last rows that were successfully mirrored. Typing in T3 is visible in T3 immediately and in Hermes after the next successful projection read. No dialog is added. The gateway log records the connection error the client already raises (`plugins/t3-provider/rpc_client.py:814-818`).
 
 ### Token expired
 
@@ -270,7 +282,7 @@ A not-found error is the one the turn path already classifies (`plugins/t3-provi
 
 ### Harness error
 
-With D5 accepted, a failed run contributes only the `messages[]` text it actually has. The operator sees the prompt and any assistant text in Hermes, and the failure itself in T3. An empty assistant `text` produces no assistant bubble and no error card in Hermes.
+With D5 accepted, a run that contributes no assistant text contributes no rows. The unanswered user row is considered and not stored, so the model read does not later fuse it into the next prompt. The operator sees nothing new in Hermes for that turn. The failure itself stays in T3.
 
 ## Visibility and the tag
 
@@ -288,7 +300,7 @@ Removing the plugin's tag does not remove the tag from T3 settings. A thread tha
 
 ## Trust boundaries
 
-This path writes into a session's transcript and publishes events to that session's viewers.
+This path writes into a session's transcript and publishes events to that session's viewers. The session id on those events is the id the row was written to, after compression reroute.
 
 **The boundary is the gateway process.** The gateway can already append to any session it stores and can already publish on any live stream. The seam is that same write, offered as one method.
 
@@ -296,9 +308,9 @@ This path writes into a session's transcript and publishes events to that sessio
 
 **The real limit.** Bundled plugins run in the gateway process. Under `plugins.isolation: host`, only non-bundled plugins move to the plugin host (`hermes_cli/plugins_loader.py:673-676`). An in-process plugin can import the store and write without the method. The capability stops a caller that only has `PluginContext`, and it stops a plugin that is actually running in the isolated host. It does not stop a bundled plugin that reaches around the method. No session allow-list and no privilege broker is added on top of that. A broker the gateway's own writer does not apply would be theater.
 
-The plugin's own rule, which is a product invariant and not the security boundary: it calls the seam only for a session id returned by the `t3_binding` scan, and only with rows taken from that binding's thread.
+The plugin's own rule, which is a product invariant and not the security boundary: it calls the seam only for a session id returned by the `t3_binding` scan, and only with rows taken from that binding's thread. One call is one T3 turn.
 
-Viewers of the target session already receive whatever this gateway publishes. The seam does not publish to any other session.
+Viewers of the target session already receive whatever this gateway publishes. The seam does not publish to any other session, including the pre-reroute id when the write landed on the compression tip.
 
 **Credentials.** The mirror uses the paired client token the plugin already stores at mode `0600`. It does not read a new credential file and it does not loosen home-directory permissions. Peer access uses the existing `peerLinks.pairClient` exchange (`plugins/t3-provider/rpc_client.py:1073-1081`). No new network listener.
 
@@ -312,7 +324,7 @@ All new mirror state lives in the existing `sessions.model_config["t3_binding"]`
 | --- | --- |
 | `mirror_through_message_id` | Watermark. Absent until the first successful consideration. |
 | `origin_message_ids` | Message ids this plugin minted and has not yet walked past. |
-| `projected_run_ids` | Run ids whose assistant text this session's Hermes turn already stored. Hypothesis until Trial 2. |
+| `projected_run_ids` | Skip set that Trial 2 defines. Today the only durable run id on a finished Hermes turn is `t3_run_id`, the single `run_id` from `finalize_turn`. |
 | `tag_cleared` | The one-shot untag has succeeded. |
 
 `last_sequence` stays the stream cursor. It is not reused as the chat watermark.
@@ -333,7 +345,7 @@ Disposable only: one throwaway T3 project and thread, one disposable Hermes home
 
 ### 1. Idle append paints both rows
 
-**Setup.** Disposable Hermes home, one idle session, one Webapp connected to that session and left open. From the gateway process, append one user row and one assistant row through `SessionStore.append_to_transcript`, then publish `message.start`, `message.complete` with `persisted_turn` naming both row ids, and `session.info` with `running: false`. Do not send `message.delta`.
+**Setup.** Disposable Hermes home, one idle session, one Webapp connected to that session and left open. From the gateway process, append one user row and one assistant row through `SessionStore.append_to_transcript`, then publish `message.start`, `message.complete` with `persisted_turn` naming both row ids, and `session.info` with `running: false`, all on the session id the append wrote. Do not send `message.delta`. The receipt is one prompt plus those rows (`apps/desktop/src/app/chat/transcript-receipt-turns.ts:14-16`).
 
 **Measure.** Both rows visible in the open Webapp without a reload and without a further send. Exactly one copy of each after the hydrate. Reload and a viewer reconnect show the same two rows. `state.db` has those two row ids.
 
@@ -343,17 +355,17 @@ Disposable only: one throwaway T3 project and thread, one disposable Hermes home
 
 **Setup.** Disposable thread. Dispatch one message through the Hermes turn path. In the T3 web UI, type a second message while Hermes is idle. Then, on a fresh disposable thread, start a run from the T3 web UI and, while it is active, send a Hermes follow-up so the turn takes the steer path (`plugins/t3-provider/runtime.py:476-508`).
 
-**Measure.** For each `messages[]` row, record `id`, `role`, `runId`, `createdBy`, `creationSource`, and the stream events (`message.appended`, `run.*`). Record the `messageId` Hermes minted and the `targetRunId` the steer sent.
+**Measure.** For each `messages[]` row, record `id`, `role`, `runId`, `createdBy`, `creationSource`, and the stream events (`message.appended`, `run.*`). Record the `messageId` Hermes minted, the `targetRunId` the steer sent, and the single `t3_run_id` the turn result copied from `finalize_turn` (`plugins/t3-provider/projector.py:929`, `plugins/t3-provider/runtime.py:1007`).
 
-**Kill.** If the T3-typed prompt has no `runId`, no message `id`, and no stream event, the mirror cannot be event-driven. The design falls back to polling `getThreadProjection` on the resident task, and that fallback is written into the LLD before build. If the steer reuses the live run and the Hermes transcript already contains that run's assistant text, `projected_run_ids` must include that run or the mirror will double-write. The LLD writes the skip rule to match this probe, not the provisional rule above.
+**Kill.** If the T3-typed prompt has no `runId`, no message `id`, and no stream event, the mirror cannot be event-driven. The design falls back to polling `getThreadProjection` on the resident task, and that fallback is written into the LLD before build. This probe defines the skip set (`projected_run_ids`). If the steer reuses the live run and the Hermes transcript already contains that run's assistant text, the skip set must include that run or the mirror will double-write. The LLD writes the skip rule from this probe. Today's single `t3_run_id` is the input, not the rule.
 
 ### 3. Gap with no subscriber, then snapshot versus projection
 
-**Setup.** Disposable thread. Stop every Hermes subscriber. Type one prompt in T3 and let the run finish. Then `subscribeThread`, and separately call `getThreadProjection`.
+**Setup.** Disposable thread. Stop every Hermes subscriber. Type one prompt in T3 and let the run finish. Then `subscribeThread`, and separately call `getThreadProjection`. On the same disposable client, open a second `subscribeThread` for a second bound thread (`plugins/t3-provider/rpc_client.py:746-759`).
 
-**Measure.** Diff the snapshot's `messages[]` against `getThreadProjection`'s `messages[]` (ids, roles, text, order). Note whether `text` on an id changes between an in-progress snapshot and the finished projection. Note whether the finished user and assistant rows are present even though no subscriber existed during the run.
+**Measure.** Diff `getThreadProjection`'s `messages[]` against whatever `messages[]` the snapshot actually carries (ids, roles, text, order), and record that the snapshot field is **unverified** until this diff. Note whether `text` on an id changes between an in-progress read and the finished projection. Note whether the finished user and assistant rows are present even though no subscriber existed during the run. Record the raw `createdAt` wire format for each row: epoch seconds, epoch milliseconds, a numeric string, or an ISO string. Record whether both `subscribeThread` calls still deliver, and whether `getThreadProjection` on that same client still returns after the second subscribe.
 
-**Kill.** If the snapshot omits rows that `getThreadProjection` has, catch-up after subscribe is a projection read, not the snapshot alone. If `text` on a stable id changes after the first observation, the LLD waits for a stable text before appending that id (see authority). If neither call returns the T3-typed rows, Slice 1 has no catch-up path and stops.
+**Kill.** If the snapshot omits rows that `getThreadProjection` has, catch-up stays a projection read, which is already the rule until this probe says otherwise. If `text` on a stable id changes after the first observation, the LLD waits for a repeated text before appending that turn (see authority). If neither call returns the T3-typed rows, Slice 1 has no catch-up path and stops. If the second subscription stalls or drops the first, the LLD uses one client connection per bound session. Server-side health of more than one `subscribeThread` on one socket stays **unverified** until this check.
 
 ### 4. Untagged thread is visible, and a tag clears
 
@@ -374,24 +386,26 @@ Disposable only: one throwaway T3 project and thread, one disposable Hermes home
 
 ## Risks
 
-- **Trial 2 overturns the run-id rule.** Cost is an LLD edit of the skip set, not a schema change. The ledger keys are the same.
+- **Trial 2 overturns the run-id rule.** Cost is an LLD edit of the skip set, not a schema change. The ledger keys are the same. Today's only durable signal is the single `t3_run_id`.
 - **Trial 1 shows the user row does not paint.** D3's fallback is a desktop hydrate. Until then the core seam is still the right write path.
-- **`message.start` during a live Hermes turn.** The deferral exists so this does not happen. A bug that publishes anyway resets the open stream (`apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts:201-241`). The item test publishes only when `executing` is clear.
+- **`message.start` during a live Hermes turn.** The deferral exists so this does not happen. A bug that publishes anyway resets the open stream (`apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts:201-241`). The item test publishes only when `executing` is clear, and the deferred flush runs only after the pop.
 - **T3 nightly protocol churn.** Unknown snapshot fields are ignored. All T3 parsing stays in `plugins/t3-provider/`.
 - **`model_config` growth during a long offline gap.** Pruning ids behind the watermark is part of the same item as the watermark. No migration is waiting if that prune is late.
 - **Version skew between the primary T3 server and a peer.** The mirror uses the client the turn path already uses. A peer that cannot `subscribeThread` uses `peerLinks.subscribeThread` (`plugins/t3-provider/rpc_client.py:1163-1171`). If both fail, that binding is logged and skipped until the next pass.
+- **One `subscribeThread` per bound session on one multiplexed client.** The client can hold the streams (`plugins/t3-provider/rpc_client.py:746-759`). Server-side health of two subscriptions on that socket is **unverified**. If Trial 3's two-subscription check fails, the LLD switches to one client connection per bound session.
 
 ## Alternatives rejected
 
 - **Option B, a T3 mirror inside the gateway.** The gateway would own sockets, snapshots, run ids, and tags. That duplicates `plugins/t3-provider/` and cannot upstream as a generic feature. The plugin is already the T3 client.
-- **Option C, automation admission.** `admit_automation` inserts a queued turn that the drain executes (`gateway/session_automation.py:696-712`, `gateway/session_authority.py:1382-1402`). The viewer events are right; the machine behind them runs the model. A mirrored reply is already written.
+- **Option C, automation admission.** `admit_automation` inserts a queued turn that the drain executes (`gateway/session_automation.py:696-712`, `gateway/session_authority.py:1382-1402`). `admission_display` (`gateway/session_automation.py:400-410`) is a card for that admission. The viewer receipt on a finished turn is `_persisted_turn` (`gateway/run_turn_runner.py:97-113`). The machine behind admission runs the model. A mirrored reply is already written.
 - **`register_idle_task` as the live loop.** The floor is one hour and the scheduler waits for idle (`hermes_cli/plugins_idle_tasks.py:40`, `hermes_cli/plugins_idle_tasks.py:377-388`).
-- **`spawn_task` with no catch-up.** The task dies on unload and on process exit (`hermes_cli/plugins_context.py:245-246`). Restart catch-up is still required.
+- **`spawn_task` with no catch-up.** The task dies on unload and on process exit (`hermes_cli/plugins_context.py:245-246`). Restart catch-up is still required. A deferred ingest also cannot live only on that task: `executing` clears with no plugin hook unless the authority calls the seam's flush.
 - **The worker `append_messages_batch` facade.** It does not open the canonical store (`agent/runtime_session_store.py:1-2`).
 - **Rewriting the transcript so Hermes's order matches T3.** That fights compression reroute and loses rows that are already stored.
-- **A new event type.** `message.start` and `message.complete` with `persisted_turn` are the viewer contract (`gateway/session_automation.py:400-410`).
+- **A new event type.** `message.complete.persisted_turn` is already what a finished gateway turn publishes (`gateway/run_turn_runner.py:97-113`).
 - **Editing T3 `hiddenThreadTags`.** Visibility is the absence of the tag on the thread. The setting stays.
 - **A session allow-list in front of the seam.** The gateway writer has no such list. See trust boundaries.
+- **Waiting for the next T3 event to flush a deferred turn.** `executing` is cleared at `gateway/session_authority.py:1401-1402` with no existing hook. Rows would sit unseen until another stream item arrived.
 
 ## Decisions for the operator
 
@@ -399,19 +413,19 @@ Answer by number. Each recommendation is what the build will do if you accept it
 
 ### D1. Where the mirror runs
 
-**Recommendation:** option A. The plugin subscribes and decides which rows are new. A generic gateway seam appends them with `SessionStore.append_to_transcript` and publishes `message.start` / `message.complete` / `session.info`. About 300 lines of core, no migration, upstreamable because it knows nothing about T3.
+**Recommendation:** option A. The plugin subscribes and decides which rows are new. A generic gateway seam appends them with `SessionStore.append_to_transcript` and publishes `message.start` / `message.complete` / `session.info` on the session id the write landed on. The seam's deferred flush runs when the authority clears `executing`. About 350 lines of core, no migration, upstreamable because it knows nothing about T3.
 
 **Downside:** the fork carries that core patch if upstream declines it. The plugin still contains every T3 detail, so a T3 protocol change is still a plugin change.
 
 ### D2. Overlap with a Hermes turn already in progress
 
-**Recommendation:** while that session is executing, write nothing. When the turn has finished, append the T3 rows after the rows already stored, with T3's timestamps. Do not reorder.
+**Recommendation:** while that session is executing, write nothing. When `executing` is cleared, the seam's flush appends the T3 rows after the rows already stored, with the converted T3 timestamps. Do not reorder.
 
 **Downside:** in that overlap the Hermes transcript can read in a different order from T3, and the T3 turn shows up in the Webapp only after the Hermes turn settles.
 
 ### D3. How the open Webapp paints the rows
 
-**Recommendation:** no desktop change and no token-by-token deltas. One `message.start` and one `message.complete` with `persisted_turn` when the T3 chat rows are ready to store. Trial 1 is the gate.
+**Recommendation:** no desktop change and no token-by-token deltas. One `message.start` and one `message.complete` with `persisted_turn` per T3 turn, when that turn's chat rows are ready to store. Trial 1 is the gate.
 
 **Downside:** the operator does not see the reply stream token by token in Hermes; it appears when T3's chat row is finished. If Trial 1 fails, a small desktop change is required before this is actually visible, and that change is a follow-on, not part of the accepted seam.
 
@@ -423,9 +437,9 @@ Answer by number. Each recommendation is what the build will do if you accept it
 
 ### D5. Run-status row
 
-**Recommendation:** out of Slice 1. No extra row for failed, interrupted, or cancelled.
+**Recommendation:** out of Slice 1. No extra row for failed, interrupted, or cancelled. A turn with no assistant text is not stored at all, including its user row.
 
-**Downside:** a harness failure that stored no assistant text shows in Hermes as the operator's prompt and then silence. The failure is visible in T3. A later slice can append one status row without a migration.
+**Downside:** a harness failure or a tool-only turn that stored no assistant text is absent from Hermes, not a prompt followed by silence. Storing the user row alone would leave a user/user wedge, and the next model read would fuse that prompt into the following user message (`gateway/session_transcript.py:649-653`, `session_rules/turns.py:1304-1331`). The failure stays visible in T3. A later slice can append one status row, which keeps an assistant role between user rows, without a migration.
 
 ### D6. Session identity groundwork
 
@@ -438,3 +452,25 @@ Answer by number. Each recommendation is what the build will do if you accept it
 **Recommendation:** stop tagging new launches. On the next Hermes turn of a thread that is already tagged, clear `hermes-managed` with `thread.tag.set` `tagged=False`. `t3_provider.hide_threads: true` turns tagging back on. Do not edit T3 settings. Threads whose Hermes session never runs again keep the tag they already have.
 
 **Downside:** each already-hidden bound thread flips once, the next time Hermes uses it. A thread you abandon stays hidden until you clear the tag in T3 yourself. Turning the opt-in on later hides a thread again only on its next Hermes turn.
+
+## Review dispositions
+
+r1 — taken — the plugin converts T3 `createdAt` to epoch seconds before append; the writer keeps only what `coerce_epoch` accepts, and Trial 3 records the wire format.
+
+r2 — taken — `message.complete.persisted_turn` is cited from `gateway/run_turn_runner.py` `_persisted_turn`; `gateway/session_automation.py:400-410` is only the automation-card precedent, in this file and in `comparables.md`.
+
+r3 — taken — `messages[]` on the `subscribeThread` snapshot is unverified; catch-up is `orchestration.getThreadProjection`; a snapshot stream item is only a wake.
+
+r4 — taken — a stream item only wakes a projection read; the `messages[]` suffix walk is the only append set; a user row is stored only with its assistant row, and not while that assistant id or its text can still change.
+
+r5 — taken — the seam registers a deferred flush, and the authority calls it where `executing` is popped (`gateway/session_authority.py:1401-1402`); the core patch is about 350 lines.
+
+r6 — taken — the model read fuses adjacent plain-text user rows, so a user row is held until its assistant row exists and a finished empty-assistant turn stores neither row; D5's downside records that absence.
+
+r7 — taken — `message.start`, `message.complete`, and `session.info` publish on the post-reroute session id the row was written to.
+
+r8 — taken — today's only durable signal is the single `run_id` `finalize_turn` returns, copied as `t3_run_id`; Trial 2 defines the skip set.
+
+r9 — taken — the multiplex risk is named, and Trial 3 includes a two-subscription check; server-side health stays unverified until that check.
+
+r10 — taken — one `ingest_external_turn` call per T3 turn, including gap fill, so each `persisted_turn` is one prompt plus that turn's rows.
