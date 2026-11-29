@@ -56,15 +56,18 @@ hermes_tools_http:
   enabled: true
   # Must be an explicit literal IP assigned to a local loopback or private interface
   # (0.0.0.0, ::, and hostnames are refused).
-  host: "100.64.0.10"
+  host: "YOUR_VPN_IP"
   port: 8765
   path: "/mcp"
+  # Profile-aware: $HERMES_HOME (the active profile home) governs where token files actually live;
+  # ~/.hermes/... applies to the default profile.
   token_store_path: "~/.hermes/plugin-data/t3-provider/hermes-tools-tokens.json"
   # Strongly recommended for gateway deployments: writes redacted JSONL audit logs.
   audit_log_path: "~/.hermes/logs/hermes-tools-http-audit.jsonl"
 ```
 
 > **Gateway notes:**
+> - **Profile-aware paths:** `$HERMES_HOME` (the active Hermes profile home) governs where token files actually live (both `hermes-tools-tokens.json` and paired client tokens under `$HERMES_HOME/plugin-data/t3-provider/tokens/`).
 > - Always configure `audit_log_path` on gateway deployments so every authenticated call and rejected request is recorded in redacted JSONL (tokens, `Authorization` headers, and tool arguments are never logged).
 > - **Hot reload / `SIGHUP` behavior:** `hermes-tools-tokens.json` reloads automatically when its file `mtime`/size/inode changes, so `hermes t3 tools-token revoke <host>` takes effect immediately without restarting `hermes-gateway`. Sending `SIGHUP` to the gateway process also forces an immediate token-store reload (chaining with any existing `SIGHUP` handler when installed).
 > - Only the frozen 5-tool read-only allowlist (`skills_list`, `skill_view`, `web_search`, `web_extract`, `vision_analyze`) is ever exposed over HTTP. Destructive/local-filesystem tools (`terminal`, `read_file`, `write_file`, `memory`, `delegate_task`, `intercom`, `kanban_*`) are never mounted.
@@ -131,7 +134,7 @@ Bundled helper assets live under `plugins/t3-provider/assets/`:
 1. Copy `plugins/t3-provider/assets/token-wrapper.sh.tmpl` to an executable script (e.g. `/usr/local/bin/t3-codex-hermes`) and replace:
    - `__TOKEN_FILE__`: `/home/t3user/.config/t3/hermes-tools.token` (`0600`, owned by T3 user)
    - `__REAL_BIN__`: absolute path to the real harness binary (e.g. `/usr/local/bin/codex`)
-   - `__HERMES_TOOLS_URL__`: `http://100.64.0.10:8765/mcp` (or `https://hermes-tools.example.internal/mcp`)
+   - `__HERMES_TOOLS_URL__`: `http://YOUR_VPN_IP:8765/mcp` (or `https://hermes-tools.example.internal/mcp`)
 2. For ACP harnesses (`antigravity-hermes`, `grok-hermes`), wrap `acp_mcp_shim.py` with `HERMES_SHIM_REAL_BIN`, `HERMES_TOOLS_URL`, and `HERMES_TOOLS_TOKEN_FILE` set in the wrapper environment. Keep the wrapper basename matching what T3 expects (e.g. `agy` for Antigravity). Note that T3 isolates Antigravity OAuth profiles per `instanceId`, so sign in once to `antigravity-hermes` in T3 Settings before delegating turns to it. Because the ACP HTTP `mcpServers` schema carries the Bearer header on `session/new`, Antigravity CLI persists that header inside its own `0700` `userdata/providers/antigravity/<hash>/antigravity-acp/conversations/*.db` store (never in T3 `settings.json`, `statev2.sqlite`, or logs); keep that directory `0700` and revoke/rotate tokens with `hermes t3 tools-token revoke` if a host profile is ever exposed.
 3. For `omp-hermes`, pass `--extension /path/to/hermes-mcp-ext.ts` in the T3 instance's launch arguments.
 4. Add `"hermes-managed"` to `hiddenThreadTags` in T3's server settings so delegated Hermes threads stay hidden from your primary interactive sidebar.

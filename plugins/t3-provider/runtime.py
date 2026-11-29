@@ -76,6 +76,7 @@ logger = logging.getLogger(__name__)
 
 T3_BINDING_KEY = "t3_binding"
 _INTERRUPT_GRACE_TIMEOUT_S = 5.0
+_CLOSE_SESSION_STOP_WAIT_S = 2.0
 _THREAD_MISSING_KEYWORDS = (
     "not found",
     "notfound",
@@ -85,21 +86,26 @@ _THREAD_MISSING_KEYWORDS = (
     "deleted",
     "no such thread",
 )
-_STEER_SETTLED_KEYWORDS = (
-    "settled",
-    "not active",
-    "no active run",
+_STEER_SETTLED_PHRASES = (
     "already completed",
+    "already settled",
     "already finished",
     "already ended",
+    "already terminated",
     "already stopped",
     "already interrupted",
+    "already cancelled",
+    "already canceled",
+    "not active",
+    "not running",
+    "no active run",
+    "run ended",
+    "run completed",
+    "run finished",
+    "run settled",
+    "run terminated",
+    "run stopped",
     "run not found",
-    "cannot steer",
-    "steer",
-    "invalid state",
-    "stale",
-    "conflict",
 )
 
 _SESSION_LOCKS_GUARD = threading.Lock()
@@ -307,7 +313,7 @@ def _is_steer_settled_error(exc: T3RpcCallError, projector: T3EventProjector) ->
     if projector.is_terminal:
         return True
     haystack = f"{exc.error_tag or ''} {exc}".lower()
-    return any(k in haystack for k in _STEER_SETTLED_KEYWORDS)
+    return any(phrase in haystack for phrase in _STEER_SETTLED_PHRASES)
 
 
 def _binding_matches(
@@ -362,15 +368,22 @@ class _TurnControl:
     interrupt_requested: bool = False
     interrupt_sent: bool = False
     interrupt_sent_at: float | None = None
+    receive_loop_exited: bool = False
     pending_steers: list[str] = field(default_factory=list)
-    steer_started_new_run: bool = False
     wake_event: asyncio.Event = field(default_factory=asyncio.Event)
     background_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    _stop_task: asyncio.Task[Any] | None = None
 
-    def _spawn(self, coro: Any) -> None:
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
         task = self.loop.create_task(coro)
         self.background_tasks.add(task)
         task.add_done_callback(self.background_tasks.discard)
+        return task
+
+    def mark_receive_loop_exited(self) -> None:
+        with self.lock:
+            self.receive_loop_exited = True
+            self.pending_steers.clear()
 
     def set_thread_id(self, thread_id: str) -> None:
         steers_to_flush: list[str] = []
@@ -383,11 +396,13 @@ class _TurnControl:
                     self.interrupt_sent = True
                     self.interrupt_sent_at = time.monotonic()
                     should_stop = True
+            elif self.receive_loop_exited:
+                self.pending_steers.clear()
             elif self.pending_steers:
                 steers_to_flush = list(self.pending_steers)
                 self.pending_steers.clear()
         if should_stop:
-            self._spawn(self._send_stop(thread_id))
+            self._stop_task = self._spawn(self._send_stop(thread_id))
         for text in steers_to_flush:
             self._spawn(self._send_steer(thread_id, text))
 
@@ -404,10 +419,28 @@ class _TurnControl:
             def _notify() -> None:
                 self.wake_event.set()
                 if thread_to_stop is not None:
-                    self._spawn(self._send_stop(thread_to_stop))
+                    self._stop_task = self._spawn(self._send_stop(thread_to_stop))
 
             with contextlib.suppress(RuntimeError):
                 self.loop.call_soon_threadsafe(_notify)
+
+    async def stop_from_close(self) -> None:
+        """Request interrupt, wake the turn loop, and await stop on the owning loop."""
+        thread_to_stop: str | None = None
+        with self.lock:
+            self.interrupt_requested = True
+            self.pending_steers.clear()
+            if self.thread_id is not None and not self.interrupt_sent:
+                self.interrupt_sent = True
+                self.interrupt_sent_at = time.monotonic()
+                thread_to_stop = self.thread_id
+        self.wake_event.set()
+        if thread_to_stop is not None:
+            self._stop_task = self._spawn(self._send_stop(thread_to_stop))
+        stop_task = self._stop_task
+        if stop_task is not None and not stop_task.done():
+            with contextlib.suppress(Exception):
+                await stop_task
 
     def request_steer(self, text: str) -> bool:
         cleaned = str(text or "").strip()
@@ -415,8 +448,8 @@ class _TurnControl:
             return False
         thread_to_steer: str | None = None
         with self.lock:
-            if self.interrupt_requested:
-                # Drop steer once an interrupt has been requested.
+            if self.interrupt_requested or self.receive_loop_exited:
+                # Drop steer once an interrupt has been requested or the turn stream has ended.
                 return False
             if self.thread_id is None:
                 self.pending_steers.append(cleaned)
@@ -442,7 +475,7 @@ class _TurnControl:
 
     async def _send_steer(self, thread_id: str, text: str) -> None:
         with self.lock:
-            if self.interrupt_requested:
+            if self.interrupt_requested or self.receive_loop_exited:
                 return
         projector = self.projector_ref[0]
         target_run_id = projector.active_run_id if projector is not None else None
@@ -454,22 +487,22 @@ class _TurnControl:
                 if not _is_steer_settled_error(exc, projector):
                     logger.warning("T3 mid-turn steer rejected for thread %s: %s", thread_id, exc)
                     return
-                # Target run already settled — fall back to start_immediately unless interrupted.
+                # Target run already settled — fall back to start_immediately unless interrupted/exited.
                 with self.lock:
-                    if self.interrupt_requested:
+                    if self.interrupt_requested or self.receive_loop_exited:
                         return
             except Exception:
                 logger.debug("T3 steer_active dispatch failed for %s", thread_id, exc_info=True)
                 return
 
         with self.lock:
-            if self.interrupt_requested:
+            if self.interrupt_requested or self.receive_loop_exited:
                 return
-        try:
+            # Never overwrite projector.run_status after the main receive loop has exited.
             if projector is not None and projector.is_terminal and projector.active_run_id:
                 projector._ignore_run_ids.add(projector.active_run_id)
                 projector.run_status = None
-                self.steer_started_new_run = True
+        try:
             await self.client.dispatch_message(thread_id, text, target_run_id=None)
         except Exception:
             logger.warning("T3 fallback start_immediately steer failed for thread %s", thread_id, exc_info=True)
@@ -480,6 +513,22 @@ class _TurnControl:
         pending = list(self.background_tasks)
         with contextlib.suppress(Exception):
             await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=2.0)
+
+
+async def _best_effort_stop_thread(client: Any, thread_id: str, *, reason: str) -> None:
+    """Send best-effort thread.stop on timeout/stream error without masking the original error."""
+    try:
+        await asyncio.wait_for(
+            client.stop_thread(thread_id, reason=reason),
+            timeout=_INTERRUPT_GRACE_TIMEOUT_S,
+        )
+    except Exception:
+        logger.warning(
+            "Best-effort T3 thread.stop failed for %s (reason=%s)",
+            thread_id,
+            reason,
+            exc_info=True,
+        )
 
 
 def _make_projector(
@@ -726,6 +775,21 @@ async def _run_turn_async(
         thread_id: str = ""
         projector: T3EventProjector | None = None
 
+        def _persist_binding(tid: str, last_seq: int) -> None:
+            _store_t3_binding(
+                agent,
+                {
+                    "host": route.host,
+                    "environment_id": environment_id,
+                    "project_id": project_id,
+                    "thread_id": tid,
+                    "instance_id": route.instance_id,
+                    "model": route.model,
+                    "cwd": cwd,
+                    "last_sequence": int(last_seq),
+                },
+            )
+
         if resuming and bound_thread_id is not None:
             projector = _make_projector(
                 agent,
@@ -803,6 +867,10 @@ async def _run_turn_async(
                     exc,
                 )
 
+            # Persist t3_binding as soon as thread_id is known so a subsequent turn can
+            # resume or ignore an unfinished run via prior_run_ids.
+            _persist_binding(thread_id, projector.last_sequence)
+
             # Publish thread_id to interrupt/steer controller (flushes any buffered pre-run interrupt).
             ctrl.set_thread_id(thread_id)
 
@@ -821,6 +889,9 @@ async def _run_turn_async(
             if remaining <= 0:
                 if ctrl.interrupt_requested:
                     break
+                ctrl.mark_receive_loop_exited()
+                _persist_binding(thread_id, projector.last_sequence)
+                await _best_effort_stop_thread(client, thread_id, reason="hermes_turn_timeout")
                 raise T3ConnectionError(
                     f"T3 turn timed out after {config.turn_timeout_s:.1f}s (thread={thread_id})"
                 )
@@ -840,6 +911,9 @@ async def _run_turn_async(
             if not done:
                 if ctrl.interrupt_requested:
                     break
+                ctrl.mark_receive_loop_exited()
+                _persist_binding(thread_id, projector.last_sequence)
+                await _best_effort_stop_thread(client, thread_id, reason="hermes_turn_timeout")
                 raise T3ConnectionError(
                     f"T3 turn timed out after {config.turn_timeout_s:.1f}s (thread={thread_id})"
                 )
@@ -862,6 +936,8 @@ async def _run_turn_async(
                 stream_error = payload
                 break
 
+        ctrl.mark_receive_loop_exited()
+
         if pump_task is not None:
             pump_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -871,6 +947,8 @@ async def _run_turn_async(
         await ctrl.drain_tasks()
 
         if stream_error is not None and not ctrl.interrupt_requested:
+            _persist_binding(thread_id, projector.last_sequence)
+            await _best_effort_stop_thread(client, thread_id, reason="hermes_stream_error")
             raise stream_error
 
         # Authoritative reconciliation via orchestration.getThreadProjection.
@@ -906,17 +984,7 @@ async def _run_turn_async(
                     agent_persisted = bool(flush_fn(messages))
 
         # Persist updated t3_binding for next turn resume.
-        new_binding = {
-            "host": route.host,
-            "environment_id": environment_id,
-            "project_id": project_id,
-            "thread_id": thread_id,
-            "instance_id": route.instance_id,
-            "model": route.model,
-            "cwd": cwd,
-            "last_sequence": int(turn_result.last_sequence),
-        }
-        _store_t3_binding(agent, new_binding)
+        _persist_binding(thread_id, int(turn_result.last_sequence))
 
         result: dict[str, Any] = {
             "final_response": turn_result.final_response,
@@ -1065,13 +1133,46 @@ def close_t3_session(agent: Any) -> None:
     if ctrl is None and client is None:
         return
 
+    active_loop_handled = False
     if ctrl is not None:
-        with contextlib.suppress(Exception):
-            ctrl.request_interrupt()
-        with contextlib.suppress(Exception):
-            agent._t3_active_control = None
+        ctrl_loop = getattr(ctrl, "loop", None)
+        if (
+            isinstance(ctrl_loop, asyncio.AbstractEventLoop)
+            and not ctrl_loop.is_closed()
+            and ctrl_loop.is_running()
+        ):
+            active_loop_handled = True
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
 
-    if client is not None:
+            stop_coro_fn: Any = getattr(ctrl, "stop_from_close", None)
+            if running_loop is ctrl_loop or not callable(stop_coro_fn):
+                # On the owning loop (cannot block on future.result()) or custom ctrl stub:
+                # schedule stop non-blockingly on ctrl.loop and let the turn's finally close client.
+                with contextlib.suppress(Exception):
+                    ctrl.request_interrupt()
+            else:
+                try:
+                    stop_coro: Any = stop_coro_fn()
+                    if asyncio.iscoroutine(stop_coro):
+                        fut = asyncio.run_coroutine_threadsafe(stop_coro, ctrl_loop)
+                        fut.result(timeout=_CLOSE_SESSION_STOP_WAIT_S)
+                    else:
+                        ctrl.request_interrupt()
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        ctrl.request_interrupt()
+        else:
+            with contextlib.suppress(Exception):
+                ctrl.request_interrupt()
+            with contextlib.suppress(Exception):
+                agent._t3_active_control = None
+
+    # Only close client synchronously when there is no active live turn control loop;
+    # otherwise the turn's finally block closes client cleanly on its owning loop.
+    if client is not None and not active_loop_handled:
         with contextlib.suppress(Exception):
             agent._t3_client = None
         close_fn = getattr(client, "close", None)

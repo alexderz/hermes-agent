@@ -160,7 +160,7 @@ def test_pair_tty_uses_getpass_and_rejects_insecure_http_url(tmp_path: Path, mon
         return "masked-code-123"
 
     monkeypatch.setattr(t3_cli.getpass, "getpass", fail_if_prompted)
-    rc_bad = _run_cli(["pair", "--url", "http://192.168.1.50:3773"])
+    rc_bad = _run_cli(["pair", "--url", "http://192.0.2.50:3773"])
     assert rc_bad == 1
     assert prompted is False
 
@@ -291,3 +291,95 @@ def test_tools_token_create_rotate_list_and_revoke(tmp_path: Path, monkeypatch, 
     assert rc_list2 == 0
     entries2 = json.loads(capsys.readouterr().out)
     assert entries2[0]["revoked"] is True
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_fragment"),
+    [
+        ({"expires_at": time.time() + 3600}, "access_token"),
+        ({"access_token": "   ", "expires_at": time.time() + 3600}, "access_token"),
+        ({"access_token": "tok-ok", "expires_at": "not-a-timestamp"}, "expires_at"),
+        ({"access_token": "tok-ok", "expires_at": float("nan")}, "expires_at"),
+        ({"access_token": "tok-ok", "expires_at": -10}, "expires_at"),
+    ],
+)
+def test_pair_handles_missing_access_token_or_invalid_expires_at_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    payload: dict[str, Any],
+    expected_fragment: str,
+) -> None:
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr(t3_cli, "load_config", dict)
+    monkeypatch.setattr(sys, "stdin", _FakeStdin("one-time-code-xyz\n", tty=False))
+
+    async def fake_exchange(url: str, code: str, client_label: str = "hermes", **kw: Any) -> dict[str, Any]:
+        return payload
+
+    monkeypatch.setattr(t3_cli, "exchange_pairing_code", fake_exchange)
+
+    rc = _run_cli(["pair", "--url", "http://127.0.0.1:3773"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert expected_fragment in captured.err
+    assert "Error:" in captured.err
+
+
+def test_status_scrubs_url_userinfo_in_peer_urls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr(
+        t3_cli,
+        "load_config",
+        lambda: {
+            "t3_provider": {
+                "primary_url": "http://127.0.0.1:3773",
+                "local_host_alias": "primary",
+            }
+        },
+    )
+    store = T3ClientTokenStore(hermes_home=hermes_home)
+    store.save(
+        "primary",
+        T3TokenRecord(
+            access_token="tok-primary",
+            expires_at=time.time() + 3600,
+            environment_id="env-primary",
+            base_url="http://127.0.0.1:3773",
+        ),
+    )
+    monkeypatch.setattr(
+        t3_cli,
+        "T3RpcClient",
+        lambda url, *, access_token, **kw: _StubRpcClient(
+            url,
+            access_token=access_token,
+            settings={"hiddenThreadTags": ["hermes-managed"]},
+            peers=[
+                {
+                    "environmentId": "env-peer-sec",
+                    "label": "peer-sec",
+                    "status": "connected",
+                    "urls": [
+                        "https://alice:super-secret-pw@t3-peer.example.internal:8443/rpc",
+                        {"url": "https://bob:another-secret@t3-peer-2.example.internal"},
+                    ],
+                }
+            ],
+        ),
+    )
+
+    rc = _run_cli(["status", "--json"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "super-secret-pw" not in out
+    assert "another-secret" not in out
+    assert "alice" not in out
+    assert "bob" not in out
+    data = json.loads(out)
+    assert data["peers"][0]["urls"] == [
+        "https://t3-peer.example.internal:8443/rpc",
+        {"url": "https://t3-peer-2.example.internal"},
+    ]

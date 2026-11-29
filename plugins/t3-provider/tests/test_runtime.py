@@ -772,3 +772,366 @@ def test_close_t3_session_is_fast_idempotent_noop_and_closes_active_client() -> 
     # Second call is an idempotent no-op.
     close_t3_session(active)
     assert closed_flag == [True]
+
+
+def test_turn_timeout_stops_thread_persists_binding_and_propagates_timeout(tmp_path: Path) -> None:
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(
+        primary_url="http://127.0.0.1:3773",
+        local_host_alias="primary",
+        turn_timeout_s=0.05,
+    )
+
+    async def _hanging_stream(_thread_id: str):
+        yield {"kind": "event", "sequence": 4, "event": {"type": "run.updated", "payload": {"runId": "run-hang", "status": "running"}}}
+        await asyncio.sleep(5.0)
+
+    async def _failing_stop(_thread_id: str, _reason: str) -> None:
+        raise RuntimeError("stop RPC failed")
+
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda u, *, access_token, **kw: ScriptedT3Client(
+            u,
+            access_token=access_token,
+            calls=calls,
+            stream_fn=_hanging_stream,
+            on_stop=_failing_stop,
+            launched_thread_id="thr-timeout-1",
+        ),
+        session_id="sess-timeout",
+    )
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="Hang forever",
+        original_user_message="Hang forever",
+        messages=[{"role": "user", "content": "Hang forever"}],
+        effective_task_id="task-timeout",
+    )
+    assert res["completed"] is False
+    assert res["exit_reason"] == "rpc_error"
+    assert "timed out" in (res["error"] or "").lower()
+    # Best-effort stop_thread was invoked even though it raised; original timeout still propagated.
+    stop_calls = [payload for name, payload in calls if name == "stop_thread"]
+    assert stop_calls == [{"thread_id": "thr-timeout-1", "reason": "hermes_turn_timeout"}]
+    # Binding was persisted so a follow-up turn can resume or ignore the unfinished run.
+    binding = agent._sessions.get_model_config_value("sess-timeout", T3_BINDING_KEY)
+    assert binding is not None
+    assert binding["thread_id"] == "thr-timeout-1"
+    assert binding["last_sequence"] == 4
+
+
+def test_stream_error_stops_thread_persists_binding_and_propagates_error(tmp_path: Path) -> None:
+    from rpc_client import T3ConnectionError
+
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+
+    async def _broken_stream(_thread_id: str):
+        yield {"kind": "event", "sequence": 3, "event": {"type": "run.updated", "payload": {"runId": "run-err", "status": "running"}}}
+        raise T3ConnectionError("WebSocket dropped unexpectedly")
+
+    async def _failing_stop(_thread_id: str, _reason: str) -> None:
+        raise T3ConnectionError("cannot reach peer to stop")
+
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda u, *, access_token, **kw: ScriptedT3Client(
+            u,
+            access_token=access_token,
+            calls=calls,
+            stream_fn=_broken_stream,
+            on_stop=_failing_stop,
+            launched_thread_id="thr-stream-err-1",
+        ),
+        session_id="sess-stream-err",
+    )
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="Break stream",
+        original_user_message="Break stream",
+        messages=[{"role": "user", "content": "Break stream"}],
+        effective_task_id="task-stream-err",
+    )
+    assert res["completed"] is False
+    assert res["exit_reason"] == "rpc_error"
+    assert "WebSocket dropped unexpectedly" in (res["error"] or "")
+    stop_calls = [payload for name, payload in calls if name == "stop_thread"]
+    assert stop_calls == [{"thread_id": "thr-stream-err-1", "reason": "hermes_stream_error"}]
+    binding = agent._sessions.get_model_config_value("sess-stream-err", T3_BINDING_KEY)
+    assert binding is not None
+    assert binding["thread_id"] == "thr-stream-err-1"
+    assert binding["last_sequence"] == 3
+
+
+def test_close_t3_session_while_active_on_background_loop_avoids_cross_loop_close(tmp_path: Path) -> None:
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+
+    stream_started = threading.Event()
+    stop_received = threading.Event()
+    loop_observations: dict[str, Any] = {"close_count": 0, "cross_loop_errors": []}
+
+    class _LoopCheckingClient(ScriptedT3Client):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.owner_loop: asyncio.AbstractEventLoop | None = None
+
+        async def connect(self) -> None:
+            self.owner_loop = asyncio.get_running_loop()
+            loop_observations["connect_loop"] = self.owner_loop
+            await super().connect()
+
+        async def stop_thread(self, thread_id: str, *, reason: str = "hermes_interrupt", **kwargs: Any) -> dict[str, Any]:
+            cur = asyncio.get_running_loop()
+            loop_observations["stop_loop"] = cur
+            if cur is not self.owner_loop:
+                loop_observations["cross_loop_errors"].append("stop_thread on wrong loop")
+            stop_received.set()
+            return await super().stop_thread(thread_id, reason=reason, **kwargs)
+
+        async def close(self) -> None:
+            cur = asyncio.get_running_loop()
+            loop_observations["close_count"] += 1
+            loop_observations["close_loop"] = cur
+            if cur is not self.owner_loop:
+                loop_observations["cross_loop_errors"].append("close on wrong loop")
+                raise RuntimeError("cross-loop close")
+            await super().close()
+
+    async def _wait_for_close_stop(_thread_id: str):
+        yield {"kind": "event", "sequence": 1, "event": {"type": "run.updated", "payload": {"runId": "r-bg", "status": "running"}}}
+        stream_started.set()
+        for _ in range(200):
+            if stop_received.is_set():
+                yield {"kind": "event", "sequence": 2, "event": {"type": "run.updated", "payload": {"runId": "r-bg", "status": "interrupted"}}}
+                return
+            await asyncio.sleep(0.01)
+
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda u, *, access_token, **kw: _LoopCheckingClient(
+            u,
+            access_token=access_token,
+            calls=calls,
+            stream_fn=_wait_for_close_stop,
+            launched_thread_id="thr-bg-close",
+        ),
+        session_id="sess-bg-close",
+    )
+
+    result_holder: dict[str, Any] = {}
+
+    def _worker() -> None:
+        result_holder["res"] = run_t3_delegated_turn(
+            agent,
+            user_message="Background turn",
+            original_user_message="Background turn",
+            messages=[{"role": "user", "content": "Background turn"}],
+            effective_task_id="task-bg-close",
+        )
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    assert stream_started.wait(timeout=5.0), "turn did not start streaming"
+
+    # Invoke close_t3_session from a different thread while the background loop is live.
+    close_t3_session(agent)
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+
+    assert loop_observations["cross_loop_errors"] == []
+    assert loop_observations["stop_loop"] is loop_observations["connect_loop"]
+    assert loop_observations["close_loop"] is loop_observations["connect_loop"]
+    assert loop_observations["close_count"] == 1
+    assert result_holder["res"]["interrupted"] is True
+    assert getattr(agent, "_t3_active_control", None) is None
+    assert getattr(agent, "_t3_client", None) is None
+
+
+@pytest.mark.parametrize(
+    ("err_msg", "err_tag"),
+    [
+        ("steer_active not supported", "BadRequest"),
+        ("Conflict", "Conflict"),
+        ("Invalid state for thread", "InvalidState"),
+        ("stale revision", "Stale"),
+    ],
+)
+def test_non_settled_steer_rejection_does_not_dispatch_fallback_start_immediately(
+    tmp_path: Path,
+    err_msg: str,
+    err_tag: str,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+    steer_attempted = threading.Event()
+
+    def _on_dispatch(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["target_run_id"] == "run-1":
+            steer_attempted.set()
+            raise T3RpcCallError("orchestration.dispatchCommand", err_msg, error_tag=err_tag)
+        return {"ok": True}
+
+    agent_holder: list[FakeAgent] = []
+
+    async def _stream(_thread_id: str):
+        yield {"kind": "event", "sequence": 1, "event": {"type": "run.updated", "payload": {"runId": "run-1", "status": "running"}}}
+        await asyncio.sleep(0.02)
+        assert agent_holder[0].redirect("Adjust approach") is True
+        for _ in range(50):
+            if steer_attempted.is_set():
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.02)
+        yield {"kind": "event", "sequence": 2, "event": {"type": "turn-item.updated", "payload": {"type": "assistant_message", "itemId": "m1", "text": "Kept going"}}}
+        yield {"kind": "event", "sequence": 3, "event": {"type": "run.updated", "payload": {"runId": "run-1", "status": "completed"}}}
+
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda u, *, access_token, **kw: ScriptedT3Client(
+            u,
+            access_token=access_token,
+            calls=calls,
+            stream_fn=_stream,
+            on_dispatch=_on_dispatch,
+        ),
+        session_id=f"sess-non-settled-{err_tag}",
+    )
+    agent_holder.append(agent)
+
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="Run task",
+        original_user_message="Run task",
+        messages=[{"role": "user", "content": "Run task"}],
+        effective_task_id="task-non-settled",
+    )
+    assert res["completed"] is True
+    assert res["final_response"] == "Kept going"
+    dispatches = [payload for name, payload in calls if name == "dispatch_message"]
+    assert dispatches == [
+        {"thread_id": "thr-fresh-1", "text": "Adjust approach", "target_run_id": "run-1"},
+    ]
+
+
+def test_runtime_logs_never_expose_bearer_or_access_tokens(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    primary_secret = "canary-t3-primary-access-token-secret-9991"
+    peer_secret = "canary-t3-peer-access-token-secret-8882"
+
+    store = T3ClientTokenStore(hermes_home=tmp_path / "hermes_home")
+    store.save(
+        "primary",
+        T3TokenRecord(
+            access_token=primary_secret,
+            expires_at=time.time() + 3600,
+            environment_id="env-primary",
+            base_url="http://127.0.0.1:3773",
+        ),
+    )
+    cfg = T3ProviderConfig(
+        primary_url="http://127.0.0.1:3773",
+        local_host_alias="primary",
+        turn_timeout_s=0.05,
+    )
+    peer_record = T3TokenRecord(
+        access_token=peer_secret,
+        expires_at=time.time() + 3600,
+        environment_id="env-peer-a",
+        base_url="https://t3-peer.example.internal",
+    )
+    calls: list[tuple[str, Any]] = []
+
+    async def _timeout_stream(_thread_id: str):
+        yield {"kind": "event", "sequence": 1, "event": {"type": "run.updated", "payload": {"runId": "pr-1", "status": "running"}}}
+        await asyncio.sleep(5.0)
+
+    def factory(base_url: str, *, access_token: str, **kw: Any) -> ScriptedT3Client:
+        if base_url == "http://127.0.0.1:3773":
+            return ScriptedT3Client(
+                base_url,
+                access_token=access_token,
+                calls=calls,
+                peer_links=[
+                    {
+                        "environmentId": "env-peer-a",
+                        "label": "peer-a",
+                        "status": "connected",
+                        "urls": ["https://t3-peer.example.internal"],
+                    }
+                ],
+                peer_token_record=peer_record,
+            )
+        return ScriptedT3Client(
+            base_url,
+            access_token=access_token,
+            calls=calls,
+            stream_fn=_timeout_stream,
+            on_stop=lambda _t, _r: (_ for _ in ()).throw(RuntimeError("stop error")),
+            launched_thread_id="thr-log-check",
+        )
+
+    agent = FakeAgent(
+        model="t3/peer-a/codex/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=factory,
+        session_id="sess-log-secret",
+    )
+    with caplog.at_level(logging.DEBUG):
+        res = run_t3_delegated_turn(
+            agent,
+            user_message="Check log hygiene",
+            original_user_message="Check log hygiene",
+            messages=[{"role": "user", "content": "Check log hygiene"}],
+            effective_task_id="task-log-secret",
+        )
+
+    assert res["completed"] is False
+    all_logged = caplog.text + "\n" + "\n".join(rec.getMessage() for rec in caplog.records)
+    assert primary_secret not in all_logged
+    assert peer_secret not in all_logged
+    assert primary_secret not in (res.get("error") or "")
+    assert peer_secret not in (res.get("error") or "")
+
+
+@pytest.mark.asyncio
+async def test_background_steer_does_not_overwrite_terminal_run_status_after_receive_loop_exit() -> None:
+    from projector import T3EventProjector
+    from runtime import _TurnControl
+
+    calls: list[tuple[str, Any]] = []
+    client = ScriptedT3Client("http://127.0.0.1:3773", access_token="tok", calls=calls)
+    proj = T3EventProjector()
+    proj.feed({"kind": "event", "sequence": 1, "event": {"type": "run.updated", "payload": {"runId": "r-1", "status": "completed"}}})
+    assert proj.is_terminal is True
+    assert proj.run_status == "completed"
+
+    ctrl = _TurnControl(loop=asyncio.get_running_loop(), client=client)
+    ctrl.projector_ref[0] = proj
+    ctrl.set_thread_id("thr-1")
+    ctrl.mark_receive_loop_exited()
+
+    assert ctrl.request_steer("Late steer") is False
+    await ctrl._send_steer("thr-1", "In-flight late steer")
+    assert proj.run_status == "completed"
+    assert [p for n, p in calls if n == "dispatch_message"] == []

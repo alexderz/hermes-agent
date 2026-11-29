@@ -19,12 +19,14 @@ import concurrent.futures
 import contextlib
 import getpass
 import json
+import math
 import re
 import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from agent.transports.hermes_tools_http import (
     HTTP_EXPOSED_TOOLS,
@@ -183,6 +185,46 @@ def _slugify_label(label: str) -> str:
     return re.sub(r"[^a-z0-9-]+", "-", label.strip().lower()).strip("-")[:64]
 
 
+def _scrub_url_userinfo(url: str) -> str:
+    """Strip embedded username/password userinfo from a URL before printing or returning it."""
+    raw = url.strip()
+    if not raw:
+        return raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    if not parts.scheme or "@" not in parts.netloc:
+        return raw
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _scrub_peer_url_entries(raw_urls: Any) -> list[Any]:
+    if not isinstance(raw_urls, list):
+        return []
+    scrubbed: list[Any] = []
+    for entry in raw_urls:
+        if isinstance(entry, str):
+            scrubbed.append(_scrub_url_userinfo(entry))
+        elif isinstance(entry, Mapping):
+            item = dict(entry)
+            for key in ("url", "baseUrl", "href"):
+                if isinstance(item.get(key), str):
+                    item[key] = _scrub_url_userinfo(item[key])
+            scrubbed.append(item)
+        else:
+            scrubbed.append(entry)
+    return scrubbed
+
+
 async def _cmd_pair_async(
     *,
     url: str,
@@ -200,8 +242,27 @@ async def _cmd_pair_async(
         client_label=label,
         timeout_s=config.connect_timeout_s,
     )
-    access_token = str(token_payload["access_token"])
-    expires_at = float(token_payload.get("expires_at") or (time.time() + 30 * 86400))
+    if not isinstance(token_payload, Mapping):
+        raise T3AuthError("Pairing response from T3 server was not a JSON object.")
+    raw_access_token = token_payload.get("access_token")
+    if not isinstance(raw_access_token, str) or not raw_access_token.strip():
+        raise T3AuthError("Pairing response from T3 server is missing a valid 'access_token'.")
+    access_token = raw_access_token.strip()
+
+    raw_expires_at = token_payload.get("expires_at")
+    if raw_expires_at is None or raw_expires_at == "":
+        expires_at = time.time() + 30 * 86400
+    else:
+        if isinstance(raw_expires_at, bool):
+            raise T3AuthError("Pairing response from T3 server contained an invalid 'expires_at' value.")
+        try:
+            expires_at = float(raw_expires_at)
+        except (TypeError, ValueError) as exc:
+            raise T3AuthError(
+                "Pairing response from T3 server contained an invalid 'expires_at' value."
+            ) from exc
+        if not math.isfinite(expires_at) or expires_at <= 0:
+            raise T3AuthError("Pairing response from T3 server contained an invalid 'expires_at' value.")
 
     settings: dict[str, Any] = {}
     factory = client_factory or T3RpcClient
@@ -306,7 +367,7 @@ async def _collect_status_async(
     status: dict[str, Any] = {
         "primary": {
             "host": local_alias,
-            "url": primary_url,
+            "url": _scrub_url_userinfo(primary_url),
             "reachable": False,
             "paired": False,
             "error": None,
@@ -365,7 +426,7 @@ async def _collect_status_async(
             env_id = str(lnk.get("environmentId") or "").strip()
             label = str(lnk.get("label") or "").strip()
             alias = _slugify_label(label) if label else env_id
-            peer_urls = lnk.get("urls") if isinstance(lnk.get("urls"), list) else []
+            peer_urls = _scrub_peer_url_entries(lnk.get("urls"))
             peer_token_cached = False
             if alias:
                 with contextlib.suppress(Exception):
