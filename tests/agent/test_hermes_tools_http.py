@@ -1027,26 +1027,21 @@ class TestAuthzAndToolGuards:
             assert r.json()["result"].get("isError", False) is False
             assert seen and seen[0]["image_url"].startswith("data:")
 
-        # Redirect target validation blocks loopback/tailnet/metadata redirects.
+        # Verify vision_tools._ssrf_redirect_guard blocks private/tailnet/metadata redirect hops.
+        from tools.vision_tools import _ssrf_redirect_guard
+
         for target in (
             "http://127.0.0.1/secret.png",
             "http://100.64.0.1/internal.png",
             "http://169.254.169.254/latest/meta-data",
-            "file:///etc/passwd",
         ):
-            with pytest.raises(ValueError):
-                await hth.validate_http_redirect_target("https://example.com/start.png", target)
-
-        # Also verify vision_tools._ssrf_redirect_guard blocks private redirect hops.
-        from tools.vision_tools import _ssrf_redirect_guard
-
-        fake_resp = httpx.Response(
-            302,
-            headers={"Location": "http://100.64.0.1/internal.png"},
-            request=httpx.Request("GET", "https://example.com/start.png"),
-        )
-        with pytest.raises(ValueError, match="Blocked redirect"):
-            await _ssrf_redirect_guard(fake_resp)
+            fake_resp = httpx.Response(
+                302,
+                headers={"Location": target},
+                request=httpx.Request("GET", "https://example.com/start.png"),
+            )
+            with pytest.raises(ValueError, match="Blocked redirect"):
+                await _ssrf_redirect_guard(fake_resp)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1217,3 +1212,322 @@ class TestRoundTripLifecycleAndCLI:
         from gateway import run_bootstrap
 
         assert "gateway.hermes_tools_http_lifecycle" in run_bootstrap.STOP_PATH_MODULES
+
+    def test_default_audit_logger_emits_under_root_warning_and_standalone_main_without_verbose(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        import uvicorn
+
+        audit_logger = logging.getLogger(hth.DEFAULT_AUDIT_LOGGER_NAME)
+        saved_handlers = list(audit_logger.handlers)
+        saved_level = audit_logger.level
+        saved_propagate = audit_logger.propagate
+        root_logger = logging.getLogger()
+        saved_root_level = root_logger.level
+        try:
+            audit_logger.handlers.clear()
+            audit_logger.setLevel(logging.NOTSET)
+            audit_logger.propagate = True
+            root_logger.setLevel(logging.WARNING)
+
+            # 1. Default stderr fallback emits token_create/token_revoke under root WARNING.
+            store_path = tmp_path / "tokens" / "hermes-tools-tokens.json"
+            tok = hth.create_host_token(store_path, "peer-audit-default")["token"]
+            hth.revoke_host_token(store_path, "peer-audit-default")
+            stderr_lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+            actions = [json.loads(ln).get("action") for ln in stderr_lines]
+            assert "token_create" in actions
+            assert "token_revoke" in actions
+            assert tok not in "\n".join(stderr_lines)
+
+            # 2. Standalone main() WITHOUT -v emits 401 and tools/call to 0600 audit file.
+            audit_logger.handlers.clear()
+            audit_logger.setLevel(logging.NOTSET)
+            active_tok = hth.create_host_token(store_path, "peer-cli-audit")["token"]
+            audit_file = tmp_path / "audit" / "http-audit.log"
+
+            class _ProbeUvicornServer:
+                def __init__(self, config: Any) -> None:
+                    self.config = config
+
+                def run(self) -> None:
+                    async def _exercise() -> None:
+                        async with _open_asgi_client(self.config.app) as client:
+                            r_401 = await client.post(
+                                "/mcp", headers=MCP_HEADERS, json=_init_payload()
+                            )
+                            assert r_401.status_code == 401
+                            r_421 = await client.post(
+                                "/mcp",
+                                headers={
+                                    **MCP_HEADERS,
+                                    "Host": "evil.example",
+                                    "Authorization": f"Bearer {active_tok}",
+                                },
+                                json=_init_payload(),
+                            )
+                            assert r_421.status_code == 421
+                            r_ok = await client.post(
+                                "/mcp",
+                                headers={**MCP_HEADERS, "Authorization": f"Bearer {active_tok}"},
+                                json=_rpc("tools/call", {"name": "skills_list", "arguments": {}}),
+                            )
+                            assert r_ok.status_code == 200
+
+                    asyncio.run(_exercise())
+
+            monkeypatch.setattr(uvicorn, "Server", _ProbeUvicornServer)
+            rc = hth.main(
+                [
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "8765",
+                    "--token-store",
+                    str(store_path),
+                    "--audit-log",
+                    str(audit_file),
+                ]
+            )
+            assert rc == 0
+            assert audit_file.exists()
+            if os.name == "posix":
+                assert stat.S_IMODE(audit_file.stat().st_mode) == 0o600
+            events = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            statuses = [ev["status_code"] for ev in events if "status_code" in ev]
+            assert 401 in statuses
+            assert 421 in statuses
+            assert 200 in statuses
+            assert any(ev.get("tool_name") == "skills_list" for ev in events)
+            assert active_tok not in audit_file.read_text(encoding="utf-8")
+
+            # 3. Standalone main() WITHOUT -v and WITHOUT --audit-log emits to stderr.
+            for h in list(audit_logger.handlers):
+                h.close()
+                audit_logger.removeHandler(h)
+            audit_logger.setLevel(logging.NOTSET)
+            audit_logger.propagate = True
+            capsys.readouterr()  # drain
+            rc_stderr = hth.main(
+                [
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "8765",
+                    "--token-store",
+                    str(store_path),
+                ]
+            )
+            assert rc_stderr == 0
+            err_text = capsys.readouterr().err
+            err_events = []
+            for ln in err_text.splitlines():
+                ln = ln.strip()
+                if ln.startswith("{"):
+                    err_events.append(json.loads(ln))
+            err_statuses = [ev["status_code"] for ev in err_events if "status_code" in ev]
+            assert 401 in err_statuses and 421 in err_statuses and 200 in err_statuses
+            assert active_tok not in err_text
+        finally:
+            for h in list(audit_logger.handlers):
+                if h not in saved_handlers:
+                    h.close()
+                    audit_logger.removeHandler(h)
+            audit_logger.handlers[:] = saved_handlers
+            audit_logger.setLevel(saved_level)
+            audit_logger.propagate = saved_propagate
+            root_logger.setLevel(saved_root_level)
+
+    def test_concurrent_token_store_mutations_no_lost_updates(self, tmp_path):
+        import concurrent.futures
+
+        store_path = tmp_path / "concurrent" / "hermes-tools-tokens.json"
+        host_ids = [f"peer-{i}" for i in range(8)]
+
+        def _create(hid: str) -> str:
+            return hth.create_host_token(store_path, hid)["token"]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            tokens = list(pool.map(_create, host_ids))
+
+        listed = {item["host_id"] for item in hth.list_host_tokens(store_path)}
+        assert listed == set(host_ids)
+        store = hth.HostTokenStore(store_path)
+        for hid, tok in zip(host_ids, tokens):
+            rec = store.verify(tok)
+            assert rec is not None and rec.host_id == hid
+
+    def test_ensure_secure_store_dir_does_not_chmod_preexisting_directory(self, tmp_path):
+        preexisting = tmp_path / "shared_existing"
+        preexisting.mkdir(mode=0o755)
+        if os.name == "posix":
+            os.chmod(preexisting, 0o755)
+        store_path = preexisting / "hermes-tools-tokens.json"
+        hth.create_host_token(store_path, "peer-pre")
+        if os.name == "posix":
+            assert stat.S_IMODE(preexisting.stat().st_mode) == 0o755
+            assert stat.S_IMODE(store_path.stat().st_mode) == 0o600
+
+    def test_token_store_rejects_sha256_and_host_id_with_trailing_newline(self, tmp_path):
+        store_path = tmp_path / "newline" / "hermes-tools-tokens.json"
+        with pytest.raises(ValueError):
+            hth.create_host_token(store_path, "peer-nl\n")
+
+        tok = "canary-trailing-newline-token"
+        digest_nl = hashlib.sha256(tok.encode("utf-8")).hexdigest() + "\n"
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+        store_path.write_text(
+            json.dumps({"peer-bad": {"sha256": digest_nl, "allowed_tools": ["skills_list"], "revoked": False}}),
+            encoding="utf-8",
+        )
+        store = hth.HostTokenStore(store_path)
+        assert store.verify(tok) is None
+
+    @pytest.mark.asyncio
+    async def test_audit_log_truncates_oversized_tool_name_to_64_chars(self, tmp_path):
+        store_path = tmp_path / "tokens.json"
+        audit_log, audit_lines = _make_audit_capture("tool_name_trunc")
+        token = hth.create_host_token(store_path, "peer-trunc", audit_logger=audit_log)["token"]
+        app, _, _ = hth.create_hermes_tools_http_app(
+            host="127.0.0.1",
+            port=8765,
+            token_store=store_path,
+            audit_logger=audit_log,
+            tool_defs=_synthetic_tool_defs(),
+            tool_dispatcher=lambda n, a: "ok",
+        )
+        long_tool_name = "A" * 5000
+        async with _open_asgi_client(app) as client:
+            r = await client.post(
+                "/mcp",
+                headers={**MCP_HEADERS, "Authorization": f"Bearer {token}"},
+                json=_rpc("tools/call", {"name": long_tool_name, "arguments": {}}),
+            )
+            assert r.status_code == 200
+        http_events = [json.loads(ln) for ln in audit_lines if "status_code" in json.loads(ln)]
+        assert len(http_events) == 1
+        assert http_events[0]["tool_name"] == "A" * hth.MAX_AUDIT_TOOL_NAME_LEN
+        assert len(http_events[0]["tool_name"]) == 64
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "../../etc/passwd",
+            "../outside.txt",
+            "/etc/passwd",
+            "~/.ssh/id_rsa",
+            "references/../../etc/passwd",
+        ],
+    )
+    async def test_skill_view_blocks_file_path_traversal_over_http(self, tmp_path, bad_path):
+        store_path = tmp_path / "tokens.json"
+        token = hth.create_host_token(store_path, "peer-trav")["token"]
+        dispatched = False
+
+        def _dispatch(name, args):
+            nonlocal dispatched
+            dispatched = True
+            return "should not run"
+
+        app, _, _ = hth.create_hermes_tools_http_app(
+            host="127.0.0.1",
+            port=8765,
+            token_store=store_path,
+            tool_defs=_synthetic_tool_defs(),
+            tool_dispatcher=_dispatch,
+        )
+        async with _open_asgi_client(app) as client:
+            r = await client.post(
+                "/mcp",
+                headers={**MCP_HEADERS, "Authorization": f"Bearer {token}"},
+                json=_rpc(
+                    "tools/call",
+                    {"name": "skill_view", "arguments": {"name": "demo-skill", "file_path": bad_path}},
+                ),
+            )
+            assert r.status_code == 200
+            body = r.json()["result"]
+            assert body["isError"] is True
+            assert dispatched is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX SIGHUP required")
+    async def test_midflight_revocation_blocks_next_request_after_sighup_and_restores_handler(
+        self, tmp_path
+    ):
+        store_path = tmp_path / "midflight" / "hermes-tools-tokens.json"
+        token = hth.create_host_token(store_path, "peer-mid")["token"]
+        port = _free_loopback_port()
+        in_flight_started = asyncio.Event()
+        release_in_flight = asyncio.Event()
+
+        async def _slow_once(name: str, args: dict[str, Any]) -> str:
+            if args.get("category") == "hold":
+                in_flight_started.set()
+                await release_in_flight.wait()
+            return json.dumps({"ok": True})
+
+        prev_calls: list[int] = []
+
+        def _prev_sighup(signum: int, frame: Any) -> None:
+            prev_calls.append(signum)
+
+        orig_handler = signal.getsignal(signal.SIGHUP)
+        signal.signal(signal.SIGHUP, _prev_sighup)
+        try:
+            cfg = {
+                "hermes_tools_http": {
+                    "enabled": True,
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "token_store_path": str(store_path),
+                }
+            }
+            handle = await lifecycle.start_hermes_tools_http_if_enabled(
+                cfg,
+                tool_defs=_synthetic_tool_defs(),
+                tool_dispatcher=_slow_once,
+            )
+            assert handle is not None
+            try:
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
+                    hdr = {**MCP_HEADERS, "Authorization": f"Bearer {token}"}
+                    # Start an in-flight request.
+                    inflight_task = asyncio.create_task(
+                        client.post(
+                            "/mcp",
+                            headers=hdr,
+                            json=_rpc("tools/call", {"name": "skills_list", "arguments": {"category": "hold"}}),
+                        )
+                    )
+                    await asyncio.wait_for(in_flight_started.wait(), timeout=5.0)
+
+                    # Revoke mid-flight (keeping same mtime/inode so SIGHUP drives the reload).
+                    orig_stat = store_path.stat()
+                    data = json.loads(store_path.read_text(encoding="utf-8"))
+                    data["peer-mid"]["revoked"] = True
+                    store_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                    os.utime(store_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+                    os.kill(os.getpid(), signal.SIGHUP)
+                    assert prev_calls == [signal.SIGHUP]
+
+                    # Very next request is blocked immediately with 401.
+                    r_next = await client.post(
+                        "/mcp",
+                        headers=hdr,
+                        json=_rpc("tools/call", {"name": "skills_list", "arguments": {}}),
+                    )
+                    assert r_next.status_code == 401
+
+                    # In-flight request drains cleanly.
+                    release_in_flight.set()
+                    r_inflight = await inflight_task
+                    assert r_inflight.status_code == 200
+            finally:
+                await lifecycle.stop_hermes_tools_http(handle)
+            # Previous SIGHUP handler is cleanly restored on stop().
+            assert signal.getsignal(signal.SIGHUP) is _prev_sighup
+        finally:
+            signal.signal(signal.SIGHUP, orig_handler)

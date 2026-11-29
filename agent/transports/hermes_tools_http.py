@@ -26,6 +26,7 @@ if __name__ == "__main__":
 
 import argparse
 import asyncio
+import contextlib
 import contextvars
 import hashlib
 import hmac
@@ -43,11 +44,17 @@ import sys
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, MutableMapping, Optional, Sequence
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _fcntl = None
 
 from agent.transports.hermes_tools_mcp_server import (
     EXPOSED_TOOLS,
@@ -105,6 +112,8 @@ DEFAULT_RATE_LIMIT_MAX = 60
 DEFAULT_RATE_LIMIT_WINDOW_S = 60.0
 DEFAULT_MAX_CONCURRENCY_PER_TOKEN = 4
 DEFAULT_UVICORN_LIMIT_CONCURRENCY = 32
+MAX_AUDIT_TOOL_NAME_LEN = 64
+MAX_AUDIT_METHOD_LEN = 64
 
 # Explicitly permitted literal bind address ranges (loopback, RFC 1918, CGNAT, IPv6 ULA).
 _ALLOWED_BIND_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
@@ -117,9 +126,11 @@ _ALLOWED_BIND_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...
     ipaddress.ip_network("fc00::/7"),
 )
 _IPV4_TRANSLATED_NETWORK = ipaddress.ip_network("::ffff:0:0:0/96")
-_HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_HOST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 _DUMMY_SHA256 = "0" * 64
+_STORE_MUTATION_LOCK = threading.Lock()
+_AUDIT_LOGGER_LOCK = threading.Lock()
 
 # Per-request authenticated token record for tools/list filtering and tools/call authz.
 _CURRENT_AUTH_RECORD: contextvars.ContextVar[Optional[HostTokenRecord]] = contextvars.ContextVar(
@@ -141,7 +152,7 @@ def _hash_token(token: str) -> str:
 
 
 def _validate_host_id(host_id: str) -> str:
-    if not isinstance(host_id, str) or not _HOST_ID_RE.match(host_id):
+    if not isinstance(host_id, str) or not _HOST_ID_RE.fullmatch(host_id):
         raise ValueError(
             "Invalid host_id: must be 1-64 characters matching [A-Za-z0-9][A-Za-z0-9._-]*"
         )
@@ -168,8 +179,92 @@ def _validate_allowed_tools(allowed_tools: Optional[Iterable[str]]) -> list[str]
     return sorted(normalized)
 
 
-def _emit_audit_event(audit_logger: Optional[logging.Logger], payload: dict[str, Any]) -> None:
-    target = audit_logger or logging.getLogger(DEFAULT_AUDIT_LOGGER_NAME)
+class _DynamicStderrHandler(logging.StreamHandler):
+    """StreamHandler that always targets the current ``sys.stderr``."""
+
+    _hermes_tools_http_fallback = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFormatter(logging.Formatter("%(message)s"))
+
+    @property
+    def stream(self) -> Any:
+        return sys.stderr
+
+    @stream.setter
+    def stream(self, _value: Any) -> None:
+        pass
+
+
+class _PrivateAuditFileHandler(logging.FileHandler):
+    """Append-only audit FileHandler created with owner-only (0600) permissions."""
+
+    _hermes_tools_http_file_handler = True
+
+    def __init__(self, path: Path) -> None:
+        self._audit_path = path.resolve()
+        _ensure_secure_parent_dir(path)
+        if os.name == "posix":
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o600)
+        super().__init__(str(path), mode="a", encoding="utf-8")
+        self.setFormatter(logging.Formatter("%(message)s"))
+
+
+def _ensure_audit_logger(
+    audit_logger: Optional[logging.Logger] = None,
+    *,
+    audit_log_path: Optional[str | Path] = None,
+) -> logging.Logger:
+    """Return an audit logger guaranteed to emit INFO records even when root is WARNING.
+
+    - If *audit_logger* is explicitly supplied, it is returned untouched.
+    - Otherwise configures ``hermes.tools_http.audit`` at ``logging.INFO``:
+      - If *audit_log_path* is given, attaches an owner-only (``0600``) file handler
+        (replacing any fallback stderr handler) with ``propagate=False``.
+      - Else if no handler is attached yet, attaches a stderr fallback handler with
+        ``propagate=False``.
+      - If the caller already attached a handler (e.g., centralized logging or test
+        capture), preserves those handlers and ``propagate`` setting.
+    """
+    if audit_logger is not None:
+        return audit_logger
+    with _AUDIT_LOGGER_LOCK:
+        target = logging.getLogger(DEFAULT_AUDIT_LOGGER_NAME)
+        target.setLevel(logging.INFO)
+        if audit_log_path is not None:
+            resolved = Path(audit_log_path).expanduser().resolve()
+            existing = next(
+                (
+                    h
+                    for h in target.handlers
+                    if getattr(h, "_hermes_tools_http_file_handler", False)
+                    and getattr(h, "_audit_path", None) == resolved
+                ),
+                None,
+            )
+            if existing is None:
+                for h in list(target.handlers):
+                    if getattr(h, "_hermes_tools_http_fallback", False):
+                        target.removeHandler(h)
+                target.addHandler(_PrivateAuditFileHandler(Path(audit_log_path).expanduser()))
+            target.propagate = False
+        elif not target.handlers:
+            target.addHandler(_DynamicStderrHandler())
+            target.propagate = False
+        return target
+
+
+def _emit_audit_event(
+    audit_logger: Optional[logging.Logger],
+    payload: dict[str, Any],
+    *,
+    audit_log_path: Optional[str | Path] = None,
+) -> None:
+    target = _ensure_audit_logger(audit_logger, audit_log_path=audit_log_path)
     target.info(json.dumps(payload, separators=(",", ":"), sort_keys=True))
 
 
@@ -283,14 +378,65 @@ class HostTokenRecord:
     revoked_at: Optional[str] = None
 
 
-def _ensure_secure_store_dir(store_path: Path) -> None:
-    parent = store_path.parent
+def _ensure_secure_parent_dir(file_path: Path, *, label: str = "token store") -> None:
+    """Ensure *file_path*'s parent exists; chmod 0700 ONLY newly created directories.
+
+    Never modifies permissions on pre-existing directories (such as ``/tmp``); instead
+    emits a warning when an existing directory is group- or world-accessible.
+    """
+    parent = file_path.parent
+    if parent.exists():
+        if os.name == "posix":
+            try:
+                mode = stat.S_IMODE(parent.stat().st_mode)
+            except OSError:
+                return
+            if mode & (stat.S_IRWXG | stat.S_IRWXO):
+                logger.warning(
+                    "%s directory %s already exists with permissive mode 0%o; "
+                    "use a dedicated 0700 directory for private credentials",
+                    label,
+                    parent,
+                    mode,
+                )
+        return
+
+    to_create: list[Path] = []
+    cur = parent
+    while not cur.exists() and cur != cur.parent:
+        to_create.append(cur)
+        cur = cur.parent
     parent.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
+        for created_dir in reversed(to_create):
+            with contextlib.suppress(OSError):
+                os.chmod(created_dir, 0o700)
+
+
+def _ensure_secure_store_dir(store_path: Path) -> None:
+    _ensure_secure_parent_dir(store_path, label="hermes-tools token store")
+
+
+@contextlib.contextmanager
+def _token_store_lock(store_path: Path) -> Iterator[None]:
+    """Serialize concurrent create/revoke mutations across threads and processes."""
+    _ensure_secure_store_dir(store_path)
+    lock_path = store_path.with_name(f"{store_path.name}.lock")
+    with _STORE_MUTATION_LOCK:
+        if os.name == "posix" and _fcntl is not None:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                with contextlib.suppress(OSError):
+                    os.chmod(lock_path, 0o600)
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        else:  # pragma: no cover - non-POSIX fallback
+            yield
 
 
 def _read_raw_token_store(store_path: Path) -> dict[str, dict[str, Any]]:
@@ -342,26 +488,27 @@ def create_host_token(
     path = Path(store_path)
     hid = _validate_host_id(host_id)
     tools = _validate_allowed_tools(allowed_tools)
-    records = _read_raw_token_store(path)
-    existing = records.get(hid)
-    replaced = False
-    if existing is not None and not bool(existing.get("revoked", False)):
-        if not force:
-            raise HostTokenExistsError(
-                f"Active token already exists for host_id={hid!r}; pass force=True to rotate"
-            )
-        replaced = True
+    with _token_store_lock(path):
+        records = _read_raw_token_store(path)
+        existing = records.get(hid)
+        replaced = False
+        if existing is not None and not bool(existing.get("revoked", False)):
+            if not force:
+                raise HostTokenExistsError(
+                    f"Active token already exists for host_id={hid!r}; pass force=True to rotate"
+                )
+            replaced = True
 
-    plaintext = secrets.token_urlsafe(32)
-    digest = _hash_token(plaintext)
-    created_at = _utc_now_iso()
-    records[hid] = {
-        "sha256": digest,
-        "allowed_tools": tools,
-        "created_at": created_at,
-        "revoked": False,
-    }
-    _write_token_store(path, records)
+        plaintext = secrets.token_urlsafe(32)
+        digest = _hash_token(plaintext)
+        created_at = _utc_now_iso()
+        records[hid] = {
+            "sha256": digest,
+            "allowed_tools": tools,
+            "created_at": created_at,
+            "revoked": False,
+        }
+        _write_token_store(path, records)
     _emit_audit_event(
         audit_logger,
         {
@@ -391,15 +538,16 @@ def revoke_host_token(
     """Mark *host_id*'s token entry ``revoked: true`` atomically, preserving audit history."""
     path = Path(store_path)
     hid = _validate_host_id(host_id)
-    records = _read_raw_token_store(path)
-    if hid not in records:
-        raise KeyError(f"No token entry found for host_id={hid!r}")
-    entry = dict(records[hid])
-    revoked_at = _utc_now_iso()
-    entry["revoked"] = True
-    entry["revoked_at"] = revoked_at
-    records[hid] = entry
-    _write_token_store(path, records)
+    with _token_store_lock(path):
+        records = _read_raw_token_store(path)
+        if hid not in records:
+            raise KeyError(f"No token entry found for host_id={hid!r}")
+        entry = dict(records[hid])
+        revoked_at = _utc_now_iso()
+        entry["revoked"] = True
+        entry["revoked_at"] = revoked_at
+        records[hid] = entry
+        _write_token_store(path, records)
     _emit_audit_event(
         audit_logger,
         {
@@ -539,7 +687,7 @@ class HostTokenStore:
                 if bool(entry.get("revoked", False)):
                     continue
                 digest = entry.get("sha256")
-                if not isinstance(digest, str) or not _SHA256_HEX_RE.match(digest.lower()):
+                if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest.lower()):
                     logger.warning("Ignoring malformed token hash for host_id=%s", hid)
                     continue
                 raw_tools = entry.get("allowed_tools")
@@ -704,17 +852,21 @@ async def validate_http_vision_image_url(image_url: Any) -> str:
     return normalized
 
 
-async def validate_http_redirect_target(current_url: str, location: str) -> str:
-    """Validate a redirect hop for HTTP media fetches using ``tools.web_tools.async_is_safe_url``."""
-    target = urljoin(current_url, location)
-    parsed = urlsplit(target)
-    if (parsed.scheme or "").lower() not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("Blocked redirect to non-HTTP(S) target")
-    from tools.web_tools import async_is_safe_url
+def _validate_skill_view_args(cleaned: dict[str, Any]) -> dict[str, Any]:
+    file_path = cleaned.get("file_path")
+    if file_path is None:
+        return cleaned
+    if not isinstance(file_path, str) or "\x00" in file_path:
+        raise ValueError("Invalid skill_view file_path")
+    from tools.path_security import has_traversal_component
 
-    if not await async_is_safe_url(target):
-        raise ValueError("Blocked redirect to private, internal, or unsafe address")
-    return target
+    if (
+        file_path.startswith(("/", "\\", "~"))
+        or has_traversal_component(file_path)
+        or (len(file_path) >= 2 and file_path[1] == ":")
+    ):
+        raise ValueError("Path traversal or absolute file_path is not allowed in skill_view")
+    return cleaned
 
 
 async def _validate_web_extract_args(cleaned: dict[str, Any]) -> dict[str, Any]:
@@ -848,6 +1000,8 @@ def build_http_mcp_server(
                     )
                 elif tool_name == "web_extract":
                     cleaned = await _validate_web_extract_args(cleaned)
+                elif tool_name == "skill_view":
+                    cleaned = _validate_skill_view_args(cleaned)
             except ValueError as exc:
                 raise ToolError(str(exc)) from exc
 
@@ -957,7 +1111,7 @@ def _extract_rpc_audit_metadata(body: bytes) -> tuple[Optional[str], Optional[st
     if not isinstance(parsed, dict):
         return None, None, 0
     method = parsed.get("method")
-    method_str = method if isinstance(method, str) else None
+    method_str = method[:MAX_AUDIT_METHOD_LEN] if isinstance(method, str) else None
     tool_name: Optional[str] = None
     arg_bytes = 0
     params = parsed.get("params")
@@ -965,7 +1119,7 @@ def _extract_rpc_audit_metadata(body: bytes) -> tuple[Optional[str], Optional[st
         if method_str == "tools/call":
             raw_name = params.get("name")
             if isinstance(raw_name, str):
-                tool_name = raw_name
+                tool_name = raw_name[:MAX_AUDIT_TOOL_NAME_LEN]
             if "arguments" in params and params["arguments"] is not None:
                 try:
                     arg_bytes = len(
@@ -1013,6 +1167,7 @@ class HermesToolsHTTPASGI:
         max_concurrency_per_token: int = DEFAULT_MAX_CONCURRENCY_PER_TOKEN,
         trusted_proxy_loopback: bool = False,
         audit_logger: Optional[logging.Logger] = None,
+        audit_log_path: Optional[str | Path] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.app = app
@@ -1024,7 +1179,7 @@ class HermesToolsHTTPASGI:
         self.max_response_bytes = max(1, int(max_response_bytes))
         self.max_concurrency_per_token = max(1, int(max_concurrency_per_token))
         self.trusted_proxy_loopback = bool(trusted_proxy_loopback)
-        self.audit_logger = audit_logger or logging.getLogger(DEFAULT_AUDIT_LOGGER_NAME)
+        self.audit_logger = _ensure_audit_logger(audit_logger, audit_log_path=audit_log_path)
         self._clock = clock
         self._auth_failures = _SlidingWindowCounter(
             auth_failure_max, auth_failure_window_s, clock=clock
@@ -1062,18 +1217,20 @@ class HermesToolsHTTPASGI:
         started: float,
     ) -> None:
         duration_ms = round((self._clock() - started) * 1000.0, 2)
+        bounded_method = method[:MAX_AUDIT_METHOD_LEN] if isinstance(method, str) else method
+        bounded_tool = tool_name[:MAX_AUDIT_TOOL_NAME_LEN] if isinstance(tool_name, str) else tool_name
         _emit_audit_event(
             self.audit_logger,
             {
                 "arg_bytes": arg_bytes,
                 "duration_ms": duration_ms,
                 "host_id": host_id,
-                "method": method,
+                "method": bounded_method,
                 "ok": ok,
                 "source_ip": source_ip,
                 "status_code": status_code,
                 "timestamp": _utc_now_iso(),
-                "tool_name": tool_name,
+                "tool_name": bounded_tool,
             },
         )
 
@@ -1381,6 +1538,7 @@ def create_hermes_tools_http_app(
     max_concurrency_per_token: int = DEFAULT_MAX_CONCURRENCY_PER_TOKEN,
     trusted_proxy_loopback: bool = False,
     audit_logger: Optional[logging.Logger] = None,
+    audit_log_path: Optional[str | Path] = None,
     tool_dispatcher: Optional[Callable[[str, dict[str, Any]], Any]] = None,
     tool_defs: Optional[Mapping[str, dict[str, Any]]] = None,
     clock: Callable[[], float] = time.monotonic,
@@ -1431,6 +1589,7 @@ def create_hermes_tools_http_app(
         max_concurrency_per_token=max_concurrency_per_token,
         trusted_proxy_loopback=trusted_proxy_loopback,
         audit_logger=audit_logger,
+        audit_log_path=audit_log_path,
         clock=clock,
     )
     return asgi_app, mcp_server, store
@@ -1504,6 +1663,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_CALL_TIMEOUT_S,
         help=f"Per-tool-call timeout in seconds (default {DEFAULT_CALL_TIMEOUT_S})",
     )
+    parser.add_argument(
+        "--audit-log",
+        default=None,
+        help="Optional path to 0600 structured JSON audit log file (defaults to stderr)",
+    )
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable INFO logging")
     return parser
 
@@ -1516,6 +1680,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    # Always guarantee INFO audit logging regardless of root log level / -v.
+    audit_log = _ensure_audit_logger(audit_log_path=args.audit_log)
     os.environ.setdefault("HERMES_QUIET", "1")
     os.environ.setdefault("HERMES_REDACT_SECRETS", "true")
 
@@ -1531,6 +1697,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             rate_limit_max=args.rate_limit_max,
             max_concurrency_per_token=args.max_concurrency_per_token,
             trusted_proxy_loopback=args.trusted_proxy_loopback,
+            audit_logger=audit_log,
+            audit_log_path=args.audit_log,
         )
     except ImportError as exc:
         sys.stderr.write(f"hermes-tools HTTP server cannot start: {exc}\n")
@@ -1581,6 +1749,8 @@ __all__ = [
     "HTTP_EXPOSED_TOOLS_ORDERED",
     "HTTP_SERVER_INSTRUCTIONS",
     "HTTP_TOOL_ALLOWED_PARAMS",
+    "MAX_AUDIT_METHOD_LEN",
+    "MAX_AUDIT_TOOL_NAME_LEN",
     "HermesToolsHTTPASGI",
     "HostTokenExistsError",
     "HostTokenRecord",
@@ -1595,7 +1765,6 @@ __all__ = [
     "resolve_source_ip",
     "revoke_host_token",
     "validate_bind_host",
-    "validate_http_redirect_target",
     "validate_http_vision_image_url",
 ]
 
