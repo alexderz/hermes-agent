@@ -52,7 +52,10 @@ _CAPABILITY_ROWS = (
      "memory, can use the plugin's own tools, and spends your main model's tokens."),
     ("gateway.platform_actions", ("allow_platform_actions",),
      "Act on connected chat platforms as the gateway bot "
-     "(add reactions, rename threads) via ctx.platform_actions"))
+     "(add reactions, rename threads) via ctx.platform_actions"),
+    ("delegated_runtime", (),
+     "Register a delegated-loop turn runtime that executes full conversation turns "
+     "externally instead of Hermes's built-in tool loop"))
 CAPABILITY_REGISTRY: dict[str, CapabilitySpec] = {
     cid: CapabilitySpec(cid, path, desc) for cid, path, desc in _CAPABILITY_ROWS
 }

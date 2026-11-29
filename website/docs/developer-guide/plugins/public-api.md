@@ -232,6 +232,15 @@ with a name allows that one name only.
 | `gateway.session_owner_batch` | whole module | session-questions plugin § owner-batch admission and env passthrough |
 | `tools` | `env_passthrough` | session-questions plugin § owner-batch admission and env passthrough |
 | `tools.env_passthrough` | `register_env_passthrough` | session-questions plugin § owner-batch admission and env passthrough |
+| `agent.delegated_runtime` | `DelegatedRuntimeSpec` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
+| `agent.delegated_runtime` | `register_delegated_runtime` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
+| `agent.delegated_runtime` | `unregister_delegated_runtime` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
+| `agent.delegated_runtime` | `get_delegated_runtime` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
+| `agent.delegated_runtime` | `is_delegated_runtime` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
+| `agent.delegated_runtime` | `registered_delegated_api_modes` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
+| `agent.interrupt_control` | `register_delegated_interrupt_hooks` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
+| `agent.interrupt_control` | `clear_delegated_interrupt_hooks` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
+| `agent.turn_recovery` | `activate_delegated_runtime_fallback` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
 
 ## Attaching to the profile's owner
 
