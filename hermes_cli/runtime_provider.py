@@ -1217,35 +1217,24 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
                                             explicit_base_url=explicit_base_url), requested_provider)
 
 
-def _maybe_discover_plugin_provider(requested_provider: str) -> None:
-    """Lazily join/run PluginManager discovery when an explicit provider is not yet registered.
+def _discover_plugins_for_unknown_provider(requested_provider: str) -> bool:
+    """Lazily join/run PluginManager discovery after an unknown-provider failure.
 
-    Built-in CLI subcommands (e.g. ``hermes chat``) skip eager ``discover_plugins()`` for
-    startup speed, so standalone plugins that register a provider + delegated runtime
-    (such as ``plugins/t3-provider``) are not in ``PROVIDER_REGISTRY`` until plugins load.
-    Only triggers for an explicit non-auto name missing from built-ins, model-provider
-    plugins, and named custom providers.
+    Built-in CLI subcommands skip eager ``discover_plugins()`` for startup speed, so
+    standalone plugins that register a provider are absent until discovery runs. Only
+    invoked on ``AuthError(code='invalid_provider')`` so built-ins, aliases, and named
+    custom providers pay zero extra startup cost.
     """
-    name = (requested_provider or "").strip().lower()
-    if not name or name in ("auto", "custom", "moa", "openrouter", "anthropic", "bedrock", "azure-foundry", *_VERTEX_NAMES):
-        return
-    if name in PROVIDER_REGISTRY:
-        return
-    try:
-        from providers import get_provider_profile
-
-        if get_provider_profile(name) is not None:
-            return
-    except Exception:
-        pass
-    if _get_named_custom_provider(name) is not None:
-        return
     try:
         from hermes_cli.plugins import discover_plugins
 
         discover_plugins()
+        return True
     except Exception as exc:
-        logger.debug("Lazy plugin discovery for provider %r failed: %s", name, exc)
+        logger.warning(
+            "Lazy plugin discovery for provider %r failed: %s", requested_provider, exc
+        )
+        return False
 
 
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
@@ -1270,7 +1259,6 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     from hermes_cli.left_core_migration import recover_for_provider
     recover_for_provider(requested_provider)  # a provider whose plugin left core: install it before resolving
     _raise_if_provider_disabled(requested_provider)
-    _maybe_discover_plugin_provider(requested_provider)
     # Same alias expansion the auxiliary client applies, so ``provider: openai`` means one thing on
     # every path (background review, curator, MoA slots, delegation) instead of "Unknown provider".
     # The pre-expansion name is what the codex_app_server overlay judges: ``openai`` is eligible,
@@ -1278,7 +1266,12 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     requested_alias = requested_provider
     requested_provider, explicit_base_url = expand_direct_api_alias(requested_provider, explicit_base_url)
     _raise_if_local_alias_missing_endpoint(requested_provider, explicit_base_url)
-    runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
+    try:
+        runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
+    except AuthError as exc:
+        if exc.code != "invalid_provider" or not _discover_plugins_for_unknown_provider(requested_provider):
+            raise
+        runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
     _raise_for_credentialless_bare_custom(requested_provider, runtime)
     # model.openai_runtime is applied ONCE, after the ladder: every rung (pool, OAuth store,
     # explicit --api-key/--base-url, env key) hardcodes the wire api_mode for openai/openai-codex,

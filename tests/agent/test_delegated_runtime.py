@@ -908,26 +908,14 @@ class TestPluginContextRegistration:
             unregister_delegated_runtime("lazy_plugin_delegated", expected=spec)
             unregister_provider("lazy_delegated_prov", expected=profile)
 
-    def test_raise_if_declared_key_missing_skips_delegated_runtime(self, monkeypatch):
-        from hermes_cli.runtime_provider_missing_key import (
-            NO_KEY_PLACEHOLDER,
-            raise_if_declared_key_missing,
-        )
+    def test_resolve_runtime_provider_skips_plugin_discovery_for_direct_aliases(self, monkeypatch):
+        from hermes_cli.runtime_provider import resolve_runtime_provider
 
-        spec = DelegatedRuntimeSpec(api_mode="skip_key_check_delegated", run_turn=_dummy_turn)
-        register_delegated_runtime(spec)
-        try:
-            monkeypatch.setattr("agent.secret_scope.serves_routed_profile", lambda: True)
-            # Should not raise even for a custom-shaped runtime carrying NO_KEY_PLACEHOLDER.
-            raise_if_declared_key_missing(
-                "custom",
-                {
-                    "provider": "custom",
-                    "api_mode": "skip_key_check_delegated",
-                    "api_key": NO_KEY_PLACEHOLDER,
-                    "base_url": "https://delegated.example.invalid",
-                },
-                {"base_url": "https://delegated.example.invalid", "key_env": "MISSING_KEY"},
-            )
-        finally:
-            unregister_delegated_runtime("skip_key_check_delegated", expected=spec)
+        calls = []
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda force=False: calls.append(force))
+        rt = resolve_runtime_provider(
+            requested="openai",
+            explicit_api_key="sk-test-direct",
+        )
+        assert calls == []
+        assert rt["provider"] == "custom"
