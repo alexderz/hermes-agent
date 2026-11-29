@@ -47,11 +47,14 @@ const MessageHoverTimeButton: FC<{ className?: string; date: Date }> = ({ classN
   const touch = useStore($touchPointer)
   const [open, setOpen] = useState(false)
   const restoreFocusRef = useRef(false)
+  const suppressNextFocusTipRef = useRef(false)
 
   const closedButtonRef = useCallback((node: HTMLButtonElement | null) => {
     if (node && restoreFocusRef.current) {
       restoreFocusRef.current = false
+      suppressNextFocusTipRef.current = true
       node.focus()
+      suppressNextFocusTipRef.current = false
     }
   }, [])
 
@@ -81,6 +84,10 @@ const MessageHoverTimeButton: FC<{ className?: string; date: Date }> = ({ classN
             data-slot="aui_message-time"
             onClick={event => {
               event.stopPropagation()
+
+              if (event.detail === 0) {
+                restoreFocusRef.current = true
+              }
             }}
             type="button"
           >
@@ -112,6 +119,12 @@ const MessageHoverTimeButton: FC<{ className?: string; date: Date }> = ({ classN
       onClick={event => {
         event.stopPropagation()
         setOpen(true)
+      }}
+      onFocus={event => {
+        if (suppressNextFocusTipRef.current) {
+          suppressNextFocusTipRef.current = false
+          event.preventDefault()
+        }
       }}
       ref={closedButtonRef}
       type="button"
@@ -170,12 +183,12 @@ const InlineNoticeTimestamp: FC<{ className?: string }> = ({ className }) => {
     }
 
     return (
-      <>
+      <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
         <span aria-hidden className="select-none text-muted-foreground/45">
           ·
         </span>
         <MessageTimelineTimestamp className={className} />
-      </>
+      </span>
     )
   }
 
@@ -184,12 +197,12 @@ const InlineNoticeTimestamp: FC<{ className?: string }> = ({ className }) => {
   }
 
   return (
-    <>
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
       <span aria-hidden className="select-none text-muted-foreground/45">
         ·
       </span>
       <MessageHoverTime className={className} />
-    </>
+    </span>
   )
 }
 

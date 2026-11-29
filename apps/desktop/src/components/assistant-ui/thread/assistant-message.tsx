@@ -1469,8 +1469,10 @@ const AssistantActionBar: FC<MessageActionProps & { durationS?: number }> = ({
           // whole conversation when the turn resolves. The bar is already
           // invisible by default (opacity-0 + pointer-events-none, reveals on
           // hover), so keeping it mounted reserves stable layout height with
-          // no visual change during streaming.
-          'relative flex min-w-0 flex-row items-center justify-end gap-1.5 py-1.5 opacity-0 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100'
+          // no visual change during streaming. `[data-slot$=message-time]`
+          // uniquely targets `aui_message-time` without an underscore that
+          // Tailwind arbitrary variants would decode as whitespace.
+          'relative flex min-w-0 flex-row items-center justify-end gap-1.5 py-1.5 opacity-0 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-slot$=message-time][aria-expanded=true]]:pointer-events-auto has-[[data-slot$=message-time][aria-expanded=true]]:opacity-100'
         }
         data-slot="aui_msg-actions"
       >

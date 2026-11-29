@@ -322,7 +322,7 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
         touch ? 'right-1 bottom-1' : 'right-2 bottom-2',
         touch
           ? 'opacity-100'
-          : 'opacity-0 group-hover/user-message:opacity-100 group-hover/user-message:transition-none group-focus-within/user-message:opacity-100'
+          : 'opacity-0 group-hover/user-message:opacity-100 group-hover/user-message:transition-none group-focus-within/user-message:opacity-100 has-[[data-slot$=message-time][aria-expanded=true]]:opacity-100'
       )}
     >
       {!touch && <MessageHoverTime className={cn(!showStop && !showRestore && 'pr-0.5')} />}

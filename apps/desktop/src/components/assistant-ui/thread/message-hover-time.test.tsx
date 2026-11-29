@@ -361,6 +361,184 @@ describe('desktop hover tooltip and click/keyboard popover', () => {
     fireEvent.keyDown(window.document.activeElement ?? window.document.body, { key: 'Escape' })
     await waitFor(() => expect(window.document.querySelector('[data-slot="popover-content"]')).toBeNull())
   })
+
+  it('restores focus on Escape without reopening the hover tooltip, while Tab-focus and hover still open it', async () => {
+    const originalMatches = Element.prototype.matches
+
+    const matchesSpy = vi.spyOn(Element.prototype, 'matches').mockImplementation(function (
+      this: Element,
+      selector: string
+    ) {
+      if (selector === ':focus-visible') {
+        return this === window.document.activeElement
+      }
+
+      return originalMatches.call(this, selector)
+    })
+
+    try {
+      const now = Date.now()
+      const fiveMinAgo = new Date(now - 5 * MINUTE)
+      const expectedFull = fmtFullDateTime.format(fiveMinAgo)
+
+      const { container } = render(
+        <ThreadRuntime
+          messages={[
+            makeUser('u1', 'desktop prompt', new Date(now - 6 * MINUTE)),
+            makeAssistant('a1', 'desktop reply', fiveMinAgo)
+          ]}
+        >
+          <Thread />
+        </ThreadRuntime>
+      )
+
+      await screen.findByText('desktop reply')
+
+      const desktopBar = container.querySelector<HTMLElement>('.aui-message-actions-desktop')!
+      const initialTrigger = desktopBar.querySelector<HTMLButtonElement>('button[data-slot="aui_message-time"]')!
+
+      fireEvent.click(initialTrigger)
+      await waitFor(() => expect(window.document.querySelector('[data-slot="popover-content"]')).not.toBeNull())
+
+      fireEvent.keyDown(window.document.activeElement ?? window.document.body, { key: 'Escape' })
+      await waitFor(() => expect(window.document.querySelector('[data-slot="popover-content"]')).toBeNull())
+
+      const restoredTrigger = desktopBar.querySelector<HTMLButtonElement>('button[data-slot="aui_message-time"]')!
+
+      expect(window.document.activeElement).toBe(restoredTrigger)
+      expect(window.document.querySelector('[data-slot="tooltip-content"]')).toBeNull()
+
+      // Subsequent keyboard Tab-focus still opens the tooltip for a11y.
+      restoredTrigger.blur()
+      fireEvent.keyDown(window.document.body, { key: 'Tab' })
+      restoredTrigger.focus()
+
+      await waitFor(
+        () => {
+          const tip = window.document.querySelector<HTMLElement>('[data-slot="tooltip-content"]')
+
+          expect(tip).not.toBeNull()
+          expect(tip!.textContent).toContain(expectedFull)
+        },
+        { timeout: 2000 }
+      )
+
+      restoredTrigger.blur()
+      await waitFor(() => expect(window.document.querySelector('[data-slot="tooltip-content"]')).toBeNull())
+
+      // Subsequent pointer hover also still opens the tooltip.
+      fireEvent.pointerEnter(restoredTrigger)
+      fireEvent.pointerMove(restoredTrigger, { pointerType: 'mouse' })
+
+      await waitFor(
+        () => {
+          const tip = window.document.querySelector<HTMLElement>('[data-slot="tooltip-content"]')
+
+          expect(tip).not.toBeNull()
+          expect(tip!.textContent).toContain(expectedFull)
+        },
+        { timeout: 2000 }
+      )
+    } finally {
+      matchesSpy.mockRestore()
+    }
+  })
+
+  it('restores focus without opening the hover tooltip when toggling the open trigger via keyboard', async () => {
+    const originalMatches = Element.prototype.matches
+
+    const matchesSpy = vi.spyOn(Element.prototype, 'matches').mockImplementation(function (
+      this: Element,
+      selector: string
+    ) {
+      if (selector === ':focus-visible') {
+        return this === window.document.activeElement
+      }
+
+      return originalMatches.call(this, selector)
+    })
+
+    try {
+      const now = Date.now()
+      const fiveMinAgo = new Date(now - 5 * MINUTE)
+
+      const { container } = render(
+        <ThreadRuntime
+          messages={[
+            makeUser('u1', 'desktop prompt', new Date(now - 6 * MINUTE)),
+            makeAssistant('a1', 'desktop reply', fiveMinAgo)
+          ]}
+        >
+          <Thread />
+        </ThreadRuntime>
+      )
+
+      await screen.findByText('desktop reply')
+
+      const desktopBar = container.querySelector<HTMLElement>('.aui-message-actions-desktop')!
+      const initialTrigger = desktopBar.querySelector<HTMLButtonElement>('button[data-slot="aui_message-time"]')!
+
+      fireEvent.click(initialTrigger)
+      await waitFor(() => expect(window.document.querySelector('[data-slot="popover-content"]')).not.toBeNull())
+
+      const openTrigger = desktopBar.querySelector<HTMLButtonElement>('button[data-slot="aui_message-time"]')!
+
+      openTrigger.focus()
+      fireEvent.keyDown(openTrigger, { key: 'Enter' })
+      fireEvent.click(openTrigger, { detail: 0 })
+
+      await waitFor(() => expect(window.document.querySelector('[data-slot="popover-content"]')).toBeNull())
+
+      const restoredTrigger = desktopBar.querySelector<HTMLButtonElement>('button[data-slot="aui_message-time"]')!
+
+      expect(window.document.activeElement).toBe(restoredTrigger)
+      expect(window.document.querySelector('[data-slot="tooltip-content"]')).toBeNull()
+    } finally {
+      matchesSpy.mockRestore()
+    }
+  })
+
+  it('keeps assistant action bar and desktop user bubble actions visible while timestamp popover is open', async () => {
+    const now = Date.now()
+
+    const { container } = render(
+      <ThreadRuntime
+        messages={[
+          makeUser('u1', 'desktop prompt', new Date(now - 6 * MINUTE)),
+          makeAssistant('a1', 'desktop reply', new Date(now - 5 * MINUTE))
+        ]}
+      >
+        <Thread />
+      </ThreadRuntime>
+    )
+
+    await screen.findByText('desktop reply')
+
+    const actionBar = container.querySelector<HTMLElement>('[data-slot="aui_msg-actions"]')!
+    const assistantTrigger = actionBar.querySelector<HTMLButtonElement>('button[data-slot="aui_message-time"]')!
+
+    expect(actionBar.className).toContain('has-[[data-slot$=message-time][aria-expanded=true]]:opacity-100')
+    expect(actionBar.className).toContain('has-[[data-slot$=message-time][aria-expanded=true]]:pointer-events-auto')
+
+    fireEvent.click(assistantTrigger)
+    await waitFor(() => expect(window.document.querySelector('[data-slot="popover-content"]')).not.toBeNull())
+    expect(actionBar.querySelector('button[data-slot="aui_message-time"]')?.getAttribute('aria-expanded')).toBe('true')
+
+    fireEvent.keyDown(window.document.activeElement ?? window.document.body, { key: 'Escape' })
+    await waitFor(() => expect(window.document.querySelector('[data-slot="popover-content"]')).toBeNull())
+
+    const userRoot = container.querySelector<HTMLElement>('[data-slot="aui_user-message-root"]')!
+    const userTrigger = userRoot.querySelector<HTMLButtonElement>('button[data-slot="aui_message-time"]')!
+    const userBubbleActions = userTrigger.parentElement!
+
+    expect(userBubbleActions.className).toContain('has-[[data-slot$=message-time][aria-expanded=true]]:opacity-100')
+
+    fireEvent.click(userTrigger)
+    await waitFor(() => expect(window.document.querySelector('[data-slot="popover-content"]')).not.toBeNull())
+    expect(userBubbleActions.querySelector('button[data-slot="aui_message-time"]')?.getAttribute('aria-expanded')).toBe(
+      'true'
+    )
+  })
 })
 
 describe('folded inter-agent inline timestamps', () => {
@@ -479,6 +657,74 @@ describe('folded inter-agent inline timestamps', () => {
     act(() => $displayTimestamps.set(true))
 
     expect(container.querySelectorAll('button[data-slot="aui_message-time"]')).toHaveLength(0)
+    expect(container.querySelectorAll('[data-slot="timeline-timestamp"]')).toHaveLength(2)
+  })
+
+  it('keeps the dot separator and timestamp in one non-wrapping inline unit in default and timeline modes', async () => {
+    const now = Date.now()
+    const t1 = new Date(now - 5 * MINUTE)
+    const t2 = new Date(now - 4 * MINUTE)
+
+    const { container } = render(
+      <ThreadRuntime
+        messages={[
+          makeUser(
+            'u-gist',
+            `Message from 📡 bob (@bob): “Third review round passed.”\n${INTERCOM_HEADER}\nFull frame body.`,
+            t1,
+            { timelineTimestamp: t1.getTime() / 1000 }
+          ),
+          makeAssistant('a-gist', `[REPLY ${INTERCOM_ID}]\nGist: All green.\nDone.\n[/REPLY]`, t2, {
+            timelineCompletedAt: t2.getTime() / 1000,
+            timelineTimestamp: t2.getTime() / 1000
+          })
+        ]}
+      >
+        <Thread />
+      </ThreadRuntime>
+    )
+
+    const inbound = (await screen.findByText('bob')).closest<HTMLElement>('[data-slot="aui_agent-message-note"]')!
+    const reply = screen.getByText('Replied').closest<HTMLElement>('[data-slot="aui_assistant-message-root"]')!
+
+    for (const row of [inbound, reply]) {
+      const outerHeader = row.querySelector('span')!
+
+      const dot = [...outerHeader.querySelectorAll<HTMLElement>('span[aria-hidden]')].find(
+        el => el.textContent?.trim() === '·'
+      )!
+
+      const timeButton = row.querySelector<HTMLButtonElement>('button[data-slot="aui_message-time"]')!
+      const unit = dot.parentElement!
+
+      expect(unit).not.toBe(outerHeader)
+      expect(unit.tagName).toBe('SPAN')
+      expect(unit.className).toContain('inline-flex')
+      expect(unit.className).toContain('shrink-0')
+      expect(unit.className).toContain('whitespace-nowrap')
+      expect(unit.contains(timeButton)).toBe(true)
+    }
+
+    act(() => $displayTimestamps.set(true))
+
+    for (const row of [inbound, reply]) {
+      const outerHeader = row.querySelector('span')!
+
+      const dot = [...outerHeader.querySelectorAll<HTMLElement>('span[aria-hidden]')].find(
+        el => el.textContent?.trim() === '·'
+      )!
+
+      const timelineStamp = row.querySelector<HTMLElement>('[data-slot="timeline-timestamp"]')!
+      const unit = dot.parentElement!
+
+      expect(unit).not.toBe(outerHeader)
+      expect(unit.tagName).toBe('SPAN')
+      expect(unit.className).toContain('inline-flex')
+      expect(unit.className).toContain('shrink-0')
+      expect(unit.className).toContain('whitespace-nowrap')
+      expect(unit.contains(timelineStamp)).toBe(true)
+    }
+
     expect(container.querySelectorAll('[data-slot="timeline-timestamp"]')).toHaveLength(2)
   })
 
