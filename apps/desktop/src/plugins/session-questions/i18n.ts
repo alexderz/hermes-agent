@@ -1,0 +1,142 @@
+/**
+ * Plugin-scoped copy for the Questions pane. Core `i18n/en.ts` stays untouched:
+ * every string the pane, its openers, and its status words paint lives here, so
+ * the plugin is one self-contained translation unit.
+ */
+
+import type { StatusView } from './store'
+
+export const text = {
+  badge: (open: number) => `Questions, ${open} open`,
+  chip: {
+    open: 'Open pane',
+    registered: (count: number) => `Registered ${count} questions on this session`
+  },
+  detail: {
+    back: (open: number) => `← Questions (${open})`,
+    backToList: 'Back to list',
+    chatSettlement: 'Answering in chat leaves this open until the model resolves it.',
+    explanation: 'Explanation',
+    freeText: 'Type your answer…',
+    include: 'Include in batch',
+    multiHint: 'Select all that apply',
+    noAnswer: 'No answer yet',
+    other: 'Other (type your own answer)',
+    pickOne: 'Pick one',
+    submit: 'Submit this question',
+    submitHelper: 'Sends only this question, or go back to submit a batch together.',
+    suggestion: 'Suggestion:',
+    title: 'Questions',
+    withdraw: 'Withdraw'
+  },
+  empty: {
+    body: 'When the agent registers questions on this session, they appear here without blocking chat.',
+    title: 'No open questions'
+  },
+  list: {
+    conflict: 'Batch not sent — conflict',
+    dismiss: 'Dismiss',
+    draft: 'Draft:',
+    inFlight: 'Earlier answer batch in flight',
+    include: 'Include',
+    noDraft: 'No draft yet',
+    openCard: 'Tap to read & answer ›',
+    status: 'Status:',
+    submit: 'Submit selected',
+    submitCount: (count: number) => `Submit selected (${count})`,
+    submitHelper: 'Sends the included questions together as one message.',
+    submitNone: 'None included yet — stage and check any question above.',
+    unavailable: 'Questions are unavailable right now.',
+    tryAgain: 'Try again'
+  },
+  secret: {
+    bytes: 'Bytes',
+    enter: 'Enter via native protected prompt',
+    facts: 'Protected entry',
+    group: 'Group',
+    mode: 'Mode',
+    name: 'Name',
+    noEntry: 'No protected entry here',
+    owner: 'Owner',
+    path: 'Path',
+    receipt: 'Receipt ready',
+    reenter: 'Re-enter via native protected prompt',
+    save: 'Save',
+    cancel: 'Cancel',
+    storedAs: 'Stored as',
+    value: 'Value',
+    valuePlaceholder: 'Enter the protected value'
+  },
+  stack: {
+    open: 'Open',
+    questions: 'Questions',
+    view: 'View ›',
+    openCount: (count: number) => `${count} open`
+  },
+  status: {
+    deliveryUnknown: 'Delivery unknown',
+    needsEntry: 'Needs protected entry',
+    noEntry: 'No protected entry here',
+    nothingSent: 'Nothing sent',
+    open: 'Open',
+    queued: 'Queued',
+    receipt: 'Receipt ready',
+    resolved: 'Resolved',
+    resolvedFromChat: 'Resolved from chat',
+    sending: 'Sending',
+    sent: 'Sent',
+    staged: 'Staged',
+    waiting: 'Waiting to send',
+    withdrawn: 'Withdrawn'
+  },
+  tab: 'Questions'
+} as const
+
+export function statusLabel(status: StatusView): string {
+  switch (status.kind) {
+    case 'delivery-unknown':
+      return text.status.deliveryUnknown
+
+    case 'needs-entry':
+      return text.status.needsEntry
+
+    case 'no-entry':
+      return text.status.noEntry
+
+    case 'nothing-sent':
+      return text.status.nothingSent
+
+    case 'open':
+      return text.status.open
+
+    case 'queued':
+      return text.status.queued
+
+    case 'receipt':
+      return text.status.receipt
+
+    case 'resolved':
+      return status.source === 'chat' ? text.status.resolvedFromChat : text.status.resolved
+
+    case 'sending':
+      return text.status.sending
+
+    case 'sent':
+      return text.status.sent
+
+    case 'staged':
+      return text.status.staged
+
+    case 'steering':
+      return 'steering'
+
+    case 'stopped':
+      return status.outcome
+
+    case 'waiting':
+      return text.status.waiting
+
+    case 'withdrawn':
+      return text.status.withdrawn
+  }
+}

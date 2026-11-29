@@ -326,6 +326,20 @@
       "entries": [
         "tools.mcp_readonly:call_mcp_tool_readonly"
       ]
+    },
+    {
+      "source": "session-questions plugin § clarify base export (tools/clarify_tool.py)",
+      "entries": [
+        "tools.clarify_tool:clarify_question_base_v1"
+      ]
+    },
+    {
+      "source": "session-questions plugin § owner-batch admission and env passthrough",
+      "entries": [
+        "gateway.session_owner_batch",
+        "tools:env_passthrough",
+        "tools.env_passthrough:register_env_passthrough"
+      ]
     }
   ]
 }

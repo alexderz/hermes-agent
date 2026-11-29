@@ -21,7 +21,7 @@
  * draft, pass it through, or cancel the send by returning null.
  */
 
-import { useMemo } from 'react'
+import { type ReactNode, useMemo } from 'react'
 
 import { useContributions } from '@/contrib/react/use-contributions'
 import { registry } from '@/contrib/registry'
@@ -42,6 +42,33 @@ export const COMPOSER_AREAS = {
   modelPill: 'composer.modelPill',
   contextMenu: 'composer.contextMenu'
 } as const
+
+/** Rows inside the status card above the composer. Unlike `COMPOSER_AREAS`
+ *  this area's host is the status stack, not the composer surface itself. */
+export const STATUS_STACK_AREAS = {
+  rows: 'statusStack.rows'
+} as const
+
+/** What a `statusStack.rows` row is given: the composer session it sits in
+ *  (null for a draft with no runtime session yet). */
+export interface StatusStackRowProps {
+  sessionId: null | string
+}
+
+/** Payload of a `statusStack.rows` data contribution: one row above the
+ *  queue inside the status card, for ONE composer session. `present()` runs
+ *  during render and inside the composer's presence check (so it must be
+ *  hook-free); when it answers false the host adds no section, so an empty
+ *  contribution collapses the card exactly as if it had never registered. A
+ *  throwing `present()` counts as false; a throwing `render()` is contained by
+ *  the host's boundary. `subscribe` is for a claim that moves without a new
+ *  registration. */
+export interface StatusStackRowContribution {
+  present: (sessionId: null | string) => boolean
+  render: (props: StatusStackRowProps) => ReactNode
+  /** Fires `onChange` when `present(sessionId)` can have changed. */
+  subscribe?: (onChange: () => void) => () => void
+}
 
 /** What a `composer.contextMenu` provider sees when the user right-clicks the
  *  composer: the word under the caret and the selection INSIDE the composer,

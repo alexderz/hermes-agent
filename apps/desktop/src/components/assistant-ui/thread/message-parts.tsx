@@ -29,19 +29,39 @@ import { formatElapsed, useElapsedSeconds, useMeasuredDuration } from '@/compone
 import { ActivityTimerText } from '@/components/chat/activity-timer-text'
 import { GeneratedImage } from '@/components/chat/generated-image-result'
 import { SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS, ScaffoldRow } from '@/components/chat/scaffold-row'
+import { ErrorBoundary } from '@/components/error-boundary'
+import { type Contribution, useContributions } from '@/contrib'
+import { $pluginRecords } from '@/contrib/plugins-store'
 import { useI18n } from '@/i18n'
 import { mcpTargets, toolLabels } from '@/lib/connector-tools'
 import { generatedImageFromResult } from '@/lib/generated-images'
 import { separateGluedReasoningBlocks } from '@/lib/reasoning-blocks'
 import { isTodoToolName } from '@/lib/todos'
+import {
+  hasToolCardClaim,
+  refusedToolCardClaimPatterns,
+  resolveToolCardClaim,
+  TOOL_CARD_RENDERER_AREA,
+  type ToolCardRendererContribution,
+  type ToolCardRendererProps
+} from '@/lib/tool-card-renderers'
+import { effectiveToolCall } from '@/lib/tool-media-renderers'
 import { type CardToolName, isCardTool, isCardToolName } from '@/lib/tool-render-class'
 import { useEnterAnimation } from '@/lib/use-enter-animation'
 import { cn } from '@/lib/utils'
+import { $gateway } from '@/store/gateway'
 import { onboardingChatStore } from '@/store/onboarding-session'
 import { sessionSecretRequest } from '@/store/prompts'
 import { $reasoningCollapsedByDefault, $showReasoning } from '@/store/reasoning-disclosure'
 import { useForcedTextDirection } from '@/store/text-direction'
 import { $showToolActivity } from '@/store/tool-activity'
+import {
+  $toolMediaOwners,
+  ensureToolMediaOwners,
+  packageOfContributionSource,
+  revalidateToolMediaOwners,
+  toolMediaOwnerKey
+} from '@/store/tool-media-owners'
 
 type TimelineToolCallProps = ToolCallMessagePartProps & { completedAt?: number; timestamp?: number }
 
@@ -167,8 +187,123 @@ const failedCallNeedsUser = (part: TimelineToolCallProps): boolean => {
   return toolCallFailed(part) || (typeof exitCode === 'number' && exitCode !== 0)
 }
 
+// Ownership is provenance: only a tool the contributing plugin's own package
+// registered is served, and every other claim is reported once.
+const refusedCardWarnings = new Set<string>()
+
+function warnRefusedToolCard(claim: Pick<Contribution, 'id' | 'source'>, tool: string) {
+  const key = `${claim.id}\u0000${tool}`
+
+  if (refusedCardWarnings.has(key)) {
+    return
+  }
+
+  refusedCardWarnings.add(key)
+  console.warn(
+    `[${claim.source ?? 'core'}] tool card renderer refused for "${tool}": it is not a tool this plugin's package registered`
+  )
+}
+
+const ToolCardLeaf: FC<ToolCardRendererProps & { render: ToolCardRendererContribution['render'] }> = props => {
+  const { render, ...rest } = props
+
+  return <>{render(rest) ?? rest.fallback}</>
+}
+
+/**
+ * The `transcript.toolCards` seam: a plugin draws the transcript card for the
+ * tool its own package registered. Resolution reads the same per-chat
+ * ownership list as tool media renderers, so a foreign or core tool keeps the
+ * generic row. Mounted only for a claimed name, so an unclaimed transcript
+ * never pays for the ownership subscription.
+ */
+const ClaimedToolCard: FC<TimelineToolCallProps & { claims: readonly Contribution[] }> = props => {
+  const { claims, ...part } = props
+  const view = useSessionView()
+  const storedId = useStore(view.$storedId)
+  const runtimeId = useStore(view.$runtimeId)
+  const sessionId = storedId || runtimeId || null
+  const entries = useStore($toolMediaOwners)
+  const gateway = useStore($gateway)
+  const entry = entries[toolMediaOwnerKey(sessionId)]
+  // Re-resolve when a plugin record (enable state, package) changes.
+  useStore($pluginRecords)
+
+  const producer = useMemo(
+    () =>
+      effectiveToolCall({
+        args: part.args,
+        result: part.result,
+        toolCallId: part.toolCallId,
+        toolName: part.toolName
+      }),
+    [part.args, part.result, part.toolCallId, part.toolName]
+  )
+
+  useEffect(() => {
+    ensureToolMediaOwners(sessionId)
+  }, [entry, gateway, sessionId])
+
+  const ready = entry?.status === 'ready' ? entry.owners : null
+
+  useEffect(() => {
+    if (!ready) {
+      return
+    }
+
+    for (const { claim, pattern } of refusedToolCardClaimPatterns(claims, ready, packageOfContributionSource)) {
+      warnRefusedToolCard(claim, pattern)
+    }
+  }, [claims, ready])
+
+  const claim =
+    ready && producer.toolName
+      ? resolveToolCardClaim(claims, producer.toolName, {
+          onRefused: warnRefusedToolCard,
+          owners: ready,
+          packageOf: packageOfContributionSource
+        })
+      : null
+
+  // A claimed tool nobody owns yet may belong to an MCP server that has not
+  // connected: re-read ownership on a bounded backoff, keeping this answer.
+  const unowned = Boolean(ready && producer.toolName && !claim && hasToolCardClaim(producer.toolName))
+
+  useEffect(() => {
+    if (unowned) {
+      revalidateToolMediaOwners(sessionId)
+    }
+  }, [entry, sessionId, unowned])
+
+  const fallback = <ToolFallback {...part} />
+
+  if (!claim || !producer.toolName) {
+    return fallback
+  }
+
+  const args =
+    producer.args && typeof producer.args === 'object' && !Array.isArray(producer.args)
+      ? (producer.args as Record<string, unknown>)
+      : {}
+
+  return (
+    <ErrorBoundary fallback={() => fallback} label={`contrib:${claim.id}`}>
+      <ToolCardLeaf
+        args={args}
+        fallback={fallback}
+        render={(claim.data as ToolCardRendererContribution).render}
+        result={producer.result}
+        sessionId={sessionId}
+        toolCallId={producer.toolCallId ?? ''}
+        toolName={producer.toolName}
+      />
+    </ErrorBoundary>
+  )
+}
+
 const ChainToolFallback: FC<TimelineToolCallProps> = props => {
   const showToolActivity = useStore($showToolActivity)
+  const cardClaims = useContributions(TOOL_CARD_RENDERER_AREA)
 
   // todo parts are hoisted to a dedicated panel above the message content.
   if (isTodoToolName(props.toolName)) {
@@ -198,6 +333,19 @@ const ChainToolFallback: FC<TimelineToolCallProps> = props => {
     const ToolCard = TOOL_CARDS[props.toolName]
 
     return <ToolCard {...props} />
+  }
+
+  // A plugin's own tool draws its card before connector labels, the generic
+  // row, and the tool-progress gate: the chip IS the result, so hiding
+  // activity must not hide it. A bridged call carries its connector labels
+  // too, and those must not win over the claim. A bridge call is resolved to
+  // the plugin tool it really ran.
+  if (cardClaims.length > 0) {
+    const cardToolName = props.toolName === 'tool_call' ? effectiveToolCall(props).toolName : props.toolName
+
+    if (cardToolName && hasToolCardClaim(cardToolName)) {
+      return <ClaimedToolCard claims={cardClaims} {...props} />
+    }
   }
 
   // A reloaded transcript holds the model's own call: set_theme reached through the tool_call bridge.

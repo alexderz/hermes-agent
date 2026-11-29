@@ -4,7 +4,7 @@ import { TOOL_LABELS_ARG } from '@/lib/connector-tools'
 import { firstStringField, normalize } from '@/lib/text'
 import { isTodoToolName, parseTodos } from '@/lib/todos'
 import { effectiveToolCall } from '@/lib/tool-media-renderers'
-import { isCardToolName } from '@/lib/tool-render-class'
+import { isCardTool } from '@/lib/tool-render-class'
 import type { ToolResultMetadata } from '@/lib/tool-result-metadata'
 import type { SessionMessage, StoredToolCallLabels } from '@/types/hermes'
 
@@ -1052,7 +1052,7 @@ export function toolPartFromStoredCall(
   // A card tool reached through the deferred-tool bridge is stored as `tool_call` but streams live under its
   // own name; hydrate it under that name so its card, and the resume re-arm of an open card, still find it.
   const bridged = effectiveToolCall(stored)
-  const { args: callArgs, toolName } = isCardToolName(bridged.toolName ?? '') ? (bridged as typeof stored) : stored
+  const { args: callArgs, toolName } = isCardTool(bridged.toolName ?? '') ? (bridged as typeof stored) : stored
   const args = { ...callArgs, ...labelArgs(labels?.[id]) }
 
   return {

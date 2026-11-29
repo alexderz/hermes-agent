@@ -228,6 +228,10 @@ with a name allows that one name only.
 | `hermes_cli.config_providers` | `get_custom_provider_tls_settings` | model-provider-plugin.md § Public helpers for native Gemini reasoning |
 | `tools.schema_sanitizer` | `normalize_type_array` | model-provider-plugin.md § Public helpers for native Gemini reasoning |
 | `tools.mcp_readonly` | `call_mcp_tool_readonly` | project recovery read-only MCP call |
+| `tools.clarify_tool` | `clarify_question_base_v1` | session-questions plugin § clarify base export (tools/clarify_tool.py) |
+| `gateway.session_owner_batch` | whole module | session-questions plugin § owner-batch admission and env passthrough |
+| `tools` | `env_passthrough` | session-questions plugin § owner-batch admission and env passthrough |
+| `tools.env_passthrough` | `register_env_passthrough` | session-questions plugin § owner-batch admission and env passthrough |
 
 ## Attaching to the profile's owner
 

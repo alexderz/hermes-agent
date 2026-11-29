@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
 import { projectPendingConnection } from '@/app/session/hooks/use-session-actions/restore-pending-connection'
+import { registry } from '@/contrib/registry'
+import { TOOL_CARD_RENDERER_AREA } from '@/lib/tool-card-renderers'
 import type { ConnectionRequest } from '@/store/connection-request'
 import type { SessionMessage } from '@/types/hermes'
 
@@ -58,6 +60,41 @@ describe('a card tool reached through the tool_call bridge', () => {
 
   it('leaves a bridged activity tool as the bridge', () => {
     const [part] = partsWithId(toChatMessages([user, bridgedRow('session_search', { query: 'linear' })]))
+
+    expect(part.toolName).toBe('tool_call')
+  })
+})
+
+describe('a transcript.toolCards-claimed tool reached through the tool_call bridge', () => {
+  const disposers: (() => void)[] = []
+
+  const claim = (tools: string[]) =>
+    disposers.push(
+      registry.register({
+        area: TOOL_CARD_RENDERER_AREA,
+        data: { render: () => null, tools },
+        id: 'questions:card',
+        source: 'plugin:questions'
+      })
+    )
+
+  afterEach(() => {
+    disposers.splice(0).forEach(dispose => dispose())
+  })
+
+  it('hydrates under the claimed name so its card is drawn', () => {
+    claim(['question_chip'])
+
+    const [part] = partsWithId(toChatMessages([user, bridgedRow('question_chip', { question_id: 'q-1' })]))
+
+    expect(part.toolName).toBe('question_chip')
+    expect(part.args).toEqual({ question_id: 'q-1' })
+  })
+
+  it('leaves an unclaimed bridged activity tool as the bridge', () => {
+    claim(['question_chip'])
+
+    const [part] = partsWithId(toChatMessages([user, bridgedRow('session_search', { query: 'q' })]))
 
     expect(part.toolName).toBe('tool_call')
   })

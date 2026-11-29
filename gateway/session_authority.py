@@ -212,6 +212,37 @@ class SessionAuthority:
         # route -> the compression-exhaustion auto-reset its LOCAL turn deferred: the store refuses a
         # reset while that turn's admission is started, so the drain runs it once the turn settles.
         self.deferred_resets = {}
+        # One in-process plugin callback told when a queued admission leaves the queue (claim, cancel,
+        # settle): a full FIFO can drain with no viewer and no new submit. Never a timer or a thread.
+        self.capacity_notify = None
+        # The loop this authority serves; a plugin load walk on a loader thread schedules onto it.
+        # A loop that starts later (a test driving it, a sync bootstrap) publishes itself here.
+        try:
+            self.loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.loop = None
+
+    def register_capacity_notify(self, callback):
+        """Register the one notify and return a release that restores the previous callback."""
+        previous = self.capacity_notify
+        self.capacity_notify = callback
+
+        def release():
+            if self.capacity_notify is callback:
+                self.capacity_notify = previous
+        return release
+
+    def _notify_capacity(self, session_id):
+        """Tell the plugin a queue slot may have freed. A plugin bug never breaks the FIFO."""
+        callback = self.capacity_notify
+        if callback is None:
+            return
+        try:
+            callback(session_id)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception(
+                'Capacity notify for session %s failed', session_id)
 
     def authorize(self, actor, ref, capability):
         """Every handler calls this first, so a later ``self.sessions[ref.session_id]`` is
@@ -906,6 +937,7 @@ class SessionAuthority:
         self._schedule(ref)
         # Last: telemetry must never stand between a cancelled row and its waiter/successor drain.
         busy_row_settled(admission_id, outcome)
+        self._notify_capacity(ref.session_id)
 
     async def resolve_unknown(self, actor, ref, admission_id, generation):
         """Operator acknowledgement that an ``unknown`` turn will not finish; the paused FIFO behind
@@ -1246,6 +1278,8 @@ class SessionAuthority:
                 live.event_stream.publish(ref.session_id, admission_display(row.get('payload') or {}),
                                           event_type='message.start')
                 self._publish_pending(ref)
+        if row:  # outside the lock: a plugin callback may take it
+            self._notify_capacity(ref.session_id)
         return row
 
     def _drain_stopping(self, ref, live):
@@ -1450,6 +1484,7 @@ class SessionAuthority:
                     logging.getLogger(__name__).exception(
                         'Delivery of admission %s failed after its drain was cancelled', row['admission_id'])
                 raise
+            self._notify_capacity(ref.session_id)
             if not advance:
                 return
 
@@ -1568,4 +1603,11 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     epochs[store_key] = epoch
     from gateway.session_detached import watch_routes
     watch_routes(runner, store)
+    # A plugin registered for this profile before the gateway existed attaches once the authority is
+    # published (registry.replace runs with no await after this returns, so call_soon is after it).
+    from gateway.session_owner_batch import notify_authority_ready
+    if authority.loop is None:
+        notify_authority_ready(authority)
+    else:
+        authority.loop.call_soon(notify_authority_ready, authority)
     return authority

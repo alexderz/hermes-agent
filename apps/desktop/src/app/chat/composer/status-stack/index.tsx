@@ -1,25 +1,24 @@
 import { useStore } from '@nanostores/react'
-import { type ReactNode, useEffect, useMemo } from 'react'
+import { type ReactNode, useEffect, useMemo, useReducer } from 'react'
 import { useNavigate } from 'react-router'
 
+import { STATUS_STACK_AREAS } from '@/app/chat/composer/contrib'
 import { blurComposerInput } from '@/app/chat/composer/focus'
 import { useComposerSurfaceId } from '@/app/chat/composer/scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { AGENTS_ROUTE } from '@/app/routes'
 import type { SubmitTextOptions } from '@/app/session/hooks/use-prompt-actions/utils'
-import { BillingBanner } from '@/components/billing-banner'
 import { formatElapsed, useElapsedSeconds } from '@/components/chat/activity-timer'
 import { composerDockCard } from '@/components/chat/composer-dock'
 import { StatusSection } from '@/components/chat/status-section'
-import { FreeTierNoticeStrip, useFreeTierNoticeOwner } from '@/components/free-tier/notice-strip'
+import { useFreeTierNoticeOwner } from '@/components/free-tier/notice-strip'
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
-import { SharedMetricsConsentStrip } from '@/components/shared-metrics/consent-strip'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { Tip, TipKeybindLabel } from '@/components/ui/tooltip'
+import { useContributions } from '@/contrib/react/use-contributions'
 import { type Translations, useI18n } from '@/i18n'
-import { todoTree } from '@/lib/todos'
 import { useSessionSlice, useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { $billingBlock } from '@/store/billing-block'
@@ -42,7 +41,14 @@ import { $retainedTodosBySession } from '@/store/todos'
 import { openSessionInNewWindow } from '@/store/windows'
 
 import { PreviewStatusRow } from './preview-row'
-import { SessionControlSections } from './session-control'
+import {
+  drawableControl,
+  previewSections,
+  retainedTodoSection,
+  statusRowSection,
+  statusStackChromeSections,
+  useStatusRows
+} from './sections'
 import { useSessionValue } from './session-control-utils'
 import { backgroundStatusPhrase, lastBackgroundOutputLine, StatusItemRow } from './status-row'
 import { SubagentSection } from './subagent-section'
@@ -265,6 +271,9 @@ interface ComposerStatusStackProps {
 export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStatusStackProps) {
   const { t } = useI18n()
   const navigate = useNavigate()
+  const statusRows = useContributions(STATUS_STACK_AREAS.rows)
+  const rerenderStatusRows = useReducer((count: number) => count + 1, 0)[1]
+  useStatusRows(rerenderStatusRows)
   const storedSessionId = useStore(useSessionView().$storedId)
   const interfaceMode = useStore($interfaceMode)
   const shown = useMemo(() => shownInMode(interfaceMode), [interfaceMode])
@@ -340,8 +349,6 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
     }
   }, [sessionId])
 
-  // Drop localhost previews once no dev server is left running — that's what made
-  // dead `localhost:5174` chips stick around. On-disk file previews are kept.
   const visiblePreviews = previews.filter(item => hasRunningBackground || !isLocalhostPreview(item.target))
 
   // Keep-alive keeps every ever-active tab mounted, so without this gate each
@@ -383,43 +390,18 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
         ))
       : []
 
-  const sections: { key: string; node: ReactNode }[] = []
+  const liveTodo = groups.some(group => group.type === 'todo')
 
-  // Billing wall sits at the very top of the stack — it's the most important
-  // thing above the composer when the account is out of credits. Rendered here
-  // (not as a composer-disable) so slash commands stay usable.
-  if (billing && sessionId && billing.sessionId === sessionId) {
-    sections.push({ key: 'billing', node: <BillingBanner sessionId={sessionId} /> })
-  }
-
-  // Below the billing wall (a blocker outranks an offer), above everything the
-  // session itself is doing. The strip retires itself the moment any of its
-  // actions acks the notice.
-  if (freeTierNotice) {
-    sections.push({ key: 'free-tier', node: <FreeTierNoticeStrip /> })
-  }
-
-  if (sharedMetricsOffer) {
-    sections.push({ key: 'shared-metrics', node: <SharedMetricsConsentStrip /> })
-  }
-
-  const hasControlContent = Boolean(
-    controlEntry &&
-    (controlEntry.error ||
-      controlEntry.snapshot?.goal ||
-      controlEntry.snapshot?.loop ||
-      controlEntry.snapshot?.heartbeat)
-  )
-
-  if (sessionId && controlEntry && hasControlContent) {
-    sections.push({
-      key: 'session-control',
-      node: <SessionControlSections entry={controlEntry} onSubmit={onSubmit} sessionId={sessionId} />
-    })
-  }
-
-  for (const group of groups) {
-    sections.push({
+  const sections = [
+    ...statusStackChromeSections({
+      billing: Boolean(billing && sessionId && billing.sessionId === sessionId),
+      control: drawableControl(controlEntry),
+      freeTierNotice,
+      onSubmit,
+      sessionId,
+      sharedMetricsOffer
+    }),
+    ...groups.map(group => ({
       key: group.type,
       node: groupShelf({
         backgroundTicking,
@@ -429,49 +411,15 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
         sessionId,
         s: t.statusStack
       })
-    })
-  }
-
-  // A settled snapshot is reviewable but never re-enters the live progress
-  // feed. Only show this disclosure once the live Todo section has retired.
-  if (!busy && retainedTodos.length > 0 && !groups.some(group => group.type === 'todo')) {
-    const done = retainedTodos.filter(todo => todo.status === 'completed').length
-    sections.push({
-      key: 'retained-todo',
-      node: (
-        <StatusSection
-          defaultCollapsed
-          icon={<Codicon className="text-muted-foreground/70" name="checklist" size="0.8rem" />}
-          label={t.statusStack.previousTodos(done, retainedTodos.length)}
-        >
-          {todoTree(retainedTodos).map(([todo, depth]) => (
-            <StatusItemRow
-              historical
-              item={{
-                depth,
-                id: `retained-todo:${todo.id}`,
-                state: 'done',
-                title: todo.content,
-                todoStatus: todo.status,
-                type: 'todo'
-              }}
-              key={todo.id}
-            />
-          ))}
-        </StatusSection>
-      )
-    })
-  }
-
-  if (queue) {
-    sections.push({ key: 'queue', node: queue })
-  }
-
-  // Artifact links stay visible at the bottom, nearest the composer, even when
-  // the queue or background group expands.
-  if (previewRows.length > 0) {
-    sections.push({ key: 'preview', node: <div className="status-artifacts">{previewRows}</div> })
-  }
+    })),
+    ...(!busy && retainedTodos.length > 0 && !liveTodo ? [retainedTodoSection(retainedTodos, t.statusStack)] : []),
+    // `statusStack.rows` sits above the queue: a contributed row that reports
+    // itself absent adds no section, so the card's existing `sections.length`
+    // collapse still holds and no empty chrome is left behind.
+    ...statusRows.flatMap(contribution => statusRowSection(contribution, sessionId) ?? []),
+    ...(queue ? [{ key: 'queue', node: queue }] : []),
+    ...previewSections(previewRows)
+  ]
 
   // Micro actions are the TOP-MOST thing in the whole overlay lane — above the
   // status card, above the billing wall, above everything. They're the only

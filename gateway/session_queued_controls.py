@@ -189,6 +189,8 @@ async def steer_queued(connection, ref, params):
             raise AuthorityRefusal('steer_unavailable', field='admission_id',
                                    detail='the running turn ended before the steer reached it')
         authority._publish_pending(ref)  # the card leaves the queue: its text is in the running turn
+        # The row left the queued count: a slot a plugin's queue_full retry waits on is free again.
+        authority._notify_capacity(ref.session_id)
     return asdict(authority._receipt(admission_row(committed)))
 
 

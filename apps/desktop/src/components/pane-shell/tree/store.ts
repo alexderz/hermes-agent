@@ -44,6 +44,7 @@ import {
   type SplitNode,
   type TabStripMode
 } from './model'
+import { $narrowViewport, requestNarrowReveal } from './narrow-reveal'
 import { isTreePaneParked } from './parked-panes'
 import { FLOATING_PLACEMENT } from './renderer/floating-rect'
 import { tabStripVisibleForZone } from './renderer/strip-visibility'
@@ -1284,21 +1285,15 @@ export function revealTreePane(paneId: string) {
       commit(next)
     }
   }
+
+  // An explicit reveal also opens the narrow drawer, not just the hidden tab.
+  const settledTree = $layoutTree.get()
+
+  requestNarrowReveal(Boolean(settledTree && findGroupOfPane(settledTree, paneId)), paneId)
 }
 
-/**
- * Narrow viewport (the app's sidebar-collapse breakpoint): panes whose
- * contribution declares `collapsible: true` leave the grid and become
- * edge overlays (see NarrowOverlays in renderer.tsx).
- */
-// Optional-chained + `typeof window` guarded like every other matchMedia call
-// site: this module is imported by non-DOM code paths (session actions) whose
-// test env has no `window`/`matchMedia` — an unguarded call throws at load.
-const narrowQuery = typeof window !== 'undefined' ? window.matchMedia?.(SIDEBAR_COLLAPSE_MEDIA_QUERY) : undefined
-
-export const $narrowViewport = atom(Boolean(narrowQuery?.matches))
-
-narrowQuery?.addEventListener('change', event => $narrowViewport.set(event.matches))
+/** The narrow viewport the edge-overlay mode follows (defined in `narrow-reveal`). */
+export { $narrowViewport }
 
 /** The titlebar flip toggle (⌘\): mirror the whole layout left↔right. */
 export function mirrorLayoutTree() {

@@ -1,5 +1,8 @@
-import { useSyncExternalStore } from 'react'
+import { useCallback, useState, useSyncExternalStore } from 'react'
 
+import { STATUS_STACK_AREAS } from '@/app/chat/composer/contrib'
+import { statusRowPresent, subscribeStatusRows } from '@/app/chat/composer/status-stack/sections'
+import { registry } from '@/contrib/registry'
 import { $composerActionsBySession } from '@/store/composer-actions'
 import { $statusItemsBySession } from '@/store/composer-status'
 import { $previewStatusBySession } from '@/store/preview-status'
@@ -15,23 +18,36 @@ interface PresenceFeed {
 
 const FEEDS: PresenceFeed[] = [$statusItemsBySession, $composerActionsBySession, $previewStatusBySession]
 
-const subscribe = (onChange: () => void) => {
+// Contributed rows are the one non-store feed: the answer moves when a row
+// registers, when one of its subscriptions fires, or (re-registered or not)
+// when any area member changes.
+const hasContributedRow = (sessionId: null | string) =>
+  registry.getArea(STATUS_STACK_AREAS.rows).some(contribution => statusRowPresent(contribution, sessionId))
+
+/** Store notifications render on their own; a row registration or one of its
+ *  subscriptions also bumps `edition`, so the snapshot re-reads. */
+const subscribe = (onChange: () => void, refresh: () => void) => {
   const offs = [
     ...FEEDS.map(feed => feed.listen(onChange)),
     $sessionControlBySession.listen(onChange),
     $retainedTodosBySession.listen(onChange)
   ]
 
+  const offRows = subscribeStatusRows(refresh)
+
   return () => {
     for (const off of offs) {
       off()
     }
+
+    offRows()
   }
 }
 
 /**
- * Whether a session has any status items, micro actions, previews, or
- * structured session controls (goal, loop, heartbeat), as a coarse *edge*:
+ * Whether a session has any status items, micro actions, previews,
+ * structured session controls (goal, loop, heartbeat), or a `statusStack.rows`
+ * contribution that claims a row, as a coarse *edge*:
  * the boolean only flips when the stack appears/disappears.
  * ChatBar uses it to toggle a styling data-attr — subscribing to the whole
  * `$statusItemsBySession` (a `computed` that rebuilds the entire map) /
@@ -41,7 +57,21 @@ const subscribe = (onChange: () => void) => {
  * only on the actual show/hide transition.
  */
 export function useSessionStatusPresence(sessionId: string | null, busy = false): boolean {
-  return useSyncExternalStore(subscribe, () => {
+  // A contributed row can appear between renders, and React may reuse this
+  // commit's snapshot cache after the registry notified (it supports several
+  // stores now), so each edition reads once more. No-op for the plain toggles.
+  const [edition, setEdition] = useState(0)
+  const refresh = useCallback(() => setEdition(current => current + 1), [])
+
+  const snapshot = useCallback(() => {
+    void edition
+
+    // A contributed row claims the card for the session it names, and nothing
+    // for the others: a split tile or a session-less draft adds no chrome.
+    if (hasContributedRow(sessionId)) {
+      return true
+    }
+
     if (!sessionId) {
       return false
     }
@@ -61,5 +91,7 @@ export function useSessionStatusPresence(sessionId: string | null, busy = false)
       (control?.snapshot &&
         (control.snapshot.goal !== null || control.snapshot.loop !== null || control.snapshot.heartbeat !== null))
     )
-  })
+  }, [busy, edition, sessionId])
+
+  return useSyncExternalStore(onChange => subscribe(onChange, refresh), snapshot)
 }

@@ -465,6 +465,35 @@ class PromptResponseResult(Result):
 canonical_method("clarify.respond", params=ClarifyRespondParams, result=PromptResponseResult,
                  doc="Generation-fenced answer to a pending clarify prompt (empty answer = skipped).")
 
+
+class SecretCaptureParams(Params):
+    """One out-of-turn protected capture for a session question. ``value`` is the only place the
+    secret value travels; it is never logged, returned, or written to the plugin store."""
+
+    session_id: str
+    question_id: str
+    value: str
+
+
+class SecretCaptureResult(Result):
+    """The safe receipt: public facts only, never the value."""
+
+    kind: str
+    name: str | None = None
+    stored_as: str | None = None
+    path: str | None = None
+    mode: str | None = None
+    owner: str | None = None
+    group: str | None = None
+    saved_to: str | None = None
+    bytes: int | None = None
+    warning: str | None = None
+
+
+canonical_method("secret.capture", params=SecretCaptureParams, result=SecretCaptureResult,
+                 doc="Save one open secret question's value through native protected storage and return "
+                     "only its safe receipt. Confirm first through the plugin; no turn starts.")
+
 # The owner serves the sidecar's ``clarify.lock`` wire unchanged (``gateway/session_clarify_lock.py``):
 # declaring it here lets the dispatcher refuse a mistyped or unknown key before the handler runs.
 canonical_method("clarify.lock", params=ClarifyLockParams, result=ClarifyLockResult,

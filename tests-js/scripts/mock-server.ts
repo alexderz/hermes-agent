@@ -78,6 +78,14 @@ backgroundSilent?: boolean
  * next step rebinds the same port so that URL keeps answering.
  */
 port?: number
+
+/**
+ * Opt-in: answer a turn whose user text carries `SESSION_QUESTION_REGISTER_TRIGGER`
+ * with ONE real `session_question_register` tool call built from the JSON after
+ * the marker, then a closing text once that call's result is in the history.
+ * Nothing else reaches the path, so every other spec is unaffected.
+ */
+sessionQuestions?: boolean
 }
 
 export interface MockServer {
@@ -601,6 +609,16 @@ export function directToolCallTurn(userText: string, messages: any[]): ScriptedT
   return { text: `E2E_CALL_RESULT: ${content}` }
 }
 
+/** The one scripted tool call this completion answers with, if any: a user-typed
+ *  `E2E_CALL(...)` first, else (opt-in) a session-question register turn. */
+function scriptedToolTurn(
+  userText: string,
+  messages: { role?: unknown }[],
+  sessionQuestions: boolean
+): ScriptedTurn | null {
+  return directToolCallTurn(userText, messages) ?? (sessionQuestions ? sessionQuestionRegisterTurn(userText, messages) : null)
+}
+
 function includesBlockingClarifyTrigger(value: unknown): boolean {
   if (typeof value === 'string') {
     return value.includes(BLOCKING_CLARIFY_TRIGGER)
@@ -615,6 +633,44 @@ function includesBlockingClarifyTrigger(value: unknown): boolean {
   }
 
   return false
+}
+
+/**
+ * Marker for the Questions-pane journeys: the JSON object after it is the
+ * `session_question_register` arguments. The first completion of that turn
+ * emits the real tool call; the completion that follows its tool result is a
+ * plain closing line, so the turn ends and the questions stay `open`.
+ */
+export const SESSION_QUESTION_REGISTER_TRIGGER = 'E2E_SESSION_QUESTION_REGISTER'
+export const SESSION_QUESTION_REGISTER_CLOSING = 'Registered. The turn continues without waiting.'
+
+/** The scripted register turn for this completion, or null when the trigger is absent. */
+export function sessionQuestionRegisterTurn(
+  userText: string,
+  messages: readonly { role?: unknown }[]
+): ScriptedTurn | null {
+  const match = /\bE2E_SESSION_QUESTION_REGISTER(\{.*\})/s.exec(userText)
+
+  if (!match) {
+    return null
+  }
+
+  const lastUser = messages.map((message: { role?: unknown }) => message?.role).lastIndexOf('user')
+  const answered = lastUser >= 0 && messages.slice(lastUser + 1).some(
+    (message: { role?: unknown }) => message?.role === 'tool')
+
+  if (answered) {
+    return { text: SESSION_QUESTION_REGISTER_CLOSING }
+  }
+
+  try {
+    return {
+      text: '',
+      toolCalls: [{ args: JSON.parse(match[1]) as Record<string, unknown>, name: 'session_question_register' }]
+    }
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -1015,7 +1071,7 @@ export function startMockServer(options: MockServerOptions = {}): Promise<MockSe
             return
           }
 
-          const directCall = directToolCallTurn(userText, messages)
+          const directCall = scriptedToolTurn(userText, messages, options.sessionQuestions === true)
 
           if (directCall !== null) {
             if (stream) {

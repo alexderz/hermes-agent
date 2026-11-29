@@ -112,6 +112,7 @@ Every `ctx.*` API below is available inside a plugin's `register(ctx)` function.
 | Dispatch tools from commands | `ctx.dispatch_tool(name, args)` — invokes a registered tool with parent-agent context auto-wired |
 | Add CLI commands | `ctx.register_cli_command(name, help, setup_fn, handler_fn)` — adds `hermes <plugin> <subcommand>` |
 | Inject messages | `ctx.inject_message(content, role="user", session_key=... \| origin=...)` - see [Injecting Messages](#injecting-messages) |
+| Admit an owner question batch | `ctx.admit_owner_batch(session_id, request_id, text)` - see [Owner question batches](#owner-question-batches) |
 | Post and edit a status message | `handle = ctx.post_message(text)`, then `handle.edit(text)` — see [Posting a live message](#posting-a-live-message) |
 | Ship data files | `Path(__file__).parent / "data" / "file.yaml"` |
 | Bundle skills | `ctx.register_skill(name, path)` — namespaced as `plugin:skill`, loaded via `skill_view("plugin:skill")` |
@@ -1154,6 +1155,45 @@ Only grant gateway injection to plugins you trust. Hermes checks this host API p
 :::note
 This plugin API does not expose a public HTTP endpoint or CLI command for external processes. The plugin must already know the target gateway `session_key`, for example from its own trusted configuration or previously retained session state.
 :::
+
+## Owner question batches
+
+A plugin that collects answers out of turn can hand one committed subset back to the session as a
+single owner input with `ctx.admit_owner_batch()`. The door admits through the live session
+authority as the host owner (`session:submit` only): one queued turn on the session's own model,
+behind any running turn, with the batch id as its native `request_id`. It is not
+`ctx.inject_message`: no caller-chosen principal, `title_preview`, model override, clarify batch,
+or attachments, and no separate input path.
+
+```python
+receipt = await ctx.admit_owner_batch(
+    session_id,
+    request_id="press-<stable id>",  # also the native request id; keep it on every retry
+    text="Session questions (1 answered):\n- q1 Which path? the short path",
+)
+if not receipt["ok"]:
+    reason = receipt["reason"]   # queue_full, runtime_draining, admission_conflict, no_authority, ...
+```
+
+- `ctx.owner_batch_status(session_id, request_id)` returns the native
+  `{"status", "outcome", "owner_epoch", "generation", ...}` pair as the ledger stores it, or `None`
+  before the first admission. Read it instead of remembering the last status: `Sent` is only
+  `started` or terminal `completed`, and `terminal` + `cancelled` is the one pair that reopens the
+  batch. The pair is the raw ledger row, not the projected public receipt: an admission transferred
+  to the running turn reads `("terminal", "steering")` here while a public receipt projects it to
+  `started`.
+- Reuse the same `request_id` on every retry. A different payload under that id is
+  `admission_conflict`; a new id is a second input.
+- `ctx.resolve_owner_batch_unknown(session_id, request_id)` clears an operator-acknowledged
+  `unknown` row through the native verb. It does not admit a second input.
+- `ctx.register_owner_batch_notify(callback)` registers one synchronous, in-process callback the
+  gateway calls when a queued admission leaves the queue (drain claim, cancel, settle). Use it to
+  retry committed batches after `queue_full`; there is no timer, thread, or poll.
+
+Outside a gateway process every door refuses or no-ops: `admit_owner_batch` returns
+`{"ok": False, "reason": "no_authority"}`, `owner_batch_status` returns `None`, and
+`register_owner_batch_notify` returns `None`. Nothing is admitted, and `register(ctx)` stays
+silent for `hermes plugins validate`.
 
 ## Plugin code inside the gateway
 

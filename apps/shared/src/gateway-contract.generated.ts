@@ -5135,6 +5135,25 @@ export interface PromptResponseResult {
   status: 'resolved' | 'already_resolved'
   prompt_id: string
 }
+/** One out-of-turn protected capture for a session question. ``value`` is the only place the secret value travels; it is never logged, returned, or written to the plugin store. */
+export interface SecretCaptureParams {
+  session_id: string
+  question_id: string
+  value: string
+}
+/** The safe receipt: public facts only, never the value. */
+export interface SecretCaptureResult {
+  kind: string
+  name?: string | null
+  stored_as?: string | null
+  path?: string | null
+  mode?: string | null
+  owner?: string | null
+  group?: string | null
+  saved_to?: string | null
+  bytes?: number | null
+  warning?: string | null
+}
 export interface CronRunParams {
   job_id: string
   request_id: string
@@ -7284,6 +7303,8 @@ export interface CanonicalRpcMethods {
   'rollback.session_diff': { params: RollbackSessionDiffParams; result: RollbackSessionDiffResult }
   /** Owner identity and the canonical capabilities a client may rely on. */
   'runtime.describe': { params: RuntimeDescribeParams; result: RuntimeDescribeResult }
+  /** Save one open secret question's value through native protected storage and return only its safe receipt. Confirm first through the plugin; no turn starts. */
+  'secret.capture': { params: SecretCaptureParams; result: SecretCaptureResult }
   /** The /usage account blocks for this session's route: provider plan limits, then the Nous balance. */
   'session.account_usage': { params: SessionAccountUsageParams; result: SessionAccountUsage }
   /** The classic CLI's /goal, /subgoal, /loop, /heartbeat manager calls (state writes, the goal judge, quality gates), run by the owner on the session's row. */
@@ -7355,6 +7376,7 @@ export const CANONICAL_RPC_METHODS = [
   'prompt.submit',
   'rollback.session_diff',
   'runtime.describe',
+  'secret.capture',
   'session.account_usage',
   'session.automation',
   'session.create',
