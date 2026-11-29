@@ -239,6 +239,10 @@ with a name allows that one name only.
 | `agent.interrupt_control` | `register_delegated_interrupt_hooks` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
 | `agent.interrupt_control` | `clear_delegated_interrupt_hooks` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
 | `agent.turn_recovery` | `activate_delegated_runtime_fallback` | delegated-loop runtime seam (agent/delegated_runtime.py, agent/interrupt_control.py) |
+| `agent.transports.hermes_tools_http` | `HTTP_EXPOSED_TOOLS` | authenticated hermes-tools Streamable HTTP token store (agent/transports/hermes_tools_http.py) |
+| `agent.transports.hermes_tools_http` | `create_host_token` | authenticated hermes-tools Streamable HTTP token store (agent/transports/hermes_tools_http.py) |
+| `agent.transports.hermes_tools_http` | `revoke_host_token` | authenticated hermes-tools Streamable HTTP token store (agent/transports/hermes_tools_http.py) |
+| `agent.transports.hermes_tools_http` | `list_host_tokens` | authenticated hermes-tools Streamable HTTP token store (agent/transports/hermes_tools_http.py) |
 
 ## Attaching to the profile's owner
 

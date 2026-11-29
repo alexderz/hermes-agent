@@ -40,7 +40,7 @@ logger = logging.getLogger("gateway.run")
 # restart helper's environment).
 STOP_PATH_MODULES = (
     "cron.jobs", "cron.scheduler",
-    "gateway.config_loader", "gateway.drain_control", "gateway.host_rendezvous", "gateway.lifecycle_ledger",
+    "gateway.config_loader", "gateway.drain_control", "gateway.hermes_tools_http_lifecycle", "gateway.host_rendezvous", "gateway.lifecycle_ledger",
     "gateway.restart_loop_guard", "gateway.restart_notice", "gateway.restart_watcher_env",
     "gateway.restart_when_idle", "gateway.run_api", "gateway.session_acp_lifecycle",
     "gateway.session_hosted_service", "gateway.session_llm_oneshot", "gateway.shutdown_flush", "gateway.status",
@@ -989,6 +989,12 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
 
         cron_stop, cron_provider, cron_thread, housekeeping_thread = (
             _start_gateway_start_cron_and_housekeeping(runner))
+        _hermes_tools_http_handle = None
+        try:
+            from gateway.hermes_tools_http_lifecycle import start_hermes_tools_http_if_enabled
+            _hermes_tools_http_handle = await start_hermes_tools_http_if_enabled()
+        except Exception:
+            logger.error("Failed to start opt-in hermes-tools HTTP server", exc_info=True)
         # From here every exit (a READY publication that raises included) runs the shutdown tail,
         # which stops the cron ticker and housekeeping before the adapters they deliver through close.
         from gateway.run_runtime import publish_gateway_runtime_ready, wait_gateway_runtime
@@ -1008,6 +1014,12 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
                 warm_gateway_dashboard(runner)
             await wait_gateway_runtime(runner)
         finally:
+            if _hermes_tools_http_handle is not None:
+                try:
+                    from gateway.hermes_tools_http_lifecycle import stop_hermes_tools_http
+                    await stop_hermes_tools_http(_hermes_tools_http_handle)
+                except Exception:
+                    logger.warning("Failed to stop hermes-tools HTTP server", exc_info=True)
             try:
                 await runner.stop()
             finally:
