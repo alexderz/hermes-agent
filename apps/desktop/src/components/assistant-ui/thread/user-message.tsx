@@ -10,7 +10,7 @@ import {
   messageContentText,
   PROCESS_NOTIFICATION_RE
 } from '@/components/assistant-ui/thread/content'
-import { MessageHoverTime } from '@/components/assistant-ui/thread/message-hover-time'
+import { InlineNoticeTimestamp, MessageHoverTime } from '@/components/assistant-ui/thread/message-hover-time'
 import { ReactionBadge, ReactionPicker } from '@/components/assistant-ui/thread/message-reactions'
 import { BackgroundResult } from '@/components/assistant-ui/thread/system-message'
 import { threadUserOrdinal } from '@/components/assistant-ui/thread/thread-message-index'
@@ -223,9 +223,10 @@ const AgentMessageNote: FC<{ text: string }> = ({ text }) => {
         className="flex max-w-[min(86%,44rem)] flex-col gap-0.5 self-center px-2 py-0.5 text-[0.6875rem] leading-5 text-muted-foreground/60"
         data-slot="aui_agent-message-note"
       >
-        <span className="flex items-center justify-center gap-1.5">
+        <span className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0">
           {glyph}
           <span className="wrap-anywhere">{name}</span>
+          <InlineNoticeTimestamp />
         </span>
         <details className="self-center">
           <summary className="mx-auto flex w-full max-w-[36rem] cursor-pointer list-none items-start justify-center gap-1 text-center select-none [&::-webkit-details-marker]:hidden">
@@ -252,9 +253,10 @@ const AgentMessageNote: FC<{ text: string }> = ({ text }) => {
       className="flex max-w-[min(86%,44rem)] flex-col gap-0.5 self-center px-2 py-0.5 text-[0.6875rem] leading-5 text-muted-foreground/60"
       data-slot="aui_agent-message-note"
     >
-      <span className="flex items-center justify-center gap-1.5">
+      <span className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0">
         {glyph}
         <span className="wrap-anywhere">Message from {sender}</span>
+        <InlineNoticeTimestamp />
       </span>
       {body && (
         <details className="self-center">
@@ -320,7 +322,7 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
         touch ? 'right-1 bottom-1' : 'right-2 bottom-2',
         touch
           ? 'opacity-100'
-          : 'opacity-0 group-hover/user-message:opacity-100 group-hover/user-message:transition-none group-focus-within/user-message:opacity-100'
+          : 'opacity-0 group-hover/user-message:opacity-100 group-hover/user-message:transition-none group-focus-within/user-message:opacity-100 has-[[data-slot$=message-time][aria-expanded=true]]:opacity-100'
       )}
     >
       {!touch && <MessageHoverTime className={cn(!showStop && !showRestore && 'pr-0.5')} />}
@@ -750,11 +752,21 @@ export const UserMessage: FC<{
             {/* Below the bubble, same register as the assistant action row:
                 same emoji size, same vertical padding, right-aligned to the
                 sent bubble. Overlaying the corner read badly in practice. */}
-            <ReactionBadge
-              className="justify-end gap-1.5 py-1.5 pr-1.5"
-              onRetract={() => react(null)}
-              reactions={shownReactions}
-            />
+            {touch && shownReactions.length > 0 ? (
+              <div className="flex items-center justify-end gap-2 py-1 pr-1.5" data-slot="aui_user-touch-meta">
+                <ReactionBadge className="gap-1.5" onRetract={() => react(null)} reactions={shownReactions} />
+                <MessageHoverTime className="leading-4" />
+              </div>
+            ) : (
+              <>
+                <ReactionBadge
+                  className="justify-end gap-1.5 py-1.5 pr-1.5"
+                  onRetract={() => react(null)}
+                  reactions={shownReactions}
+                />
+                {touch && <MessageHoverTime className="self-end pr-1.5 pt-0.5 leading-4" />}
+              </>
+            )}
             <MessageTimelineTimestamp className="self-end pr-1.5" />
             <BranchPickerPrimitive.Root
               className={cn(
