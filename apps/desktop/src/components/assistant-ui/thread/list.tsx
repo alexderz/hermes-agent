@@ -949,7 +949,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     // scrollTop clamp caused by the viewport growing, for both scroll-before-RO
     // and RO-before-scroll event orderings.
     const shieldViewportGrowClamp = (delta: number) => {
-      if (stickToBottomState.resizeDifference === 0) {
+      if (
+        stickToBottomState.resizeDifference === 0 ||
+        (activeGrowShield !== 0 && stickToBottomState.resizeDifference === activeGrowShield)
+      ) {
         stickToBottomState.resizeDifference = delta
         activeGrowShield = delta
         clearGrowShieldTimer()
@@ -957,13 +960,11 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           growShieldTimer = null
           pendingGrowShield = 0
 
-          if (stickToBottomState.resizeDifference === delta) {
+          if (activeGrowShield !== 0 && stickToBottomState.resizeDifference === activeGrowShield) {
             stickToBottomState.resizeDifference = 0
           }
 
-          if (activeGrowShield === delta) {
-            activeGrowShield = 0
-          }
+          activeGrowShield = 0
         }, 1)
       }
     }
@@ -975,6 +976,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
     const syncViewportResize = (fromResizeObserver: boolean) => {
       const nextResizeMetrics = resizeMetrics()
+      const nextScrollState = threadScrollStateFromMetrics(el)
 
       if (canPinViewport()) {
         // Same transcript-only metric as the restore loop: a composer-only
@@ -992,14 +994,14 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         const shouldPinShrink = shouldPinThreadViewportShrink(previousResizeMetrics, nextResizeMetrics, el.scrollTop)
 
         if (shouldPinStreamGrowth || shouldPinShrink) {
+          pendingGrowShield = 0
           const targetTop = threadScrollTargetTop(THREAD_SCROLL_BOTTOM, nextResizeMetrics)
 
-          if (el.scrollTop !== targetTop) {
+          if (Math.abs(el.scrollTop - targetTop) > SCROLL_TARGET_EPSILON_PX) {
             const previousScrollTop = el.scrollTop
-            el.scrollTop = targetTop
+            stickToBottomState.scrollTop = targetTop
 
             if (el.scrollTop < previousScrollTop) {
-              stickToBottomState.ignoreScrollToTop = el.scrollTop
               stickToBottomState.lastScrollTop = el.scrollTop
             }
           }
@@ -1029,9 +1031,14 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         } else if (fromResizeObserver && pendingGrowShield !== 0) {
           const delta = pendingGrowShield
           pendingGrowShield = 0
-          shieldViewportGrowClamp(delta)
+
+          if (nextScrollState.kind === 'bottom') {
+            shieldViewportGrowClamp(delta)
+          }
+        } else if (!fromResizeObserver) {
+          pendingGrowShield = 0
         }
-      } else if (fromResizeObserver) {
+      } else {
         pendingGrowShield = 0
       }
 

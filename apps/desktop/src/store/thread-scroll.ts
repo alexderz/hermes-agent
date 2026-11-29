@@ -275,7 +275,7 @@ export function shouldReapplyFrozenThreadScrollOffset(
  */
 export function shouldPinThreadViewportShrink(
   previous: Pick<ThreadScrollRestoreResizeMetrics, 'clientHeight' | 'scrollHeight'>,
-  next: Pick<ThreadScrollRestoreResizeMetrics, 'clientHeight' | 'scrollHeight'>,
+  next: Pick<ThreadScrollRestoreResizeMetrics, 'clientHeight'>,
   scrollTop: number
 ): boolean {
   return (

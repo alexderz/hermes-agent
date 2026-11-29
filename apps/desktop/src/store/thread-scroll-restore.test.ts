@@ -61,58 +61,26 @@ describe('shouldReapplyFrozenThreadScrollOffset', () => {
 
 describe('shouldPinThreadViewportShrink', () => {
   it('returns true when viewport shrinks while parked at bottom, including short overflowing threads', () => {
-    expect(
-      shouldPinThreadViewportShrink(
-        { clientHeight: 750, scrollHeight: 5000 },
-        { clientHeight: 320, scrollHeight: 5000 },
-        4249
-      )
-    ).toBe(true)
-    expect(
-      shouldPinThreadViewportShrink(
-        { clientHeight: 750, scrollHeight: 750 },
-        { clientHeight: 320, scrollHeight: 500 },
-        0
-      )
-    ).toBe(true)
+    expect(shouldPinThreadViewportShrink({ clientHeight: 750, scrollHeight: 5000 }, { clientHeight: 320 }, 4249)).toBe(
+      true
+    )
+    expect(shouldPinThreadViewportShrink({ clientHeight: 750, scrollHeight: 750 }, { clientHeight: 320 }, 0)).toBe(true)
   })
 
   it('returns false for scrolled-up readers, unchanged/growing viewports, and zero-height layouts', () => {
-    expect(
-      shouldPinThreadViewportShrink(
-        { clientHeight: 750, scrollHeight: 5000 },
-        { clientHeight: 320, scrollHeight: 5000 },
-        3450
-      )
-    ).toBe(false)
-    expect(
-      shouldPinThreadViewportShrink(
-        { clientHeight: 750, scrollHeight: 5000 },
-        { clientHeight: 750, scrollHeight: 5168 },
-        4250
-      )
-    ).toBe(false)
-    expect(
-      shouldPinThreadViewportShrink(
-        { clientHeight: 320, scrollHeight: 5000 },
-        { clientHeight: 750, scrollHeight: 5000 },
-        4680
-      )
-    ).toBe(false)
-    expect(
-      shouldPinThreadViewportShrink(
-        { clientHeight: 750, scrollHeight: 5000 },
-        { clientHeight: 0, scrollHeight: 5000 },
-        4250
-      )
-    ).toBe(false)
-    expect(
-      shouldPinThreadViewportShrink(
-        { clientHeight: 0, scrollHeight: 5000 },
-        { clientHeight: 320, scrollHeight: 5000 },
-        0
-      )
-    ).toBe(false)
+    expect(shouldPinThreadViewportShrink({ clientHeight: 750, scrollHeight: 5000 }, { clientHeight: 320 }, 3450)).toBe(
+      false
+    )
+    expect(shouldPinThreadViewportShrink({ clientHeight: 750, scrollHeight: 5000 }, { clientHeight: 750 }, 4250)).toBe(
+      false
+    )
+    expect(shouldPinThreadViewportShrink({ clientHeight: 320, scrollHeight: 5000 }, { clientHeight: 750 }, 4680)).toBe(
+      false
+    )
+    expect(shouldPinThreadViewportShrink({ clientHeight: 750, scrollHeight: 5000 }, { clientHeight: 0 }, 4250)).toBe(
+      false
+    )
+    expect(shouldPinThreadViewportShrink({ clientHeight: 0, scrollHeight: 5000 }, { clientHeight: 320 }, 0)).toBe(false)
   })
 })
 

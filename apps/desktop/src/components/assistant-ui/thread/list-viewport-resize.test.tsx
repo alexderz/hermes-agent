@@ -571,4 +571,140 @@ describe('ThreadMessageList viewport resize pinning', () => {
 
     unmount()
   })
+
+  it('keeps stick-to-bottom locked across rapid multi-step viewport grow within 1ms', async () => {
+    viewportClientHeight = 320
+    viewportScrollHeight = 5000
+
+    const { container, unmount } = render(
+      <ScrollHarness messages={sessionMessages('rapid-grow')} sessionKey="rapid-grow" />
+    )
+
+    const vp = viewportEl(container)
+
+    await settleScroll(10)
+    act(() => {
+      deliverResizeForSlots([VIEWPORT_SLOT, CONTENT_SLOT], 5000)
+      vp.dispatchEvent(new Event('scroll'))
+    })
+    await waitMs()
+    expect(vp.scrollTop).toBeGreaterThanOrEqual(5000 - 320 - 1)
+    expect(vp.dataset.following).toBe('true')
+
+    // Two rapid keyboard-dismiss grow steps arriving within 1ms (same tick).
+    act(() => {
+      viewportClientHeight = 520
+      clampScrollTop(vp)
+      vp.dispatchEvent(new Event('scroll'))
+
+      viewportClientHeight = 750
+      clampScrollTop(vp)
+      vp.dispatchEvent(new Event('scroll'))
+      deliverResizeForSlots([VIEWPORT_SLOT], 5000)
+    })
+
+    await waitMs(30)
+    expect(vp.dataset.following).toBe('true')
+
+    // Subsequent content growth must still follow the bottom.
+    viewportScrollHeight = 5300
+    act(() => deliverResizeForSlots([CONTENT_SLOT], 5300))
+    await settleScroll(10)
+    await waitMs(20)
+    expect(vp.scrollTop).toBeGreaterThanOrEqual(5300 - 750 - 1)
+    expect(vp.dataset.following).toBe('true')
+
+    unmount()
+  })
+
+  it('escapes stick-to-bottom when a user scroll-up coalesces immediately after a forward viewport-shrink pin', async () => {
+    const { container, unmount } = render(
+      <ScrollHarness messages={sessionMessages('coalesced-up')} sessionKey="coalesced-up" />
+    )
+
+    const vp = viewportEl(container)
+
+    await settleScroll(10)
+    act(() => {
+      deliverResizeForSlots([VIEWPORT_SLOT, CONTENT_SLOT], 5000)
+      vp.dispatchEvent(new Event('scroll'))
+    })
+    await waitMs()
+    const preShrinkTop = vp.scrollTop
+    expect(preShrinkTop).toBeGreaterThanOrEqual(5000 - 750 - 1)
+    expect(vp.dataset.following).toBe('true')
+
+    // Keyboard opens -> forward shrink pin advances scrollTop (4250 -> 4680).
+    // Before the programmatic scroll event delivers, the user scrolls up to 4430 (> preShrinkTop, 250px off bottom).
+    viewportClientHeight = 320
+    act(() => {
+      deliverResizeForSlots([VIEWPORT_SLOT], 5000)
+      expect(vp.scrollTop).toBe(5000 - 320)
+
+      vp.scrollTop = 5000 - 320 - 250
+      vp.dispatchEvent(new Event('scroll'))
+    })
+
+    await waitMs(30)
+    expect(vp.dataset.following).toBe('false')
+
+    // Subsequent content append must NOT yank the scrolled-up user back to the bottom.
+    viewportScrollHeight = 5300
+    act(() => deliverResizeForSlots([CONTENT_SLOT], 5300))
+    await settleScroll(10)
+    await waitMs(20)
+    expect(vp.scrollTop).toBe(5000 - 320 - 250)
+    expect(vp.dataset.following).toBe('false')
+
+    unmount()
+  })
+
+  it('does not let pendingGrowShield suppress a genuine user scroll-up before same-frame no-op content RO', async () => {
+    viewportClientHeight = 320
+    viewportScrollHeight = 5000
+
+    const { container, unmount } = render(
+      <ScrollHarness messages={sessionMessages('grow-then-up')} sessionKey="grow-then-up" />
+    )
+
+    const vp = viewportEl(container)
+
+    await settleScroll(10)
+    act(() => {
+      deliverResizeForSlots([VIEWPORT_SLOT, CONTENT_SLOT], 5000)
+      vp.dispatchEvent(new Event('scroll'))
+    })
+    await waitMs()
+    expect(vp.scrollTop).toBeGreaterThanOrEqual(5000 - 320 - 1)
+    expect(vp.dataset.following).toBe('true')
+
+    // Keyboard closes (grow clamp scroll fires first), then user immediately scrolls up off bottom
+    // before the same-frame no-op content + viewport ResizeObserver fires.
+    viewportClientHeight = 750
+    const clampedTop = clampScrollTop(vp)
+    expect(clampedTop).toBe(5000 - 750)
+
+    const userScrollTop = 5000 - 750 - 650
+    act(() => {
+      vp.dispatchEvent(new Event('scroll'))
+
+      vp.scrollTop = userScrollTop
+      vp.dispatchEvent(new Event('scroll'))
+
+      deliverResizeForSlots([CONTENT_SLOT, VIEWPORT_SLOT], 5000)
+    })
+
+    await waitMs(30)
+    expect(vp.dataset.following).toBe('false')
+
+    // Subsequent content append must NOT yank the user back to bottom.
+    viewportScrollHeight = 5300
+    act(() => deliverResizeForSlots([CONTENT_SLOT], 5300))
+    await settleScroll(10)
+    await waitMs(20)
+    expect(vp.scrollTop).toBe(userScrollTop)
+    expect(vp.dataset.following).toBe('false')
+
+    unmount()
+  })
 })
