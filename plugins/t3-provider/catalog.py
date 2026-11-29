@@ -286,11 +286,11 @@ async def _query_host_models(
         token_store=token_store,
     )
     try:
-        await client.connect()
-        server_cfg = await client.server_get_config(timeout=timeout_s)
+        await asyncio.wait_for(client.connect(), timeout=timeout_s)
+        server_cfg = await asyncio.wait_for(client.server_get_config(timeout=timeout_s), timeout=timeout_s)
     finally:
         with contextlib.suppress(Exception):
-            await client.close()
+            await asyncio.wait_for(client.close(), timeout=2.0)
     return extract_ready_t3_models(host_alias, server_cfg, _effective_instance_map(config, host_alias))
 
 
@@ -329,16 +329,16 @@ async def _collect_t3_models_async(
 
     peer_links: list[dict[str, Any]] = []
     try:
-        await primary_client.connect()
-        primary_cfg = await primary_client.server_get_config(timeout=timeout_s)
+        await asyncio.wait_for(primary_client.connect(), timeout=timeout_s)
+        primary_cfg = await asyncio.wait_for(primary_client.server_get_config(timeout=timeout_s), timeout=timeout_s)
         with contextlib.suppress(T3RpcError, T3ConnectionError, T3AuthError, TimeoutError):
-            peer_links = await primary_client.peer_links_list(timeout=timeout_s)
+            peer_links = await asyncio.wait_for(primary_client.peer_links_list(timeout=timeout_s), timeout=timeout_s)
     except (T3RpcError, T3ConnectionError, T3AuthError, T3TransportSecurityError, TimeoutError, OSError) as exc:
         logger.debug("T3 primary catalog query failed for %s: %s", primary_alias, exc)
         return None
     finally:
         with contextlib.suppress(Exception):
-            await primary_client.close()
+            await asyncio.wait_for(primary_client.close(), timeout=2.0)
 
     host_models: list[tuple[str, list[str]]] = [
         (
@@ -428,7 +428,11 @@ async def _collect_t3_models_async(
 
 
 def _run_coro_bounded(coro: Any, timeout_s: float) -> Any:
-    """Run an async coroutine synchronously, even if the current thread already has a running loop."""
+    """Run an async coroutine synchronously with a hard wall-clock bound.
+
+    Uses ``wait=False, cancel_futures=True`` when offloading to a worker pool so a
+    stuck socket or unresponsive thread can never pin the caller past ``timeout_s``.
+    """
     async def _wrapped() -> Any:
         return await asyncio.wait_for(coro, timeout=timeout_s)
 
@@ -437,8 +441,12 @@ def _run_coro_bounded(coro: Any, timeout_s: float) -> Any:
     except RuntimeError:
         return asyncio.run(_wrapped())
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="t3-catalog") as pool:
-        return pool.submit(asyncio.run, _wrapped()).result(timeout=timeout_s + 1.0)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="t3-catalog")
+    fut = pool.submit(asyncio.run, _wrapped())
+    try:
+        return fut.result(timeout=timeout_s + 0.5)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def fetch_t3_picker_models(force_refresh: bool = False) -> list[str] | None:

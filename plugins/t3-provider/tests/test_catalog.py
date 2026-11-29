@@ -339,3 +339,22 @@ def test_oauth_external_profile_appears_in_picker_and_oauth_card(monkeypatch, tm
 
         mcs.CANONICAL_PROVIDERS[:] = [p for p in mcs.CANONICAL_PROVIDERS if p.slug != "fake-ext-oauth"]
         mcs._canonical_slugs.discard("fake-ext-oauth")
+
+
+def test_run_coro_bounded_does_not_block_on_hung_worker_thread():
+    """When called from an active event loop, a hung worker must not pin the caller past timeout."""
+    import concurrent.futures
+
+    async def _hang_forever() -> None:
+        await asyncio.sleep(30)
+
+    async def _call_from_running_loop() -> float:
+        started = time.monotonic()
+        try:
+            t3_catalog._run_coro_bounded(_hang_forever(), timeout_s=0.15)
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            pass
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(_call_from_running_loop())
+    assert elapsed < 2.0
