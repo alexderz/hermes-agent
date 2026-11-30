@@ -62,6 +62,26 @@ export interface OpenCountsPayload {
   counts: Record<string, number>
   error?: string
   ok: boolean
+  total_open?: number
+}
+
+export interface SessionQuestionGroup {
+  archived: boolean
+  latest_question_at: number
+  open_count: number
+  pinned: boolean
+  questions: QuestionRow[]
+  root_session_id: string
+  session_id: string
+  source: string
+  title: string
+}
+
+export interface ListAllPayload {
+  error?: string
+  ok: boolean
+  sessions: SessionQuestionGroup[]
+  total_open: number
 }
 
 export interface QuestionPayload {
@@ -122,6 +142,7 @@ export interface QuestionsApi {
   captureSecret: (sessionId: string, questionId: string, value: string) => Promise<SecretCaptureResult>
   get: (questionId: string) => Promise<ApiResult<QuestionPayload>>
   list: (sessionId: string) => Promise<ApiResult<ListPayload>>
+  listAll?: () => Promise<ApiResult<ListAllPayload>>
   openCounts?: () => Promise<ApiResult<OpenCountsPayload>>
   saveDraft: (questionId: string, draft: null | string) => Promise<ApiResult<QuestionPayload>>
   secretFacts: (questionId: string) => Promise<ApiResult<SecretFactsPayload>>
@@ -270,6 +291,7 @@ export function createApi(rest: RestFn, request?: RequestFn): QuestionsApi {
       call<QuestionPayload>(rest, `/questions/${encode(questionId)}/get`, { method: 'POST', body: {} }),
     list: sessionId =>
       call<ListPayload>(rest, '/questions/list', { method: 'POST', body: { session_id: sessionId } }),
+    listAll: () => call<ListAllPayload>(rest, '/questions/list-all', { method: 'POST', body: {} }),
     openCounts: () => call<OpenCountsPayload>(rest, '/questions/open-counts', { method: 'POST', body: {} }),
     saveDraft: (questionId, draft) =>
       call<QuestionPayload>(rest, `/questions/${encode(questionId)}/draft`, {

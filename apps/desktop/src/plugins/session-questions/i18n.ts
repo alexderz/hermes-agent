@@ -7,6 +7,29 @@
 import type { StatusView } from './store'
 
 export const text = {
+  allPage: {
+    archived: 'Archived',
+    backToAll: '← All questions',
+    emptyBody: 'Open questions from every Hermes session appear here, sorted by session.',
+    emptyTitle: 'No open questions',
+    nav: 'Questions',
+    noMatchesBody: 'Try a different filter or clear the search box.',
+    noMatchesTitle: 'No matching questions',
+    openChat: 'Open chat',
+    paletteLabel: 'Open all questions',
+    pinned: 'Pinned',
+    refresh: 'Refresh',
+    searchPlaceholder: 'Filter sessions or questions…',
+    sortCount: 'Most open',
+    sortNewest: 'Newest',
+    sortSession: 'Session',
+    statusbarTip: (count: number) =>
+      count === 1 ? '1 open question across Hermes — click to view all' : `${count} open questions across Hermes — click to view all`,
+    summary: (questions: number, sessions: number) =>
+      `${questions} open ${questions === 1 ? 'question' : 'questions'} across ${sessions} ${sessions === 1 ? 'session' : 'sessions'}`,
+    title: 'All Questions',
+    untitledSession: (id: string) => `Session ${id.slice(0, 12)}`
+  },
   badge: (open: number) => `Questions, ${open} open`,
   chip: {
     open: 'Open pane',
@@ -36,7 +59,9 @@ export const text = {
     withdraw: 'Withdraw'
   },
   empty: {
+    allQuestions: (count: number) => `All questions (${count})`,
     body: 'When the agent registers questions on this session, they appear here without blocking chat.',
+    close: 'Close',
     title: 'No open questions'
   },
   list: {

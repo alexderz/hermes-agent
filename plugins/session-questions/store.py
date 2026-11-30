@@ -471,6 +471,14 @@ class SessionQuestionStore:
                 (session,)).fetchall()
         return [self._decode_question(row) for row in rows]
 
+    def list_all_open(self) -> list[dict[str, Any]]:
+        """Return every open question across all sessions in registration order."""
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT * FROM questions WHERE state='open' ORDER BY created, id"
+            ).fetchall()
+        return [decoded for row in rows if (decoded := self._decode_question(row)) is not None]
+
     def open_counts(self) -> dict[str, int]:
         """Count open questions per stored session id, omitting sessions with zero open."""
         with self._read() as db:

@@ -458,3 +458,14 @@ def test_open_counts_aggregates_open_rows_only(store):
     store.commit_batch("press-s2", "s2", [q3], "frozen", "digest-s2")
 
     assert store.open_counts() == {"s1": 1, "s3": 1}
+
+
+def test_list_all_open_returns_all_sessions_in_registration_order(store):
+    assert store.list_all_open() == []
+    q1 = store.register("s-b", _item(question="First?"))["id"]
+    q2 = store.register("s-a", _item(question="Second?"))["id"]
+    q3 = store.register("s-b", _item(question="Third?"))["id"]
+    store.resolve(q1, "chat", session_id="s-b")
+    rows = store.list_all_open()
+    assert [row["id"] for row in rows] == [q2, q3]
+    assert [row["session_id"] for row in rows] == ["s-a", "s-b"]

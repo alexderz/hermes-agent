@@ -368,6 +368,109 @@ def _counts_with_lineage_roots(raw_counts: dict[str, int], profile_home: str) ->
     return counts
 
 
+def _resolve_tip(db: Any, session_id: str) -> str:
+    try:
+        tip = db.lineage.tip(session_id)
+    except Exception:
+        LOGGER.debug("session-questions tip lookup skipped", exc_info=True)
+        return session_id
+    return str(tip) if tip else session_id
+
+
+def _session_record(db: Any, session_id: str) -> Any:
+    try:
+        return db.sessions.get(session_id)
+    except Exception:
+        LOGGER.debug("session-questions session lookup skipped", exc_info=True)
+        return None
+
+
+def _session_meta(db: Any, candidates: tuple[str, ...]) -> dict[str, Any]:
+    title = ""
+    source = ""
+    archived = False
+    pinned = False
+    seen: set[str] = set()
+    first_record = None
+    for sid in candidates:
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        rec = _session_record(db, sid)
+        if rec is None:
+            continue
+        if first_record is None:
+            first_record = rec
+        rec_title = getattr(rec, "title", None)
+        if not title and isinstance(rec_title, str) and rec_title.strip():
+            title = rec_title.strip()
+        if not source:
+            rec_source = getattr(rec, "source", None)
+            if isinstance(rec_source, str) and rec_source.strip():
+                source = rec_source.strip()
+        if bool(getattr(rec, "pinned", False)):
+            pinned = True
+    if first_record is not None:
+        archived = bool(getattr(first_record, "archived", False))
+    return {"title": title, "source": source, "archived": archived, "pinned": pinned}
+
+
+def _group_open_questions_by_session(rows: list[dict[str, Any]], profile_home: str) -> list[dict[str, Any]]:
+    """Group open questions by durable lineage root and enrich with session titles."""
+    if not rows:
+        return []
+    unique_sids = list(dict.fromkeys(str(row["session_id"]) for row in rows))
+    roots: dict[str, str] = {}
+    tips: dict[str, str] = {}
+    meta_by_root: dict[str, dict[str, Any]] = {}
+    try:
+        from persistence_assembly import open_persistence_reader
+        with open_persistence_reader(Path(profile_home), patience_s=0.25) as db:
+            for sid in unique_sids:
+                root = _resolve_root(db, sid)
+                tip = _resolve_tip(db, sid)
+                roots[sid] = root
+                tips[root] = tip
+            for root in dict.fromkeys(roots.values()):
+                tip = tips.get(root, root)
+                member_sids = tuple(sid for sid, mapped in roots.items() if mapped == root)
+                meta_by_root[root] = _session_meta(db, (tip, *member_sids, root))
+    except Exception:
+        LOGGER.debug("session-questions list-all metadata reader skipped", exc_info=True)
+        for sid in unique_sids:
+            roots[sid] = sid
+            tips[sid] = sid
+            meta_by_root[sid] = {"title": "", "source": "", "archived": False, "pinned": False}
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        root = roots.get(str(row["session_id"]), str(row["session_id"]))
+        grouped.setdefault(root, []).append(row)
+
+    sessions: list[dict[str, Any]] = []
+    for root, group_rows in grouped.items():
+        meta = meta_by_root.get(root, {"title": "", "source": "", "archived": False, "pinned": False})
+        latest_created = max((float(item.get("created") or 0.0) for item in group_rows), default=0.0)
+        sessions.append({
+            "session_id": tips.get(root, group_rows[-1]["session_id"]),
+            "root_session_id": root,
+            "title": meta["title"],
+            "source": meta["source"],
+            "archived": meta["archived"],
+            "pinned": meta["pinned"],
+            "latest_question_at": latest_created,
+            "open_count": len(group_rows),
+            "questions": group_rows,
+        })
+
+    sessions.sort(key=lambda item: (
+        0 if item["title"] else 1,
+        item["title"].casefold() if item["title"] else item["root_session_id"].casefold(),
+        item["root_session_id"],
+    ))
+    return sessions
+
+
 # ── routes ──────────────────────────────────────────────────────────────────
 
 
@@ -385,7 +488,24 @@ async def list_open_counts(request: Request):
     except _Busy:
         return _busy()
     counts = await asyncio.to_thread(_counts_with_lineage_roots, raw_counts, profile_home) if raw_counts else {}
-    return {"ok": True, "counts": counts}
+    return {"ok": True, "counts": counts, "total_open": sum(raw_counts.values())}
+
+
+@router.post("/questions/list-all")
+async def list_all_questions(request: Request):
+    _data, refusal = await _body(request, frozenset())
+    if refusal is not None:
+        return refusal
+    profile_home = str(get_hermes_home())
+    if not _owner_batch.available(profile_home):
+        return _authority_unavailable()
+    try:
+        with _store_context(profile_home) as (_modules, store):
+            rows = store.list_all_open()
+    except _Busy:
+        return _busy()
+    sessions = await asyncio.to_thread(_group_open_questions_by_session, rows, profile_home) if rows else []
+    return {"ok": True, "total_open": len(rows), "sessions": sessions}
 
 
 @router.post("/questions/list")

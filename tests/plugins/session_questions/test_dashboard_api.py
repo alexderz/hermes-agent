@@ -559,7 +559,7 @@ def test_open_counts_returns_open_only_and_rejects_extra_fields(client, store):
 
     response = _post(client, "/questions/open-counts", {})
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "counts": {"s1": 1}}
+    assert response.json() == {"ok": True, "counts": {"s1": 1}, "total_open": 1}
 
     bad = _post(client, "/questions/open-counts", {"session_id": "s1"})
     assert bad.status_code == 400
@@ -591,7 +591,7 @@ def test_open_counts_rolls_up_lineage_roots(client, store, api, monkeypatch):
 
     response = _post(client, "/questions/open-counts", {})
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "counts": {"root-a": 3, "tip-a": 3}}
+    assert response.json() == {"ok": True, "counts": {"root-a": 3, "tip-a": 3}, "total_open": 3}
 
 
 def test_withdraw_and_submit_broadcast_open_counts_changed(client, store, api, monkeypatch):
@@ -602,6 +602,68 @@ def test_withdraw_and_submit_broadcast_open_counts_changed(client, store, api, m
     resp = _post(client, f"/questions/{qid}/withdraw", {})
     assert resp.status_code == 200
     assert broadcasts == [("session-questions", "questions.open_counts_changed", {"session_id": "s1"})]
+
+
+def test_list_all_groups_by_lineage_and_sorts_by_session_title(client, store, monkeypatch):
+    _register(store, session_id="s-zeta", question="Zeta question?")
+    _register(store, session_id="tip-alpha", question="Alpha second?")
+    _register(store, session_id="root-alpha", question="Alpha first?")
+    _register(store, session_id="s-untitled", question="Untitled question?")
+
+    class _FakeRecord:
+        def __init__(self, title=None, source="local", archived=False, pinned=False):
+            self.title = title
+            self.source = source
+            self.archived = archived
+            self.pinned = pinned
+
+    class _FakeLineage:
+        def lineage(self, sid):
+            return ["root-alpha", "tip-alpha"] if sid in ("tip-alpha", "root-alpha") else [sid]
+
+        def tip(self, sid):
+            return "tip-alpha" if sid in ("tip-alpha", "root-alpha") else sid
+
+        def tool_rotation_root(self, _sid):
+            return None
+
+    class _FakeSessions:
+        def get(self, sid):
+            return {
+                "tip-alpha": _FakeRecord(title="Alpha Session", pinned=True),
+                "root-alpha": _FakeRecord(title="Alpha Session"),
+                "s-zeta": _FakeRecord(title="Zeta Session", source="telegram"),
+                "s-untitled": _FakeRecord(title=""),
+            }.get(sid)
+
+    class _FakeDb:
+        lineage = _FakeLineage()
+        sessions = _FakeSessions()
+
+    @contextmanager
+    def _fake_reader(_path, **_kwargs):
+        yield _FakeDb()
+
+    import persistence_assembly
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", _fake_reader)
+
+    response = _post(client, "/questions/list-all", {})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is True
+    assert payload["total_open"] == 4
+    assert [s["title"] for s in payload["sessions"]] == ["Alpha Session", "Zeta Session", ""]
+    assert [s["root_session_id"] for s in payload["sessions"]] == ["root-alpha", "s-zeta", "s-untitled"]
+    assert payload["sessions"][0]["session_id"] == "tip-alpha"
+    assert payload["sessions"][0]["pinned"] is True
+    assert payload["sessions"][0]["open_count"] == 2
+    assert [q["question"] for q in payload["sessions"][0]["questions"]] == ["Alpha second?", "Alpha first?"]
+    assert payload["sessions"][1]["source"] == "telegram"
+
+    bad = _post(client, "/questions/list-all", {"session_id": "s-zeta"})
+    assert bad.status_code == 400
+    assert bad.json()["error"] == "unexpected_field"
 
 
 # ── module identity ─────────────────────────────────────────────────────────

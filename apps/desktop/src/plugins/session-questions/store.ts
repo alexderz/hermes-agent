@@ -19,6 +19,7 @@ import {
   type QuestionRow,
   type QuestionsApi,
   type SecretCaptureResult,
+  type SessionQuestionGroup,
   type SubmitPayload
 } from './api'
 
@@ -71,6 +72,8 @@ const emptySession = (): SessionState => ({
   status: 'idle'
 })
 
+export const $allQuestions = atom<SessionQuestionGroup[]>([])
+export const $allQuestionsStatus = atom<'error' | 'idle' | 'loading' | 'ready'>('idle')
 export const $canCapture = atom<boolean>(false)
 export const $conflict = atom<null | string[]>(null)
 export const $detailId = atom<null | string>(null)
@@ -85,13 +88,14 @@ export const $notice = atom<'nothing-sent' | 'unavailable' | null>(null)
 export const $openCounts = atom<Record<string, number>>({})
 export const $press = atom<null | PressState>(null)
 export const $sessions = atom<Record<string, SessionState>>({})
-
+export const $totalOpenCount = atom<number>(0)
 const $knownWordings = atom<Record<string, string>>({})
 
 let api: null | QuestionsApi = null
 const draftTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const draftGen = new Map<string, number>()
 const loadTokens: Record<string, number> = {}
+let allQuestionsToken = 0
 let detailToken = 0
 let openCountsToken = 0
 let storeEpoch = 0
@@ -156,6 +160,7 @@ function mergeQuestion(row: QuestionRow): void {
         : state.rows.filter(existing => existing.id !== row.id)
   }))
   syncOpenCount(row.session_id, $sessions.get()[row.session_id]?.rows.length ?? 0)
+  syncAllQuestionsRow(row)
 
   if ($detailSnapshot.get()?.id === row.id) {
     $detailSnapshot.set(row)
@@ -169,6 +174,42 @@ function mergeQuestion(row: QuestionRow): void {
   }
 }
 
+function syncAllQuestionsRow(row: QuestionRow): void {
+  const groups = $allQuestions.get()
+
+  if (groups.length === 0) {
+    return
+  }
+
+  let changed = false
+  const next: SessionQuestionGroup[] = []
+
+  for (const group of groups) {
+    const exists = group.questions.some(candidate => candidate.id === row.id)
+
+    if (!exists) {
+      next.push(group)
+
+      continue
+    }
+
+    changed = true
+
+    const questions =
+      row.state === 'open'
+        ? group.questions.map(candidate => (candidate.id === row.id ? row : candidate))
+        : group.questions.filter(candidate => candidate.id !== row.id)
+
+    if (questions.length > 0) {
+      next.push({ ...group, open_count: questions.length, questions })
+    }
+  }
+
+  if (changed) {
+    $allQuestions.set(next)
+  }
+}
+
 function removeRows(ids: readonly string[]): void {
   const gone = new Set(ids)
 
@@ -176,6 +217,20 @@ function removeRows(ids: readonly string[]): void {
 
   for (const [sessionId, state] of Object.entries($sessions.get())) {
     syncOpenCount(sessionId, state.rows.length)
+  }
+
+  const groups = $allQuestions.get()
+
+  if (groups.length > 0) {
+    const nextGroups = groups
+      .map(group => {
+        const questions = group.questions.filter(row => !gone.has(row.id))
+
+        return questions.length > 0 ? { ...group, open_count: questions.length, questions } : null
+      })
+      .filter((group): group is SessionQuestionGroup => group !== null)
+
+    $allQuestions.set(nextGroups)
   }
 
   const includes = new Set($includes.get())
@@ -523,10 +578,12 @@ export async function refreshSession(sessionId = $focusedSession.get()): Promise
 
 function syncOpenCount(sessionId: string, count: number): void {
   const current = $openCounts.get()
+  const previous = current[sessionId] ?? 0
 
   if (count > 0) {
-    if (current[sessionId] !== count) {
+    if (previous !== count) {
       $openCounts.set({ ...current, [sessionId]: count })
+      $totalOpenCount.set(Math.max(0, $totalOpenCount.get() + (count - previous)))
     }
 
     return
@@ -537,6 +594,7 @@ function syncOpenCount(sessionId: string, count: number): void {
 
     delete next[sessionId]
     $openCounts.set(next)
+    $totalOpenCount.set(Math.max(0, $totalOpenCount.get() - previous))
   }
 }
 
@@ -568,8 +626,104 @@ export async function refreshOpenCounts(): Promise<void> {
     }
 
     $openCounts.set(clean)
+
+    const reported = result.data.total_open
+
+    const total =
+      typeof reported === 'number' && Number.isInteger(reported) && reported >= 0
+        ? reported
+        : Object.values(clean).reduce((sum, value) => sum + value, 0)
+
+    $totalOpenCount.set(total)
   } catch {
     // Silent fallback when the backend does not expose /questions/open-counts yet.
+  }
+}
+
+function applyAllQuestionsSnapshot(groups: SessionQuestionGroup[], reportedTotal: unknown): void {
+  const allRows = groups.flatMap(group => group.questions)
+
+  rememberWordings(allRows)
+
+  const byStoredSession = new Map<string, QuestionRow[]>()
+
+  for (const row of allRows) {
+    const list = byStoredSession.get(row.session_id) ?? []
+
+    list.push(row)
+    byStoredSession.set(row.session_id, list)
+  }
+
+  const currentSessions = $sessions.get()
+  const nextSessions: Record<string, SessionState> = { ...currentSessions }
+
+  for (const [sid, rows] of byStoredSession.entries()) {
+    const existing = currentSessions[sid] ?? emptySession()
+
+    nextSessions[sid] = { ...existing, rows, status: 'ready' }
+  }
+
+  $sessions.set(nextSessions)
+  $allQuestions.set(groups)
+  $allQuestionsStatus.set('ready')
+
+  const counts: Record<string, number> = {}
+
+  for (const group of groups) {
+    if (group.open_count <= 0) {
+      continue
+    }
+
+    counts[group.root_session_id] = group.open_count
+    counts[group.session_id] = group.open_count
+
+    for (const row of group.questions) {
+      if (!(row.session_id in counts)) {
+        counts[row.session_id] = group.open_count
+      }
+    }
+  }
+
+  $openCounts.set(counts)
+
+  const total =
+    typeof reportedTotal === 'number' && Number.isInteger(reportedTotal) && reportedTotal >= 0
+      ? reportedTotal
+      : groups.reduce((sum, group) => sum + group.open_count, 0)
+
+  $totalOpenCount.set(total)
+}
+
+export async function refreshAllQuestions(): Promise<void> {
+  if (!api?.listAll) {
+    return
+  }
+
+  const epoch = storeEpoch
+  const token = (allQuestionsToken += 1)
+
+  if ($allQuestionsStatus.get() !== 'ready') {
+    $allQuestionsStatus.set('loading')
+  }
+
+  try {
+    const result = await api.listAll()
+
+    if (epoch !== storeEpoch || allQuestionsToken !== token) {
+      return
+    }
+
+    if (result.status !== 200 || !result.data.ok || !Array.isArray(result.data.sessions)) {
+      $allQuestionsStatus.set('error')
+
+      return
+    }
+
+    applyAllQuestionsSnapshot(result.data.sessions, result.data.total_open)
+  } catch {
+    if (epoch === storeEpoch && allQuestionsToken === token) {
+      $allQuestionsStatus.set('error')
+    }
   }
 }
 
@@ -861,13 +1015,13 @@ function applyRefusal(
 }
 
 async function submitIds(ids: readonly string[]): Promise<void> {
-  if (!api) {
+  if (!api || ids.length === 0) {
     return
   }
 
   const epoch = storeEpoch
-  const sessionId = $focusedSession.get()
-  const state = focusedState()
+  const sessionId = rowFor(ids[0])?.session_id ?? $focusedSession.get()
+  const state = sessionState(sessionId)
   const press = $press.get()
   const blocked = new Set(press?.state === 'unknown' ? press.questionIds : [])
 
@@ -930,7 +1084,8 @@ export function submitOne(questionId: string): void {
 }
 
 export function nextQuestionId(currentId: string): null | string {
-  const rows = focusedState()?.rows ?? []
+  const ownerSession = rowFor(currentId)?.session_id ?? $focusedSession.get()
+  const rows = sessionState(ownerSession)?.rows ?? []
   const includes = $includes.get()
   const press = $press.get()
   const blocked = new Set(press?.state === 'unknown' ? press.questionIds : [])
@@ -945,7 +1100,8 @@ export function nextQuestionId(currentId: string): null | string {
 }
 
 export function batchIdsWith(currentId: string): string[] {
-  const rows = focusedState()?.rows ?? []
+  const ownerSession = rowFor(currentId)?.session_id ?? $focusedSession.get()
+  const rows = sessionState(ownerSession)?.rows ?? []
   const includes = $includes.get()
   const press = $press.get()
   const blocked = new Set(press?.state === 'unknown' ? press.questionIds : [])
@@ -1079,7 +1235,7 @@ export async function captureSecret(
     return 'unavailable'
   }
 
-  const sessionId = $focusedSession.get() ?? row.session_id
+  const sessionId = row.session_id || $focusedSession.get() || ''
   const epoch = storeEpoch
   let result: SecretCaptureResult
 
@@ -1118,6 +1274,7 @@ export function retryList(): void {
 
 export function disposeQuestionsStore(): void {
   storeEpoch += 1
+  allQuestionsToken += 1
   detailToken += 1
   openCountsToken += 1
   draftTimers.forEach(timer => clearTimeout(timer))
@@ -1131,6 +1288,8 @@ export function disposeQuestionsStore(): void {
 /** Clear every window-memory atom. Called on unload and by component tests so
  *  one window's questions cannot leak into the next. */
 export function resetQuestionsState(): void {
+  $allQuestions.set([])
+  $allQuestionsStatus.set('idle')
   $canCapture.set(false)
   $conflict.set(null)
   $detailId.set(null)
@@ -1145,5 +1304,6 @@ export function resetQuestionsState(): void {
   $openCounts.set({})
   $press.set(null)
   $sessions.set({})
+  $totalOpenCount.set(0)
   $knownWordings.set({})
 }

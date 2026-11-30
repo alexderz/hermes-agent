@@ -10,14 +10,22 @@
 import {
   Badge,
   Button,
+  cn,
   Codicon,
   type HermesPlugin,
   host,
+  PALETTE_AREA,
+  type PaletteContribution,
   PANES_AREA,
   type PluginContext,
+  type RouteContribution,
+  ROUTES_AREA,
   SESSION_ROW_AREAS,
   type SessionRowSlotProps,
+  SIDEBAR_NAV_AREA,
+  type SidebarNavContribution,
   STATUS_STACK_AREAS,
+  STATUSBAR_AREAS,
   Tip,
   type TitlebarTool,
   TOOL_CARD_RENDERER_AREA,
@@ -27,20 +35,25 @@ import {
 import { atom, type ReadableAtom } from 'nanostores'
 import type { ReactNode } from 'react'
 
+import { AllQuestionsPage } from './all-questions-page'
 import { createApi } from './api'
 import { statusLabel, text } from './i18n'
+import { RaisedHandIcon } from './icons'
 import { QuestionsPane } from './pane'
 import {
+  $allQuestionsStatus,
   $detailId,
   $focusedSession,
   $openCounts,
   $sessions,
+  $totalOpenCount,
   batchStatus,
   batchStillOutstanding,
   bindQuestionsApi,
   closeDetail,
   disposeQuestionsStore,
   openQuestion,
+  refreshAllQuestions,
   refreshDetail,
   refreshOpenCounts,
   refreshSession,
@@ -72,6 +85,8 @@ export interface QuestionsContext {
 export interface QuestionsHost {
   focusedSessionId: ReadableAtom<null | string>
   gateway: ReadableAtom<string>
+  navigate?: (path: string) => void
+  openSession?: (storedSessionId: string) => Promise<void> | void
   paneVisibility: (paneId: string) => ReadableAtom<boolean>
   profile?: ReadableAtom<string>
   request?: <T>(method: string, params: Record<string, unknown>) => Promise<T>
@@ -163,28 +178,6 @@ function inFlightWord(state: SessionState | undefined): null | string {
   return status && status.kind !== 'sent' ? statusLabel(status) : null
 }
 
-function RaisedHandIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      className="shrink-0"
-      fill="none"
-      height="13"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-      viewBox="0 0 24 24"
-      width="13"
-    >
-      <path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2" />
-      <path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2" />
-      <path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8" />
-      <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
-    </svg>
-  )
-}
-
 export function SessionQuestionsMarker({ sessionId }: SessionRowSlotProps): ReactNode {
   const counts = useValue($openCounts)
   const sessions = useValue($sessions)
@@ -209,6 +202,31 @@ export function SessionQuestionsMarker({ sessionId }: SessionRowSlotProps): Reac
           <span className="text-[0.625rem] leading-none font-medium text-amber-400 tabular-nums">{count}</span>
         ) : null}
       </span>
+    </Tip>
+  )
+}
+
+function QuestionsStatusbarCount({ onOpenAll }: { onOpenAll: () => void }): ReactNode {
+  const total = useValue($totalOpenCount)
+
+  if (total <= 0) {
+    return null
+  }
+
+  return (
+    <Tip label={text.allPage.statusbarTip(total)}>
+      <button
+        className={cn(
+          'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem] tabular-nums transition-colors',
+          'text-amber-500 hover:bg-(--chrome-action-hover)'
+        )}
+        data-testid="session-questions-statusbar-count"
+        onClick={onOpenAll}
+        type="button"
+      >
+        <RaisedHandIcon size={12} />
+        <span>{total}</span>
+      </button>
     </Tip>
   )
 }
@@ -266,11 +284,12 @@ function titlebarTool(paneVisible: ReadableAtom<boolean>, onSelect: () => void):
   const state = focused ? $sessions.get()[focused] : undefined
   const count = openCount(state)
   const outstanding = batchStillOutstanding(state?.inFlight)
+  const visible = paneVisible.get()
 
   return {
-    active: paneVisible.get(),
+    active: visible,
     badge: count > 0 ? count : undefined,
-    hidden: count === 0 && !outstanding,
+    hidden: count === 0 && !outstanding && !visible,
     icon: <Codicon name="comment-discussion" />,
     id: `${ID}:titlebar`,
     label: text.tab,
@@ -325,6 +344,28 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
     })
   }
 
+  const openAllQuestions = () => {
+    closeDetail()
+    adapter.navigate?.('/questions')
+  }
+
+  const openSessionChat = (sessionId: string) => {
+    closeDetail()
+    void adapter.openSession?.(sessionId)
+  }
+
+  const closePane = () => {
+    if (disposed) {
+      return
+    }
+
+    closeDetail()
+
+    if (paneVisible.get() && adapter.togglePane) {
+      adapter.togglePane(FULL_PANE_ID)
+    }
+  }
+
   const syncPane = () => {
     if (disposed) {
       return
@@ -350,7 +391,12 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
           }
         },
         id: PANE_ID,
-        render: () => <QuestionsPane />,
+        render: () => (
+          <QuestionsPane
+            onClose={adapter.togglePane ? closePane : undefined}
+            onOpenAll={adapter.navigate ? openAllQuestions : undefined}
+          />
+        ),
         title: text.tab
       })
 
@@ -495,6 +541,46 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
       id: 'sidebar-marker'
     })
   )
+  disposers.push(
+    ctx.register({
+      area: ROUTES_AREA,
+      data: { path: '/questions' } satisfies RouteContribution,
+      id: 'page',
+      render: () => <AllQuestionsPage onOpenSession={adapter.openSession ? openSessionChat : undefined} />
+    })
+  )
+  disposers.push(
+    ctx.register({
+      area: SIDEBAR_NAV_AREA,
+      data: {
+        codicon: 'comment-discussion',
+        label: text.allPage.nav,
+        path: '/questions'
+      } satisfies SidebarNavContribution,
+      id: 'nav',
+      order: 45
+    })
+  )
+  disposers.push(
+    ctx.register({
+      area: STATUSBAR_AREAS.right,
+      id: 'count',
+      order: 75,
+      render: () => <QuestionsStatusbarCount onOpenAll={openAllQuestions} />
+    })
+  )
+  disposers.push(
+    ctx.register({
+      area: PALETTE_AREA,
+      data: {
+        id: 'session-questions.openAll',
+        keywords: ['questions', 'open', 'all', 'pending', 'sessions'],
+        label: text.allPage.paletteLabel,
+        run: openAllQuestions
+      } satisfies PaletteContribution,
+      id: 'open-all'
+    })
+  )
 
   let gatewayState = adapter.gateway.get()
   let wasVisible = paneVisible.get()
@@ -530,6 +616,10 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
       if (value === 'open' && gatewayState !== 'open') {
         void refreshSession()
         void refreshOpenCounts()
+
+        if ($allQuestionsStatus.get() !== 'idle') {
+          void refreshAllQuestions()
+        }
       }
 
       gatewayState = value
@@ -544,9 +634,14 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
         if (value !== currentProfile) {
           currentProfile = value
           $openCounts.set({})
+          $totalOpenCount.set(0)
 
           if (adapter.gateway.get() === 'open') {
             void refreshOpenCounts()
+
+            if ($allQuestionsStatus.get() !== 'idle') {
+              void refreshAllQuestions()
+            }
           }
         }
       })
@@ -557,6 +652,10 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
     ctx.onEvent(`${EVENT_PREFIX}questions.open_counts_changed`, () => {
       if (!disposed) {
         void refreshOpenCounts()
+
+        if ($allQuestionsStatus.get() !== 'idle') {
+          void refreshAllQuestions()
+        }
       }
     })
   )
@@ -628,6 +727,8 @@ const plugin: HermesPlugin = {
     registerQuestions(ctx, {
       focusedSessionId: host.state.focusedSessionId,
       gateway: host.state.gateway,
+      navigate: typeof host.navigate === 'function' ? path => host.navigate(path) : undefined,
+      openSession: typeof host.openSession === 'function' ? sessionId => host.openSession(sessionId) : undefined,
       paneVisibility:
         typeof host.paneVisibility === 'function' ? paneId => host.paneVisibility(paneId) : () => invisiblePane,
       profile: host.state.profile,

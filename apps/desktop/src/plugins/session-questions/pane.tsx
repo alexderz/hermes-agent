@@ -11,7 +11,13 @@ import { QuestionDetail } from './detail'
 import { QuestionList } from './list'
 import { $detailId, closeDetail } from './store'
 
-export function QuestionsPane() {
+export function QuestionsPane({
+  onClose,
+  onOpenAll
+}: {
+  onClose?: () => void
+  onOpenAll?: () => void
+} = {}) {
   const detailId = useValue($detailId)
 
   useEffect(() => {
@@ -36,7 +42,7 @@ export function QuestionsPane() {
 
   return (
     <div className="h-full min-h-0" data-testid="questions-pane">
-      {detailId ? <QuestionDetail key={detailId} /> : <QuestionList />}
+      {detailId ? <QuestionDetail key={detailId} /> : <QuestionList onClose={onClose} onOpenAll={onOpenAll} />}
     </div>
   )
 }

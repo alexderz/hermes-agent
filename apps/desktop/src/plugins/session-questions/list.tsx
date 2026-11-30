@@ -20,6 +20,7 @@ import {
   $notice,
   $press,
   $sessions,
+  $totalOpenCount,
   answerReady,
   batchStatus,
   batchStillOutstanding,
@@ -190,8 +191,34 @@ function ConflictLine() {
   )
 }
 
-function EmptyBody() {
-  return <EmptyState className="min-h-40" description={text.empty.body} title={text.empty.title} />
+function EmptyBody({
+  onClose,
+  onOpenAll,
+  totalOpen
+}: {
+  onClose?: () => void
+  onOpenAll?: () => void
+  totalOpen: number
+}) {
+  return (
+    <div className="flex flex-col items-center gap-3 pb-4">
+      <EmptyState className="min-h-36" description={text.empty.body} title={text.empty.title} />
+      {onClose || (onOpenAll && totalOpen > 0) ? (
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {onClose ? (
+            <Button onClick={onClose} size="sm" type="button" variant="secondary">
+              {text.empty.close}
+            </Button>
+          ) : null}
+          {onOpenAll && totalOpen > 0 ? (
+            <Button onClick={onOpenAll} size="sm" type="button" variant="ghost">
+              {text.empty.allQuestions(totalOpen)}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  )
 }
 
 function NoticeLines({ notice, pressUnknown }: { notice: 'nothing-sent' | 'unavailable' | null; pressUnknown: boolean }) {
@@ -215,11 +242,17 @@ function NoticeLines({ notice, pressUnknown }: { notice: 'nothing-sent' | 'unava
 function CardArea({
   hasInFlight,
   listRef,
-  rows
+  onClose,
+  onOpenAll,
+  rows,
+  totalOpen
 }: {
   hasInFlight: boolean
   listRef: RefObject<HTMLUListElement | null>
+  onClose?: () => void
+  onOpenAll?: () => void
   rows: QuestionRow[]
+  totalOpen: number
 }) {
   if (rows.length > 0) {
     return (
@@ -231,7 +264,7 @@ function CardArea({
     )
   }
 
-  return hasInFlight ? null : <EmptyBody />
+  return hasInFlight ? null : <EmptyBody onClose={onClose} onOpenAll={onOpenAll} totalOpen={totalOpen} />
 }
 
 function ListFooter({ count, sending }: { count: number; sending: boolean }) {
@@ -256,7 +289,13 @@ function ListFooter({ count, sending }: { count: number; sending: boolean }) {
   )
 }
 
-export function QuestionList() {
+export function QuestionList({
+  onClose,
+  onOpenAll
+}: {
+  onClose?: () => void
+  onOpenAll?: () => void
+} = {}) {
   const focused = useValue($focusedSession)
   const sessions = useValue($sessions)
   const includes = useValue($includes)
@@ -264,6 +303,7 @@ export function QuestionList() {
   const notice = useValue($notice)
   const conflict = useValue($conflict)
   const focusRow = useValue($focusRow)
+  const totalOpen = useValue($totalOpenCount)
   const listRef = useRef<HTMLUListElement>(null)
   const state = focused ? sessions[focused] : undefined
   const rows = state?.rows ?? []
@@ -310,7 +350,14 @@ export function QuestionList() {
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
         {conflict ? <ConflictLine /> : <InflightLine />}
         <NoticeLines notice={notice} pressUnknown={press?.state === 'unknown'} />
-        <CardArea hasInFlight={batchStillOutstanding(state?.inFlight)} listRef={listRef} rows={rows} />
+        <CardArea
+          hasInFlight={batchStillOutstanding(state?.inFlight)}
+          listRef={listRef}
+          onClose={onClose}
+          onOpenAll={onOpenAll}
+          rows={rows}
+          totalOpen={totalOpen}
+        />
       </div>
       {rows.length > 0 ? <ListFooter count={selected.length} sending={press?.state === 'sending'} /> : null}
     </div>

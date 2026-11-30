@@ -275,13 +275,17 @@ function AnswerArea({
 }
 
 function DetailHeader({
+  backLabel,
   onBack,
+  onOpenSession,
   onWithdraw,
   open,
   openCount,
   sending
 }: {
+  backLabel?: string
   onBack: () => void
+  onOpenSession?: () => void
   onWithdraw: () => void
   open: boolean
   openCount: number
@@ -290,13 +294,20 @@ function DetailHeader({
   return (
     <div className="flex shrink-0 items-center justify-between gap-2 px-3 pt-2">
       <Button onClick={onBack} size="micro" type="button" variant="ghost">
-        {text.detail.back(openCount)}
+        {backLabel ?? text.detail.back(openCount)}
       </Button>
-      {open ? (
-        <Button disabled={sending} onClick={onWithdraw} size="micro" type="button" variant="ghost">
-          {text.detail.withdraw}
-        </Button>
-      ) : null}
+      <div className="flex items-center gap-1">
+        {onOpenSession ? (
+          <Button onClick={onOpenSession} size="micro" type="button" variant="ghost">
+            {text.allPage.openChat}
+          </Button>
+        ) : null}
+        {open ? (
+          <Button disabled={sending} onClick={onWithdraw} size="micro" type="button" variant="ghost">
+            {text.detail.withdraw}
+          </Button>
+        ) : null}
+      </div>
     </div>
   )
 }
@@ -394,7 +405,15 @@ function handleChoiceKeys(
   }
 }
 
-export function QuestionDetail() {
+export function QuestionDetail({
+  backLabel,
+  onOpenSession,
+  sessionTitle
+}: {
+  backLabel?: string
+  onOpenSession?: () => void
+  sessionTitle?: string
+} = {}) {
   const sessions = useValue($sessions)
   const localDrafts = useValue($localDrafts)
   const detailStatus = useValue($detailStatus)
@@ -406,7 +425,8 @@ export function QuestionDetail() {
 
   const row = detailRow()
   const titleRef = useRef<HTMLHeadingElement>(null)
-  const openCount = focused ? (sessions[focused]?.rows.length ?? 0) : 0
+  const countSession = row?.session_id ?? focused
+  const openCount = countSession ? (sessions[countSession]?.rows.length ?? 0) : 0
 
   useEffect(() => {
     titleRef.current?.focus()
@@ -467,7 +487,9 @@ export function QuestionDetail() {
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="questions-detail" onKeyDown={onKeyDown}>
       <DetailHeader
+        backLabel={backLabel}
         onBack={handleBack}
+        onOpenSession={onOpenSession}
         onWithdraw={() => void withdrawQuestion(row.id)}
         open={open}
         openCount={openCount}
@@ -475,6 +497,9 @@ export function QuestionDetail() {
       />
 
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+        {sessionTitle ? (
+          <div className="mb-1.5 truncate text-xs font-medium text-muted-foreground">{sessionTitle}</div>
+        ) : null}
         <DetailStatus status={status} />
 
         <h2

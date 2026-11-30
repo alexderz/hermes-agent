@@ -1,3 +1,4 @@
+import { PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, STATUSBAR_AREAS } from '@hermes/plugin-sdk'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { atom } from 'nanostores'
 import type { ReactNode } from 'react'
@@ -116,6 +117,8 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
     rest: rest as unknown as QuestionsContext['rest']
   }
 
+  const navigate = vi.fn()
+  const openSession = vi.fn()
   const focusedSessionId = atom<null | string>(null)
   const gateway = atom('open')
   const paneVisible = atom(false)
@@ -126,6 +129,8 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
   const hostAdapter: QuestionsHost = {
     focusedSessionId,
     gateway,
+    navigate,
+    openSession,
     paneVisibility: () => paneVisible,
     request: vi.fn(),
     revealPane,
@@ -144,6 +149,8 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
       }
     },
     focusedSessionId,
+    navigate,
+    openSession,
     paneRegistrations: () => paneRegistrations,
     paneVisible,
     registrations,
@@ -465,5 +472,61 @@ describe('register', () => {
 
     await waitFor(() => expect(screen.getByTestId('session-questions-marker').textContent).toBe('3'))
     expect(screen.getByTestId('session-questions-marker').getAttribute('aria-label')).toBe('3 open questions')
+  })
+
+  it('keeps the titlebar toggle visible and offers a Close button while open at zero questions', async () => {
+    resetQuestionsState()
+    const env = setup([])
+
+    act(() => env.focusedSessionId.set('s'))
+    await waitFor(() => expect($sessions.get().s?.status).toBe('ready'))
+
+    const hiddenTool = (env.registrations.get('titleBar.tools.right\u0000titlebar')?.data ?? {}) as TitlebarData
+
+    expect(hiddenTool.hidden).toBe(true)
+
+    act(() => env.paneVisible.set(true))
+    await waitFor(() => expect(env.registrations.has('panes\u0000questions')).toBe(true))
+
+    const openTool = (env.registrations.get('titleBar.tools.right\u0000titlebar')?.data ?? {}) as TitlebarData
+
+    expect(openTool.hidden).toBe(false)
+    expect(openTool.active).toBe(true)
+
+    const pane = env.registrations.get('panes\u0000questions')
+    const renderPane = pane?.render
+
+    expect(renderPane).toBeTruthy()
+    render(renderPane?.())
+    expect(screen.getByText('No open questions')).toBeTruthy()
+    screen.getByRole('button', { name: 'Close' }).click()
+    expect(env.togglePane).toHaveBeenCalledWith(FULL_PANE)
+  })
+
+  it('registers the Hermes-wide Questions page, sidebar nav, palette action, and statusbar count', async () => {
+    resetQuestionsState()
+
+    const env = setup([question({ id: 'q1' })], {
+      bg: [question({ id: 'q2', session_id: 'bg' })]
+    })
+
+    expect(env.registrations.has(`${ROUTES_AREA}\u0000page`)).toBe(true)
+    expect(env.registrations.get(`${ROUTES_AREA}\u0000page`)?.data).toEqual({ path: '/questions' })
+    expect(env.registrations.get(`${SIDEBAR_NAV_AREA}\u0000nav`)?.data).toEqual({
+      codicon: 'comment-discussion',
+      label: 'Questions',
+      path: '/questions'
+    })
+    expect(env.registrations.has(`${PALETTE_AREA}\u0000open-all`)).toBe(true)
+
+    const statusbar = env.registrations.get(`${STATUSBAR_AREAS.right}\u0000count`)
+    const renderStatusbar = statusbar?.render
+
+    expect(renderStatusbar).toBeTruthy()
+    render(renderStatusbar?.())
+
+    await waitFor(() => expect(screen.getByTestId('session-questions-statusbar-count').textContent).toBe('2'))
+    screen.getByTestId('session-questions-statusbar-count').click()
+    expect(env.navigate).toHaveBeenCalledWith('/questions')
   })
 })
