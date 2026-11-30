@@ -15,7 +15,10 @@ import {
   host,
   PANES_AREA,
   type PluginContext,
+  SESSION_ROW_AREAS,
+  type SessionRowSlotProps,
   STATUS_STACK_AREAS,
+  Tip,
   type TitlebarTool,
   TOOL_CARD_RENDERER_AREA,
   type ToolCardRendererProps,
@@ -30,6 +33,7 @@ import { QuestionsPane } from './pane'
 import {
   $detailId,
   $focusedSession,
+  $openCounts,
   $sessions,
   batchStatus,
   batchStillOutstanding,
@@ -38,6 +42,7 @@ import {
   disposeQuestionsStore,
   openQuestion,
   refreshDetail,
+  refreshOpenCounts,
   refreshSession,
   type SessionState,
   setFocusedSession
@@ -68,6 +73,7 @@ export interface QuestionsHost {
   focusedSessionId: ReadableAtom<null | string>
   gateway: ReadableAtom<string>
   paneVisibility: (paneId: string) => ReadableAtom<boolean>
+  profile?: ReadableAtom<string>
   request?: <T>(method: string, params: Record<string, unknown>) => Promise<T>
   revealPane?: (paneId: string) => void
   togglePane?: (paneId: string) => void
@@ -155,6 +161,56 @@ function inFlightWord(state: SessionState | undefined): null | string {
   const status = batchStatus(state?.inFlight)
 
   return status && status.kind !== 'sent' ? statusLabel(status) : null
+}
+
+function RaisedHandIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      className="shrink-0"
+      fill="none"
+      height="13"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="2"
+      viewBox="0 0 24 24"
+      width="13"
+    >
+      <path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2" />
+      <path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2" />
+      <path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8" />
+      <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
+    </svg>
+  )
+}
+
+export function SessionQuestionsMarker({ sessionId }: SessionRowSlotProps): ReactNode {
+  const counts = useValue($openCounts)
+  const sessions = useValue($sessions)
+  const count = counts[sessionId] ?? openCount(sessions[sessionId])
+
+  if (count <= 0) {
+    return null
+  }
+
+  const label = text.sidebar.openQuestions(count)
+
+  return (
+    <Tip label={label}>
+      <span
+        aria-label={label}
+        className="inline-flex shrink-0 items-center gap-0.5 text-amber-500"
+        data-testid="session-questions-marker"
+        role="status"
+      >
+        <RaisedHandIcon />
+        {count > 1 ? (
+          <span className="text-[0.625rem] leading-none font-medium text-amber-400 tabular-nums">{count}</span>
+        ) : null}
+      </span>
+    </Tip>
+  )
 }
 
 function QuestionsTabTitle() {
@@ -430,6 +486,15 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
       id: 'register-chip'
     })
   )
+  disposers.push(
+    ctx.register({
+      area: SESSION_ROW_AREAS.leading,
+      data: {
+        render: ({ sessionId }: SessionRowSlotProps) => <SessionQuestionsMarker sessionId={sessionId} />
+      },
+      id: 'sidebar-marker'
+    })
+  )
 
   let gatewayState = adapter.gateway.get()
   let wasVisible = paneVisible.get()
@@ -464,9 +529,35 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
     adapter.gateway.subscribe(value => {
       if (value === 'open' && gatewayState !== 'open') {
         void refreshSession()
+        void refreshOpenCounts()
       }
 
       gatewayState = value
+    })
+  )
+
+  if (adapter.profile) {
+    let currentProfile = adapter.profile.get()
+
+    disposers.push(
+      adapter.profile.subscribe((value: string) => {
+        if (value !== currentProfile) {
+          currentProfile = value
+          $openCounts.set({})
+
+          if (adapter.gateway.get() === 'open') {
+            void refreshOpenCounts()
+          }
+        }
+      })
+    )
+  }
+
+  disposers.push(
+    ctx.onEvent(`${EVENT_PREFIX}questions.open_counts_changed`, () => {
+      if (!disposed) {
+        void refreshOpenCounts()
+      }
     })
   )
 
@@ -520,6 +611,10 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
   ctx.onDispose(dispose)
   sync()
 
+  if (gatewayState === 'open') {
+    void refreshOpenCounts()
+  }
+
   return { dispose, openPane, sync }
 }
 
@@ -535,6 +630,7 @@ const plugin: HermesPlugin = {
       gateway: host.state.gateway,
       paneVisibility:
         typeof host.paneVisibility === 'function' ? paneId => host.paneVisibility(paneId) : () => invisiblePane,
+      profile: host.state.profile,
       request: host.request,
       revealPane: typeof host.revealPane === 'function' ? paneId => host.revealPane(paneId) : undefined,
       togglePane: typeof host.togglePane === 'function' ? paneId => host.togglePane(paneId) : undefined,

@@ -73,6 +73,9 @@ export const text = {
     value: 'Value',
     valuePlaceholder: 'Enter the protected value'
   },
+  sidebar: {
+    openQuestions: (count: number) => (count === 1 ? '1 open question' : `${count} open questions`)
+  },
   stack: {
     open: 'Open',
     questions: 'Questions',

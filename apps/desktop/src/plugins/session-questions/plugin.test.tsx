@@ -54,11 +54,22 @@ function question(overrides: Partial<QuestionRow> & { id: string }): QuestionRow
 function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, inFlight: BatchSummary | null = null) {
   const registrations = new Map<string, Registered>()
   const disposers: Array<() => void> = []
+  const listeners = new Map<string, Array<(envelope: { payload?: unknown }) => void>>()
   let paneRegistrations = 0
   const bySession: Record<string, QuestionRow[]> = { s: rows, ...extra }
   const allRows = Object.values(bySession).flat()
 
+  let openCounts: Record<string, number> = Object.fromEntries(
+    Object.entries(bySession)
+      .map(([sid, items]) => [sid, items.length] as const)
+      .filter(([, count]) => count > 0)
+  )
+
   const rest = vi.fn(async (path: string, options?: { body?: unknown }) => {
+    if (path === '/questions/open-counts') {
+      return { counts: openCounts, ok: true }
+    }
+
     if (path === '/questions/list') {
       const body = (options?.body ?? {}) as { session_id?: string }
       const sessionId = body.session_id ?? 's'
@@ -77,7 +88,20 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
 
   const ctx: QuestionsContext = {
     onDispose: fn => void disposers.push(fn),
-    onEvent: () => () => {},
+    onEvent: (name, handler) => {
+      const list = listeners.get(name) ?? []
+
+      list.push(handler as (envelope: { payload?: unknown }) => void)
+      listeners.set(name, list)
+
+      return () => {
+        const next = listeners.get(name)?.filter(fn => fn !== handler)
+
+        if (next) {
+          listeners.set(name, next)
+        }
+      }
+    },
     register: contribution => {
       const key = `${contribution.area}\u0000${contribution.id}`
 
@@ -114,12 +138,20 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
   return {
     controller,
     disposed: () => disposers.length,
+    emitEvent: (name: string, payload?: unknown) => {
+      for (const handler of listeners.get(name) ?? []) {
+        handler({ payload })
+      }
+    },
     focusedSessionId,
     paneRegistrations: () => paneRegistrations,
     paneVisible,
     registrations,
     rest,
     revealPane,
+    setOpenCounts: (next: Record<string, number>) => {
+      openCounts = next
+    },
     togglePane,
     undismissPane
   }
@@ -397,5 +429,41 @@ describe('register', () => {
     expect($focusedSession.get()).toBe('t')
     expect($detailId.get()).toBe('q-t')
     expect(env.revealPane).toHaveBeenCalledWith(FULL_PANE)
+  })
+
+  it('registers a sidebar leading marker that tracks open-question counts across sessions', async () => {
+    resetQuestionsState()
+
+    const env = setup([question({ id: 'q1' })], {
+      bg: [question({ id: 'q2', session_id: 'bg' }), question({ id: 'q3', session_id: 'bg' })]
+    })
+
+    const slot = env.registrations.get('sessionRow.leading\u0000sidebar-marker')
+
+    expect(slot).toBeTruthy()
+    const renderSlot = (slot?.data as { render: (props: { sessionId: string }) => ReactNode }).render
+
+    function MarkerProbe({ sessionId }: { sessionId: string }) {
+      return <>{renderSlot({ sessionId })}</>
+    }
+
+    const { rerender } = render(<MarkerProbe sessionId="s" />)
+
+    await waitFor(() => expect(screen.getByTestId('session-questions-marker')).toBeTruthy())
+    expect(screen.getByTestId('session-questions-marker').getAttribute('aria-label')).toBe('1 open question')
+    expect(screen.getByTestId('session-questions-marker').textContent).toBe('')
+
+    rerender(<MarkerProbe sessionId="bg" />)
+    expect(screen.getByTestId('session-questions-marker').getAttribute('aria-label')).toBe('2 open questions')
+    expect(screen.getByTestId('session-questions-marker').textContent).toBe('2')
+
+    rerender(<MarkerProbe sessionId="empty" />)
+    expect(screen.queryByTestId('session-questions-marker')).toBeNull()
+
+    env.setOpenCounts({ empty: 3 })
+    act(() => env.emitEvent('plugin.session-questions.questions.open_counts_changed', { session_id: 'empty' }))
+
+    await waitFor(() => expect(screen.getByTestId('session-questions-marker').textContent).toBe('3'))
+    expect(screen.getByTestId('session-questions-marker').getAttribute('aria-label')).toBe('3 open questions')
   })
 })

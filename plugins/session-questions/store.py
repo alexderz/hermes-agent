@@ -471,6 +471,14 @@ class SessionQuestionStore:
                 (session,)).fetchall()
         return [self._decode_question(row) for row in rows]
 
+    def open_counts(self) -> dict[str, int]:
+        """Count open questions per stored session id, omitting sessions with zero open."""
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT session_id, COUNT(*) AS cnt FROM questions WHERE state='open' GROUP BY session_id"
+            ).fetchall()
+        return {str(row["session_id"]): int(row["cnt"]) for row in rows if int(row["cnt"]) > 0}
+
     def save_draft(self, question_id: str, draft: Any) -> dict[str, Any] | None:
         """Last writer wins. Whitespace-only text is not an answer: it clears the draft."""
         text = draft if isinstance(draft, str) and draft.strip() else None

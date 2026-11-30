@@ -446,3 +446,15 @@ def test_staged_receipts_survive_an_idempotent_replace_and_hold_no_value(store):
     assert row["explanation"] == "Rewritten."
     dumped = json.dumps(row)
     assert "super-secret-value" not in dumped
+
+
+def test_open_counts_aggregates_open_rows_only(store):
+    assert store.open_counts() == {}
+    q1 = store.register("s1", _item(question="First?"))["id"]
+    store.register("s1", _item(question="Second?"))
+    q3 = store.register("s2", _item(question="Third?"))["id"]
+    store.register("s3", _item(question="Fourth?"))
+    store.resolve(q1, "chat", session_id="s1")
+    store.commit_batch("press-s2", "s2", [q3], "frozen", "digest-s2")
+
+    assert store.open_counts() == {"s1": 1, "s3": 1}

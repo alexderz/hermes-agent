@@ -82,6 +82,7 @@ export const $focusRow = atom<null | string>(null)
 export const $includes = atom<ReadonlySet<string>>(new Set())
 export const $localDrafts = atom<Record<string, string>>({})
 export const $notice = atom<'nothing-sent' | 'unavailable' | null>(null)
+export const $openCounts = atom<Record<string, number>>({})
 export const $press = atom<null | PressState>(null)
 export const $sessions = atom<Record<string, SessionState>>({})
 
@@ -92,6 +93,7 @@ const draftTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const draftGen = new Map<string, number>()
 const loadTokens: Record<string, number> = {}
 let detailToken = 0
+let openCountsToken = 0
 let storeEpoch = 0
 
 export function bindQuestionsApi(next: QuestionsApi): void {
@@ -153,6 +155,7 @@ function mergeQuestion(row: QuestionRow): void {
           : [...state.rows, row]
         : state.rows.filter(existing => existing.id !== row.id)
   }))
+  syncOpenCount(row.session_id, $sessions.get()[row.session_id]?.rows.length ?? 0)
 
   if ($detailSnapshot.get()?.id === row.id) {
     $detailSnapshot.set(row)
@@ -170,6 +173,10 @@ function removeRows(ids: readonly string[]): void {
   const gone = new Set(ids)
 
   patchAllSessions(state => ({ ...state, rows: state.rows.filter(row => !gone.has(row.id)) }))
+
+  for (const [sessionId, state] of Object.entries($sessions.get())) {
+    syncOpenCount(sessionId, state.rows.length)
+  }
 
   const includes = new Set($includes.get())
 
@@ -500,6 +507,7 @@ export async function refreshSession(sessionId = $focusedSession.get()): Promise
 
       return { batches, batchForQuestion, inFlight, rows: questions, status: 'ready' }
     })
+    syncOpenCount(sessionId, questions.length)
 
     if ($detailId.get()) {
       void refreshDetail()
@@ -510,6 +518,58 @@ export async function refreshSession(sessionId = $focusedSession.get()): Promise
     if (loadTokens[sessionId] === token) {
       patchSession(sessionId, state => ({ ...state, status: 'error' }))
     }
+  }
+}
+
+function syncOpenCount(sessionId: string, count: number): void {
+  const current = $openCounts.get()
+
+  if (count > 0) {
+    if (current[sessionId] !== count) {
+      $openCounts.set({ ...current, [sessionId]: count })
+    }
+
+    return
+  }
+
+  if (sessionId in current) {
+    const next = { ...current }
+
+    delete next[sessionId]
+    $openCounts.set(next)
+  }
+}
+
+export async function refreshOpenCounts(): Promise<void> {
+  if (!api?.openCounts) {
+    return
+  }
+
+  const epoch = storeEpoch
+  const token = (openCountsToken += 1)
+
+  try {
+    const result = await api.openCounts()
+
+    if (epoch !== storeEpoch || openCountsToken !== token) {
+      return
+    }
+
+    if (result.status !== 200 || !result.data.ok || !result.data.counts || typeof result.data.counts !== 'object') {
+      return
+    }
+
+    const clean: Record<string, number> = {}
+
+    for (const [sessionId, value] of Object.entries(result.data.counts)) {
+      if (typeof value === 'number' && Number.isInteger(value) && value > 0) {
+        clean[sessionId] = value
+      }
+    }
+
+    $openCounts.set(clean)
+  } catch {
+    // Silent fallback when the backend does not expose /questions/open-counts yet.
   }
 }
 
@@ -1059,6 +1119,7 @@ export function retryList(): void {
 export function disposeQuestionsStore(): void {
   storeEpoch += 1
   detailToken += 1
+  openCountsToken += 1
   draftTimers.forEach(timer => clearTimeout(timer))
   draftTimers.clear()
   draftGen.clear()
@@ -1081,6 +1142,7 @@ export function resetQuestionsState(): void {
   $includes.set(new Set())
   $localDrafts.set({})
   $notice.set(null)
+  $openCounts.set({})
   $press.set(null)
   $sessions.set({})
   $knownWordings.set({})

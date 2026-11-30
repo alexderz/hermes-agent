@@ -12,11 +12,12 @@ clarify tool are untouched.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
-from hermes_cli.plugin_events import emit_plugin_session_event
+from hermes_cli.plugin_events import broadcast_plugin_event, emit_plugin_session_event
 from tools.clarify_tool import clarify_question_base_v1
 
 from .store import (
@@ -28,11 +29,19 @@ from .store import (
     validate_secret_facts,
 )
 
+LOGGER = logging.getLogger(__name__)
 PLUGIN_ID = "session-questions"
 TOOLSET = "session_questions"
 DEFAULT_SOURCE = "chat"
 
 _SETTLE_ARGS = frozenset({"question_id", "source"})
+
+
+def _broadcast_counts_changed(session_id: str) -> None:
+    try:
+        broadcast_plugin_event(PLUGIN_ID, "questions.open_counts_changed", {"session_id": session_id})
+    except Exception:
+        LOGGER.debug("session-questions open_counts_changed broadcast skipped", exc_info=True)
 
 
 def _json(payload: Mapping[str, Any]) -> str:
@@ -234,6 +243,7 @@ def _handle_register(args: Mapping[str, Any], session_id: Any = None, **_kwargs:
         "created_ids": [result["id"] for result in results if result["created"]],
         "states": {result["id"]: result["state"] for result in results},
     })
+    _broadcast_counts_changed(session)
     return _json({"ok": True, "session_id": session, "questions": results})
 
 
@@ -303,6 +313,8 @@ def _handle_resolve(args: Mapping[str, Any], session_id: Any = None, confirm_rec
         "session_id": session, "question_id": row["id"], "state": row["state"],
         "settlement_source": row.get("settlement_source"), "changed": changed,
     })
+    if changed:
+        _broadcast_counts_changed(session)
     return _json({"ok": True, "changed": changed, "question": _public_question(row)})
 
 
@@ -330,6 +342,8 @@ def _handle_withdraw(args: Mapping[str, Any], session_id: Any = None, **_kwargs:
         "session_id": session, "question_id": row["id"], "state": row["state"],
         "settlement_source": row.get("settlement_source"), "changed": changed,
     })
+    if changed:
+        _broadcast_counts_changed(session)
     return _json({"ok": True, "changed": changed, "question": _public_question(row)})
 
 

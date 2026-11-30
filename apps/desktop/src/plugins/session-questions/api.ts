@@ -58,6 +58,12 @@ export interface ListPayload {
   session_id: string
 }
 
+export interface OpenCountsPayload {
+  counts: Record<string, number>
+  error?: string
+  ok: boolean
+}
+
 export interface QuestionPayload {
   error?: string
   ok: boolean
@@ -116,6 +122,7 @@ export interface QuestionsApi {
   captureSecret: (sessionId: string, questionId: string, value: string) => Promise<SecretCaptureResult>
   get: (questionId: string) => Promise<ApiResult<QuestionPayload>>
   list: (sessionId: string) => Promise<ApiResult<ListPayload>>
+  openCounts?: () => Promise<ApiResult<OpenCountsPayload>>
   saveDraft: (questionId: string, draft: null | string) => Promise<ApiResult<QuestionPayload>>
   secretFacts: (questionId: string) => Promise<ApiResult<SecretFactsPayload>>
   stageReceipt: (
@@ -263,6 +270,7 @@ export function createApi(rest: RestFn, request?: RequestFn): QuestionsApi {
       call<QuestionPayload>(rest, `/questions/${encode(questionId)}/get`, { method: 'POST', body: {} }),
     list: sessionId =>
       call<ListPayload>(rest, '/questions/list', { method: 'POST', body: { session_id: sessionId } }),
+    openCounts: () => call<OpenCountsPayload>(rest, '/questions/open-counts', { method: 'POST', body: {} }),
     saveDraft: (questionId, draft) =>
       call<QuestionPayload>(rest, `/questions/${encode(questionId)}/draft`, {
         method: 'PUT',

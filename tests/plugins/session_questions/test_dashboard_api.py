@@ -547,6 +547,63 @@ def test_a_busy_store_during_submit_is_a_clean_503_and_the_press_retries(
     assert events[-1]["event"] == "questions.batch_submitted"
 
 
+# ── open-counts sidebar summary ─────────────────────────────────────────────
+
+
+def test_open_counts_returns_open_only_and_rejects_extra_fields(client, store):
+    first = _register(store, session_id="s1", question="One?")
+    _register(store, session_id="s1", question="Two?")
+    third = _register(store, session_id="s2", question="Three?")
+    store.settle_open("s1", first, "resolved", "chat")
+    store.settle_open("s2", third, "withdrawn", "pane")
+
+    response = _post(client, "/questions/open-counts", {})
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "counts": {"s1": 1}}
+
+    bad = _post(client, "/questions/open-counts", {"session_id": "s1"})
+    assert bad.status_code == 400
+    assert bad.json()["error"] == "unexpected_field"
+
+
+def test_open_counts_rolls_up_lineage_roots(client, store, api, monkeypatch):
+    _register(store, session_id="tip-a", question="One?")
+    _register(store, session_id="tip-a", question="Two?")
+    _register(store, session_id="root-a", question="Three?")
+
+    class _FakeLineage:
+        def lineage(self, sid):
+            return ["root-a", "tip-a"] if sid in ("tip-a", "root-a") else [sid]
+
+        def tool_rotation_root(self, _sid):
+            return None
+
+    class _FakeDb:
+        lineage = _FakeLineage()
+
+    @contextmanager
+    def _fake_reader(_path, **_kwargs):
+        yield _FakeDb()
+
+    import persistence_assembly
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", _fake_reader)
+
+    response = _post(client, "/questions/open-counts", {})
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "counts": {"root-a": 3, "tip-a": 3}}
+
+
+def test_withdraw_and_submit_broadcast_open_counts_changed(client, store, api, monkeypatch):
+    broadcasts: list[tuple[str, str, dict]] = []
+    monkeypatch.setattr(api, "broadcast_plugin_event",
+                        lambda pid, event, payload=None: broadcasts.append((pid, event, payload or {})))
+    qid = _register(store, session_id="s1", question="One?")
+    resp = _post(client, f"/questions/{qid}/withdraw", {})
+    assert resp.status_code == 200
+    assert broadcasts == [("session-questions", "questions.open_counts_changed", {"session_id": "s1"})]
+
+
 # ── module identity ─────────────────────────────────────────────────────────
 
 

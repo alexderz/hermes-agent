@@ -303,6 +303,14 @@ def register_staged_env_names(store: SessionQuestionStore) -> list[str]:
     return env_passthrough.register_env_passthrough(_staged_env_names(store))
 
 
+def _broadcast_counts_changed(session_id: str) -> None:
+    try:
+        from hermes_cli.plugin_events import broadcast_plugin_event
+        broadcast_plugin_event("session-questions", "questions.open_counts_changed", {"session_id": session_id})
+    except Exception:
+        LOGGER.debug("session-questions open_counts_changed broadcast skipped", exc_info=True)
+
+
 def _apply_native(store: SessionQuestionStore, batch: Mapping[str, Any],
                   info: Mapping[str, Any]) -> dict[str, Any]:
     batch_id = batch["id"]
@@ -326,8 +334,11 @@ def _apply_native(store: SessionQuestionStore, batch: Mapping[str, Any],
                                   native_outcome="")
     if status == "terminal":
         if outcome == "cancelled":
-            return (store.cancel_batch_and_reopen(batch_id, admission_id=info.get("admission_id"))
-                    or dict(batch))
+            reopened = store.cancel_batch_and_reopen(batch_id, admission_id=info.get("admission_id"))
+            if reopened is not None:
+                _broadcast_counts_changed(str(batch["session_id"]))
+                return reopened
+            return dict(batch)
         if outcome == STEERING:
             # A transfer to the running claim: it reads as that execution until it settles, so the
             # batch stays in flight (never Sent, never stopped) and a later outcome still applies.

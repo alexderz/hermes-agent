@@ -70,9 +70,11 @@ acknowledge entry and the pane's states (``Delivery unknown``) need none.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import importlib.util
 import json
+import logging
 import sys
 import threading
 from contextlib import contextmanager
@@ -84,9 +86,10 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from gateway import session_owner_batch as _owner_batch
-from hermes_cli.plugin_events import emit_plugin_session_event
+from hermes_cli.plugin_events import broadcast_plugin_event, emit_plugin_session_event
 from hermes_constants import get_hermes_home
 
+LOGGER = logging.getLogger(__name__)
 PLUGIN_ID = "session-questions"
 
 _SIBLINGS = ("store", "admission", "extension")
@@ -318,7 +321,71 @@ def _submit_status(result: dict[str, Any]) -> int:
     return 409
 
 
+def _broadcast_counts_changed(session_id: str) -> None:
+    try:
+        broadcast_plugin_event(PLUGIN_ID, "questions.open_counts_changed", {"session_id": session_id})
+    except Exception:
+        LOGGER.debug("session-questions open_counts_changed broadcast skipped", exc_info=True)
+
+
+def _resolve_root(db: Any, session_id: str) -> str:
+    try:
+        chain = db.lineage.lineage(session_id)
+    except Exception:
+        LOGGER.debug("session-questions lineage lookup skipped", exc_info=True)
+        return session_id
+    root = str(chain[0]) if chain else session_id
+    if root == session_id:
+        try:
+            rotated = db.lineage.tool_rotation_root(session_id)
+        except Exception:
+            LOGGER.debug("session-questions rotation root lookup skipped", exc_info=True)
+            rotated = None
+        if rotated:
+            return str(rotated)
+    return root
+
+
+def _counts_with_lineage_roots(raw_counts: dict[str, int], profile_home: str) -> dict[str, int]:
+    """Roll open counts up to durable lineage root ids so rotated sidebar rows match."""
+    if not raw_counts:
+        return {}
+    try:
+        from persistence_assembly import open_persistence_reader
+        with open_persistence_reader(Path(profile_home), patience_s=0.25) as db:
+            roots = {sid: _resolve_root(db, sid) for sid in raw_counts}
+    except Exception:
+        LOGGER.debug("session-questions lineage reader skipped", exc_info=True)
+        return dict(raw_counts)
+    counts: dict[str, int] = {}
+    for sid, count in raw_counts.items():
+        root = roots.get(sid, sid)
+        counts[root] = counts.get(root, 0) + count
+    for sid in raw_counts:
+        root = roots.get(sid, sid)
+        if sid != root and sid not in counts:
+            counts[sid] = counts[root]
+    return counts
+
+
 # ── routes ──────────────────────────────────────────────────────────────────
+
+
+@router.post("/questions/open-counts")
+async def list_open_counts(request: Request):
+    _data, refusal = await _body(request, frozenset())
+    if refusal is not None:
+        return refusal
+    profile_home = str(get_hermes_home())
+    if not _owner_batch.available(profile_home):
+        return _authority_unavailable()
+    try:
+        with _store_context(profile_home) as (_modules, store):
+            raw_counts = store.open_counts()
+    except _Busy:
+        return _busy()
+    counts = await asyncio.to_thread(_counts_with_lineage_roots, raw_counts, profile_home) if raw_counts else {}
+    return {"ok": True, "counts": counts}
 
 
 @router.post("/questions/list")
@@ -542,6 +609,7 @@ async def submit_batch(request: Request):
             "state": batch["state"],
             "question_ids": list(batch["question_ids"]),
         })
+        _broadcast_counts_changed(session_id)
     return JSONResponse(status_code=_submit_status(result), content=result)
 
 
@@ -580,4 +648,5 @@ async def withdraw_question(question_id: str, request: Request):
         "settlement_source": row.get("settlement_source"),
         "changed": changed,
     })
+    _broadcast_counts_changed(session_id)
     return {"ok": True, "changed": changed, "question": row}
