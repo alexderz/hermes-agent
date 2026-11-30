@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PORT = 8765
 _DEFAULT_START_TIMEOUT_S = 10.0
 _DEFAULT_STOP_TIMEOUT_S = 10.0
+_DEFAULT_BROKER = object()
 
 
 @dataclass(frozen=True)
@@ -212,6 +213,7 @@ async def start_hermes_tools_http_if_enabled(
     audit_logger: Optional[logging.Logger] = None,
     tool_dispatcher: Optional[Callable[[str, dict[str, Any]], Any]] = None,
     tool_defs: Optional[Mapping[str, dict[str, Any]]] = None,
+    broker: Any = _DEFAULT_BROKER,
 ) -> Optional[HermesToolsHTTPLifecycle]:
     """Start the in-process Streamable HTTP server when explicitly enabled in config.
 
@@ -229,6 +231,11 @@ async def start_hermes_tools_http_if_enabled(
         build_uvicorn_config,
         create_hermes_tools_http_app,
     )
+
+    if broker is _DEFAULT_BROKER:
+        import agent.delegated_mcp_scope as scope_broker
+
+        broker = scope_broker
 
     resolved_audit_logger = _ensure_audit_logger(
         audit_logger, audit_log_path=cfg.audit_log_path
@@ -253,6 +260,7 @@ async def start_hermes_tools_http_if_enabled(
         audit_log_path=cfg.audit_log_path,
         tool_dispatcher=tool_dispatcher,
         tool_defs=tool_defs,
+        broker=broker,
     )
 
     class _EmbeddedUvicornServer(uvicorn.Server):

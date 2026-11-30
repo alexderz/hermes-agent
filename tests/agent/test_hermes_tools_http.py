@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import json
 import logging
@@ -12,8 +13,10 @@ import os
 import signal
 import socket
 import stat
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -1531,3 +1534,1274 @@ class TestRoundTripLifecycleAndCLI:
             assert signal.getsignal(signal.SIGHUP) is _prev_sighup
         finally:
             signal.signal(signal.SIGHUP, orig_handler)
+
+
+# ---------------------------------------------------------------------------
+# Opt-in local session leases on Streamable HTTP
+# ---------------------------------------------------------------------------
+
+_SESSION_SENTENCE = (
+    "Session tools are turn-leased, and file and shell work stays on the harness."
+)
+_SESSION_CONTEXT_URI = "hermes://session/context"
+_CANONICAL_SESSION_TOOLS = (
+    "intercom",
+    "memory",
+    "session_context",
+    "session_question_register",
+    "session_question_resolve",
+    "session_question_withdraw",
+    "session_search",
+    "delegate_task",
+    "session_role",
+    "cronjob_manage",
+    "todo_list",
+)
+
+
+def _auth(token: str, **extra: str) -> dict[str, str]:
+    headers = {**MCP_HEADERS, "Authorization": f"Bearer {token}"}
+    headers.update(extra)
+    return headers
+
+
+def _lease_headers(token: str, lease: str) -> dict[str, str]:
+    return _auth(token, **{"X-Hermes-Turn-Lease": lease})
+
+
+def _t3_config(
+    alias: str, hosts: dict[str, Any], urls: dict[str, str]
+) -> SimpleNamespace:
+    copied = dict(urls)
+
+    def _url_for_host(host_id: str, urls: dict[str, str] = copied) -> str:
+        return urls.get(host_id, "")
+
+    return SimpleNamespace(
+        local_host_alias=alias, hosts=hosts, url_for_host=_url_for_host
+    )
+
+
+def _patch_live(monkeypatch: pytest.MonkeyPatch, config: Any) -> dict[str, Any]:
+    box = {"cfg": config}
+    monkeypatch.setattr(hth, "_live_t3_config", lambda: box["cfg"])
+    return box
+
+
+def _local_host_config() -> SimpleNamespace:
+    return _t3_config(
+        "local",
+        {
+            "local": SimpleNamespace(local=True),
+            "peer": SimpleNamespace(local=False),
+        },
+        {
+            "local": "http://127.0.0.1:8642",
+            "peer": "http://127.0.0.1:9",
+        },
+    )
+
+
+def _rewrite_store(path: Path, mutate: Any) -> None:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    mutate(data)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.utime(path, None)
+
+
+def _app(
+    store_path: Path,
+    *,
+    broker: Any = None,
+    audit_logger: logging.Logger | None = None,
+    dispatcher: Any = None,
+    **extra: Any,
+) -> hth.HermesToolsHTTPASGI:
+    if dispatcher is None:
+        dispatcher = lambda name, args: json.dumps({"tool": name, "ok": True})
+    kwargs: dict[str, Any] = {
+        "host": "127.0.0.1",
+        "port": 8765,
+        "token_store": store_path,
+        "tool_defs": _synthetic_tool_defs(),
+        "tool_dispatcher": dispatcher,
+        "audit_logger": audit_logger,
+    }
+    kwargs.update(extra)
+    if broker is not None:
+        kwargs["broker"] = broker
+    asgi_app, _mcp, _store = hth.create_hermes_tools_http_app(**kwargs)
+    return asgi_app
+
+
+class _LeaseAgent:
+    """Stand-in turn agent. A normal instance can be weakly referenced."""
+
+    def __init__(self, session_id: str, *, depth: int = 0) -> None:
+        from tools.todo_tool import TodoStore
+
+        self.session_id = session_id
+        self._current_turn_id = "turn-1"
+        self._todo_store = TodoStore()
+        self._delegate_depth = depth
+        self._persist_disabled = False
+        self.platform = "cli"
+        self._oneshot_session = False
+
+
+def _agent(session_id: str, *, depth: int = 0) -> _LeaseAgent:
+    return _LeaseAgent(session_id, depth=depth)
+
+
+def _issue(agent: _LeaseAgent, host_id: str) -> Any:
+    import agent.delegated_mcp_scope as scope
+
+    return scope.issue_lease(agent, turn_id=agent._current_turn_id, host_id=host_id)
+
+
+def _result(response: httpx.Response) -> dict[str, Any]:
+    assert response.status_code == 200, response.text
+    return response.json()["result"]
+
+
+def _tool_text(response: httpx.Response) -> str:
+    return _result(response)["content"][0]["text"]
+
+
+def _error_body(response: httpx.Response) -> dict[str, Any]:
+    result = _result(response)
+    assert result["isError"] is True
+    return json.loads(_tool_text(response))
+
+
+def _tool_names(response: httpx.Response) -> list[str]:
+    return [item["name"] for item in _result(response)["tools"]]
+
+
+def _resource_uris(response: httpx.Response) -> list[str]:
+    resources = _result(response).get("resources") or []
+    return [str(item.get("uri")) for item in resources]
+
+
+def _install_session_roles(monkeypatch: pytest.MonkeyPatch) -> Any:
+    import importlib.util
+    import sys
+    import types
+
+    from hermes_cli.plugins import LoadedPlugin, get_plugin_manager
+    from hermes_cli.plugins_manifest import PluginManifest
+
+    import agent.transports.delegated_mcp_tools as session_tools
+
+    plugin_dir = (
+        Path(session_tools.__file__).resolve().parents[2] / "plugins" / "session-roles"
+    )
+    module_name = "hermes_plugins.session_roles_http_lease"
+    if "hermes_plugins" not in sys.modules:
+        namespace = types.ModuleType("hermes_plugins")
+        namespace.__path__ = []
+        namespace.__package__ = "hermes_plugins"
+        monkeypatch.setitem(sys.modules, "hermes_plugins", namespace)
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        plugin_dir / "__init__.py",
+        submodule_search_locations=[str(plugin_dir)],
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("session-roles plugin could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = module_name
+    module.__path__ = [str(plugin_dir)]
+    monkeypatch.setitem(sys.modules, module_name, module)
+    spec.loader.exec_module(module)
+    manager = get_plugin_manager()
+    plugins = dict(manager._plugins)
+    plugins["session-roles"] = LoadedPlugin(
+        manifest=PluginManifest(name="session-roles"),
+        module=module,
+        enabled=True,
+    )
+    monkeypatch.setattr(manager, "_plugins", plugins)
+    return module
+
+
+class TestDmt4HttpSessionLease:
+    """Session tools are listed and called only for an opted-in local token."""
+
+    @pytest.fixture(autouse=True)
+    def _lease_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        from hermes_constants import (
+            reset_hermes_home_key_cache,
+            reset_hermes_home_override,
+            set_hermes_home_override,
+        )
+
+        import agent.delegated_mcp_scope as scope
+
+        reset_hermes_home_key_cache()
+        token = set_hermes_home_override(str(home))
+        monkeypatch.setattr(scope, "_lookup_session", lambda session_id: None)
+        with scope._LOCK:
+            saved = list(scope._ROWS)
+            scope._ROWS.clear()
+        try:
+            yield home
+        finally:
+            with scope._LOCK:
+                scope._ROWS[:] = saved
+            reset_hermes_home_override(token)
+            reset_hermes_home_key_cache()
+
+    def test_store_stdio_rejected(self, tmp_path: Path) -> None:
+        store_path = tmp_path / "hermes-tools-tokens.json"
+        store_path.write_text("{}\n", encoding="utf-8")
+        before = store_path.read_bytes()
+        with pytest.raises(ValueError, match="stdio") as created:
+            hth.create_host_token(store_path, "stdio")
+        assert "reserved" in str(created.value)
+        assert store_path.read_bytes() == before
+        with pytest.raises(ValueError, match="stdio") as updated:
+            hth.update_host_token(store_path, "stdio", allow_session_leases=False)
+        assert "reserved" in str(updated.value)
+        assert store_path.read_bytes() == before
+
+    def test_create_and_update_round_trip(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        params = inspect.signature(hth.create_host_token).parameters
+        assert "local" not in params
+        assert "allow_session_leases" in params
+        assert callable(hth.update_host_token)
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens" / "hermes-tools-tokens.json"
+
+        with pytest.raises(ValueError, match="session leases require a local host"):
+            hth.create_host_token(store_path, "peer", allow_session_leases=True)
+        assert not store_path.exists()
+
+        remote = hth.create_host_token(store_path, "peer", allow_session_leases=False)
+        assert "token" in remote
+        stored = json.loads(store_path.read_text(encoding="utf-8"))
+        assert stored["peer"]["local"] is False
+        assert stored["peer"]["allow_session_leases"] is False
+        peer_hash = stored["peer"]["sha256"]
+        peer_created = stored["peer"]["created_at"]
+        before_update = store_path.read_bytes()
+        with pytest.raises(ValueError, match="session leases require a local host"):
+            hth.update_host_token(store_path, "peer", allow_session_leases=True)
+        assert store_path.read_bytes() == before_update
+        peer_row = json.loads(store_path.read_text(encoding="utf-8"))["peer"]
+        assert peer_row["sha256"] == peer_hash
+
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        assert created["local"] is True
+        assert created["allow_session_leases"] is True
+        assert created["session_allowed_tools"] == list(hth.SESSION_TOOL_ORDER)
+        assert stat.S_IMODE(store_path.stat().st_mode) == 0o600
+        raw = json.loads(store_path.read_text(encoding="utf-8"))
+        assert raw["local"]["local"] is True
+        assert raw["local"]["allow_session_leases"] is True
+        assert raw["local"]["session_allowed_tools"] == list(_CANONICAL_SESSION_TOOLS)
+        digest = hashlib.sha256(created["token"].encode()).hexdigest()
+        assert raw["local"]["sha256"] == digest
+        created_at = raw["local"]["created_at"]
+
+        updated = hth.update_host_token(
+            store_path,
+            "local",
+            session_allowed_tools=["todo_list", "memory"],
+        )
+        assert "token" not in updated
+        assert updated["session_allowed_tools"] == ["memory", "todo_list"]
+        raw = json.loads(store_path.read_text(encoding="utf-8"))
+        assert raw["local"]["sha256"] == digest
+        assert raw["local"]["created_at"] == created_at
+        assert raw["local"]["allowed_tools"] == created["allowed_tools"]
+        assert raw["local"]["session_allowed_tools"] == ["memory", "todo_list"]
+        assert hth.HostTokenStore(store_path).verify(created["token"]) is not None
+
+        with pytest.raises(KeyError, match="No token entry found"):
+            hth.update_host_token(store_path, "missing-host")
+        hth.revoke_host_token(store_path, "peer")
+        revoked_bytes = store_path.read_bytes()
+        with pytest.raises(ValueError, match="revoked"):
+            hth.update_host_token(store_path, "peer", allow_session_leases=False)
+        assert store_path.read_bytes() == revoked_bytes
+        peer_row = json.loads(store_path.read_text(encoding="utf-8"))["peer"]
+        assert peer_row["sha256"] == peer_hash
+        assert peer_row["created_at"] == peer_created
+
+        listed = hth.list_host_tokens(store_path)
+        assert {item["host_id"] for item in listed} == {"local", "peer"}
+        for item in listed:
+            assert "local" in item
+            assert "allow_session_leases" in item
+            assert "session_allowed_tools" in item
+            assert "sha256" not in item
+            assert "token" not in item
+
+        fresh = tmp_path / "fresh.json"
+        with pytest.raises(ValueError):
+            hth.create_host_token(
+                fresh,
+                "local",
+                allow_session_leases=True,
+                session_allowed_tools=["not_a_session_tool"],
+            )
+        assert not fresh.exists()
+        with pytest.raises(ValueError):
+            hth.create_host_token(
+                fresh,
+                "local",
+                allow_session_leases=True,
+                session_allowed_tools=[],
+            )
+        assert not fresh.exists()
+        with pytest.raises(ValueError, match="Disallowed"):
+            hth.create_host_token(fresh, "local", allowed_tools=["memory"])
+
+    def test_reader_bool_and_list_rules(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_live(monkeypatch, _local_host_config())
+        assert hth.session_leases_enabled(
+            "local", {"local": "true", "allow_session_leases": True}
+        ) is False
+        assert (
+            hth.session_leases_enabled("local", {"allow_session_leases": True}) is False
+        )
+        assert hth.session_leases_enabled(
+            "local", {"local": 1, "allow_session_leases": True}
+        ) is False
+        assert hth.session_leases_enabled(
+            "local", {"local": True, "allow_session_leases": "true"}
+        ) is False
+
+        store_path = tmp_path / "hermes-tools-tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=False)
+        token = created["token"]
+
+        def _edit(**fields: Any) -> Any:
+            def _mutate(data: dict[str, Any]) -> None:
+                data["local"].update(fields)
+
+            _rewrite_store(store_path, _mutate)
+            return hth.HostTokenStore(store_path).verify(token)
+
+        record = _edit(local="true", allow_session_leases="true")
+        assert hth.session_leases_enabled(record.host_id, record) is False
+        assert hth.effective_session_tools(record) == ()
+
+        record = _edit(
+            local=True,
+            allow_session_leases=True,
+            session_allowed_tools="todo_list",
+        )
+        assert record.session_allowed_tools == ()
+        assert hth.effective_session_tools(record) == ()
+
+        record = _edit(session_allowed_tools={"todo_list": True})
+        assert record.session_allowed_tools == ()
+        assert hth.effective_session_tools(record) == ()
+
+        record = _edit(
+            session_allowed_tools=["todo_list", "not_a_session_tool", "memory"]
+        )
+        assert hth.session_leases_enabled(record.host_id, record) is True
+        assert hth.effective_session_tools(record) == ("memory", "todo_list")
+
+        def _drop_keys(data: dict[str, Any]) -> None:
+            data["local"].pop("local", None)
+            data["local"].pop("allow_session_leases", None)
+            data["local"].pop("session_allowed_tools", None)
+
+        _rewrite_store(store_path, _drop_keys)
+        record = hth.HostTokenStore(store_path).verify(token)
+        assert record is not None
+        assert hth.session_leases_enabled(record.host_id, record) is False
+        assert record.session_allowed_tools is None
+        assert hth.effective_session_tools(record) == ()
+        with pytest.raises(ValueError, match="Disallowed"):
+            hth.create_host_token(
+                tmp_path / "bad.json", "local", allowed_tools=["memory"]
+            )
+
+    @pytest.mark.asyncio
+    async def test_list_opted_in_order(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        assert hth.SESSION_TOOL_ORDER == _CANONICAL_SESSION_TOOLS
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "hermes-tools-tokens.json"
+        created = hth.create_host_token(
+            store_path,
+            "local",
+            allowed_tools=["skills_list", "web_search"],
+            allow_session_leases=True,
+        )
+        app = _app(store_path, broker=scope)
+        async with _open_asgi_client(app) as client:
+            listed = await client.post(
+                "/mcp",
+                headers=_auth(created["token"]),
+                json=_rpc("tools/list"),
+            )
+            expected = [
+                name
+                for name in hth.HTTP_EXPOSED_TOOLS_ORDERED
+                if name in {"skills_list", "web_search"}
+            ]
+            expected.extend(_CANONICAL_SESSION_TOOLS)
+            assert _tool_names(listed) == expected
+
+            def _omit(data: dict[str, Any]) -> None:
+                data["local"].pop("session_allowed_tools", None)
+
+            _rewrite_store(store_path, _omit)
+            omitted = await client.post(
+                "/mcp",
+                headers=_auth(created["token"]),
+                json=_rpc("tools/list"),
+            )
+            assert _tool_names(omitted) == expected
+
+        hth.update_host_token(
+            store_path,
+            "local",
+            session_allowed_tools=["todo_list", "intercom"],
+        )
+        # The streamable session manager accepts a single lifespan per app.
+        async with _open_asgi_client(_app(store_path, broker=scope)) as client:
+            subset = await client.post(
+                "/mcp",
+                headers=_auth(created["token"]),
+                json=_rpc("tools/list"),
+            )
+            assert _tool_names(subset) == [
+                name
+                for name in hth.HTTP_EXPOSED_TOOLS_ORDERED
+                if name in {"skills_list", "web_search"}
+            ] + ["intercom", "todo_list"]
+
+    @pytest.mark.asyncio
+    async def test_list_fail_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        box = _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "hermes-tools-tokens.json"
+        peer = hth.create_host_token(store_path, "peer", allow_session_leases=False)
+        local = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        five = list(hth.HTTP_EXPOSED_TOOLS_ORDERED)
+
+        async def _names(token: str) -> list[str]:
+            # Each lifespan needs its own session manager instance.
+            fresh = _app(store_path, broker=scope)
+            async with _open_asgi_client(fresh) as client:
+                response = await client.post(
+                    "/mcp", headers=_auth(token), json=_rpc("tools/list")
+                )
+            return _tool_names(response)
+
+        def _set_peer(**fields: Any) -> None:
+            def _mutate(data: dict[str, Any]) -> None:
+                data["peer"].update(fields)
+
+            _rewrite_store(store_path, _mutate)
+
+        _set_peer(local=False, allow_session_leases=True)
+        assert await _names(peer["token"]) == five
+
+        _set_peer(local=True, allow_session_leases=True)
+        box["cfg"] = _t3_config(
+            "local",
+            {"peer": SimpleNamespace(local=False)},
+            {"peer": "http://127.0.0.1:9"},
+        )
+        assert await _names(peer["token"]) == five
+
+        box["cfg"] = _t3_config("local", {}, {})
+        assert await _names(peer["token"]) == five
+
+        box["cfg"] = None
+        assert await _names(peer["token"]) == five
+
+        box["cfg"] = _t3_config(
+            "peer",
+            {"peer": SimpleNamespace(local=True)},
+            {"peer": "http://127.0.0.1:9"},
+        )
+        _set_peer(local="true", allow_session_leases="true")
+        assert await _names(peer["token"]) == five
+
+        async with _open_asgi_client(_app(store_path, broker=scope)) as client:
+            rejected = await client.post(
+                "/mcp",
+                headers=_auth(peer["token"]),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+        assert _error_body(rejected)["error"] == "lease_rejected"
+
+        box["cfg"] = _local_host_config()
+        assert await _names(local["token"]) == five + list(_CANONICAL_SESSION_TOOLS)
+
+    @pytest.mark.asyncio
+    async def test_list_no_broker(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import uvicorn
+
+        store_path = tmp_path / "hermes-tools-tokens.json"
+        created = hth.create_host_token(store_path, "local")
+        _rewrite_store(
+            store_path,
+            lambda data: data["local"].update(
+                {
+                    "local": True,
+                    "allow_session_leases": True,
+                    "session_allowed_tools": list(_CANONICAL_SESSION_TOOLS),
+                }
+            ),
+        )
+        app = _app(store_path)
+        async with _open_asgi_client(app) as client:
+            listed = await client.post(
+                "/mcp", headers=_auth(created["token"]), json=_rpc("tools/list")
+            )
+            assert _tool_names(listed) == list(hth.HTTP_EXPOSED_TOOLS_ORDERED)
+            resources = await client.post(
+                "/mcp", headers=_auth(created["token"]), json=_rpc("resources/list")
+            )
+            assert _SESSION_CONTEXT_URI not in _resource_uris(resources)
+
+        class _ProbeServer:
+            def __init__(self, config: Any) -> None:
+                self.config = config
+
+            def run(self) -> None:
+                async def _exercise() -> None:
+                    async with _open_asgi_client(self.config.app) as client:
+                        response = await client.post(
+                            "/mcp",
+                            headers=_auth(created["token"]),
+                            json=_rpc("tools/list"),
+                        )
+                        names = _tool_names(response)
+                        assert names == list(hth.HTTP_EXPOSED_TOOLS_ORDERED)
+
+                # main() may already be inside a running loop in this module.
+                import threading
+
+                box: dict[str, Exception] = {}
+
+                def _target() -> None:
+                    try:
+                        asyncio.run(_exercise())
+                    except Exception as exc:
+                        box["error"] = exc
+
+                worker = threading.Thread(target=_target)
+                worker.start()
+                worker.join()
+                if "error" in box:
+                    raise box["error"]
+
+        monkeypatch.setattr(uvicorn, "Server", _ProbeServer)
+        assert hth.main(
+            ["--host", "127.0.0.1", "--port", "8765", "--token-store", str(store_path)]
+        ) == 0
+
+    @pytest.mark.asyncio
+    async def test_bearer_401_unchanged(self, tmp_path: Path) -> None:
+        store_path = tmp_path / "tokens.json"
+        hth.create_host_token(store_path, "peer")
+        app = _app(store_path)
+        calls = (
+            ("initialize", _init_payload()["params"]),
+            ("tools/list", None),
+            ("tools/call", {"name": "skills_list", "arguments": {}}),
+            ("tools/call", {"name": "todo_list", "arguments": {}}),
+        )
+        headers_list = (
+            dict(MCP_HEADERS),
+            {**MCP_HEADERS, "Authorization": "Bearer not-a-real-token"},
+        )
+        async with _open_asgi_client(app) as client:
+            for headers in headers_list:
+                for method, params in calls:
+                    response = await client.post(
+                        "/mcp", headers=headers, json=_rpc(method, params)
+                    )
+                    assert response.status_code == 401
+                    assert response.json() == {"error": "unauthorized"}
+                    assert "lease_" not in response.text
+
+    @pytest.mark.asyncio
+    async def test_slice1_call_without_lease(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        async with _open_asgi_client(app) as client:
+            response = await client.post(
+                "/mcp",
+                headers=_auth(created["token"]),
+                json=_rpc("tools/call", {"name": "skills_list", "arguments": {}}),
+            )
+        assert _result(response)["isError"] is False
+        assert json.loads(_tool_text(response))["tool"] == "skills_list"
+
+    @pytest.mark.asyncio
+    async def test_session_header_codes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        audit_log, audit_lines = _make_audit_capture("session-headers")
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope, audit_logger=audit_log)
+        agent = _agent("sess-headers")
+        async with _open_asgi_client(app) as client:
+            missing = await client.post(
+                "/mcp",
+                headers=_auth(created["token"]),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+            assert _error_body(missing)["error"] == "lease_required"
+
+            bad = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], "not-a-lease"),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+            assert _error_body(bad)["error"] == "lease_rejected"
+
+            oversized = "L" * 129
+            audit_lines.clear()
+            long = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], oversized),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+            assert _error_body(long)["error"] == "lease_rejected"
+            assert oversized not in long.text
+            assert oversized not in "\n".join(audit_lines)
+
+            other = _issue(agent, "other-host")
+            foreign = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], other.token),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+            assert _error_body(foreign)["error"] == "lease_rejected"
+
+            matched = _issue(agent, "local")
+            ok = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], matched.token),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+        assert _result(ok)["isError"] is False
+
+    @pytest.mark.asyncio
+    async def test_two_leases_todos_and_revoke(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        agent_a = _agent("sess-a")
+        agent_b = _agent("sess-b")
+        lease_a = _issue(agent_a, "local")
+        lease_b = _issue(agent_b, "local")
+
+        def _todo(content: str, item_id: str, **extra: str) -> dict[str, Any]:
+            arguments: dict[str, Any] = {
+                "todos": [{"id": item_id, "content": content, "status": "pending"}],
+                "merge": False,
+            }
+            arguments.update(extra)
+            return {"name": "todo_list", "arguments": arguments}
+
+        async with _open_asgi_client(app) as client:
+            await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease_a.token),
+                json=_rpc("tools/call", _todo("alpha", "a")),
+            )
+            await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease_b.token),
+                json=_rpc("tools/call", _todo("beta", "b")),
+            )
+            read_a = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease_a.token),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+            read_b = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease_b.token),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+            alpha = [
+                item["content"] for item in json.loads(_tool_text(read_a))["todos"]
+            ]
+            beta = [
+                item["content"] for item in json.loads(_tool_text(read_b))["todos"]
+            ]
+            assert alpha == ["alpha"]
+            assert beta == ["beta"]
+            spoofed = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease_a.token),
+                json=_rpc(
+                    "tools/call",
+                    _todo("spoof", "s", session_id=agent_b.session_id),
+                ),
+            )
+            assert _result(spoofed)["isError"] is False
+            assert [item["content"] for item in agent_a._todo_store.read()] == ["spoof"]
+            assert [item["content"] for item in agent_b._todo_store.read()] == ["beta"]
+
+            scope.revoke_lease(lease_a.token)
+            before = agent_a._todo_store.read()
+            replay = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease_a.token),
+                json=_rpc("tools/call", _todo("gamma", "g")),
+            )
+            assert _error_body(replay)["error"] in {"lease_rejected", "lease_revoked"}
+            assert agent_a._todo_store.read() == before
+            sibling = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease_b.token),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+        sibling_items = json.loads(_tool_text(sibling))["todos"]
+        assert [item["content"] for item in sibling_items] == ["beta"]
+
+    @pytest.mark.asyncio
+    async def test_revoke_under_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+        import agent.transports.delegated_mcp_tools as session_tools
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        agent = _agent("sess-lock")
+        lease = _issue(agent, "local")
+        state = {"n": 0}
+        real = scope.validate_lease
+
+        def _wrapped(token: str, **kwargs: Any) -> Any:
+            state["n"] += 1
+            if state["n"] == 1:
+                return real(token, **kwargs)
+            raise scope.DelegatedMcpLeaseError()
+
+        monkeypatch.setattr(scope, "validate_lease", _wrapped)
+        calls: list[str] = []
+
+        def _spy(name: str, arguments: Any, lease_obj: Any) -> str:
+            calls.append(name)
+            return "{}"
+
+        monkeypatch.setattr(session_tools, "invoke_session_tool", _spy)
+        async with _open_asgi_client(app) as client:
+            response = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease.token),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+        assert _error_body(response)["error"] == "lease_revoked"
+        assert calls == []
+        assert agent._delegated_mcp_dispatch_lock.acquire(timeout=0.5)
+        agent._delegated_mcp_dispatch_lock.release()
+
+    @pytest.mark.asyncio
+    async def test_memory_stage_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        agent = _agent("sess-memory")
+        lease = _issue(agent, "local")
+        seen: list[tuple[Any, ...]] = []
+        receipt = {"id": "staged-1", "subsystem": "memory", "summary": "memory write"}
+
+        def _stage(
+            subsystem: str,
+            payload: dict[str, Any],
+            *,
+            summary: str,
+            origin: str,
+        ) -> dict[str, Any]:
+            seen.append((subsystem, payload, summary, origin))
+            return receipt
+
+        monkeypatch.setattr("tools.write_approval.stage_write", _stage)
+        async with _open_asgi_client(app) as client:
+            response = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease.token),
+                json=_rpc(
+                    "tools/call",
+                    {
+                        "name": "memory",
+                        "arguments": {
+                            "target": "memory",
+                            "action": "add",
+                            "content": "note",
+                        },
+                    },
+                ),
+            )
+        assert _result(response)["isError"] is False
+        assert json.loads(_tool_text(response)) == receipt
+        assert len(seen) == 1
+
+    @pytest.mark.asyncio
+    async def test_intercom_ask_clamps_99999(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+        import agent.transports.delegated_mcp_tools as session_tools
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        agent = _agent("sess-ask")
+        lease = _issue(agent, "local")
+        budgets: list[int] = []
+        real_budget = session_tools._ask_budget
+
+        def _budget(timeout: Any) -> int:
+            value = real_budget(timeout)
+            budgets.append(value)
+            return value
+
+        monkeypatch.setattr(session_tools, "_ask_budget", _budget)
+        monkeypatch.setattr(
+            "plugins.intercom.route.send",
+            lambda *args, **kwargs: {"ok": True, "message_id": "m-ask"},
+        )
+        started = time.monotonic()
+        async with _open_asgi_client(app) as client:
+            response = await asyncio.wait_for(
+                client.post(
+                    "/mcp",
+                    headers=_lease_headers(created["token"], lease.token),
+                    json=_rpc(
+                        "tools/call",
+                        {
+                            "name": "intercom",
+                            "arguments": {
+                                "action": "ask",
+                                "to": "peer",
+                                "message": "ping",
+                                "timeout": 99999,
+                            },
+                        },
+                    ),
+                ),
+                timeout=5,
+            )
+        assert time.monotonic() - started < 5
+        body = json.loads(_tool_text(response))
+        assert body["pending"] is True
+        assert body["timeout_seconds"] == 59
+        assert budgets == [59]
+
+    @pytest.mark.asyncio
+    async def test_subagent_forbidden(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        agent = _agent("sess-sub", depth=1)
+        lease = _issue(agent, "local")
+        assert lease.caller_kind == "subagent"
+        cron_calls: list[str] = []
+
+        def _cron(*args: Any, **kwargs: Any) -> str:
+            cron_calls.append("cron")
+            return "{}"
+
+        monkeypatch.setattr("tools.cronjob_tools.cronjob", _cron)
+        async with _open_asgi_client(app) as client:
+            role = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease.token),
+                json=_rpc(
+                    "tools/call",
+                    {
+                        "name": "session_role",
+                        "arguments": {"action": "write", "name": "r", "content": "c"},
+                    },
+                ),
+            )
+            cron = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease.token),
+                json=_rpc(
+                    "tools/call",
+                    {"name": "cronjob_manage", "arguments": {"action": "list"}},
+                ),
+            )
+        assert _error_body(role) == {
+            "error": "caller_forbidden",
+            "tool": "session_role",
+        }
+        assert _error_body(cron) == {
+            "error": "caller_forbidden",
+            "tool": "cronjob_manage",
+        }
+        assert cron_calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["kanban", "tool", "oneshot", "a2a"])
+    async def test_cron_blocked_session_source(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source: str,
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+        from gateway.session_policy import _ACTIVE_POLICY
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        policy = _ACTIVE_POLICY.set(SimpleNamespace(source=source, platform="cli"))
+        try:
+            agent = _agent(f"sess-{source}")
+            lease = _issue(agent, "local")
+        finally:
+            _ACTIVE_POLICY.reset(policy)
+        assert lease.caller_kind == "oneshot"
+        cron_calls: list[str] = []
+        monkeypatch.setattr(
+            "tools.cronjob_tools.cronjob",
+            lambda *args, **kwargs: cron_calls.append("cron") or "{}",
+        )
+        async with _open_asgi_client(app) as client:
+            response = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease.token),
+                json=_rpc(
+                    "tools/call",
+                    {"name": "cronjob_manage", "arguments": {"action": "list"}},
+                ),
+            )
+        assert _error_body(response)["error"] == "caller_forbidden"
+        assert cron_calls == []
+
+    @pytest.mark.asyncio
+    async def test_cron_require_operator_before_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        agent = _agent("sess-operator")
+        lease = _issue(agent, "local")
+        assert lease.caller_kind == "operator"
+        installed = _install_session_roles(monkeypatch)
+        order: list[tuple[str, str]] = []
+
+        def _require(session_id: str | None) -> None:
+            order.append(("require", str(session_id)))
+            return None
+
+        installed.tool.require_operator = _require
+
+        def _cron(*args: Any, **kwargs: Any) -> str:
+            order.append(("cron", str(kwargs.get("session_id"))))
+            return "{}"
+
+        monkeypatch.setattr("tools.cronjob_tools.cronjob", _cron)
+        async with _open_asgi_client(app) as client:
+            response = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease.token),
+                json=_rpc(
+                    "tools/call",
+                    {"name": "cronjob_manage", "arguments": {"action": "list"}},
+                ),
+            )
+        assert _result(response)["isError"] is False
+        assert order[0] == ("require", lease.session_id)
+        assert order[1][0] == "cron"
+        assert order[1][1] == lease.session_id
+
+    @pytest.mark.asyncio
+    async def test_unknown_argument(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+        import agent.transports.delegated_mcp_tools as session_tools
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        agent = _agent("sess-args")
+        lease = _issue(agent, "local")
+        calls: list[Any] = []
+        monkeypatch.setattr(
+            session_tools,
+            "_todo_tool",
+            lambda **kwargs: calls.append(kwargs) or "{}",
+        )
+        secret = "SECRET_VALUE_SHOULD_NOT_LEAK"
+        async with _open_asgi_client(app) as client:
+            response = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease.token),
+                json=_rpc(
+                    "tools/call",
+                    {
+                        "name": "todo_list",
+                        "arguments": {"todos": [], "injected": secret},
+                    },
+                ),
+            )
+        body = _error_body(response)
+        assert body["error"] == "invalid_arguments"
+        assert body["key"] == "injected"
+        assert secret not in response.text
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_canary_absent(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        audit_log, audit_lines = _make_audit_capture("canary-lease")
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope, audit_logger=audit_log)
+        canary = "CANARY_LEASE_HEADER_VALUE_123456789"
+        token_hash = hashlib.sha256(created["token"].encode("utf-8")).hexdigest()
+        caplog.set_level(logging.DEBUG)
+        async with _open_asgi_client(app) as client:
+            rejected = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], canary),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+            listed = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], canary),
+                json=_rpc("tools/list"),
+            )
+        assert _error_body(rejected)["error"] == "lease_rejected"
+        assert _result(listed)["tools"]
+        blob = "\n".join(audit_lines) + "\n" + rejected.text + "\n" + caplog.text
+        assert canary not in blob
+        assert created["token"] not in "\n".join(audit_lines)
+        assert token_hash not in "\n".join(audit_lines)
+
+    @pytest.mark.asyncio
+    async def test_lease_failure_throttle_and_rate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+
+        _patch_live(monkeypatch, _local_host_config())
+        store_path = tmp_path / "tokens.json"
+        created = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        auth_app = _app(store_path, broker=scope, auth_failure_max=2)
+        async with _open_asgi_client(auth_app) as client:
+            for _ in range(2):
+                response = await client.post(
+                    "/mcp",
+                    headers=_auth(created["token"]),
+                    json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+                )
+                assert response.status_code == 200
+                assert _error_body(response)["error"] == "lease_required"
+            initialized = await client.post(
+                "/mcp", headers=_auth(created["token"]), json=_init_payload()
+            )
+            assert initialized.status_code == 200
+            for _ in range(2):
+                denied = await client.post(
+                    "/mcp",
+                    headers={**MCP_HEADERS, "Authorization": "Bearer wrong-token"},
+                    json=_init_payload(),
+                )
+                assert denied.status_code == 401
+            limited = await client.post(
+                "/mcp",
+                headers={**MCP_HEADERS, "Authorization": "Bearer wrong-token"},
+                json=_init_payload(),
+            )
+            assert limited.status_code == 429
+
+        rate_app = _app(store_path, broker=scope, rate_limit_max=2)
+        async with _open_asgi_client(rate_app) as client:
+            for _ in range(2):
+                response = await client.post(
+                    "/mcp",
+                    headers=_auth(created["token"]),
+                    json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+                )
+                assert response.status_code == 200
+            blocked = await client.post(
+                "/mcp",
+                headers=_auth(created["token"]),
+                json=_rpc("tools/call", {"name": "todo_list", "arguments": {}}),
+            )
+        assert blocked.status_code == 429
+        assert blocked.json()["error"] == "rate_limit_exceeded"
+
+    @pytest.mark.asyncio
+    async def test_instructions_and_resource(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import agent.delegated_mcp_scope as scope
+        import agent.transports.delegated_mcp_tools as session_tools
+
+        _patch_live(monkeypatch, _local_host_config())
+        monkeypatch.setattr(session_tools, "_load_soul_text", lambda: "soul")
+        monkeypatch.setattr(session_tools, "_load_memory_text", lambda: "mem")
+        monkeypatch.setattr(session_tools, "_load_user_text", lambda: "user")
+        monkeypatch.setattr(session_tools, "_load_role_text", lambda session_id: "role")
+        store_path = tmp_path / "tokens.json"
+        remote = hth.create_host_token(store_path, "peer", allow_session_leases=False)
+        local = hth.create_host_token(store_path, "local", allow_session_leases=True)
+        app = _app(store_path, broker=scope)
+        agent = _agent("sess-context")
+        lease = _issue(agent, "local")
+        async with _open_asgi_client(app) as client:
+            plain = await client.post(
+                "/mcp", headers=_auth(remote["token"]), json=_init_payload()
+            )
+            assert _result(plain)["instructions"] == hth.HTTP_SERVER_INSTRUCTIONS
+            opted = await client.post(
+                "/mcp", headers=_auth(local["token"]), json=_init_payload()
+            )
+            instructions = _result(opted)["instructions"]
+            assert instructions.startswith(hth.HTTP_SERVER_INSTRUCTIONS)
+            assert instructions == f"{hth.HTTP_SERVER_INSTRUCTIONS} {_SESSION_SENTENCE}"
+            assert local["token"] not in instructions
+            remote_resources = await client.post(
+                "/mcp", headers=_auth(remote["token"]), json=_rpc("resources/list")
+            )
+            assert _SESSION_CONTEXT_URI not in _resource_uris(remote_resources)
+            local_resources = await client.post(
+                "/mcp", headers=_auth(local["token"]), json=_rpc("resources/list")
+            )
+            assert _SESSION_CONTEXT_URI in _resource_uris(local_resources)
+            tool_response = await client.post(
+                "/mcp",
+                headers=_lease_headers(local["token"], lease.token),
+                json=_rpc("tools/call", {"name": "session_context", "arguments": {}}),
+            )
+            resource_response = await client.post(
+                "/mcp",
+                headers=_lease_headers(local["token"], lease.token),
+                json=_rpc("resources/read", {"uri": _SESSION_CONTEXT_URI}),
+            )
+        tool_text = _tool_text(tool_response)
+        resource_text = _result(resource_response)["contents"][0]["text"]
+        assert _result(tool_response)["isError"] is False
+        assert resource_text == tool_text
+        assert local["token"] not in tool_text
+        assert lease.token not in tool_text
+
+    @pytest.mark.asyncio
+    async def test_gateway_passes_broker_in_process(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import uvicorn
+
+        import agent.delegated_mcp_scope as scope
+
+        monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
+        store_path = tmp_path / "tokens.json"
+        hth.create_host_token(store_path, "peer-gw")
+        seen: dict[str, Any] = {}
+        real = hth.create_hermes_tools_http_app
+
+        def _spy(**kwargs: Any) -> Any:
+            seen["broker"] = kwargs.get("broker")
+            accepted = inspect.signature(real).parameters
+            filtered = {key: value for key, value in kwargs.items() if key in accepted}
+            return real(**filtered)
+
+        monkeypatch.setattr(hth, "create_hermes_tools_http_app", _spy)
+
+        class _IdleServer:
+            def __init__(self, config: Any) -> None:
+                self.config = config
+                self.started = False
+                self.should_exit = False
+
+            async def serve(self, sockets: Any = None) -> None:
+                self.started = True
+
+            def install_signal_handlers(self) -> None:
+                return None
+
+        monkeypatch.setattr(uvicorn, "Server", _IdleServer)
+        port = _free_loopback_port()
+        handle = await lifecycle.start_hermes_tools_http_if_enabled(
+            {
+                "hermes_tools_http": {
+                    "enabled": True,
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "token_store_path": str(store_path),
+                }
+            },
+            tool_defs=_synthetic_tool_defs(),
+        )
+        try:
+            assert handle is not None
+            assert seen["broker"] is scope
+            workers = getattr(handle.server.config, "workers", 1)
+            assert not isinstance(workers, int) or workers <= 1
+            signature = inspect.signature(lifecycle.start_hermes_tools_http_if_enabled)
+            assert "broker" in signature.parameters
+        finally:
+            if handle is not None:
+                await lifecycle.stop_hermes_tools_http(handle)
