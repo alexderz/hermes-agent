@@ -496,14 +496,24 @@ def _hostname_is_loopback(hostname: str) -> bool:
     return bool(ip.is_loopback)
 
 
-def is_local_t3_target(*, host_alias: str, local_host_alias: str, base_url: str | None) -> bool:
-    """True only when the route targets the local T3 host, not an explicit remote peer.
+def is_local_t3_target(
+    *,
+    host_alias: str,
+    local_host_alias: str,
+    base_url: str | None,
+    explicit_local: bool = False,
+) -> bool:
+    """True when the route targets the local T3 host or an explicit local sibling.
 
-    An explicit non-local ``host_alias`` always takes precedence over URL
-    locality, so a remote peer reached through a loopback port forward never
-    reads local ``projects.db`` or receives local tracked folders. Loopback URL
-    detection is used only when no host alias distinguishes local vs remote.
+    An explicit non-local ``host_alias`` takes precedence over URL locality,
+    so a remote peer reached through a loopback port forward never reads local
+    ``projects.db`` or receives local tracked folders. Setting
+    ``explicit_local=True`` (from ``t3_provider.hosts.<alias>.local: true``)
+    opts a configured co-located T3 server into local project sync. Loopback
+    URL detection is used only when no host alias distinguishes local vs remote.
     """
+    if explicit_local is True:
+        return True
     host = host_alias.strip() if isinstance(host_alias, str) else ""
     local = local_host_alias.strip() if isinstance(local_host_alias, str) else ""
     if host and local:

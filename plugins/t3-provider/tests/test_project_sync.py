@@ -499,28 +499,41 @@ def test_tracked_folder_filters_ancestor_equal_duplicate_and_cap(tmp_path: Path)
 
 
 @pytest.mark.parametrize(
-    ("host_alias", "local_alias", "base_url", "expected"),
+    ("host_alias", "local_alias", "base_url", "explicit_local", "expected"),
     [
-        ("primary", "primary", "https://peer.example.test", True),
-        ("primary", "primary", "http://127.0.0.1:3775", True),
-        ("primary", "primary", None, True),
-        ("", "primary", "http://127.0.0.1:3773", True),
-        ("", "primary", "http://localhost:3773", True),
-        ("", "primary", "http://[::1]:3773", True),
-        ("", "primary", "http://127.0.0.2:9", True),
-        ("peer-a", "primary", "http://127.0.0.1:3773", False),
-        ("peer-a", "primary", "http://localhost:4773", False),
-        ("peer-a", "primary", "http://[::1]:4773", False),
-        ("peer-a", "primary", "https://peer.example.test", False),
-        ("peer-a", "primary", "http://192.0.2.20:3773", False),
-        ("peer-a", "primary", "http://worker.tailnet.ts.net:3773", False),
-        ("peer-a", "primary", None, False),
-        ("peer-a", "primary", "", False),
+        ("primary", "primary", "https://peer.example.test", False, True),
+        ("primary", "primary", "http://127.0.0.1:3775", False, True),
+        ("primary", "primary", None, False, True),
+        ("", "primary", "http://127.0.0.1:3773", False, True),
+        ("", "primary", "http://localhost:3773", False, True),
+        ("", "primary", "http://[::1]:3773", False, True),
+        ("", "primary", "http://127.0.0.2:9", False, True),
+        ("local-sibling", "primary", "http://127.0.0.1:3775", True, True),
+        ("local-sibling", "primary", "https://local-proxy.example.test", True, True),
+        ("peer-a", "primary", "http://127.0.0.1:3773", False, False),
+        ("peer-a", "primary", "http://localhost:4773", False, False),
+        ("peer-a", "primary", "http://[::1]:4773", False, False),
+        ("peer-a", "primary", "https://peer.example.test", False, False),
+        ("peer-a", "primary", "http://192.0.2.20:3773", False, False),
+        ("peer-a", "primary", "http://worker.tailnet.ts.net:3773", False, False),
+        ("peer-a", "primary", None, False, False),
+        ("peer-a", "primary", "", False, False),
     ],
 )
-def test_is_local_t3_target(host_alias: str, local_alias: str, base_url: str | None, expected: bool) -> None:
+def test_is_local_t3_target(
+    host_alias: str,
+    local_alias: str,
+    base_url: str | None,
+    explicit_local: bool,
+    expected: bool,
+) -> None:
     assert (
-        is_local_t3_target(host_alias=host_alias, local_host_alias=local_alias, base_url=base_url)
+        is_local_t3_target(
+            host_alias=host_alias,
+            local_host_alias=local_alias,
+            base_url=base_url,
+            explicit_local=explicit_local,
+        )
         is expected
     )
 

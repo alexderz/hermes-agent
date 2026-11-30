@@ -170,6 +170,13 @@ class T3HostConfig:
     environment_id: str | None = None
     runtime_mode: str | None = None
     instance_map: dict[str, str] = field(default_factory=dict)
+    local: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.local, bool):
+            raise T3ConfigError(
+                f"t3_provider.hosts.{self.alias}.local must be a boolean, got {self.local!r}"
+            )
 
     @classmethod
     def from_dict(cls, alias: str, raw: Any) -> T3HostConfig:
@@ -191,12 +198,22 @@ class T3HostConfig:
         if rt_mode is not None and (not isinstance(rt_mode, str) or not rt_mode.strip()):
             raise T3ConfigError(f"t3_provider.hosts.{alias}.runtime_mode must be a non-empty string")
         inst_map = _parse_instance_map(raw.get("instance_map"), f"t3_provider.hosts.{alias}.instance_map")
+        raw_local = raw.get("local")
+        if raw_local is None:
+            is_local = False
+        elif isinstance(raw_local, bool):
+            is_local = raw_local
+        else:
+            raise T3ConfigError(
+                f"t3_provider.hosts.{alias}.local must be a boolean, got {raw_local!r}"
+            )
         return cls(
             alias=alias,
             url=url.strip() if isinstance(url, str) else None,
             environment_id=env_id.strip() if isinstance(env_id, str) else None,
             runtime_mode=rt_mode.strip() if isinstance(rt_mode, str) else None,
             instance_map=inst_map,
+            local=is_local,
         )
 
 
@@ -313,6 +330,16 @@ class T3ProviderConfig:
         if host == self.local_host_alias:
             return self.primary_url.rstrip("/")
         return None
+
+    def is_host_local(self, host: str) -> bool:
+        """Return True for ``local_host_alias`` or a host opted in via ``local: true``."""
+        if not isinstance(host, str) or not host.strip():
+            return False
+        alias = host.strip()
+        if alias == self.local_host_alias:
+            return True
+        host_cfg = self.hosts.get(alias)
+        return bool(host_cfg is not None and host_cfg.local is True)
 
 
 def load_t3_provider_config(config_dict: Mapping[str, Any] | None = None) -> T3ProviderConfig:

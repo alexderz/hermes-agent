@@ -18,6 +18,7 @@ if _PLUGIN_DIR not in sys.path:
 from config import (
     T3ClientTokenStore,
     T3ConfigError,
+    T3HostConfig,
     T3ProviderConfig,
     T3TokenExpiredError,
     T3TokenPinMismatchError,
@@ -93,12 +94,47 @@ def test_provider_config_from_nested_and_direct_dict() -> None:
         {"reconnect_max_attempts": True},
         {"reconnect_window_s": -1.0},
         {"hosts": {"BAD_HOST": "https://peer.example.test"}},
+        {"hosts": {"sibling": {"url": "http://127.0.0.1:3775", "local": "true"}}},
+        {"hosts": {"sibling": {"url": "http://127.0.0.1:3775", "local": 1}}},
+        {"hosts": {"sibling": {"url": "http://127.0.0.1:3775", "local": []}}},
         {"instance_map": {"codex": ""}},
     ],
 )
 def test_provider_config_validation_errors(bad_cfg: dict) -> None:
     with pytest.raises(T3ConfigError):
         T3ProviderConfig.from_dict(bad_cfg)
+
+
+def test_host_local_optin_parsing_and_helper() -> None:
+    cfg = T3ProviderConfig.from_dict(
+        {
+            "primary_url": "http://127.0.0.1:3773",
+            "local_host_alias": "primary",
+            "hosts": {
+                "local-sibling": {"url": "http://127.0.0.1:3775", "local": True},
+                "tunneled-peer": {"url": "http://127.0.0.1:4773", "local": False},
+                "default-peer": {"url": "http://127.0.0.1:5773"},
+                "url-only-peer": "http://127.0.0.1:6773",
+                "null-peer": None,
+            },
+        }
+    )
+    assert cfg.hosts["local-sibling"].local is True
+    assert cfg.hosts["tunneled-peer"].local is False
+    assert cfg.hosts["default-peer"].local is False
+    assert cfg.hosts["url-only-peer"].local is False
+    assert cfg.hosts["null-peer"].local is False
+
+    assert cfg.is_host_local("primary") is True
+    assert cfg.is_host_local("local-sibling") is True
+    assert cfg.is_host_local("tunneled-peer") is False
+    assert cfg.is_host_local("default-peer") is False
+    assert cfg.is_host_local("url-only-peer") is False
+    assert cfg.is_host_local("unknown") is False
+    assert cfg.is_host_local("") is False
+
+    with pytest.raises(T3ConfigError, match="must be a boolean"):
+        T3HostConfig(alias="sibling", local="true")  # type: ignore[arg-type]
 
 
 def test_turn_timeout_is_opt_in() -> None:

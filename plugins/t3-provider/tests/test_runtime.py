@@ -20,7 +20,7 @@ _PLUGIN_DIR = str(Path(__file__).resolve().parents[1])
 if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
 
-from config import T3ClientTokenStore, T3ProviderConfig, T3TokenRecord
+from config import T3ClientTokenStore, T3HostConfig, T3ProviderConfig, T3TokenRecord
 from projector import EMPTY_COMPLETION_REAUTH_HINT
 from rpc_client import T3AuthError, T3RpcCallError
 from runtime import T3_BINDING_KEY, close_t3_session, run_t3_delegated_turn
@@ -1849,3 +1849,150 @@ def test_multi_directory_sibling_folder_switch_continues_same_t3_thread(
     assert len(launches_after_3) == 2
     assert "prior_hermes_session_history" in launches_after_3[1]["text"]
     assert "second in beta" in launches_after_3[1]["text"]
+
+
+def test_configured_local_sibling_host_syncs_multidir_and_continues_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alpha = tmp_path / "alpha"
+    beta = tmp_path / "beta"
+    alpha.mkdir()
+    beta.mkdir()
+    home = tmp_path / "hermes-home"
+    _write_project_db(home, alpha, [(alpha, "Alpha", True), (beta, "Beta", False)])
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: home)
+
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    sibling_record = T3TokenRecord(
+        access_token="tok-local-sibling",
+        expires_at=time.time() + 3600,
+        environment_id="env-local-sibling",
+        base_url="http://127.0.0.1:3775",
+    )
+    store.save("local-sibling", sibling_record)
+    cfg = T3ProviderConfig(
+        primary_url="http://127.0.0.1:3773",
+        local_host_alias="primary",
+        hosts={
+            "local-sibling": T3HostConfig(
+                alias="local-sibling",
+                url="http://127.0.0.1:3775",
+                local=True,
+            )
+        },
+    )
+    turn_index = {"n": 0}
+
+    class _SiblingClient(ScriptedT3Client):
+        async def ensure_project(
+            self,
+            workspace_root: str,
+            *,
+            title: str | None = None,
+            tracked_folders: Any = None,
+            match_paths: Any = None,
+            resolve_symlinks: bool | None = None,
+        ) -> str:
+            self.calls.append(
+                (
+                    "ensure_project",
+                    {
+                        "workspace_root": workspace_root,
+                        "title": title,
+                        "tracked_folders": tracked_folders,
+                        "match_paths": match_paths,
+                        "resolve_symlinks": resolve_symlinks,
+                    },
+                )
+            )
+            return self._project_id
+
+    def factory(base_url: str, *, access_token: str, **kw: Any) -> ScriptedT3Client:
+        if base_url == "http://127.0.0.1:3773":
+            return ScriptedT3Client(
+                base_url,
+                access_token=access_token,
+                calls=calls,
+                peer_links=[
+                    {
+                        "environmentId": "env-local-sibling",
+                        "label": "local-sibling",
+                        "status": "connected",
+                        "urls": ["http://127.0.0.1:3775"],
+                    }
+                ],
+                peer_token_record=sibling_record,
+            )
+        turn_index["n"] += 1
+        n = turn_index["n"]
+        base_seq = (n - 1) * 10
+        return _SiblingClient(
+            base_url,
+            access_token=access_token,
+            calls=calls,
+            project_id="proj-sibling",
+            stream_items=[
+                {
+                    "kind": "event",
+                    "sequence": base_seq + 1,
+                    "event": {
+                        "type": "turn-item.updated",
+                        "payload": {"type": "assistant_message", "itemId": f"m{n}", "text": f"reply-{n}"},
+                    },
+                },
+                {
+                    "kind": "event",
+                    "sequence": base_seq + 2,
+                    "event": {"type": "run.updated", "payload": {"runId": f"r{n}", "status": "completed"}},
+                },
+            ],
+            launched_thread_id="thr-sibling-1",
+            projection_by_thread={"thr-sibling-1": {"runs": [{"id": "r1"}], "messages": []}},
+        )
+
+    agent = FakeAgent(
+        model="t3/local-sibling/omp/gpt-5.4",
+        cwd=alpha,
+        config=cfg,
+        token_store=store,
+        client_factory=factory,
+    )
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": "prior turn"},
+        {"role": "assistant", "content": "prior reply"},
+        {"role": "user", "content": "first on sibling"},
+    ]
+    res1 = run_t3_delegated_turn(
+        agent,
+        user_message="first on sibling",
+        original_user_message="first on sibling",
+        messages=messages,
+        effective_task_id="task-sib-1",
+    )
+    assert res1["completed"] is True
+    payload = _ensure_payload(calls)
+    assert payload["workspace_root"] == os.path.normpath(str(alpha))
+    assert payload["title"] == "Alpha"
+    assert payload["resolve_symlinks"] is True
+    assert [entry["path"] for entry in payload["tracked_folders"]] == [os.path.normpath(str(beta))]
+    assert os.path.normpath(str(beta)) in payload["match_paths"]
+    assert "prior reply" in _launch_text(calls)
+
+    # Moving to sibling directory beta continues thr-sibling-1 via dispatch_message.
+    agent.session_cwd = str(beta)
+    messages.append({"role": "user", "content": "second in beta"})
+    res2 = run_t3_delegated_turn(
+        agent,
+        user_message="second in beta",
+        original_user_message="second in beta",
+        messages=messages,
+        effective_task_id="task-sib-2",
+    )
+    assert res2["completed"] is True
+    launches = [p for name, p in calls if name == "launch_thread"]
+    dispatches = [p for name, p in calls if name == "dispatch_message"]
+    assert len(launches) == 1
+    assert len(dispatches) == 1
+    assert dispatches[0]["thread_id"] == "thr-sibling-1"
+    assert dispatches[0]["text"] == "second in beta"

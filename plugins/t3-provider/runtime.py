@@ -761,12 +761,15 @@ async def _run_turn_async(
         )
         agent._t3_client = client
 
-        # Local targets reuse the Hermes project (every tracked directory).
-        # Remote peers must not see this profile's projects.db or folder list.
+        # Local targets (primary local host or a sibling configured with local: true)
+        # reuse the Hermes project (every tracked directory). Remote peers (even over
+        # a loopback forward) must not see this profile's projects.db or folder list.
+        host_cfg = config.hosts.get(route.host)
         is_local_target = is_local_t3_target(
             host_alias=route.host,
             local_host_alias=config.local_host_alias,
             base_url=_base_url,
+            explicit_local=bool(host_cfg is not None and host_cfg.local is True),
         )
         project_ctx = (
             resolve_hermes_project_context(cwd, hermes_home=get_hermes_home())
