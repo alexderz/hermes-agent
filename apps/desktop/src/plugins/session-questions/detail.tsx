@@ -312,23 +312,48 @@ function DetailHeader({
   )
 }
 
-function DetailFooter({
+function footerLabels({
+  allView,
   hasNext,
-  onBack,
-  onNext,
-  onSend,
+  hasNextAfterSend,
   ready,
   sendCount,
   sending
 }: {
+  allView: boolean
   hasNext: boolean
-  onBack: () => void
-  onNext: () => void
-  onSend: () => void
+  hasNextAfterSend: boolean
   ready: boolean
   sendCount: number
   sending: boolean
-}) {
+}): { helper: string; openLabel: string; sendLabel: string } {
+  if (allView) {
+    const sendLabel = sending
+      ? text.status.sending
+      : hasNextAfterSend
+        ? sendCount > 1
+          ? text.allPage.sendAndNextCount(sendCount)
+          : text.allPage.sendAndNext
+        : sendCount > 1
+          ? text.allPage.sendAndStayCount(sendCount)
+          : text.allPage.sendAndStay
+
+    const openLabel = sending
+      ? text.status.sending
+      : sendCount > 1
+        ? text.allPage.sendAndOpenCount(sendCount)
+        : text.allPage.sendAndOpen
+
+    const helper =
+      !ready && sendCount === 0
+        ? text.detail.noAnswer
+        : hasNextAfterSend
+          ? text.allPage.submitHelperNext
+          : text.allPage.submitHelperStay
+
+    return { helper, openLabel, sendLabel }
+  }
+
   const sendLabel = sending
     ? text.status.sending
     : ready
@@ -338,6 +363,48 @@ function DetailFooter({
       : sendCount > 0
         ? text.detail.sendBatchCount(sendCount)
         : text.detail.saveAndSend
+
+  const helper =
+    !ready && sendCount === 0
+      ? text.detail.noAnswer
+      : hasNext
+        ? text.detail.submitHelper
+        : text.detail.submitHelperLast
+
+  return { helper, openLabel: '', sendLabel }
+}
+
+function DetailFooter({
+  allView,
+  hasNext,
+  hasNextAfterSend,
+  onBack,
+  onNext,
+  onSend,
+  onSendAndOpen,
+  ready,
+  sendCount,
+  sending
+}: {
+  allView: boolean
+  hasNext: boolean
+  hasNextAfterSend: boolean
+  onBack: () => void
+  onNext: () => void
+  onSend: () => void
+  onSendAndOpen?: () => void
+  ready: boolean
+  sendCount: number
+  sending: boolean
+}) {
+  const { helper, openLabel, sendLabel } = footerLabels({
+    allView,
+    hasNext,
+    hasNextAfterSend,
+    ready,
+    sendCount,
+    sending
+  })
 
   return (
     <div className="shrink-0 border-t border-(--ui-stroke-secondary) p-3">
@@ -352,18 +419,26 @@ function DetailFooter({
             {text.detail.nextAction}
           </Button>
         ) : null}
-        <Button className="ml-auto" disabled={sendCount === 0 || sending} onClick={onSend} size="sm" type="button">
-          <Codicon name="send" size="0.8125rem" />
-          {sendLabel}
-        </Button>
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          {onSendAndOpen ? (
+            <Button
+              disabled={sendCount === 0 || sending}
+              onClick={onSendAndOpen}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              <Codicon name="go-to-file" size="0.8125rem" />
+              {openLabel}
+            </Button>
+          ) : null}
+          <Button disabled={sendCount === 0 || sending} onClick={onSend} size="sm" type="button">
+            <Codicon name="send" size="0.8125rem" />
+            {sendLabel}
+          </Button>
+        </div>
       </div>
-      <p className="mt-1.5 text-xs text-muted-foreground">
-        {!ready && sendCount === 0
-          ? text.detail.noAnswer
-          : hasNext
-            ? text.detail.submitHelper
-            : text.detail.submitHelperLast}
-      </p>
+      <p className="mt-1.5 text-xs text-muted-foreground">{helper}</p>
     </div>
   )
 }
@@ -407,11 +482,17 @@ function handleChoiceKeys(
 
 export function QuestionDetail({
   backLabel,
+  hasNextAfterSend = false,
+  onAfterSend,
   onOpenSession,
+  onSendAndOpen,
   sessionTitle
 }: {
   backLabel?: string
+  hasNextAfterSend?: boolean
+  onAfterSend?: () => void
   onOpenSession?: () => void
+  onSendAndOpen?: () => void
   sessionTitle?: string
 } = {}) {
   const sessions = useValue($sessions)
@@ -484,6 +565,24 @@ export function QuestionDetail({
     }
   }
 
+  const handleSend = () => {
+    void submitWithCurrent(row.id).then(sent => {
+      if (sent) {
+        onAfterSend?.()
+      }
+    })
+  }
+
+  const handleSendAndOpen = onSendAndOpen
+    ? () => {
+        void submitWithCurrent(row.id).then(sent => {
+          if (sent) {
+            onSendAndOpen()
+          }
+        })
+      }
+    : undefined
+
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="questions-detail" onKeyDown={onKeyDown}>
       <DetailHeader
@@ -529,10 +628,13 @@ export function QuestionDetail({
 
       {open ? (
         <DetailFooter
+          allView={Boolean(onAfterSend || onSendAndOpen)}
           hasNext={hasNext}
+          hasNextAfterSend={hasNextAfterSend}
           onBack={handleBack}
           onNext={() => saveAndNext(row.id)}
-          onSend={() => submitWithCurrent(row.id)}
+          onSend={handleSend}
+          onSendAndOpen={handleSendAndOpen}
           ready={ready}
           sendCount={sendCount}
           sending={sending}

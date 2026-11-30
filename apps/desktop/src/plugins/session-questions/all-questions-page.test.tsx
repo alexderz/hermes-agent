@@ -170,22 +170,32 @@ describe('AllQuestionsPage', () => {
     expect(onOpenSession).toHaveBeenCalledWith('s-aa')
   })
 
-  it('opens a question from a non-focused session inline and submits its answer', async () => {
-    const row = question({
+  it('supports Send & Next across sessions, Send & Stay on the last question, and Send & Open', async () => {
+    const first = question({
       choices: ['Postgres', 'SQLite'],
       created: 100,
-      id: 'q-other',
+      id: 'q-first',
       question: 'Which store for Worker?',
-      session_id: 'other-session'
+      session_id: 'session-a'
     })
 
-    const submit = vi.fn(async () => ({
+    const second = question({
+      choices: ['Yes', 'No'],
+      created: 200,
+      id: 'q-second',
+      question: 'Ship tonight?',
+      session_id: 'session-b'
+    })
+
+    const rowsById: Record<string, QuestionRow> = { 'q-first': first, 'q-second': second }
+
+    const submit = vi.fn(async (_pressId: string, questionIds: string[]) => ({
       data: {
         batch: {
-          id: 'b-1',
+          id: `b-${questionIds[0]}`,
           native_outcome: '',
           native_status: 'started',
-          question_ids: ['q-other'],
+          question_ids: questionIds,
           refusal: null,
           state: 'accepted'
         },
@@ -195,8 +205,93 @@ describe('AllQuestionsPage', () => {
       status: 200
     }))
 
-    const saveDraft = vi.fn(async (_id: string, draft: null | string) => ({
-      data: { ok: true, question: { ...row, draft } },
+    const saveDraft = vi.fn(async (id: string, draft: null | string) => ({
+      data: { ok: true, question: { ...rowsById[id], draft } },
+      status: 200
+    }))
+
+    const api = fakeApi({
+      get: vi.fn(async (id: string) => ({ data: { ok: true, question: rowsById[id] }, status: 200 })),
+      listAll: vi.fn(async () => ({
+        data: {
+          ok: true,
+          sessions: [
+            group({
+              project_id: 'p1',
+              project_name: 'Alpha Project',
+              questions: [first],
+              root_session_id: 'session-a',
+              title: 'Alpha Session'
+            }),
+            group({
+              project_id: 'p2',
+              project_name: 'Beta Project',
+              questions: [second],
+              root_session_id: 'session-b',
+              title: 'Beta Session'
+            })
+          ],
+          total_open: 2
+        },
+        status: 200
+      })),
+      saveDraft,
+      submit
+    })
+
+    $focusedSession.set('focused-session')
+    bindQuestionsApi(api)
+    const onOpenSession = vi.fn()
+
+    render(<AllQuestionsPage onOpenSession={onOpenSession} />)
+
+    await waitFor(() => expect(screen.getByText('Which store for Worker?')).toBeTruthy())
+    fireEvent.click(screen.getByText('Which store for Worker?'))
+
+    await waitFor(() => expect(screen.getByTestId('all-questions-detail')).toBeTruthy())
+    fireEvent.click(screen.getByLabelText(/Postgres/))
+
+    // Send & Next submits q-first and immediately advances to q-second in Beta Session.
+    fireEvent.click(screen.getByRole('button', { name: 'Send & Next' }))
+
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
+    expect(submit.mock.calls[0]?.slice(1)).toEqual([['q-first'], { 'q-first': 'Postgres' }])
+    expect(onOpenSession).not.toHaveBeenCalled()
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Ship tonight?' })).toBeTruthy())
+
+    // On the last open question, both Send & Stay and Send & Open are shown.
+    expect(screen.getByRole('button', { name: 'Send & Stay' })).toBeTruthy()
+    fireEvent.click(screen.getByLabelText(/Yes/))
+    fireEvent.click(screen.getByRole('button', { name: 'Send & Open' }))
+
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
+    expect(submit.mock.calls[1]?.slice(1)).toEqual([['q-second'], { 'q-second': 'Yes' }])
+    await waitFor(() => expect(onOpenSession).toHaveBeenCalledWith('session-b'))
+    await waitFor(() => expect(screen.getByText('No open questions')).toBeTruthy())
+  })
+
+  it('stays on All Questions when clicking Send & Stay on the last open question', async () => {
+    const row = question({
+      choices: ['Postgres', 'SQLite'],
+      created: 100,
+      id: 'q-last',
+      question: 'Final question?',
+      session_id: 'other-session'
+    })
+
+    const submit = vi.fn(async () => ({
+      data: {
+        batch: {
+          id: 'b-last',
+          native_outcome: '',
+          native_status: 'started',
+          question_ids: ['q-last'],
+          refusal: null,
+          state: 'accepted'
+        },
+        created: true,
+        ok: true
+      },
       status: 200
     }))
 
@@ -218,25 +313,27 @@ describe('AllQuestionsPage', () => {
         },
         status: 200
       })),
-      saveDraft,
+      saveDraft: vi.fn(async (_id: string, draft: null | string) => ({
+        data: { ok: true, question: { ...row, draft } },
+        status: 200
+      })),
       submit
     })
 
-    // Focused chat is a different session than the question we answer on /questions.
-    $focusedSession.set('focused-session')
     bindQuestionsApi(api)
+    const onOpenSession = vi.fn()
 
-    render(<AllQuestionsPage />)
+    render(<AllQuestionsPage onOpenSession={onOpenSession} />)
 
-    await waitFor(() => expect(screen.getByText('Which store for Worker?')).toBeTruthy())
-    fireEvent.click(screen.getByText('Which store for Worker?'))
-
+    await waitFor(() => expect(screen.getByText('Final question?')).toBeTruthy())
+    fireEvent.click(screen.getByText('Final question?'))
     await waitFor(() => expect(screen.getByTestId('all-questions-detail')).toBeTruthy())
-    fireEvent.click(screen.getByLabelText(/Postgres/))
-    fireEvent.click(screen.getByRole('button', { name: 'Save & Send' }))
+
+    fireEvent.click(screen.getByLabelText(/SQLite/))
+    fireEvent.click(screen.getByRole('button', { name: 'Send & Stay' }))
 
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
-    expect(submit.mock.calls[0]?.slice(1)).toEqual([['q-other'], { 'q-other': 'Postgres' }])
+    expect(onOpenSession).not.toHaveBeenCalled()
     await waitFor(() => expect(screen.getByText('No open questions')).toBeTruthy())
   })
 })
