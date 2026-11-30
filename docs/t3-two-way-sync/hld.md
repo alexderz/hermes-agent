@@ -182,15 +182,32 @@ The desktop can also paint a live bubble and a stored row for the same turn. `pe
 
 `message.dispatch` sends `createdBy="user"` and `creationSource="web"` (`plugins/t3-provider/rpc_client.py`:1028-1029), and a live sample of a gateway-dispatched message showed the same pair, so those fields separate nothing.
 
-Trial 2 settled it on a disposable thread: **the message id is the discriminator.** `launchThread` and `message.dispatch` both accept a `messageId` the plugin mints (`plugins/t3-provider/rpc_client.py`:941, `plugins/t3-provider/rpc_client.py`:1027), and T3 stores that id verbatim in `messages[]`. In the trial both dispatched ids were present exactly as sent, and each dispatch started a new run. A steer shares a run with the turn it steers, so run ids are the weaker key and are not used.
+Trial 2 settled the first half on a disposable thread: **the message id identifies what Hermes sent.** `launchThread` and `message.dispatch` both accept a `messageId` the plugin mints (`plugins/t3-provider/rpc_client.py`:941, `plugins/t3-provider/rpc_client.py`:1027), and T3 stores that id verbatim in `messages[]`. In the trial both dispatched ids were present exactly as sent, and each dispatch started a new run. Message ids alone do not cover the replies, though — see the second ledger below.
 
-The skip set is therefore:
+The skip set is therefore two small ledgers, both in the existing binding JSON:
 
-- On launch and on every `message.dispatch`, persist the `messageId` this plugin minted in `t3_binding.origin_message_ids`.
-- A `messages[]` row whose id is in that set is never mirrored.
-- Every other row in the suffix walk is T3-originated and eligible for the per-turn append below.
+- **`origin_message_ids`** — the `messageId` this plugin minted for every `launchThread` and
+  `message.dispatch`. A `messages[]` row with that id is never mirrored. This is what stops the
+  prompts Hermes sent from coming back.
+- **`hermes_run_ids`** — the run id every Hermes-driven turn reports (`finalize_turn` returns it,
+  `plugins/t3-provider/projector.py`:929, copied as `t3_run_id`, `plugins/t3-provider/runtime.py`:1007).
+  A row whose `runId` is in that set is never mirrored, whatever its id.
 
-Ids already behind the watermark are dropped from `origin_message_ids`, so the JSON stays the size of the gap rather than the size of the thread's whole life. No run-id ledger is kept; `projected_run_ids` is dropped from the design.
+Both are needed, and Trial 2 shows why a message-id-only rule is wrong: `message.dispatch` returns
+only `{"sequence": n}` with no run id (`plugins/t3-provider/rpc_client.py`:1008-1035), and assistant
+rows are minted by the provider (`message:provider:...`), so their ids are never in
+`origin_message_ids`. With message ids alone, every Hermes-driven turn's **assistant reply** would
+look T3-originated and be mirrored back as a duplicate. The run id is the only durable signal that
+covers the reply half of a Hermes turn.
+
+Every other row in the suffix walk is T3-originated and eligible for the per-turn append below. Ids
+and run ids already behind the watermark are dropped from both sets, so the JSON stays the size of
+the gap rather than the size of the thread's whole life.
+
+**Compatibility with a seeded launch (the multi-directory/history-handoff chunk):** prior history
+embedded inside a single `initialMessage.text` arrives as one Hermes-minted message id plus one
+Hermes-driven run, so both ledgers skip it and the seeded conversation cannot be mirrored back into
+Hermes.
 
 ### When a user row is stored
 
