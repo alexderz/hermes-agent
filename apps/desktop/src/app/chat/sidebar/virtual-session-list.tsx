@@ -3,7 +3,7 @@ import { CSS } from '@dnd-kit/utilities'
 import { useStore } from '@nanostores/react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type * as React from 'react'
-import { type FC, useEffect, useRef } from 'react'
+import { type FC, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
@@ -56,6 +56,8 @@ export interface VirtualSessionListProps {
   onTogglePin: (sessionId: string) => void
   onToggleUnread: (sessionId: string) => void
   pinned: boolean
+  /** Optional outer scroll container shared with surrounding sidebar sections. */
+  scrollElement?: HTMLElement | null
   showProfileTags?: boolean
   sortable: boolean
 }
@@ -66,6 +68,14 @@ export interface VirtualSessionListProps {
 // see SESSION_CARD_ROW_ESTIMATE_PX (#88473).
 const DIVIDER_ESTIMATE_PX = 28
 const OVERSCAN_ROWS = 12
+
+function measureScrollMargin(listEl: HTMLElement, scrollEl: HTMLElement): number {
+  const listRect = listEl.getBoundingClientRect()
+  const scrollRect = scrollEl.getBoundingClientRect()
+  const offset = listRect.top - scrollRect.top - scrollEl.clientTop + scrollEl.scrollTop
+
+  return Number.isFinite(offset) ? Math.max(0, Math.round(offset)) : 0
+}
 
 export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   activeSessionId,
@@ -81,13 +91,58 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   onTogglePin,
   onToggleUnread,
   pinned,
+  scrollElement,
   showProfileTags = false,
   sortable
 }) => {
   const { t } = useI18n()
   const dividerLabels = t.sidebar.dateDivider
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
   const density = useStore($sessionListDensity)
+  const useExternalScroll = scrollElement !== undefined
+  const [scrollMargin, setScrollMargin] = useState(0)
+
+  useLayoutEffect(() => {
+    const listEl = listRef.current
+
+    if (!useExternalScroll || !scrollElement || !listEl) {
+      return
+    }
+
+    const updateMargin = () => {
+      const next = measureScrollMargin(listEl, scrollElement)
+      setScrollMargin(prev => (prev === next ? prev : next))
+    }
+
+    updateMargin()
+
+    if (typeof ResizeObserver === 'undefined') {
+      return
+    }
+
+    const observer = new ResizeObserver(updateMargin)
+    observer.observe(scrollElement)
+
+    if (scrollElement.firstElementChild && scrollElement.firstElementChild !== listEl) {
+      observer.observe(scrollElement.firstElementChild)
+    }
+
+    let cursor: Element | null = listEl
+
+    while (cursor && cursor !== scrollElement) {
+      let sibling = cursor.previousElementSibling
+
+      while (sibling) {
+        observer.observe(sibling)
+        sibling = sibling.previousElementSibling
+      }
+
+      cursor = cursor.parentElement
+    }
+
+    return () => observer.disconnect()
+  }, [useExternalScroll, scrollElement, listRows.length])
 
   const virtualizer = useVirtualizer({
     count: listRows.length,
@@ -105,10 +160,11 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
 
       return row ? (row.kind === 'divider' ? row.key : row.entry.session.id) : index
     },
-    getScrollElement: () => scrollerRef.current,
+    getScrollElement: () => (useExternalScroll ? (scrollElement ?? null) : scrollerRef.current),
     // jsdom-friendly default; the real rect takes over on first observe.
     initialRect: { height: 600, width: 240 },
-    overscan: OVERSCAN_ROWS
+    overscan: OVERSCAN_ROWS,
+    scrollMargin: useExternalScroll ? scrollMargin : 0
   })
 
   // Rows are measured after paint, so changing density OR toggling Inbox
@@ -118,6 +174,7 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
 
   const virtualItems = virtualizer.getVirtualItems()
   const totalSize = virtualizer.getTotalSize()
+  const effectiveScrollMargin = virtualizer.options?.scrollMargin ?? 0
 
   const rows = virtualItems.map(virtualItem => {
     const row = listRows[virtualItem.index]
@@ -130,7 +187,7 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
       left: 0,
       position: 'absolute',
       top: 0,
-      transform: `translateY(${virtualItem.start}px)`,
+      transform: `translateY(${virtualItem.start - effectiveScrollMargin}px)`,
       width: '100%'
     }
 
@@ -195,23 +252,18 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   // When sortable, the caller wraps this in a ReorderableList that owns the
   // DndContext + SortableContext (keyed on the same ids); the virtualized rows
   // just consume that context via useSortable.
+  if (useExternalScroll) {
+    return (
+      <div className={cn('relative', className)} ref={listRef}>
+        <div className="relative" style={{ height: `${totalSize}px` }}>
+          {rows}
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div
-      // scrollbar-fade, NOT scrollbar-overlay: overlay opts out of the themed
-      // thin scrollbar entirely, and on Windows (no native overlay scrollbars)
-      // Chromium then paints the classic always-visible gutter. The themed
-      // fade bar reserves its 4px on every platform but stays invisible until
-      // hover — and the wrapper no longer stacks a second scroller, so the
-      // double-gutter this class change was reaching for is already gone.
-      //
-      // No `overscroll-contain` here: this scroller is NESTED inside the
-      // sidebar's own scroll container (index.tsx SCROLL_Y). Containing
-      // overscroll on the inner scroller swallowed wheel events at its scroll
-      // boundaries instead of chaining them to the outer sidebar scroller,
-      // which read as a wheel dead-zone mid-list once 25+ sessions
-      // virtualized (#84964) — the scrollbar still dragged, only the wheel
-      // died. The outer sidebar scroller keeps its own overscroll-contain, so
-      // the gesture still never escapes the sidebar.
       className={cn('scrollbar-fade relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto', className)}
       ref={scrollerRef}
     >

@@ -190,6 +190,8 @@ async function canonicalPrimaryLanding(profile: string, storedId: string, hydrat
 
 beforeEach(() => {
   vi.clearAllMocks()
+  window.localStorage.removeItem('hermes.plugin.hermes-bots.embedded-expanded')
+  window.localStorage.removeItem('hermes.desktop.sidebarScrollTop.v1')
   $dismissedPanes.set(new Set())
   $collapsedTreeSides.set(new Set())
   $narrowViewport.set(false)
@@ -248,6 +250,8 @@ afterEach(() => {
   $projectScope.set(ALL_PROJECTS)
   $projectTree.set([])
   setSidebarAgentsGrouped(false)
+  window.localStorage.removeItem('hermes.plugin.hermes-bots.embedded-expanded')
+  window.localStorage.removeItem('hermes.desktop.sidebarScrollTop.v1')
 })
 
 it('registers the real roster in Sessions, including empty, search, archive and project modes, and removes it on disable', async () => {
@@ -702,4 +706,65 @@ it('listens to a late open claim and releases it on ordinary selection without r
   expect(routines()).toBeUndefined()
   act(() => $lastRoster.set([{ ...bot, title: 'refreshed' }]))
   expect($workspaceMode.get()).toBe('sessions')
+})
+
+it('persists embedded Bots collapsed state across remounts and defaults to expanded on empty or invalid storage', async () => {
+  const STORAGE_KEY = 'hermes.plugin.hermes-bots.embedded-expanded'
+  registerPlugin()
+
+  const mountSidebar = () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+
+    return render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <SidebarProvider>
+            <ChatSidebar
+              currentView="chat"
+              onArchiveSession={() => {}}
+              onBranchSession={() => {}}
+              onDeleteSession={() => {}}
+              onLoadMoreSessions={() => {}}
+              onManageCronJob={() => {}}
+              onNavigate={() => {}}
+              onNewSessionInWorkspace={() => {}}
+              onNewSessionSplit={() => {}}
+              onResumeSession={() => {}}
+              onRetrySessions={async () => {}}
+              onTriggerCronJob={async () => {}}
+            />
+          </SidebarProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+  }
+
+  // Invalid stored value falls back to expanded.
+  window.localStorage.setItem(STORAGE_KEY, 'not-a-boolean')
+  const first = mountSidebar()
+  expect(await screen.findByText('Bravo')).toBeTruthy()
+  const firstHeading = screen.getByRole('button', { name: 'Bots', expanded: true })
+  expect(firstHeading).toBeTruthy()
+
+  // Collapsing writes 'false'.
+  fireEvent.click(firstHeading)
+  expect(screen.getByRole('button', { name: 'Bots', expanded: false })).toBeTruthy()
+  expect(window.localStorage.getItem(STORAGE_KEY)).toBe('false')
+  first.unmount()
+
+  // Remount starts collapsed.
+  const second = mountSidebar()
+  const secondHeading = await screen.findByRole('button', { name: 'Bots', expanded: false })
+  expect(secondHeading).toBeTruthy()
+
+  // Re-expanding writes 'true'.
+  fireEvent.click(secondHeading)
+  expect(screen.getByRole('button', { name: 'Bots', expanded: true })).toBeTruthy()
+  expect(window.localStorage.getItem(STORAGE_KEY)).toBe('true')
+  second.unmount()
+
+  // Remount starts expanded.
+  const third = mountSidebar()
+  expect(await screen.findByRole('button', { name: 'Bots', expanded: true })).toBeTruthy()
+  third.unmount()
 })

@@ -233,8 +233,36 @@ function useReconcileRosterOwner(
   }, [data, error, selectionHydrated, roster, sourceSnapshot, allMeta])
 }
 
+const EMBEDDED_EXPANDED_STORAGE_KEY = 'hermes.plugin.hermes-bots.embedded-expanded'
+
+function readEmbeddedExpanded(): boolean {
+  try {
+    const raw = globalThis.localStorage?.getItem(EMBEDDED_EXPANDED_STORAGE_KEY)
+
+    if (raw === 'false') {
+      return false
+    }
+
+    if (raw === 'true') {
+      return true
+    }
+
+    return true
+  } catch {
+    return true
+  }
+}
+
+function writeEmbeddedExpanded(expanded: boolean): void {
+  try {
+    globalThis.localStorage?.setItem(EMBEDDED_EXPANDED_STORAGE_KEY, String(expanded))
+  } catch {
+    // Ignore storage quota or access errors.
+  }
+}
+
 export function BotsPane({ embedded = false }: { embedded?: boolean }) {
-  const [expanded, setExpanded] = useState(true)
+  const [expanded, setExpanded] = useState(() => (embedded ? readEmbeddedExpanded() : true))
   const { t } = useI18n()
   const b = useBots()
   const { data, error, isLoading, refetch } = useRoster()
@@ -497,7 +525,11 @@ export function BotsPane({ embedded = false }: { embedded?: boolean }) {
         <RowButton
           aria-expanded={expanded}
           className="flex w-full items-center gap-1 px-3 py-1.5 text-xs font-medium text-(--ui-text-tertiary)"
-          onClick={() => setExpanded(!expanded)}
+          onClick={() => {
+            const next = !expanded
+            setExpanded(next)
+            writeEmbeddedExpanded(next)
+          }}
         >
           <DisclosureCaret open={expanded} />
           {t.common.bots}

@@ -207,6 +207,8 @@ interface SidebarSessionsSectionProps {
   // grouping is active — the flat recents list opts in; dense tree surfaces
   // (pinned, projects, messaging) keep the one-line row.
   card?: boolean
+  /** Optional outer sidebar scroll container shared with virtualized flat lists. */
+  scrollElement?: HTMLElement | null
 }
 
 export function SidebarSessionsSection({
@@ -254,7 +256,8 @@ export function SidebarSessionsSection({
   showProfileTags = false,
   grouping = 'none',
   preserveOrder = pinned,
-  card = false
+  card = false,
+  scrollElement
 }: SidebarSessionsSectionProps) {
   const { t } = useI18n()
   const showAllSessions = useStore($sidebarShowAllSessions)
@@ -599,7 +602,7 @@ export function SidebarSessionsSection({
       <VirtualSessionList
         activeSessionId={activeSessionId}
         card={card}
-        className={contentClassName}
+        className={scrollElement === undefined ? contentClassName : undefined}
         dividerAction={dividerAction}
         dividerToggle={dividerToggle}
         onArchiveSession={onArchiveSession}
@@ -610,6 +613,7 @@ export function SidebarSessionsSection({
         onToggleUnread={onToggleUnread}
         pinned={pinned}
         rows={visibleRows}
+        scrollElement={scrollElement}
         showProfileTags={showProfileTags}
         sortable={sessionsDraggable}
       />
