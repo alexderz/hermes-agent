@@ -28,8 +28,10 @@ import {
   $allQuestionsStatus,
   $canCapture,
   $detailId,
+  $includes,
   $localDrafts,
   $sessions,
+  batchIdsWith,
   closeDetail,
   formatDraft,
   openQuestion,
@@ -221,6 +223,18 @@ function toggleKey(current: ReadonlySet<string>, key: string): Set<string> {
   }
 
   return next
+}
+
+function nextVisibleQuestionId(
+  orderedIds: readonly string[],
+  currentId: string,
+  excluding: readonly string[]
+): null | string {
+  const skip = new Set([currentId, ...excluding])
+  const index = orderedIds.indexOf(currentId)
+  const wrapped = index >= 0 ? [...orderedIds.slice(index + 1), ...orderedIds.slice(0, index)] : orderedIds
+
+  return wrapped.find(id => !skip.has(id)) ?? null
 }
 
 function SessionQuestionItem({
@@ -429,6 +443,8 @@ export function AllQuestionsPage({
   const groups = useValue($allQuestions)
   const status = useValue($allQuestionsStatus)
   const detailId = useValue($detailId)
+  useValue($includes)
+  useValue($localDrafts)
   const [sortMode, setSortMode] = useState<SortMode>('project')
   const [query, setQuery] = useState('')
   const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(() => new Set())
@@ -463,12 +479,19 @@ export function AllQuestionsPage({
     [groups, query, sortMode]
   )
 
+  const visibleQuestionIds = useMemo(
+    () => visibleProjects.flatMap(project => project.sessions.flatMap(session => session.questions.map(row => row.id))),
+    [visibleProjects]
+  )
+
   const totalOpen = useMemo(() => groups.reduce((sum, group) => sum + group.open_count, 0), [groups])
 
   const activeGroup = useMemo(
     () => (detailId ? groups.find(group => group.questions.some(row => row.id === detailId)) : undefined),
     [detailId, groups]
   )
+
+  const nextAfterSendId = detailId ? nextVisibleQuestionId(visibleQuestionIds, detailId, batchIdsWith(detailId)) : null
 
   const loading = (status === 'idle' || status === 'loading') && groups.length === 0
   const hasDetail = Boolean(detailId && activeGroup)
@@ -582,8 +605,24 @@ export function AllQuestionsPage({
             >
               <QuestionDetail
                 backLabel={text.allPage.backToAll}
+                hasNextAfterSend={nextAfterSendId !== null}
                 key={detailId}
+                onAfterSend={() => {
+                  if (nextAfterSendId) {
+                    openQuestion(nextAfterSendId)
+                  } else {
+                    closeDetail()
+                  }
+                }}
                 onOpenSession={onOpenSession ? () => onOpenSession(activeGroup.session_id) : undefined}
+                onSendAndOpen={
+                  onOpenSession
+                    ? () => {
+                        closeDetail()
+                        onOpenSession(activeGroup.session_id)
+                      }
+                    : undefined
+                }
                 sessionTitle={activeHeader}
               />
             </div>

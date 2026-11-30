@@ -1014,9 +1014,9 @@ function applyRefusal(
   noteUncertainPress(pressId, ids, sessionId)
 }
 
-async function submitIds(ids: readonly string[]): Promise<void> {
+async function submitIds(ids: readonly string[]): Promise<boolean> {
   if (!api || ids.length === 0) {
-    return
+    return false
   }
 
   const epoch = storeEpoch
@@ -1050,7 +1050,7 @@ async function submitIds(ids: readonly string[]): Promise<void> {
   }
 
   if (questionIds.length === 0) {
-    return
+    return false
   }
 
   const pressId = randomUuid()
@@ -1062,20 +1062,24 @@ async function submitIds(ids: readonly string[]): Promise<void> {
     const result = await requireApi().submit(pressId, questionIds, answers)
 
     if (epoch !== storeEpoch) {
-      return
+      return false
     }
 
     if (result.status === 200 && result.data.ok) {
       applySubmitSuccess(questionIds, result.data.batch ?? undefined)
 
-      return
+      return true
     }
 
     applyRefusal(result, questionIds, pressId, sessionId)
+
+    return false
   } catch {
     if (epoch === storeEpoch) {
       noteUncertainPress(pressId, questionIds, sessionId)
     }
+
+    return false
   }
 }
 
@@ -1136,9 +1140,10 @@ export function saveAndNext(currentId: string): void {
   }
 }
 
-export function submitWithCurrent(currentId: string): void {
+export function submitWithCurrent(currentId: string): Promise<boolean> {
   flushDraft(currentId)
-  void submitIds(batchIdsWith(currentId))
+
+  return submitIds(batchIdsWith(currentId))
 }
 
 export function submitSelected(): void {
