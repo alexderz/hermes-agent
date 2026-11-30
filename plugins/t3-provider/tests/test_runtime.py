@@ -1893,6 +1893,7 @@ def test_configured_local_sibling_host_syncs_multidir_and_continues_thread(
             tracked_folders: Any = None,
             match_paths: Any = None,
             resolve_symlinks: bool | None = None,
+            **kwargs: Any,
         ) -> str:
             self.calls.append(
                 (
