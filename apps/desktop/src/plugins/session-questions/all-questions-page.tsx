@@ -1,7 +1,8 @@
 /**
  * Hermes-wide open questions page mounted at `/questions` (ROUTES_AREA).
  * Lists every open question across all sessions in the active profile,
- * grouped and sorted by session, with inline answering via QuestionDetail
+ * grouped by Project -> Session with open counts, collapsible groups,
+ * Project (A-Z) or Newest sorting, inline answering via QuestionDetail,
  * and one-click jump into any session's chat.
  */
 
@@ -37,7 +38,18 @@ import {
   type StatusView
 } from './store'
 
-type SortMode = 'count' | 'newest' | 'session'
+type SortMode = 'newest' | 'project'
+
+export interface ProjectQuestionGroup {
+  key: string
+  latestQuestionAt: number
+  name: string
+  openCount: number
+  sessions: SessionQuestionGroup[]
+  unnamed: boolean
+}
+
+const NO_PROJECT_KEY = '__no_project__'
 
 function pillVariant(status: StatusView): 'muted' | 'success' | 'warn' {
   switch (status.kind) {
@@ -95,30 +107,71 @@ function compareBySession(left: SessionQuestionGroup, right: SessionQuestionGrou
   return cmp !== 0 ? cmp : left.root_session_id.localeCompare(right.root_session_id)
 }
 
-export function sortSessionGroups(groups: readonly SessionQuestionGroup[], mode: SortMode): SessionQuestionGroup[] {
-  const sorted = [...groups]
+function compareProjects(left: ProjectQuestionGroup, right: ProjectQuestionGroup, mode: SortMode): number {
+  if (mode === 'newest' && right.latestQuestionAt !== left.latestQuestionAt) {
+    return right.latestQuestionAt - left.latestQuestionAt
+  }
+
+  if (left.unnamed !== right.unnamed) {
+    return left.unnamed ? 1 : -1
+  }
+
+  const cmp = left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: 'base' })
+
+  return cmp !== 0 ? cmp : left.key.localeCompare(right.key)
+}
+
+function sortSessions(sessions: readonly SessionQuestionGroup[], mode: SortMode): SessionQuestionGroup[] {
+  const sorted = [...sessions]
 
   sorted.sort((left, right) => {
-    if (mode === 'newest') {
-      if (right.latest_question_at !== left.latest_question_at) {
-        return right.latest_question_at - left.latest_question_at
-      }
-
-      return compareBySession(left, right)
-    }
-
-    if (mode === 'count') {
-      if (right.open_count !== left.open_count) {
-        return right.open_count - left.open_count
-      }
-
-      return compareBySession(left, right)
+    if (mode === 'newest' && right.latest_question_at !== left.latest_question_at) {
+      return right.latest_question_at - left.latest_question_at
     }
 
     return compareBySession(left, right)
   })
 
   return sorted
+}
+
+export function groupByProject(
+  sessions: readonly SessionQuestionGroup[],
+  mode: SortMode
+): ProjectQuestionGroup[] {
+  const buckets = new Map<string, ProjectQuestionGroup>()
+
+  for (const session of sessions) {
+    const rawName = (session.project_name ?? '').trim()
+    const rawId = (session.project_id ?? '').trim()
+    const unnamed = !rawName
+    const key = unnamed ? NO_PROJECT_KEY : rawId || rawName.toLocaleLowerCase()
+    const existing = buckets.get(key)
+
+    if (existing) {
+      existing.sessions.push(session)
+      existing.openCount += session.open_count
+      existing.latestQuestionAt = Math.max(existing.latestQuestionAt, session.latest_question_at)
+    } else {
+      buckets.set(key, {
+        key,
+        latestQuestionAt: session.latest_question_at,
+        name: unnamed ? text.allPage.noProject : rawName,
+        openCount: session.open_count,
+        sessions: [session],
+        unnamed
+      })
+    }
+  }
+
+  const projects = [...buckets.values()].map(project => ({
+    ...project,
+    sessions: sortSessions(project.sessions, mode)
+  }))
+
+  projects.sort((left, right) => compareProjects(left, right, mode))
+
+  return projects
 }
 
 function filterGroups(groups: readonly SessionQuestionGroup[], query: string): SessionQuestionGroup[] {
@@ -131,12 +184,13 @@ function filterGroups(groups: readonly SessionQuestionGroup[], query: string): S
   const matched: SessionQuestionGroup[] = []
 
   for (const group of groups) {
-    const sessionHit =
+    const headerHit =
+      (group.project_name ?? '').toLocaleLowerCase().includes(needle) ||
       group.title.toLocaleLowerCase().includes(needle) ||
       group.root_session_id.toLocaleLowerCase().includes(needle) ||
       group.session_id.toLocaleLowerCase().includes(needle)
 
-    if (sessionHit) {
+    if (headerHit) {
       matched.push(group)
 
       continue
@@ -155,6 +209,18 @@ function filterGroups(groups: readonly SessionQuestionGroup[], query: string): S
   }
 
   return matched
+}
+
+function toggleKey(current: ReadonlySet<string>, key: string): Set<string> {
+  const next = new Set(current)
+
+  if (next.has(key)) {
+    next.delete(key)
+  } else {
+    next.add(key)
+  }
+
+  return next
 }
 
 function SessionQuestionItem({
@@ -212,44 +278,59 @@ function SessionQuestionItem({
 
 function SessionGroupSection({
   activeQuestionId,
+  collapsed,
   group,
   onOpenSession,
-  onSelectQuestion
+  onSelectQuestion,
+  onToggleCollapse
 }: {
   activeQuestionId: null | string
+  collapsed: boolean
   group: SessionQuestionGroup
   onOpenSession?: (sessionId: string) => void
   onSelectQuestion: (questionId: string) => void
+  onToggleCollapse: () => void
 }) {
   const title = displayTitle(group)
 
   return (
     <section
-      className="min-w-0 rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary)/60"
+      className="min-w-0 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary)/60"
       data-session-group={group.root_session_id}
     >
-      <header className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-(--ui-stroke-secondary) px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+      <header className="flex min-w-0 items-center justify-between gap-2 px-2.5 py-2">
+        <button
+          aria-expanded={!collapsed}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left hover:text-foreground"
+          data-session-toggle={group.root_session_id}
+          onClick={onToggleCollapse}
+          type="button"
+        >
+          <Codicon
+            className="shrink-0 text-muted-foreground"
+            name={collapsed ? 'chevron-right' : 'chevron-down'}
+            size="0.875rem"
+          />
           <span className="inline-flex shrink-0 items-center text-amber-500">
-            <RaisedHandIcon size={14} />
+            <RaisedHandIcon size={13} />
           </span>
-          <h2 className="min-w-0 truncate text-sm font-semibold text-foreground" title={title}>
+          <h3 className="min-w-0 truncate text-sm font-medium text-foreground" title={title}>
             {title}
-          </h2>
-          <Badge size="xs" variant="muted">
+          </h3>
+          <Badge className="shrink-0" size="xs" variant="muted">
             {group.open_count}
           </Badge>
           {group.pinned ? (
-            <Badge size="xs" variant="muted">
+            <Badge className="shrink-0" size="xs" variant="muted">
               {text.allPage.pinned}
             </Badge>
           ) : null}
           {group.archived ? (
-            <Badge size="xs" variant="muted">
+            <Badge className="shrink-0" size="xs" variant="muted">
               {text.allPage.archived}
             </Badge>
           ) : null}
-        </div>
+        </button>
         {onOpenSession ? (
           <Button onClick={() => onOpenSession(group.session_id)} size="micro" type="button" variant="ghost">
             <Codicon name="go-to-file" size="0.75rem" />
@@ -257,16 +338,85 @@ function SessionGroupSection({
           </Button>
         ) : null}
       </header>
-      <ul className="grid min-w-0 gap-1.5 p-2">
-        {group.questions.map(row => (
-          <SessionQuestionItem
-            active={activeQuestionId === row.id}
-            key={row.id}
-            onSelect={() => onSelectQuestion(row.id)}
-            row={row}
-          />
-        ))}
-      </ul>
+      {collapsed ? null : (
+        <ul className="grid min-w-0 gap-1.5 border-t border-(--ui-stroke-secondary) p-2">
+          {group.questions.map(row => (
+            <SessionQuestionItem
+              active={activeQuestionId === row.id}
+              key={row.id}
+              onSelect={() => onSelectQuestion(row.id)}
+              row={row}
+            />
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function ProjectGroupSection({
+  activeQuestionId,
+  collapsed,
+  collapsedSessions,
+  onOpenSession,
+  onSelectQuestion,
+  onToggleProject,
+  onToggleSession,
+  project
+}: {
+  activeQuestionId: null | string
+  collapsed: boolean
+  collapsedSessions: ReadonlySet<string>
+  onOpenSession?: (sessionId: string) => void
+  onSelectQuestion: (questionId: string) => void
+  onToggleProject: () => void
+  onToggleSession: (rootSessionId: string) => void
+  project: ProjectQuestionGroup
+}) {
+  return (
+    <section className="min-w-0" data-project-group={project.key}>
+      <button
+        aria-expanded={!collapsed}
+        className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-(--chrome-action-hover)"
+        data-project-toggle={project.key}
+        onClick={onToggleProject}
+        type="button"
+      >
+        <Codicon
+          className="shrink-0 text-muted-foreground"
+          name={collapsed ? 'chevron-right' : 'chevron-down'}
+          size="0.875rem"
+        />
+        <Codicon
+          className="shrink-0 text-muted-foreground"
+          name={project.unnamed ? 'inbox' : 'folder'}
+          size="0.875rem"
+        />
+        <h2
+          className="min-w-0 truncate text-xs font-semibold tracking-wide text-muted-foreground uppercase"
+          title={project.name}
+        >
+          {project.name}
+        </h2>
+        <Badge className="shrink-0" size="xs" variant="muted">
+          {project.openCount}
+        </Badge>
+      </button>
+      {collapsed ? null : (
+        <div className="mt-1.5 grid min-w-0 gap-2 pl-2">
+          {project.sessions.map(group => (
+            <SessionGroupSection
+              activeQuestionId={activeQuestionId}
+              collapsed={collapsedSessions.has(group.root_session_id)}
+              group={group}
+              key={group.root_session_id}
+              onOpenSession={onOpenSession}
+              onSelectQuestion={onSelectQuestion}
+              onToggleCollapse={() => onToggleSession(group.root_session_id)}
+            />
+          ))}
+        </div>
+      )}
     </section>
   )
 }
@@ -279,8 +429,10 @@ export function AllQuestionsPage({
   const groups = useValue($allQuestions)
   const status = useValue($allQuestionsStatus)
   const detailId = useValue($detailId)
-  const [sortMode, setSortMode] = useState<SortMode>('session')
+  const [sortMode, setSortMode] = useState<SortMode>('project')
   const [query, setQuery] = useState('')
+  const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(() => new Set())
+  const [collapsedSessions, setCollapsedSessions] = useState<ReadonlySet<string>>(() => new Set())
 
   useEffect(() => {
     void refreshAllQuestions()
@@ -306,8 +458,8 @@ export function AllQuestionsPage({
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [detailId])
 
-  const visibleGroups = useMemo(
-    () => sortSessionGroups(filterGroups(groups, query), sortMode),
+  const visibleProjects = useMemo(
+    () => groupByProject(filterGroups(groups, query), sortMode),
     [groups, query, sortMode]
   )
 
@@ -320,6 +472,12 @@ export function AllQuestionsPage({
 
   const loading = (status === 'idle' || status === 'loading') && groups.length === 0
   const hasDetail = Boolean(detailId && activeGroup)
+
+  const activeHeader = activeGroup
+    ? activeGroup.project_name?.trim()
+      ? `${activeGroup.project_name.trim()} · ${displayTitle(activeGroup)}`
+      : displayTitle(activeGroup)
+    : undefined
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="all-questions-page">
@@ -352,9 +510,8 @@ export function AllQuestionsPage({
           />
           <div className="flex shrink-0 items-center gap-1" role="group">
             {([
-              ['session', text.allPage.sortSession],
-              ['newest', text.allPage.sortNewest],
-              ['count', text.allPage.sortCount]
+              ['project', text.allPage.sortProject],
+              ['newest', text.allPage.sortNewest]
             ] as const).map(([mode, label]) => (
               <Button
                 aria-pressed={sortMode === mode}
@@ -397,17 +554,21 @@ export function AllQuestionsPage({
           )}
         >
           <div className={cn('min-h-0 overflow-y-auto p-4', hasDetail && 'hidden md:block')}>
-            {visibleGroups.length === 0 ? (
+            {visibleProjects.length === 0 ? (
               <EmptyState description={text.allPage.noMatchesBody} title={text.allPage.noMatchesTitle} />
             ) : (
-              <div className="grid min-w-0 gap-3">
-                {visibleGroups.map(group => (
-                  <SessionGroupSection
+              <div className="grid min-w-0 gap-4">
+                {visibleProjects.map(project => (
+                  <ProjectGroupSection
                     activeQuestionId={detailId}
-                    group={group}
-                    key={group.root_session_id}
+                    collapsed={collapsedProjects.has(project.key)}
+                    collapsedSessions={collapsedSessions}
+                    key={project.key}
                     onOpenSession={onOpenSession}
                     onSelectQuestion={openQuestion}
+                    onToggleProject={() => setCollapsedProjects(current => toggleKey(current, project.key))}
+                    onToggleSession={sid => setCollapsedSessions(current => toggleKey(current, sid))}
+                    project={project}
                   />
                 ))}
               </div>
@@ -423,7 +584,7 @@ export function AllQuestionsPage({
                 backLabel={text.allPage.backToAll}
                 key={detailId}
                 onOpenSession={onOpenSession ? () => onOpenSession(activeGroup.session_id) : undefined}
-                sessionTitle={displayTitle(activeGroup)}
+                sessionTitle={activeHeader}
               />
             </div>
           ) : null}

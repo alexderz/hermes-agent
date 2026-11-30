@@ -35,6 +35,8 @@ function group(
     latest_question_at: Math.max(...overrides.questions.map(q => q.created), 0),
     open_count: overrides.questions.length,
     pinned: false,
+    project_id: '',
+    project_name: '',
     session_id: overrides.root_session_id,
     source: 'local',
     title: '',
@@ -70,34 +72,48 @@ afterEach(() => {
 })
 
 describe('AllQuestionsPage', () => {
-  it('groups questions by session, sorts by Session/Newest/Most open, and filters', async () => {
+  it('groups by Project (A-Z) -> Session (A-Z), supports collapse, Newest sort, and filter', async () => {
     const groups: SessionQuestionGroup[] = [
       group({
         latest_question_at: 200,
+        project_id: 'proj-z',
+        project_name: 'Zeta Project',
         questions: [question({ created: 200, id: 'q-z1', question: 'Deploy Z?', session_id: 's-z' })],
         root_session_id: 's-z',
         title: 'Zeta Ops'
       }),
       group({
         latest_question_at: 100,
+        project_id: 'proj-a',
+        project_name: 'Alpha Project',
+        questions: [question({ created: 100, id: 'q-ab1', question: 'Pick Alpha B?', session_id: 's-ab' })],
+        root_session_id: 's-ab',
+        title: 'Alpha Beta'
+      }),
+      group({
+        latest_question_at: 90,
+        project_id: 'proj-a',
+        project_name: 'Alpha Project',
         questions: [
-          question({ created: 90, id: 'q-a1', question: 'Pick Alpha DB?', session_id: 's-a' }),
-          question({ created: 100, id: 'q-a2', question: 'Enable Alpha cache?', session_id: 's-a' })
+          question({ created: 80, id: 'q-aa1', question: 'Pick Alpha A?', session_id: 's-aa' }),
+          question({ created: 90, id: 'q-aa2', question: 'Enable Alpha cache?', session_id: 's-aa' })
         ],
-        root_session_id: 's-a',
-        title: 'Alpha Build'
+        root_session_id: 's-aa',
+        title: 'Alpha Admin'
       }),
       group({
         latest_question_at: 300,
-        questions: [question({ created: 300, id: 'q-u1', question: 'Untitled ask?', session_id: 's-u' })],
+        project_id: '',
+        project_name: '',
+        questions: [question({ created: 300, id: 'q-u1', question: 'Loose ask?', session_id: 's-u' })],
         root_session_id: 's-u',
-        title: ''
+        title: 'Standalone'
       })
     ]
 
     const api = fakeApi({
       listAll: vi.fn(async () => ({
-        data: { ok: true, sessions: groups, total_open: 4 },
+        data: { ok: true, sessions: groups, total_open: 5 },
         status: 200
       }))
     })
@@ -106,28 +122,52 @@ describe('AllQuestionsPage', () => {
     const onOpenSession = vi.fn()
     const { container } = render(<AllQuestionsPage onOpenSession={onOpenSession} />)
 
-    await waitFor(() => expect(screen.getByText('4 open questions across 3 sessions')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('5 open questions across 4 sessions')).toBeTruthy())
 
-    const sectionOrder = () =>
+    const projectOrder = () =>
+      [...container.querySelectorAll<HTMLElement>('[data-project-group]')].map(el => el.dataset.projectGroup)
+
+    const sessionOrder = () =>
       [...container.querySelectorAll<HTMLElement>('[data-session-group]')].map(el => el.dataset.sessionGroup)
 
-    // Default: sorted by session title (titled A-Z first, untitled last).
-    expect(sectionOrder()).toEqual(['s-a', 's-z', 's-u'])
+    // Default: Project (A-Z, No project last) -> Session (A-Z).
+    expect(projectOrder()).toEqual(['proj-a', 'proj-z', '__no_project__'])
+    expect(sessionOrder()).toEqual(['s-aa', 's-ab', 's-z', 's-u'])
 
-    fireEvent.click(screen.getByRole('button', { name: 'Newest' }))
-    expect(sectionOrder()).toEqual(['s-u', 's-z', 's-a'])
+    // Project header displays aggregate count (3 for Alpha Project).
+    const alphaHeader = container.querySelector('[data-project-toggle="proj-a"]')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Most open' }))
-    expect(sectionOrder()).toEqual(['s-a', 's-z', 's-u'])
+    expect(alphaHeader?.textContent).toContain('Alpha Project')
+    expect(alphaHeader?.textContent).toContain('3')
 
-    // Filter by question text.
-    fireEvent.change(screen.getByPlaceholderText('Filter sessions or questions…'), { target: { value: 'cache' } })
-    expect(sectionOrder()).toEqual(['s-a'])
+    // Collapsing a session hides its questions while keeping its header.
+    fireEvent.click(container.querySelector('[data-session-toggle="s-aa"]')!)
+    expect(screen.queryByText('Enable Alpha cache?')).toBeNull()
+    fireEvent.click(container.querySelector('[data-session-toggle="s-aa"]')!)
     expect(screen.getByText('Enable Alpha cache?')).toBeTruthy()
-    expect(screen.queryByText('Pick Alpha DB?')).toBeNull()
+
+    // Collapsing a project hides its sessions while keeping the project header + count.
+    fireEvent.click(alphaHeader!)
+    expect(container.querySelector('[data-session-group="s-aa"]')).toBeNull()
+    fireEvent.click(alphaHeader!)
+    expect(container.querySelector('[data-session-group="s-aa"]')).toBeTruthy()
+
+    // Newest sort orders projects and sessions by latest open question first.
+    fireEvent.click(screen.getByRole('button', { name: 'Newest' }))
+    expect(projectOrder()).toEqual(['__no_project__', 'proj-z', 'proj-a'])
+    expect(sessionOrder()).toEqual(['s-u', 's-z', 's-ab', 's-aa'])
+
+    // Filter by question text narrows to the matching project and session.
+    fireEvent.change(screen.getByPlaceholderText('Filter projects, sessions, or questions…'), {
+      target: { value: 'cache' }
+    })
+    expect(projectOrder()).toEqual(['proj-a'])
+    expect(sessionOrder()).toEqual(['s-aa'])
+    expect(screen.getByText('Enable Alpha cache?')).toBeTruthy()
+    expect(screen.queryByText('Pick Alpha A?')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Open chat' }))
-    expect(onOpenSession).toHaveBeenCalledWith('s-a')
+    expect(onOpenSession).toHaveBeenCalledWith('s-aa')
   })
 
   it('opens a question from a non-focused session inline and submits its answer', async () => {
@@ -165,7 +205,15 @@ describe('AllQuestionsPage', () => {
       listAll: vi.fn(async () => ({
         data: {
           ok: true,
-          sessions: [group({ questions: [row], root_session_id: 'other-session', title: 'Worker Session' })],
+          sessions: [
+            group({
+              project_id: 'p1',
+              project_name: 'Hermes Improvement',
+              questions: [row],
+              root_session_id: 'other-session',
+              title: 'Worker Session'
+            })
+          ],
           total_open: 1
         },
         status: 200

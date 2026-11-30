@@ -10,12 +10,9 @@
 import {
   Badge,
   Button,
-  cn,
   Codicon,
   type HermesPlugin,
   host,
-  PALETTE_AREA,
-  type PaletteContribution,
   PANES_AREA,
   type PluginContext,
   type RouteContribution,
@@ -25,7 +22,6 @@ import {
   SIDEBAR_NAV_AREA,
   type SidebarNavContribution,
   STATUS_STACK_AREAS,
-  STATUSBAR_AREAS,
   Tip,
   type TitlebarTool,
   TOOL_CARD_RENDERER_AREA,
@@ -202,31 +198,6 @@ export function SessionQuestionsMarker({ sessionId }: SessionRowSlotProps): Reac
           <span className="text-[0.625rem] leading-none font-medium text-amber-400 tabular-nums">{count}</span>
         ) : null}
       </span>
-    </Tip>
-  )
-}
-
-function QuestionsStatusbarCount({ onOpenAll }: { onOpenAll: () => void }): ReactNode {
-  const total = useValue($totalOpenCount)
-
-  if (total <= 0) {
-    return null
-  }
-
-  return (
-    <Tip label={text.allPage.statusbarTip(total)}>
-      <button
-        className={cn(
-          'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem] tabular-nums transition-colors',
-          'text-amber-500 hover:bg-(--chrome-action-hover)'
-        )}
-        data-testid="session-questions-statusbar-count"
-        onClick={onOpenAll}
-        type="button"
-      >
-        <RaisedHandIcon size={12} />
-        <span>{total}</span>
-      </button>
     </Tip>
   )
 }
@@ -559,26 +530,6 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
       } satisfies SidebarNavContribution,
       id: 'nav',
       order: 45
-    })
-  )
-  disposers.push(
-    ctx.register({
-      area: STATUSBAR_AREAS.right,
-      id: 'count',
-      order: 75,
-      render: () => <QuestionsStatusbarCount onOpenAll={openAllQuestions} />
-    })
-  )
-  disposers.push(
-    ctx.register({
-      area: PALETTE_AREA,
-      data: {
-        id: 'session-questions.openAll',
-        keywords: ['questions', 'open', 'all', 'pending', 'sessions'],
-        label: text.allPage.paletteLabel,
-        run: openAllQuestions
-      } satisfies PaletteContribution,
-      id: 'open-all'
     })
   )
 

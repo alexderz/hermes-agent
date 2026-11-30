@@ -77,6 +77,7 @@ import json
 import logging
 import sys
 import threading
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
@@ -388,6 +389,7 @@ def _session_record(db: Any, session_id: str) -> Any:
 def _session_meta(db: Any, candidates: tuple[str, ...]) -> dict[str, Any]:
     title = ""
     source = ""
+    cwd = ""
     archived = False
     pinned = False
     seen: set[str] = set()
@@ -408,15 +410,40 @@ def _session_meta(db: Any, candidates: tuple[str, ...]) -> dict[str, Any]:
             rec_source = getattr(rec, "source", None)
             if isinstance(rec_source, str) and rec_source.strip():
                 source = rec_source.strip()
+        if not cwd:
+            rec_cwd = getattr(rec, "cwd", None)
+            if isinstance(rec_cwd, str) and rec_cwd.strip():
+                cwd = rec_cwd.strip()
         if bool(getattr(rec, "pinned", False)):
             pinned = True
     if first_record is not None:
         archived = bool(getattr(first_record, "archived", False))
-    return {"title": title, "source": source, "archived": archived, "pinned": pinned}
+    return {"title": title, "source": source, "cwd": cwd, "archived": archived, "pinned": pinned}
+
+
+def _resolve_projects_for_cwds(cwds: Iterable[str], profile_home: str) -> dict[str, tuple[str, str]]:
+    """Map non-empty cwds to ``(project_id, project_name)`` via the profile's ``projects.db``."""
+    unique_cwds = [c for c in dict.fromkeys(cwds) if c]
+    if not unique_cwds:
+        return {}
+    db_path = Path(profile_home) / "projects.db"
+    if not db_path.exists():
+        return {}
+    resolved: dict[str, tuple[str, str]] = {}
+    try:
+        from hermes_cli import projects_db as pdb
+        with pdb.connect_closing(db_path=db_path) as conn:
+            for cwd in unique_cwds:
+                project = pdb.project_for_path(conn, cwd)
+                if project is not None:
+                    resolved[cwd] = (str(project.id), str(project.name or "").strip())
+    except Exception:
+        LOGGER.debug("session-questions project lookup skipped", exc_info=True)
+    return resolved
 
 
 def _group_open_questions_by_session(rows: list[dict[str, Any]], profile_home: str) -> list[dict[str, Any]]:
-    """Group open questions by durable lineage root and enrich with session titles."""
+    """Group open questions by durable lineage root and enrich with project and session titles."""
     if not rows:
         return []
     unique_sids = list(dict.fromkeys(str(row["session_id"]) for row in rows))
@@ -440,7 +467,11 @@ def _group_open_questions_by_session(rows: list[dict[str, Any]], profile_home: s
         for sid in unique_sids:
             roots[sid] = sid
             tips[sid] = sid
-            meta_by_root[sid] = {"title": "", "source": "", "archived": False, "pinned": False}
+            meta_by_root[sid] = {"title": "", "source": "", "cwd": "", "archived": False, "pinned": False}
+
+    projects_by_cwd = _resolve_projects_for_cwds(
+        (meta.get("cwd", "") for meta in meta_by_root.values()), profile_home
+    )
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -449,12 +480,15 @@ def _group_open_questions_by_session(rows: list[dict[str, Any]], profile_home: s
 
     sessions: list[dict[str, Any]] = []
     for root, group_rows in grouped.items():
-        meta = meta_by_root.get(root, {"title": "", "source": "", "archived": False, "pinned": False})
+        meta = meta_by_root.get(root, {"title": "", "source": "", "cwd": "", "archived": False, "pinned": False})
+        project_id, project_name = projects_by_cwd.get(meta.get("cwd", ""), ("", ""))
         latest_created = max((float(item.get("created") or 0.0) for item in group_rows), default=0.0)
         sessions.append({
             "session_id": tips.get(root, group_rows[-1]["session_id"]),
             "root_session_id": root,
             "title": meta["title"],
+            "project_id": project_id,
+            "project_name": project_name,
             "source": meta["source"],
             "archived": meta["archived"],
             "pinned": meta["pinned"],
@@ -464,6 +498,8 @@ def _group_open_questions_by_session(rows: list[dict[str, Any]], profile_home: s
         })
 
     sessions.sort(key=lambda item: (
+        0 if item["project_name"] else 1,
+        item["project_name"].casefold(),
         0 if item["title"] else 1,
         item["title"].casefold() if item["title"] else item["root_session_id"].casefold(),
         item["root_session_id"],

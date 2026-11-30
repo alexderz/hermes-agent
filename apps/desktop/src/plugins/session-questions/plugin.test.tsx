@@ -503,7 +503,7 @@ describe('register', () => {
     expect(env.togglePane).toHaveBeenCalledWith(FULL_PANE)
   })
 
-  it('registers the Hermes-wide Questions page, sidebar nav, palette action, and statusbar count', async () => {
+  it('registers the Hermes-wide Questions page and left sidebar nav link only', () => {
     resetQuestionsState()
 
     const env = setup([question({ id: 'q1' })], {
@@ -517,16 +517,7 @@ describe('register', () => {
       label: 'Questions',
       path: '/questions'
     })
-    expect(env.registrations.has(`${PALETTE_AREA}\u0000open-all`)).toBe(true)
-
-    const statusbar = env.registrations.get(`${STATUSBAR_AREAS.right}\u0000count`)
-    const renderStatusbar = statusbar?.render
-
-    expect(renderStatusbar).toBeTruthy()
-    render(renderStatusbar?.())
-
-    await waitFor(() => expect(screen.getByTestId('session-questions-statusbar-count').textContent).toBe('2'))
-    screen.getByTestId('session-questions-statusbar-count').click()
-    expect(env.navigate).toHaveBeenCalledWith('/questions')
+    expect(env.registrations.has(`${PALETTE_AREA}\u0000open-all`)).toBe(false)
+    expect(env.registrations.has(`${STATUSBAR_AREAS.right}\u0000count`)).toBe(false)
   })
 })

@@ -70,6 +70,8 @@ export interface SessionQuestionGroup {
   latest_question_at: number
   open_count: number
   pinned: boolean
+  project_id?: string
+  project_name?: string
   questions: QuestionRow[]
   root_session_id: string
   session_id: string

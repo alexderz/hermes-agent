@@ -604,16 +604,17 @@ def test_withdraw_and_submit_broadcast_open_counts_changed(client, store, api, m
     assert broadcasts == [("session-questions", "questions.open_counts_changed", {"session_id": "s1"})]
 
 
-def test_list_all_groups_by_lineage_and_sorts_by_session_title(client, store, monkeypatch):
+def test_list_all_groups_by_lineage_and_sorts_by_project_then_session(client, store, monkeypatch):
     _register(store, session_id="s-zeta", question="Zeta question?")
     _register(store, session_id="tip-alpha", question="Alpha second?")
     _register(store, session_id="root-alpha", question="Alpha first?")
     _register(store, session_id="s-untitled", question="Untitled question?")
 
     class _FakeRecord:
-        def __init__(self, title=None, source="local", archived=False, pinned=False):
+        def __init__(self, title=None, source="local", cwd="", archived=False, pinned=False):
             self.title = title
             self.source = source
+            self.cwd = cwd
             self.archived = archived
             self.pinned = pinned
 
@@ -630,10 +631,10 @@ def test_list_all_groups_by_lineage_and_sorts_by_session_title(client, store, mo
     class _FakeSessions:
         def get(self, sid):
             return {
-                "tip-alpha": _FakeRecord(title="Alpha Session", pinned=True),
-                "root-alpha": _FakeRecord(title="Alpha Session"),
-                "s-zeta": _FakeRecord(title="Zeta Session", source="telegram"),
-                "s-untitled": _FakeRecord(title=""),
+                "tip-alpha": _FakeRecord(title="Alpha Session", cwd="/proj/beta", pinned=True),
+                "root-alpha": _FakeRecord(title="Alpha Session", cwd="/proj/beta"),
+                "s-zeta": _FakeRecord(title="Zeta Session", source="telegram", cwd="/proj/alpha"),
+                "s-untitled": _FakeRecord(title="", cwd=""),
             }.get(sid)
 
     class _FakeDb:
@@ -645,21 +646,43 @@ def test_list_all_groups_by_lineage_and_sorts_by_session_title(client, store, mo
         yield _FakeDb()
 
     import persistence_assembly
+    from hermes_cli import projects_db as pdb
 
     monkeypatch.setattr(persistence_assembly, "open_persistence_reader", _fake_reader)
+    (store.home / "projects.db").touch()
+
+    class _FakeProject:
+        def __init__(self, pid, name):
+            self.id = pid
+            self.name = name
+
+    @contextmanager
+    def _fake_projects_conn(db_path=None):
+        yield object()
+
+    monkeypatch.setattr(pdb, "connect_closing", _fake_projects_conn)
+    monkeypatch.setattr(pdb, "project_for_path", lambda _conn, cwd: {
+        "/proj/alpha": _FakeProject("p-alpha", "Alpha Project"),
+        "/proj/beta": _FakeProject("p-beta", "Beta Project"),
+    }.get(cwd))
 
     response = _post(client, "/questions/list-all", {})
     assert response.status_code == 200
     payload = response.json()
     assert payload["ok"] is True
     assert payload["total_open"] == 4
-    assert [s["title"] for s in payload["sessions"]] == ["Alpha Session", "Zeta Session", ""]
-    assert [s["root_session_id"] for s in payload["sessions"]] == ["root-alpha", "s-zeta", "s-untitled"]
-    assert payload["sessions"][0]["session_id"] == "tip-alpha"
-    assert payload["sessions"][0]["pinned"] is True
-    assert payload["sessions"][0]["open_count"] == 2
-    assert [q["question"] for q in payload["sessions"][0]["questions"]] == ["Alpha second?", "Alpha first?"]
-    assert payload["sessions"][1]["source"] == "telegram"
+    assert [(s["project_name"], s["title"]) for s in payload["sessions"]] == [
+        ("Alpha Project", "Zeta Session"),
+        ("Beta Project", "Alpha Session"),
+        ("", ""),
+    ]
+    assert [s["root_session_id"] for s in payload["sessions"]] == ["s-zeta", "root-alpha", "s-untitled"]
+    assert payload["sessions"][1]["session_id"] == "tip-alpha"
+    assert payload["sessions"][1]["pinned"] is True
+    assert payload["sessions"][1]["open_count"] == 2
+    assert [q["question"] for q in payload["sessions"][1]["questions"]] == ["Alpha second?", "Alpha first?"]
+    assert payload["sessions"][0]["source"] == "telegram"
+    assert payload["sessions"][0]["project_id"] == "p-alpha"
 
     bad = _post(client, "/questions/list-all", {"session_id": "s-zeta"})
     assert bad.status_code == 400
