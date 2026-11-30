@@ -4,7 +4,7 @@
 - HLD: [hld.md](hld.md)
 - Trial proof: [poc/poc.md](poc/poc.md)
 - Tickets this LLD covers: Slice items DMT-1 through DMT-6 (tracked in external project tracker)
-- Date: `2026-11-30`
+- Date: `2026-11-30` (Rev 2 — Security Gate hardening applied)
 
 Trial proof is frozen at `79/79` (`trial_1` 21/21, `trial_2` 21/21, `trial_3` 37/37, each `EXIT=0`) on mcp `2.3.0`. `docs/delegated-mcp-tools/poc/` is disposable evidence. Product code does not import it.
 
@@ -33,7 +33,7 @@ Item ids map to branch names in [Land](#land). Build one item at a time. Later i
 
 | File | Change |
 | --- | --- |
-| `agent/conversation_loop.py` | `_delegated_runtime_turn` wraps `spec.run_turn(...)` in `try` / `finally`, issues and revokes the lease, and runs the narrow epilogue. |
+| `agent/conversation_loop.py` | `_delegated_runtime_turn` wraps `spec.run_turn(...)` in `try` / `finally`, with a nested `finally` that always revokes even if stdio `lease_clear` raises. Runs the narrow epilogue. |
 | `agent/delegated_runtime.py` | Optional `lease_host_id` only, as above. `t3_delegated` sets it. `codex_app_server` leaves it `None`. |
 | `tests/agent/test_delegated_runtime_envelope.py` *(new)* | Success, exception, interrupt, and fallback. Epilogue calls `post_llm_call`, drains delegate completions, and does not call `finalize_turn`. Fallback skips the epilogue and still revokes. |
 
@@ -41,18 +41,18 @@ Item ids map to branch names in [Land](#land). Build one item at a time. Later i
 
 | File | Change |
 | --- | --- |
-| `agent/transports/delegated_mcp_uds.py` *(new)* | Parent listener, peer-uid check, bootstrap handshake, JSON-line frames, single bridge thread, per-agent dispatch lock, lease push/clear. |
+| `agent/transports/delegated_mcp_uds.py` *(new)* | Parent listener, symlink-safe `0700`/`0600` setup, per-child bootstrap, peer-uid check, unicast `lease_set`/`lease_clear`, per-agent worker, dispatch lock, post-revoke re-check. |
 | `agent/transports/hermes_tools_mcp_server.py` | Register the existing 19 tools through `mcp_schema` (stop using `_signature_from_schema` for `tools/list`). When the parent socket is reachable, also register the session tools. Update the instruction string to the surface actually registered. |
 | `agent/transports/codex_app_server.py` | Extend the existing MCP-server-only env channel (`mcp_servers.hermes-tools.env.*`) with `HERMES_DELEGATED_MCP_SOCKET` and `HERMES_DELEGATED_MCP_BOOTSTRAP`. |
 | `agent/codex_runtime.py` | Keep the Codex process environment, the harness shell, and the model prompt free of the socket path, the bootstrap secret, and the turn lease. No HTTP lease marker on this runtime. |
-| `tests/agent/test_delegated_mcp_uds.py` *(new)* | Modes `0700` / `0600`, wrong secret, uid mismatch, lease rotation on one long-lived child, spoofed `session_id`, parent env hygiene, no gateway, watchdog timeout. |
+| `tests/agent/test_delegated_mcp_uds.py` *(new)* | `lstat` modes, symlink refusal, uid match, per-child bootstrap, unicast lease frames, `session_mismatch`, no lease env var, watchdog releases another agent's worker. |
 | `tests/agent/test_hermes_tools_mcp_server.py` | Session tools absent when no parent answers. Existing 19 tools still listed. Nested schema on a session tool. Instruction string matches the registered set. |
 
 ### DMT-4 — Opted-in Streamable HTTP
 
 | File | Change |
 | --- | --- |
-| `agent/transports/hermes_tools_http.py` | Token-record fields `local`, `allow_session_leases`, `session_allowed_tools`. `tools/list` filtering. Two-factor `tools/call`. Extended parameter whitelist. Audit redaction of `X-Hermes-Turn-Lease`. In-process broker hook. Standalone entry stays on the five Slice 1 tools. |
+| `agent/transports/hermes_tools_http.py` | Token-record fields `local`, `allow_session_leases`, `session_allowed_tools`. Live `is_local_t3_target` re-check on `tools/list` and session `tools/call`. Two-factor `tools/call`. Extended parameter whitelist. Audit redaction of `X-Hermes-Turn-Lease`. In-process broker hook. Standalone entry stays on the five Slice 1 tools. |
 | `gateway/hermes_tools_http_lifecycle.py` | Start the HTTP server inside the gateway process and pass the in-process broker. Do not fork a worker pool that would split the lease table. |
 | `tests/agent/test_hermes_tools_http.py` | Extend the Slice 1 suite. New cases live beside the existing 401 / 421 / 413 / allowlist tests and must keep those tests green. |
 
@@ -63,12 +63,12 @@ Item ids map to branch names in [Land](#land). Build one item at a time. Later i
 | `plugins/t3-provider/runtime.py` | Stop discarding `turn_id` (`del turn_id` in `_run_turn_async` goes away). Prepend the lease marker only under the fail-closed rule in [Stock T3 carriage](#stock-t3-carriage-fail-closed). |
 | `plugins/t3-provider/cli.py` | `hermes t3 tools-token create`, new `update`, and `list`. Refuse `--allow-session-leases` unless the host is local. |
 | `plugins/t3-provider/config.py` | No new `config.yaml` key. Export the code constant `LEASE_AWARE_INSTANCE_IDS` (or re-export it from `runtime.py`). CLI calls `is_local_t3_target`. |
-| `plugins/t3-provider/assets/acp_mcp_shim.py` | Per-process `127.0.0.1` proxy, `session/new` / `load` / `resume` rewrite, `session/prompt` strip, header injection, lease clear. |
+| `plugins/t3-provider/assets/acp_mcp_shim.py` | Per-process `127.0.0.1` proxy with a per-ACP-session 256-bit secret path, `session/new` / `load` / `resume` rewrite, strict marker strip, header injection keyed by that path, lease clear. |
 | `plugins/t3-provider/assets/hermes-mcp-ext.ts` | `jsonSchemaToTypeBox` `enum` branch. Input hook strips the marker and sets `X-Hermes-Turn-Lease`. |
 | `plugins/t3-provider/tests/test_runtime.py` | Marker injected only for lease-aware local opted-in hosts. `turn_id` survives. Remote and non-shim hosts receive the original text. |
 | `plugins/t3-provider/tests/test_cli.py` | Local flag accepted. Remote flag refused. `list` prints no hash and no token. |
-| `plugins/t3-provider/tests/test_acp_mcp_shim.py` | Rewrite, strip, inject, clear, Host/peer rejection, upstream pinned to `HERMES_TOOLS_URL`. |
-| `plugins/t3-provider/tests/test_hermes_mcp_ext.ts` *(new, run with `node`)* | `enum` union, optional integer `timeout`, marker stripped, header set, token absent from thrown errors. |
+| `plugins/t3-provider/tests/test_acp_mcp_shim.py` | Per-session secret path, `404` on a wrong path, non-empty `Origin` rejected, strip rules, per-session lease injection, upstream pinned to `HERMES_TOOLS_URL`. |
+| `plugins/t3-provider/tests/test_hermes_mcp_ext.ts` *(new, run with `node`)* | `enum` union, optional integer `timeout`, leading-line marker only, header set, lease cleared on completion, cancel, error, disconnect, and process exit. Token absent from thrown errors. |
 
 ### DMT-6 — Operator doc and non-regression notes
 
@@ -135,9 +135,9 @@ def derive_caller_kind(agent: Any) -> str: ...
 
 `validate_lease` does not pop and does not revoke. A refusal leaves the lease in the table, except `parent_gone`, which drops that row.
 
-Checks, in order, all under the lock for the lookup and then on a snapshot:
+Checks, in order. The scan in step 1 holds the lock. Steps 2–5 run on the matched snapshot.
 
-1. `token` is a `str`, length ≤ 128, and present in the table. Otherwise `unknown_token`. Compare the stored token to the presented token with `hmac.compare_digest` before accepting the row.
+1. Constant-time lookup. `token` must be a `str` of length ≤ 128. Under the lock, `hmac.compare_digest` the presented token against every active row's token and do not return on the first match. After that full scan, also `hmac.compare_digest` the presented token against a fixed 43-character dummy (`_DUMMY_LEASE`, the shape of `secrets.token_urlsafe(32)`, not a live lease). The dummy compare runs on hit, miss, and empty table. A miss, a non-string, or an over-long token is `unknown_token`. A single match continues with that row.
 2. `expected_home_key` defaults to `hermes_home_key()` of the validating thread when the argument is `None`. Mismatch → `other_profile`, lease left unspent.
 3. `expected_host_id` must equal `lease.host_id`. Mismatch → `other_host`, lease left unspent.
 4. `agent_ref()` is `None` → `parent_gone`, drop the row.
@@ -153,17 +153,30 @@ Checks, in order, all under the lock for the lookup and then on a snapshot:
 
 #### `caller_kind`
 
-Closed set: `operator`, `subagent`, `fork`, `cron`, `oneshot`. The model, the MCP client, and turn metadata cannot set it. `derive_caller_kind` reads agent attributes and the same probes `plugins/session-roles/tool.py` `require_operator` uses (`in_delegated_child`, `fork_origin`, `current_cron_execution`, `turn_origin`, `session_source`, and the session record). First match wins, most restricted first:
+Closed set: `operator`, `subagent`, `fork`, `cron`, `oneshot`. The model, the MCP client, and turn metadata cannot set it.
 
-| Kind | Predicate (any one is enough) |
+`derive_caller_kind` runs on the turn thread, inside that turn's `contextvars` (the context `issue_lease` copies). It reads `in_delegated_child`, `fork_origin`, `current_cron_execution`, `turn_origin`, and `session_source` from that turn context. It does not read `plugins/session-roles/tool.py` `installed_context()` or the process-global `_CTX`. It does not call `_call`. `_call` swallows exceptions and can fail open. Each probe is a direct call. Any exception classifies the turn as `oneshot`.
+
+Classification is a closed OR of those context probes and the session-record probes `require_operator` uses. Context probes run even when `sessions.get(session_id)` returns `None`. A missing DB row is not `operator` when any context probe is blocked.
+
+Context probes, most restricted first. Return at the first match:
+
+| Kind | Probe |
 | --- | --- |
-| `subagent` | `int(getattr(agent, "_delegate_depth", 0) or 0) > 0` (this is `side_question_lease.is_unattended_turn`'s depth clause). Context `in_delegated_child()` is true. Session record `source == "subagent"`, or `lineage_kind` is `SessionLineageKind.DELEGATE`, or `model_config["_delegate_from"]` is set. |
-| `fork` | `getattr(agent, "_persist_disabled", False)` is true (`is_unattended_turn`). Context `fork_origin()` is truthy. |
-| `cron` | `getattr(agent, "platform", None) == "cron"` (`is_unattended_turn`). Context `current_cron_execution()` is not `None`. Session record `source == "cron"`. |
-| `oneshot` | `getattr(agent, "_oneshot_session", None) is True`. Context `turn_origin()` is not `None`. Session `source` is one of `oneshot`, `kanban`, `tool`, `a2a`, `webhook` (the rest of `require_operator`'s blocked sources). Session `chat_type` is outside `{None, "", "dm", "private"}`. `session_id` is missing or blank. Any probe raises. |
-| `operator` | None of the above, and `session_id` is a non-empty string, and every probe returned cleanly. |
+| `subagent` | `int(getattr(agent, "_delegate_depth", 0) or 0) > 0`, or turn-context `in_delegated_child()` is true |
+| `fork` | `getattr(agent, "_persist_disabled", False)` is true, or turn-context `fork_origin()` is truthy |
+| `cron` | `getattr(agent, "platform", None) == "cron"`, or turn-context `current_cron_execution()` is not `None` |
+| `oneshot` | Turn-context `turn_origin()` is not `None`. Turn-context `session_source()` is in `{"kanban", "tool", "oneshot", "a2a"}`. `getattr(agent, "_oneshot_session", None) is True`. `session_id` is missing or blank. Any probe raises. |
 
-`kanban`, `tool`, `a2a`, and `webhook` are not members of the closed set. They land in `oneshot`, which is refused by every operator gate. An uncertain probe is `oneshot`, matching `require_operator` treating a failed record read as blocked. `derive_caller_kind` never returns a value outside `CALLER_KINDS`.
+Record probes run only when every context probe returned clean. One direct `sessions.get(session_id)`, no `_call`:
+
+| Kind | Record fact |
+| --- | --- |
+| `subagent` | `source == "subagent"`, or `lineage_kind` is `SessionLineageKind.DELEGATE`, or `model_config["_delegate_from"]` is set |
+| `cron` | `source == "cron"` |
+| `oneshot` | `source` is in `{"kanban", "tool", "oneshot", "a2a", "webhook"}`. `chat_type` is outside `{None, "", "dm", "private"}`. The record read raises. |
+
+A `None` row does not by itself grant `operator`. It only means no record fact matched. `operator` is returned only when every context probe is clean, `session_id` is a non-empty string, the record read did not raise, and no record fact above matched. `kanban`, `tool`, `a2a`, and `webhook` are not members of `CALLER_KINDS`; they classify as `oneshot`. `derive_caller_kind` never returns a value outside `CALLER_KINDS`. The `session_source()` check is not skipped because the DB row is missing.
 
 ### Delegated turn envelope (`agent/conversation_loop.py`)
 
@@ -204,13 +217,19 @@ def _delegated_runtime_turn(agent, s, spec):
         _delegated_epilogue(agent, s, delegated_result)
         return delegated_result
     finally:
+        # Slot clear is outside the inner finally. Notify errors must not skip revoke.
         agent._delegated_mcp_lease = None
         if lease is not None:
-            _notify_stdio_lease_clear(agent, lease)
-            revoke_lease(lease.token)
+            try:
+                try:
+                    _notify_stdio_lease_clear(agent, lease)
+                except Exception:
+                    logger.exception("delegated mcp lease_clear failed")
+            finally:
+                revoke_lease(lease.token)
 ```
 
-`finally` runs on success, on exception, on interrupt (whether `run_turn` raises or returns), and on fallback. Fallback does not inherit the lease. The generic loop's later `finalize_turn` is the one `post_llm_call` for that retry.
+The outer `finally` runs on success, on exception, on interrupt (whether `run_turn` raises or returns), and on fallback. The inner `finally` runs `revoke_lease` even when `_notify_stdio_lease_clear` raises. Fallback does not inherit the lease. The generic loop's later `finalize_turn` is the one `post_llm_call` for that retry.
 
 `_notify_stdio_lease_set` / `_notify_stdio_lease_clear` enqueue a frame on the UDS writer. They do not wait for a tool call and they do not join the bridge thread. A full queue drops the push and session tools fail closed for that turn; the turn itself continues.
 
@@ -272,53 +291,55 @@ if (Array.isArray(schema.enum) && schema.enum.length > 0) {
 
 Parent-listened Unix socket. Loopback TCP is not this front. Linux uses `SO_PEERCRED`. macOS uses `getpeereid` (`socket.getpeereid`). Both require the peer uid to equal `os.geteuid()` of the Hermes process. A mismatch closes the socket with no dispatch. Platforms without peer credentials are out of scope for session tools: the server omits them from `tools/list` and refuses the call. Do not stand up a `127.0.0.1` substitute in this slice. The Streamable HTTP server is a different process path and is not a fallback for a missing peer credential.
 
-**Filesystem.**
+**Filesystem.** Use `os.lstat` only. Never follow symlinks. Refuse a symlink at the directory or the socket path. Require `st_uid == os.geteuid()` on every existing inode this listener touches. The path is not under the workspace the harness edits.
 
-- Directory `<HERMES_HOME>/run/delegated-mcp/`, mode `0700`, created by this listener. If the directory already exists and is group- or world-accessible, do not listen and do not chmod a directory the process did not create. Session tools stay off.
-- Socket `<HERMES_HOME>/run/delegated-mcp/bridge.sock`, inode mode `0600`, bound then `chmod`. The path is not under the workspace the harness edits.
-- One listener per Hermes process (gateway or standalone CLI). Profile isolation is the lease `home_key`, not a second socket.
-- The socket stays up across turns. `finally` sends `lease_clear`. It unlinks the inode only when the process is stopping or the last listener ref drops (no connected child and no in-flight delegated turn). A crash may leave the inode; the next start unlinks a stale socket before bind.
+- Create `<HERMES_HOME>/run/delegated-mcp/` at mode `0700` only when `lstat` says it is absent. If it exists, `lstat` must show a directory, owner `os.geteuid()`, and mode `0700`. Any other mode, owner, or a symlink: do not listen, do not `chmod`, and omit session tools.
+- Bind through that directory with `O_NOFOLLOW`: `os.open(dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)` and bind the socket via `dir_fd`. Create the inode with `umask(0o177)` and `fchmod` it to `0600`, then `lstat` again and require `S_ISSOCK`, owner `os.geteuid()`, and mode `0600`. A mismatch unlinks only if that second `lstat` still proves a socket owned by `os.geteuid()`, then session tools stay off.
+- A stale socket is unlinked only when `lstat` proves `S_ISSOCK` and `st_uid == os.geteuid()`. A symlink, a regular file, or another uid is left untouched and the listener refuses to start.
+- Socket name: `<HERMES_HOME>/run/delegated-mcp/bridge.sock`. One listener per Hermes process (gateway or standalone CLI). Profile isolation is the lease `home_key`, not a second socket.
+- The socket stays up across turns. `finally` sends `lease_clear` on that child's connection. The inode is unlinked when the process stops or the last listener ref drops, under the same `lstat` rule.
 
 **Environment.** Only the MCP server process receives:
 
 | Variable | Value |
 | --- | --- |
 | `HERMES_DELEGATED_MCP_SOCKET` | Absolute socket path |
-| `HERMES_DELEGATED_MCP_BOOTSTRAP` | Process-scoped `secrets.token_urlsafe(32)` generated once at listen, never written to disk |
+| `HERMES_DELEGATED_MCP_BOOTSTRAP` | Per-child `secrets.token_urlsafe(32)`, minted at that child's spawn and registered in the parent to the spawning agent |
 
-`codex_app_server.py` passes those through the existing `-c mcp_servers.hermes-tools.env.*` channel so they exist in the MCP server environment. They are not exported into the Codex/harness process environment and they are not written into the prompt. A one-shot MCP spawn may also receive `HERMES_DELEGATED_MCP_LEASE` in that same MCP-server-only env when a turn is already active. The long-lived Codex child does not. The parent still revokes in `finally`. The HTTP Bearer never goes in this env.
+There is no `HERMES_DELEGATED_MCP_LEASE` variable. One-shot and long-lived children both receive the active lease only after `hello` succeeds, on `hello_ok` and later `lease_set`. The turn lease is never placed in process `environ`. `codex_app_server.py` passes the two variables above through the existing `-c mcp_servers.hermes-tools.env.*` channel. They are not exported into the Codex/harness process environment and they are not written into the prompt. The HTTP Bearer never goes in this env. Each child gets its own bootstrap secret. Presenting child A's secret binds the connection to child A's agent only.
 
 **Handshake and frames.** UTF-8 JSON, one object per line, `\n` delimited. Max frame size 1 MiB. A larger frame closes the connection with `frame_too_large` and no dispatch.
 
 | `type` | Direction | Fields |
 | --- | --- | --- |
 | `hello` | child → parent | `bootstrap` (secret), `pid` (informational) |
-| `hello_ok` | parent → child | `server_id` (short random id, not the secret) |
-| `lease_set` | parent → child | `lease` (token) |
-| `lease_clear` | parent → child | `lease` (token) |
+| `hello_ok` | parent → child | `server_id` (short random id, not the secret). Optional `lease` when that connection's agent already has an active lease. |
+| `lease_set` | parent → that child's connection only | `lease` (token) |
+| `lease_clear` | parent → that child's connection only | `lease` (token) |
 | `tool_call` | child → parent | `id`, `name`, `arguments` |
 | `tool_result` | parent → child | `id`, `ok`, `text` |
 | `error` | parent → child | `id` or null, `code`, `message` |
 
-The first frame must be `hello`. The parent compares `bootstrap` with `hmac.compare_digest`. A wrong secret sends `error` / `bootstrap_rejected` and closes. No tool runs before `hello_ok`.
+The first frame must be `hello`. The parent compares `bootstrap` with `hmac.compare_digest` against the per-child secrets registered at spawn (full scan, no early exit). A wrong secret sends `error` / `bootstrap_rejected` and closes. A match binds that connection to the single agent recorded for that secret. No tool runs before `hello_ok`.
 
-The child keeps one in-memory token. `lease_set` replaces it. `lease_clear` drops it only when the token matches, so a late clear of turn 1 cannot wipe turn 2's `lease_set` (Trial 2: same long-lived child, stale replay fails, the next lease works). Session-scoped `tools/call` attaches that in-memory token. After clear, a session call fails closed.
+`lease_set` and `lease_clear` are unicast to connections bound to the lease's agent. They are never written to another agent's connection. The child keeps one in-memory token. `lease_set` replaces it. `lease_clear` drops it only when the token matches, so a late clear of turn 1 cannot wipe turn 2's `lease_set` (Trial 2: same long-lived child, stale replay fails, the next lease works). Session-scoped `tools/call` attaches that in-memory token. The parent rejects the call with `session_mismatch` when the presented lease's agent is not the connection's bound agent. After clear, a session call fails closed.
 
 **Threads.**
 
 - The listener accept loop is not the turn coroutine and is not the gateway asyncio loop.
-- One bridge thread, named `delegated-mcp-bridge`, runs every session-tool body for this process's stdio front, one call at a time.
-- Each accepted connection has a reader thread and a writer lock. `lease_set` / `lease_clear` from the turn thread are enqueued (queue max 16, non-blocking). The turn thread never reads the socket and never waits for `tool_result`.
-- A watchdog returns `tool_result` `ok=false` / `tool_timeout` to the child 60 seconds after the call is accepted (`DEFAULT_CALL_TIMEOUT_S`). The watchdog does not need the tool body to return. That is what stops a tool that waits on the turn coroutine from pinning the MCP client. The turn coroutine never waits for the bridge.
-- Gateway question SSE/WS uses the loop's thread-safe schedule (`call_soon_threadsafe` or the existing publisher). The bridge does not call `Future.result()` on a coroutine that is running on the turn.
+- One demux thread, named `delegated-mcp-bridge`, reads frames and enqueues work. It does not run tool bodies.
+- Each agent has one bounded worker (one outstanding call, queue depth 1). The worker holds that agent's lock for the call. Two agents overlap (Trial 3 overlapped `todo_list` on two leases).
+- Each accepted connection has a reader and a writer lock. `lease_set` / `lease_clear` from the turn thread are enqueued (queue max 16, non-blocking) onto that connection's writer only. The turn thread never reads the socket and never waits for `tool_result`.
+- The 60s watchdog (`DEFAULT_CALL_TIMEOUT_S`) waits on a cancelable event for that call, not on a join of the bridge thread or the turn coroutine. On timeout it returns `tool_result` `ok=false` / `tool_timeout` to that child, sets the call's cancellation event, and releases `_delegated_mcp_dispatch_lock` in a `finally` on the worker. The body must observe the event at its next wait (`intercom` ask already waits at most 59s on that event). A timed-out call does not occupy the demux thread and does not block another agent's worker. The turn coroutine never waits for the bridge.
+- Gateway question SSE/WS uses the loop's thread-safe schedule (`call_soon_threadsafe` or the existing publisher). The worker does not call `Future.result()` on a coroutine that is running on the turn.
 
-**Same-agent lock.** `agent._delegated_mcp_dispatch_lock` is a non-reentrant `threading.Lock`. The bridge holds it for the tool body of that agent. HTTP workers hold the same lock, so stdio and HTTP cannot re-enter `_todo_store` or `_dispatch_delegate_task` for one agent. Two different agents may overlap (Trial 3 overlapped `todo_list` on two leases). Adapters must not call another session tool on the same agent while holding the lock. `delegate_task` is invoked through `_dispatch_delegate_task` and must not wait on the parent turn coroutine. Top-level delegation already returns when the dispatcher returns (background for depth 0). The 60s watchdog covers a body that blocks on the parent anyway.
+**Same-agent lock and post-revoke re-check.** `agent._delegated_mcp_dispatch_lock` is a non-reentrant `threading.Lock`. The worker (stdio) or the HTTP worker holds it for the tool body of that agent, so stdio and HTTP cannot re-enter `_todo_store` or `_dispatch_delegate_task` for one agent. Immediately after acquiring the lock, and before any tool body (read or write), call `validate_lease` again. If the row is gone, revoked, or `turn_id` has moved, release the lock and return public code `lease_revoked`. Do not enter the body. Adapters must not call another session tool on the same agent while holding the lock. `delegate_task` goes through `_dispatch_delegate_task` and must not wait on the parent turn coroutine. Top-level delegation already returns when the dispatcher returns (background for depth 0).
 
 **Stateless tools.** The existing 19 names in `EXPOSED_TOOLS`, including kanban's env gate, still call `handle_function_call` inside the MCP subprocess. They do not need the socket. A server whose socket env is missing, whose `hello` fails, or whose parent is down omits session tools from `tools/list` and returns `session_tool_unavailable` for those names. The 19 tools stay listed and callable. `tools/list` may retry the connect on the next list. It uses a 1 second connect budget and does not block a tool call of a stateless tool.
 
 **Instruction string.** When session tools are registered, the stdio instructions name the real session surface and state that file and shell work stays on the harness. When they are not registered, the instructions must not claim delegation or memory. The current string claims both while `EXPOSED_TOOLS` lacks them; DMT-3 corrects it.
 
-**Identity on the bridge.** The accepted connection is bound to the agent that owns the listener (one Hermes process, lease selects the agent). `validate_lease(..., expected_host_id="stdio")` runs before the adapter. A `session_id` inside `arguments` is not the session.
+**Identity on the bridge.** Spawn registers `(bootstrap secret → agent)`. `hello` binds the accepted connection to that agent only. `validate_lease(..., expected_host_id="stdio")` runs before the adapter, and again under the dispatch lock. A lease whose agent is not the bound agent is `session_mismatch`. A `session_id` inside `arguments` is not the session.
 
 **Standalone CLI.** The same listener starts inside the CLI process. No gateway process is required (Trial 2, `gateway=none`). Question tools write the store and skip SSE/WS when no gateway publisher is attached.
 
@@ -340,7 +361,7 @@ JSON booleans only. The string `"true"` is false. A missing key is false. `sessi
 
 `allowed_tools` stays a subset of the five Slice 1 names (`skills_list`, `skill_view`, `web_search`, `web_extract`, `vision_analyze`). Session tools are not members of `allowed_tools`. Putting `memory` in `allowed_tools` does not expose it.
 
-**Server fail-closed.** `allow_session_leases: true` is ignored when `local` is false or missing. A hand-edited remote record that forces the flag still lists and serves only Slice 1 (Trial 3). There is no `--local` CLI switch. `local` on the record is the result of `is_local_t3_target(host_alias, local_host_alias, base_url, explicit_local=T3HostConfig.local)`. A named remote peer is not local just because its URL is `127.0.0.1` (port forward). An unknown host is not local. Host id `stdio` is reserved and cannot be created.
+**Server fail-closed.** `allow_session_leases: true` is ignored when the JSON `local` boolean is false or missing. That JSON flag is defense in depth, not the authority. On every `tools/list` and every session `tools/call`, the server re-checks `is_local_t3_target` against the live `t3_provider` config for `record.host_id` (`t3_provider.hosts.<host_id>.local`, the configured local host alias, and `base_url`). Session tools are listed or called only when all three hold: JSON `local is True`, live `is_local_t3_target` is true, and `allow_session_leases is True`. A hand-edited `local: true` is ignored when the live host is non-local, unknown, or the config cannot be loaded. A named remote peer is not local just because its URL is `127.0.0.1` (port forward). Host id `stdio` is reserved and `hermes t3 tools-token` refuses to create it. There is no `--local` CLI switch. The CLI writes JSON `local` from the same `is_local_t3_target` check, and the server repeats that check at request time.
 
 **CLI** (`plugins/t3-provider/cli.py`):
 
@@ -357,8 +378,8 @@ Bearer only. The lease does not exist yet at MCP setup. No `X-Hermes-Turn-Lease`
 
 | Caller | Listed tools |
 | --- | --- |
-| Opted-in local Bearer (`local is True`, `allow_session_leases is True`), broker attached | The token's Slice 1 subset, then the intersection of `session_allowed_tools` with the canonical eleven, in the order below |
-| Remote, `local` false or missing, flag false, or flag true with `local` not true | The five Slice 1 tools (intersected with `allowed_tools`), same as today |
+| Bearer whose JSON `local` is true, live `is_local_t3_target(record.host_id)` is true, `allow_session_leases` is true, broker attached | The token's Slice 1 subset, then the intersection of `session_allowed_tools` with the canonical eleven, in the order below |
+| Remote, live config non-local or unknown, JSON `local` false or missing, flag false, or flag true while either locality check fails | The five Slice 1 tools (intersected with `allowed_tools`), same as today |
 | `python -m agent.transports.hermes_tools_http` (no broker argument) | The five Slice 1 tools, even if the file says opted-in |
 
 Canonical session order after the Slice 1 order: `intercom`, `memory`, `session_context`, `session_question_register`, `session_question_resolve`, `session_question_withdraw`, `session_search`, `delegate_task`, `session_role`, `cronjob_manage`, `todo_list`.
@@ -372,7 +393,7 @@ HTTP server instructions for a non-opted-in token stay the current Slice 1 text.
 | Tool class | Auth |
 | --- | --- |
 | Slice 1 (`skills_list`, `skill_view`, `web_search`, `web_extract`, `vision_analyze`) | Valid Bearer. Lease header not required. Existing URL and parameter guards unchanged. |
-| Session tool | Valid Bearer for an opted-in local token, tool in `session_allowed_tools`, and `validate_lease(header, expected_host_id=record.host_id)` success. |
+| Session tool | Valid Bearer, JSON `local is True`, live `is_local_t3_target(record.host_id)` true, `allow_session_leases` true, tool in `session_allowed_tools`, and `validate_lease(header, expected_host_id=record.host_id)` success. The same re-check runs again under the dispatch lock before the body. |
 
 Header name is exactly `X-Hermes-Turn-Lease`. Reject a header longer than 128 characters as `lease_rejected` without logging the value.
 
@@ -381,7 +402,9 @@ Public tool errors (HTTP 200 with a tool error, or a JSON-RPC error that is not 
 | Situation | Code |
 | --- | --- |
 | Session tool, header missing | `lease_required` |
-| Session tool, header present, `validate_lease` fails, or token not opted-in, or tool not in `session_allowed_tools` | `lease_rejected` |
+| Session tool, header present, `validate_lease` fails, live locality fails, token not opted-in, or tool not in `session_allowed_tools` | `lease_rejected` |
+| Lease was valid at accept and is revoked or the turn moved before the body | `lease_revoked` |
+| Stdio `tool_call` lease agent is not the connection's bound agent | `session_mismatch` |
 | Bearer missing or unknown | Existing generic `401`, before the tool, unchanged |
 | Unknown argument key | `invalid_arguments` (name the key, not the value) |
 | Operator gate or cron gate | `caller_forbidden` |
@@ -405,12 +428,13 @@ Slice 1 map is unchanged:
 
 Session tools use the allowlists in the next section. Unknown top-level keys are rejected (`invalid_arguments`), except the identity keys below, which are stripped and ignored so a spoof does not authorize and does not by itself fail the call (Trial 2 and Trial 3 ignore a model `session_id`).
 
-Identity keys, stripped whenever they are not a documented target: `session_id`, `sender`, `caller_kind`, `host_id`, `profile`.
+Identity keys, stripped whenever they are not a documented target: `session_id`, `sender`, `caller_kind`, `host_id`, `profile`, `project`, `cwd`.
 
 Targets that are kept:
 
 - `intercom.to` is the recipient. `intercom.profile` is the other profile `scope.py` already addresses. Neither is the caller.
 - `session_role.session_id` is the target session only for `action` `set` and `clear`. For every other action it is stripped.
+- `session_role.cwd` is kept only for `action` `create_session`, as the new session's workspace. Every other action strips `cwd`. `project` is always stripped.
 - `session_search.session_id` is the scroll target only when `around_message_id` is present. Otherwise it is stripped. `session_search.profile` is always stripped.
 
 Caller session, sender, profile home, project, cwd, `caller_kind`, and `host_id` come from the lease. The adapter overwrites handler `session_id` / `current_session_id` / `parent_agent` from the lease after stripping.
@@ -419,24 +443,30 @@ Caller session, sender, profile home, project, cwd, `caller_kind`, and `host_id`
 
 ### Stock T3 carriage (fail-closed)
 
-Stock T3 has no private side channel. The only carriage this slice allows is a one-line marker that a lease-aware stripper removes before the model sees the text:
+Stock T3 has no private side channel. Runtime, `acp_mcp_shim.py`, and `hermes-mcp-ext.ts` share one grammar:
 
 ```text
-<!-- hermes-turn-lease:v1:<token> -->\n
+^<!-- hermes-turn-lease:v1:([A-Za-z0-9_-]{43}) -->$
 ```
 
-`<token>` is the broker token (`token_urlsafe` alphabet). Nothing else is encoded. The host Bearer is not in the marker.
+That pattern is an optional single leading line. Nothing else is on the line. The broker token is `secrets.token_urlsafe(32)`, which is 43 characters from that alphabet. The host Bearer is not in the marker.
 
-`plugins/t3-provider/runtime.py` may prepend that line to the `launchThread` text and to a turn-starting `dispatch_message` (`start_immediately`) only when every bullet below is true:
+Adoption rules, identical in all three places:
+
+- Store only the token from a leading line that matches the grammar exactly.
+- Strip every other match of `<!-- hermes-turn-lease:v1:[A-Za-z0-9_-]{43} -->` anywhere in the text. Never store a non-leading match.
+- A leading line that does not match the 43-character grammar is stripped and not stored.
+
+`plugins/t3-provider/runtime.py` strips every marker line and every inline marker from the user-supplied text first, on every turn, including turns that will not receive a lease. A pasted marker cannot smuggle a sibling session's live token. After that strip, it may prepend one fresh leading line for this turn's token only when every bullet below is true, and only on `launchThread` text and on a turn-starting `dispatch_message` (`start_immediately`):
 
 1. `is_local_t3_target` is true for this route (`T3HostConfig.local` or the configured local host alias). A named remote peer is false even when its base URL is loopback.
-2. The token-store row for that `host_id` has `local is True` and `allow_session_leases is True`. Missing file, missing keys, or a non-bool → do not prepend.
+2. The token-store row for that `host_id` has JSON `local is True` and `allow_session_leases is True`, and the same live `is_local_t3_target(host_id)` check the HTTP server uses is true. Missing file, missing keys, a non-bool, or a live non-local/unknown host → do not prepend.
 3. `route.instance_id` is in the code frozenset `LEASE_AWARE_INSTANCE_IDS = frozenset({"antigravity-hermes", "grok-hermes", "omp-hermes"})`.
 4. `agent._delegated_mcp_lease` is present and its `turn_id` equals this call's `turn_id` (the parameter `_run_turn_async` must keep).
 
-Otherwise the text is unchanged. There is no `config.yaml` key and no CLI flag that opts a strip-free harness into the marker. Adding an instance id means shipping a stripper in the same change and editing the frozenset. `instance_map` does not inherit awareness: `antigravity` mapped to `some-other-id` does not match.
+Otherwise the outgoing text has no marker. There is no `config.yaml` key and no CLI flag that opts a strip-free harness into the marker. Adding an instance id means shipping a stripper in the same change and editing the frozenset. `instance_map` does not inherit awareness: `antigravity` mapped to `some-other-id` does not match.
 
-`steer_active` payloads are not prefixed. The stripper already holds the lease for the open prompt. A steer line must not put a fresh token into transcript text the shim will not see as `session/prompt`.
+`steer_active` payloads are stripped of any pasted marker and are not prefixed. A steer line must not carry a token. The stripper already holds the lease for the open prompt.
 
 | Harness | How it is spawned | Marker | How the header is set |
 | --- | --- | --- | --- |
@@ -454,23 +484,23 @@ Existing invariants stay: absolute non-world-writable `HERMES_SHIM_REAL_BIN`, no
 
 Additions:
 
-- On ACP start, bind a proxy to `127.0.0.1` and an ephemeral port. Refuse `0.0.0.0`, `::`, and non-loopback binds.
-- Rewrite `session/new`, `session/load`, and `session/resume` `params.mcpServers` entry `hermes-tools` so its URL is `http://127.0.0.1:<port>/mcp`. The rewritten entry carries no Authorization header and no lease. Replace, do not duplicate.
-- The proxy accepts a connection only when the peer is `127.0.0.1` and the `Host` header is `127.0.0.1` or `127.0.0.1:<port>`. Anything else is `421` and is not forwarded.
-- Upstream is the configured `HERMES_TOOLS_URL` only. The child's URL, Host, and path are not the upstream. Forward only the MCP path (the path of `HERMES_TOOLS_URL`, default `/mcp`). Do not follow redirects to another host. Strip any client `Authorization` and `X-Hermes-Turn-Lease`, then set `Authorization: Bearer <file token>` and, when a lease is stored, `X-Hermes-Turn-Lease`. This proxy is not an open proxy.
-- On `session/prompt`, parse the JSON. If the prompt text starts with the marker (first line), store the token in process memory for this ACP session and delete the marker line before forwarding to the child. The child prompt contains no lease string (Trial 3). Strip every occurrence of the marker, not only the first, so a repeated prefix cannot survive.
+- On ACP start, bind a proxy to `127.0.0.1` and an ephemeral port. Refuse `0.0.0.0`, `::`, and non-loopback binds. Loopback plus `Host` is not authentication: other local uids can read `/proc/net/tcp` and connect to `127.0.0.1`.
+- On each `session/new`, `session/load`, and `session/resume`, mint a new 256-bit path secret (`secrets.token_urlsafe(32)`) for that ACP session. Rewrite the `hermes-tools` `mcpServers` entry so its URL is `http://127.0.0.1:<port>/mcp/<session_path_secret>`. Replace, do not duplicate. The rewritten entry carries no `headers`, no Authorization, and no lease. The durable host Bearer stays in the shim process, read from the `0600` token file. It is never placed in the child `mcpServers` entry. If a child MCP client can use an owner-only `0600` Unix socket instead of HTTP, that socket is an acceptable substitute; the HTTP `mcpServers` form uses the secret path.
+- Before any upstream I/O, `hmac.compare_digest` the request path against every active session secret (full scan, no early exit). A miss is `404` and does not touch upstream. A non-empty `Origin` is `403` (or `421` if the stack already uses `421` for `Host`). Strip CORS response headers. A `Host` that is not `127.0.0.1` or `127.0.0.1:<port>` is `421`.
+- Upstream is the configured `HERMES_TOOLS_URL` only. The child's URL, Host, and path are not the upstream. Do not follow redirects to another host. Strip any client `Authorization` and `X-Hermes-Turn-Lease`, then set `Authorization: Bearer <file token>`. Set `X-Hermes-Turn-Lease` only from the lease stored for the ACP session whose secret path matched. A request on session A's path never receives session B's lease. This proxy is not an open proxy.
+- On `session/prompt`, parse the JSON and apply the shared marker grammar. Store only the leading line's token, keyed by this ACP session. Strip every marker match from the text forwarded to the child. The child prompt contains no lease string (Trial 3).
 - If `session/prompt` is not valid JSON and the raw bytes contain `<!-- hermes-turn-lease:v1:`, do not forward those bytes to the child. Return an ACP error for that message. Other malformed lines stay byte-exact, as today.
-- Clear the in-memory lease when the `session/prompt` response completes, on cancel, on child disconnect, and on shim exit. A later proxied call has no lease header until the next stripped prompt.
-- The shim never writes the token to its log, to tool results, or to stderr.
+- Clear that ACP session's in-memory lease when the `session/prompt` response completes, on cancel, on error, on child disconnect, and on shim exit. Drop the path secret when the ACP session ends. A later proxied call on that path is `404`.
+- The shim never logs the path secret, the Bearer, or the turn lease, and never writes them to tool results or stderr.
 
 #### Pi / Oh My Pi extension (`hermes-mcp-ext.ts`)
 
 - `jsonSchemaToTypeBox` gains the `enum` branch above.
-- An input hook (the extension's before-prompt / input event) strips the same marker from the user text before the model sees it, stores the token in module memory for this turn, and does not log it.
-- Every proxied `tools/call` sends `Authorization: Bearer` from `HERMES_TOOLS_TOKEN` (Slice 1) and, when a token is stored, `X-Hermes-Turn-Lease`.
-- Clear the stored token on turn end and on process exit.
-- Tool errors and `console` output must not interpolate the token.
-- With no marker, calls stay Bearer-only and Slice 1 tools keep working.
+- An input hook (the extension's before-prompt / input event) applies the shared marker grammar: store only the leading line's token, strip every marker match before the model sees the text, and do not log the token. The Bearer stays in the extension process (`HERMES_TOOLS_TOKEN`). It is not written into a child-visible header block by Hermes.
+- Every proxied `tools/call` sends `Authorization: Bearer` from `HERMES_TOOLS_TOKEN` (Slice 1) and, when a token is stored for this turn, `X-Hermes-Turn-Lease`.
+- Clear the stored lease on turn completion, cancel, error, disconnect, and process exit.
+- Tool errors and `console` output must not interpolate the token, the Bearer, or a path secret.
+- With no leading marker, calls stay Bearer-only and Slice 1 tools keep working. A non-leading marker is stripped and not stored.
 
 Codex app-server does not load this extension and does not load the shim. Its session tools are the UDS path only.
 
@@ -495,7 +525,7 @@ Timeouts sit under the 60s front cap. `intercom(action="ask")` uses 59 seconds s
 | `session_search` | `query`, `limit`, `sort`, `detail`, `after`, `before`, `exclude_session_ids`, `session_id`, `around_message_id`, `window`, `role_filter` | Profile is the lease profile. `profile` stripped. `session_id` kept only with `around_message_id`. | Any live lease. Read-only. | Returns immediately | Same. FTS5 index is the existing one. |
 | `delegate_task` | `tasks`, `action`, `subagent_id`, `message`, plus compat `goal`, `context`, `images`, `max_iterations`, `output_schema`, `role` | `parent_agent` is the lease agent. Hidden task fields `acp_command` and `acp_args` are stripped before dispatch. | Any live lease. Depth, `DELEGATE_BLOCKED_TOOLS`, and the delegation model stay inside `_dispatch_delegate_task`. | Returns when the dispatcher returns. | Completion during `run_turn` uses the runtime steer/dispatch intake. Completion at return is the epilogue drain. |
 | `session_role` | `action`, `name`, `content`, `session_id`, `title`, `cwd`, `model`, `provider`, `icon`, `icon_hint`, `auto_icon` | Caller checked with `require_operator(lease.session_id)`. Argument `session_id` is the target only for `set` and `clear`. | `list` / `get`: any live lease. `write` / `set` / `clear` / `create_session`: `caller_kind == "operator"` before the body, then `require_operator`. | Returns immediately | Same. |
-| `cronjob_manage` | Existing schema keys: `action`, `job_id`, `prompt`, `schedule`, `name`, `repeat`, `deliver`, `failure_deliver`, `skills`, `paused`, `paused_reason`, `pinned`, `catch_up`, `wrap_response`, `script`, `monitor`, `no_agent`, `context_from`, `continuity`, `enabled_toolsets`, `workdir`, `timezone`, `attach_to_session`. Not `model`, `provider`, or `base_url`. | `session_id` keyword to the handler is the lease session. Client `session_id` stripped. | `caller_kind == "operator"` and the front is local stdio or opted-in local HTTP. `subagent`, `fork`, `cron`, `oneshot`, remote, and non-opted-in are `caller_forbidden`. | Returns immediately | Same gate. Jobs are the existing persistent cron jobs. |
+| `cronjob_manage` | Existing schema keys: `action`, `job_id`, `prompt`, `schedule`, `name`, `repeat`, `deliver`, `failure_deliver`, `skills`, `paused`, `paused_reason`, `pinned`, `catch_up`, `wrap_response`, `script`, `monitor`, `no_agent`, `context_from`, `continuity`, `enabled_toolsets`, `workdir`, `timezone`, `attach_to_session`. Not `model`, `provider`, or `base_url`. | `session_id` keyword to the handler is the lease session. Client `session_id`, `project`, and `cwd` stripped. | `caller_kind == "operator"`, then `require_operator(lease.session_id)` before any write, and the front is local stdio or opted-in local HTTP. `subagent`, `fork`, `cron`, `oneshot`, remote, and non-opted-in are `caller_forbidden`. | Returns immediately | Same gate. Jobs are the existing persistent cron jobs. |
 | `todo_list` | `todos`, `merge` | That agent's `_todo_store`. Client `session_id` stripped. | Any live lease for that agent | Returns immediately. Serialized per agent. | Same store. |
 
 #### `intercom` ask receipt
@@ -547,11 +577,11 @@ SESSION_CONTEXT_PARAMETERS = {
 
 `session_question_register` uses the existing schema from `plugins/session-questions`: `questions[]` with `question` required, `choices`, `multi_select`, `explanation`, `recommendation`, `choice_explanations`, `secret_kind` enum `"" | secret_env | secret_file`, `secret_facts` as public facts only, `idempotency_key`. Caps stay `clarify_question_base_v1()` `max_questions` and `max_choices`.
 
-`session_question_resolve` and `session_question_withdraw` allow only `question_id` and `source`. Any other key whose value is not `None`, `""`, `[]`, or `{}` is `secret_refused`, matching `_carries_value`. The error does not echo the value. These tools do not accept a raw secret. Capture stays on the deferred clarify path.
+`session_question_resolve` and `session_question_withdraw` allow only `question_id` and `source`. `source` is a closed enum: `chat`, `ui`, `cli`, `tool`. Any other `source` is `invalid_arguments`. Any other key whose value is not `None`, `""`, `[]`, or `{}` is `secret_refused`. Every string parameter, including `question_id` and `source`, also runs through the `HERMES_REDACT_SECRETS` secret-pattern detector. A non-empty string the detector flags is `secret_refused`, even when the key is allowed. The error does not echo the value. These tools do not accept a raw secret. Capture stays on the deferred clarify path.
 
 #### `session_search`
 
-Discovery and browse run in the lease profile only. A client `profile` cannot open another profile database. A client `session_id` without `around_message_id` does not widen the query. Scroll (`session_id` plus `around_message_id`) is the existing read-inside-one-session shape and still uses the lease profile's database.
+Discovery and browse run in the lease profile only. A client `profile` cannot open another profile database. A client `session_id` without `around_message_id` does not change the caller and does not add an extra authorization scope. The tool's own results are still a profile-scoped cross-session read of non-hidden sessions, including for `subagent` and `oneshot` (see Trust boundaries). Scroll (`session_id` plus `around_message_id`) reads that one session inside the lease profile's database. Caller identity stays the lease.
 
 #### `delegate_task` and `todo_list`
 
@@ -559,7 +589,7 @@ Discovery and browse run in the lease profile only. A client `profile` cannot op
 
 #### `session_role` and `cronjob_manage`
 
-The adapter checks `caller_kind == "operator"` before `handle_session_role` or the cron handler. `require_operator(lease.session_id)` still runs inside the role tool for mutations. Both checks must pass. A `subagent` lease is `caller_forbidden` for role mutations and for every `cronjob_manage` action (Trial 3, and the real `session_role` path).
+The adapter checks `caller_kind == "operator"` before `handle_session_role` mutations and before every `cronjob_manage` action. It then calls `require_operator(lease.session_id)` itself, before the write, for both tools. The role tool's own `require_operator` still runs as well. All of these must pass. `require_operator(lease.session_id)` is the cron backstop so a drift in `caller_kind` cannot open a cron write. A `subagent` lease, and a turn whose context `session_source()` is `kanban`, `tool`, `oneshot`, or `a2a` even when `sessions.get` returns `None`, is `caller_forbidden` for role mutations and for every `cronjob_manage` action.
 
 ### Failure modes
 
@@ -570,16 +600,23 @@ The adapter checks `caller_kind == "operator"` before `handle_session_role` or t
 | Interrupted result dict, no fallback | Revoke in `finally`. Epilogue does run, so a landed intercom reply can still deliver. |
 | Stdio parent absent | Session tools omitted from `tools/list`. The 19 stateless tools work. |
 | Wrong bootstrap or wrong uid | Connection closed. No dispatch. |
+| `tool_call` lease belongs to another agent | `session_mismatch`. No body. |
+| `lease_clear` notify raises in `finally` | Exception logged. `revoke_lease` still runs. |
+| Body starts after revoke | `lease_revoked` under the dispatch lock. No side effect. |
 | Stale lease after `finally` | `lease_rejected` / stdio tool error. A sibling session's lease still works. |
+| JSON `local: true` but live `is_local_t3_target` is false or unknown | `tools/list` is the five Slice 1 tools. Session `tools/call` is `lease_rejected`. |
 | Remote token, `allow_session_leases` hand-set true, `local` false | `tools/list` is the five Slice 1 tools. Session `tools/call` is `lease_rejected`. |
 | Standalone HTTP process | Five Slice 1 tools only. |
 | Non-shim T3 instance, even if the host is opted-in and local | No marker. Slice 1 tools work. Session calls have no header and fail closed. |
 | `session/prompt` malformed but contains the marker | Shim does not forward the line to the child. |
-| Proxy `Host` or peer is not loopback | `421`. No upstream request. |
+| Proxy path does not match an active session secret | `404` before any upstream request. |
+| Proxy `Origin` is non-empty | `403` or `421`. No upstream request. CORS headers stripped. |
+| Proxy `Host` is not loopback | `421`. No upstream request. |
+| Symlink or wrong owner on the UDS directory or socket | Listener does not start. Session tools omitted. |
 | `intercom` ask still open at 59s | Pending receipt. Turn coroutine is not pinned. |
 | `memory` write | `stage_write` receipt. No poll. |
 | Operator tool from `subagent` / `fork` / `cron` / `oneshot` | `caller_forbidden` before the tool body. |
-| Resolve/withdraw with an extra value | `secret_refused`. Value not logged. |
+| Resolve/withdraw with an extra value, a non-enum `source`, or a string the secret detector flags | `secret_refused` or `invalid_arguments`. Value not logged. |
 
 ---
 
@@ -600,18 +637,20 @@ The Bearer alone cannot call a session tool. The lease alone cannot call a sessi
 
 1. Directory `0700`, socket inode `0600`, path under `<HERMES_HOME>/run/delegated-mcp/`, not under the workspace.
 2. Peer uid equals the Hermes process uid (`SO_PEERCRED` or `getpeereid`).
-3. First frame presents the process bootstrap secret (`hmac.compare_digest`). The secret lives only in the MCP server environment.
-4. Session calls present the in-memory turn lease, checked with `validate_lease(..., expected_host_id="stdio")`.
+3. First frame presents that child's bootstrap secret (`hmac.compare_digest` across registered child secrets). The secret lives only in that MCP server's environment. The turn lease does not.
+4. Session calls present the in-memory turn lease, checked with `validate_lease(..., expected_host_id="stdio")`, and the lease's agent must be the agent bound to this connection (`session_mismatch` otherwise). The check is repeated under the dispatch lock (`lease_revoked` if the row is gone).
 
-A missing parent omits session tools. It does not degrade to an unauthenticated allow.
+A missing parent omits session tools. Platforms without peer credentials omit session tools. There is no `127.0.0.1` bootstrap fallback. A missing parent does not degrade to an unauthenticated allow.
 
-**Opt-in is server-side.** `allow_session_leases` is honored only when the stored `local` boolean is `True`. The CLI will not write that pair for a remote host (`T3HostConfig.local` / `is_local_t3_target`, and a loopback port-forward of a named remote peer stays remote). A hand-edited flag without `local: true` does not opt in.
+**ACP loopback proxy.** Binding to `127.0.0.1` and checking `Host` is not the credential. Each ACP session has its own 256-bit path secret. The child URL is `http://127.0.0.1:<port>/mcp/<session_path_secret>`. The proxy constant-time-matches the path, rejects a non-empty `Origin`, strips CORS headers, and forwards only to `HERMES_TOOLS_URL`. The lease injected on that request is the lease stored for the ACP session that owns the matched path. The child `mcpServers` entry has no Bearer and no lease header. The shim never logs the path secret, the Bearer, or the lease.
+
+**Opt-in is server-side and re-checked.** `allow_session_leases` is honored only when JSON `local is True` and live `is_local_t3_target(record.host_id)` is true at `tools/list` and at session `tools/call`. The CLI will not write the flag for a remote host. A loopback port-forward of a named remote peer stays remote. A hand-edited `allow_session_leases` without JSON `local: true` does not opt in. A hand-edited JSON `local: true` does not opt in when the live host config is non-local or unknown.
 
 ### Caller identity
 
 The closed set of `caller_kind` is `operator`, `subagent`, `fork`, `cron`, `oneshot`, derived in the broker from agent and session-record signals. Legitimate sources are those predicates, the lease `session_id` taken from `agent.session_id` at issue, `hermes_home_key()` at issue, and the envelope's `host_id` (`stdio` or the T3 route host).
 
-These client or model fields never authorize: `session_id` (except the documented target uses), `sender`, `caller_kind`, `profile` (except `intercom.profile` as a target passed to `scope.py`), `host_id`, prompt text, MCP `env`, and tool arguments. Trial 2 and Trial 3 both ignore a spoofed `session_id`.
+These client or model fields never authorize: `session_id` (except the documented target uses), `sender`, `caller_kind`, `profile` (except `intercom.profile` as a target passed to `scope.py`), `host_id`, `project`, `cwd` (except `session_role` `create_session` `cwd`), prompt text, MCP `env`, and tool arguments. Trial 2 and Trial 3 both ignore a spoofed `session_id`. `caller_kind` is derived on the turn thread's `contextvars`. A missing session row does not override a blocked `session_source()`.
 
 `intercom.to` is a target. `session_role` `set` / `clear` `session_id` is a target. `session_search` `session_id` is a scroll target only together with `around_message_id`, inside the lease profile. None of those become the caller.
 
@@ -620,8 +659,9 @@ These client or model fields never authorize: `session_id` (except the documente
 | Secret | Where it may exist | Where it must not exist |
 | --- | --- | --- |
 | Host Bearer | `0600` token file; harness spawn env `HERMES_TOOLS_TOKEN`; shim memory; proxy `Authorization` header | Prompt, lease marker, audit log, tool errors, T3 `settings.json`, git, `state.db`, stdio env |
-| Turn lease | Broker memory, agent slot, stdio child memory, shim/extension memory, `X-Hermes-Turn-Lease`, the marker line before the stripper runs | Logs, tool results, tool errors, harness prompt after the stripper, remote `dispatch_message`, steer text, `state.db` |
-| Bootstrap secret | Parent memory, MCP server env only | Harness env, prompt, disk, logs |
+| Turn lease | Broker memory, agent slot, stdio child memory after `hello_ok` / `lease_set`, shim/extension memory, `X-Hermes-Turn-Lease`, the leading marker line before the stripper runs | Process `environ` (no `HERMES_DELEGATED_MCP_LEASE`), logs, tool results, tool errors, harness prompt after the stripper, `steer_active` text, remote or non-shim `dispatch_message`, `state.db` |
+| Bootstrap secret | Parent memory, that MCP child env only | Harness env, prompt, disk, logs, other children's env |
+| ACP path secret | Shim memory, the child `mcpServers` URL path for that ACP session | Logs, Bearer channel, turn-lease header, model prompt |
 
 `HERMES_REDACT_SECRETS` stays on for the stdio server. The audit log never records Bearer, lease, arguments, or rejected secret values. `session_question_resolve` and `session_question_withdraw` refuse raw secrets (`secret_refused`) and do not echo them. `session_context` has no path argument, reads only through existing profile loaders, redacts secrets, and caps bytes. A section name outside the enum fails validation. `..`, absolute paths, and `file://` are not a `session_context` feature.
 
@@ -631,9 +671,9 @@ Correlation ids in logs are 8 hex chars of `sha256(token)`, the same shape Trial
 
 Slice 1 guards are unchanged: `vision_analyze` is `http` / `https` / `data` plus `async_is_safe_url`; `web_extract` refuses private and tailnet URLs; `skill_view` keeps its path guard. This slice does not mount `terminal`, `read_file`, `write_file`, `patch`, `search_files`, or `browser_exec`.
 
-The ACP loopback proxy binds `127.0.0.1` only. It checks the peer and the `Host` header. It forwards only to the configured `HERMES_TOOLS_URL`. The child does not choose the upstream. Redirects off that origin are not followed. That is the SSRF boundary for the new proxy.
+The ACP loopback proxy binds `127.0.0.1` only. Authentication is the per-session 256-bit path secret, checked in constant time, plus a non-empty `Origin` rejection. The proxy forwards only to the configured `HERMES_TOOLS_URL`. The child does not choose the upstream. Redirects off that origin are not followed. A request that fails the path check returns `404` and does not open an upstream connection. That is the SSRF boundary for the new proxy.
 
-Session tools do not gain a new network client. `cronjob_manage` can still store a `monitor` URL or a script path; that is the existing cron tool, and it is reachable only with `caller_kind=operator` on a local front.
+Session tools do not gain a new network client. `cronjob_manage` can still store a `monitor` URL or a script path; that is the existing cron tool, and it is reachable only with `caller_kind=operator`, `require_operator(lease.session_id)`, and a local front.
 
 ### Data classification
 
@@ -646,24 +686,26 @@ No `state.db` migration. The lease table is not a credential store. Revoke makes
 | `memory` | Profile memory | Staged write only (`stage_write`) | Any live lease, lease profile |
 | `session_context` | Soul, memory, user, role, lease metadata | Nothing | Any live lease |
 | `session_question_*` | This session's question rows | This session's question rows | Any live lease. Resolve/withdraw refuse secret values |
-| `session_search` | Lease profile FTS index | Nothing | Any live lease. No cross-profile `profile` argument |
+| `session_search` | Lease profile FTS index, including other non-hidden sessions in that profile | Nothing | Any live lease, including `subagent` and `oneshot`. No cross-profile `profile` argument. The read does not change caller identity. |
 | `delegate_task` | Parent agent delegation state | Child runs through `_dispatch_delegate_task` | Any live lease. Depth and `DELEGATE_BLOCKED_TOOLS` unchanged |
 | `session_role` `list` / `get` | Role store | Nothing | Any live lease |
 | `session_role` mutations | Role store | Role store and new sessions | `caller_kind=operator` and `require_operator(lease.session_id)` |
-| `cronjob_manage` | Cron store | Persistent jobs | `caller_kind=operator` and local stdio or opted-in local HTTP |
+| `cronjob_manage` | Cron store | Persistent jobs | `caller_kind=operator`, then `require_operator(lease.session_id)`, and local stdio or opted-in local HTTP |
 | `todo_list` | That agent's `_todo_store` | That store | Any live lease for that agent |
 
 Remote peers stay on the five read-only tools even if the JSON flag is forced. `projects.db` and tracked folders stay on the existing `T3HostConfig.local` rule. This chunk does not start shipping them to remote peers.
 
 Two sessions may share one local Bearer. Isolation is the distinct 256-bit lease (session, project, cwd, todos). Trial 3 showed a sibling lease still resolves only its own session after the other lease is revoked.
 
+`session_search` is the exception on reads, and only inside one profile. Discovery, browse, and scroll (`around_message_id`) return messages from non-hidden sessions in the lease profile. That includes a lease whose `caller_kind` is `subagent` or `oneshot`. The client `profile` argument is stripped, so the read cannot leave the lease profile. The client `session_id` is a scroll target only together with `around_message_id`. It is not caller identity, not `sender`, and not `caller_kind`. Hidden sessions stay excluded by the existing search tool. The tool does not write.
+
 ### Residual risk
 
-**Same-uid `/proc/<pid>/environ`.** A process with the same uid can read the MCP server environment and learn the socket path and the bootstrap secret. That is the local stdio trust boundary MCP already has. The HTTP Bearer is not in that environment. A turn lease observed there dies at `finally` and only authorizes this session at this `caller_kind`. Operator tools still check `caller_kind`.
+**Same-uid `/proc/<pid>/environ`.** A process with the same uid can read the MCP server environment and learn the socket path and that child's bootstrap secret. That is the local stdio trust boundary MCP already has. The HTTP Bearer is not in that environment. The turn lease is not in that environment either: it arrives only on `hello_ok` / `lease_set` and dies at `revoke_lease`. Operator tools still check `caller_kind` and `require_operator`.
 
 **Stock T3 thread history.** `launchThread` / `message.dispatch` text can be stored by T3 before the shim or the extension strips the marker, and a crash can leave that text in the thread record. Mitigation, and the only one this slice claims: `finally` revokes immediately, so the stored string is a dead token; the marker never contains the host Bearer; remote hosts, non-local hosts, and non-shim instance ids never receive a marker. Trial 3 showed the shim strip leaves the child prompt with no lease string on the success path. Operator-only tools still check `caller_kind`. Hermes does not fork T3 to add a hidden channel.
 
-**Hand-edited `local: true`.** An operator who can write the `0600` file can mark a host local. The server treats a real boolean `true` as the classification the CLI would have written. It does not treat a forced `allow_session_leases` without that boolean as opt-in. There is no second channel that re-checks `T3HostConfig` inside the HTTP process. Rollback is `hermes t3 tools-token update <host> --no-allow-session-leases`, which a hand-edit can also undo; file permissions are the control.
+**Hand-edited `local: true`.** JSON `local` is defense in depth. `tools/list` and session `tools/call` re-read live `t3_provider` config and accept session tools only when `is_local_t3_target` is true for `record.host_id` and the JSON boolean is also true. A hand-edited `local: true` on a remote or unknown host does not opt in. A forced `allow_session_leases` without JSON `local: true` does not opt in. Rollback is `hermes t3 tools-token update <host> --no-allow-session-leases`. File mode `0600` remains the control on who can edit the file. The live config is the control on who is local.
 
 **Schema loss on old clients.** Pi / Oh My Pi without the updated `enum` branch would drop `enum`. The product extension includes the branch. A client that ignores `inputSchema` can still send a bad value; the server rejects it with `ToolError`.
 
@@ -692,7 +734,9 @@ Offline tests use `<HERMES_PYTHON>` and `node` with no npm packages. They do not
 - After `revoke_lease`, the same token fails. `purge_agent_leases` drops an older token when a new turn issues.
 - A dead weakref fails closed on the next validate.
 - Moving `_current_turn_id` fails closed without `revoke_lease`.
-- `derive_caller_kind` matrix: depth > 0 → `subagent`; `_persist_disabled` → `fork`; `platform=="cron"` → `cron`; oneshot / kanban / tool / a2a / webhook / blank session / raising probe → `oneshot`; a clean interactive session → `operator`. A client-supplied dict is not an input to this function.
+- `derive_caller_kind` matrix, with probes installed on the turn-thread context rather than process-global `_CTX`: depth > 0 → `subagent`; `_persist_disabled` → `fork`; `platform=="cron"` → `cron`; oneshot / webhook / blank session / raising probe → `oneshot`; a clean interactive session → `operator`.
+- Context `session_source()` in `{"kanban", "tool", "oneshot", "a2a"}` with `sessions.get` returning `None` → `caller_kind == "oneshot"`, and `cronjob_manage` returns `caller_forbidden` (the adapter calls `require_operator(lease.session_id)` only after that classification; the forbidden result is asserted on the tool).
+- `validate_lease` on an unknown token still runs `hmac.compare_digest` against the 43-character dummy and against every active row (the test spies the compare count and fails if the miss path returns before the dummy compare).
 - A tool body run via `context.copy().run` sees the turn's context var and the driver thread does not.
 
 **V2 — Schema.** `tests/agent/test_mcp_schema.py` plus the Node test for `jsonSchemaToTypeBox`.
@@ -704,24 +748,24 @@ Offline tests use `<HERMES_PYTHON>` and `node` with no npm packages. They do not
 
 **V3 — UDS.** `tests/agent/test_delegated_mcp_uds.py` and `tests/agent/test_hermes_tools_mcp_server.py`.
 
-- Midpoint: directory mode is `0700`, socket mode is `0600`, bootstrap is 256 bits, and the parent env used to simulate the harness shell does not contain `HERMES_DELEGATED_MCP_SOCKET` or `HERMES_DELEGATED_MCP_BOOTSTRAP`.
-- Wrong secret and wrong uid fail closed.
-- `lease_set` while the turn thread is blocked runs `todo_list` on the bridge thread inside the captured context. A spoofed `session_id` does not change the store.
-- `lease_clear` of turn 1 does not drop a later `lease_set` of turn 2. Replay of turn 1 fails.
+- Midpoint: `lstat` shows directory mode `0700` and socket mode `0600`, both owned by `os.geteuid()`. A symlink at either path refuses the listener. Bootstrap is 256 bits and per child. The harness-shell env contains neither socket nor bootstrap. No environment contains `HERMES_DELEGATED_MCP_LEASE`.
+- Wrong secret and wrong uid fail closed. A stale socket is unlinked only after `lstat` proves `S_ISSOCK` and the same uid.
+- `lease_set` while the turn thread is blocked runs `todo_list` inside the captured context. A spoofed `session_id` does not change the store. Agent B's connection does not receive agent A's `lease_set` or `lease_clear`. A `tool_call` on B with A's lease is `session_mismatch`.
+- `lease_clear` of turn 1 does not drop a later `lease_set` of turn 2. Replay of turn 1 fails. The lease arrived on `hello_ok` or `lease_set`, not in `environ`.
 - No gateway process.
 - With no listener, `tools/list` contains the 19 stateless names and none of the eleven session names. `web_search` registration still works.
-- Watchdog: a handler that waits on the turn thread's event returns `tool_timeout` and the turn thread is then able to finish.
+- Watchdog: a handler that waits on the turn thread's event returns `tool_timeout`, releases that agent's dispatch lock, and a second agent's session call still completes.
 
 **V4 — HTTP.** `tests/agent/test_hermes_tools_http.py` on `127.0.0.1`.
 
-- Midpoint: opted-in local token lists Slice 1 plus session tools; remote token with hand-edited `allow_session_leases: true` and `local: false` lists only the five.
+- Midpoint: opted-in local token whose live `is_local_t3_target` is true lists Slice 1 plus session tools. A remote token with hand-edited `allow_session_leases: true` and `local: false` lists only the five. A token with hand-edited JSON `local: true` whose live host config is non-local or unknown also lists only the five.
 - Missing and unknown Bearer still `401` on `initialize`, `tools/list`, and `tools/call`.
 - Slice 1 `tools/call` succeeds with Bearer and no lease header.
 - Session `tools/call` without the header is `lease_required`. A bad header is `lease_rejected`. A lease for another `host_id` is `lease_rejected`.
 - Two leases on one Bearer keep separate todos.
 - After revoke, replay fails and the sibling lease still sees only its session.
 - `memory` returns at `stage_write`. `intercom` `ask` with `timeout` 99999 returns a pending receipt with `timeout_seconds` 59.
-- `caller_kind=subagent` is `caller_forbidden` for `session_role` `write` and for `cronjob_manage`.
+- `caller_kind=subagent` is `caller_forbidden` for `session_role` `write` and for `cronjob_manage`. `cronjob_manage` is also `caller_forbidden` when context `session_source()` is `kanban`, `tool`, `oneshot`, or `a2a` and `sessions.get` returns `None`. The cron path calls `require_operator(lease.session_id)` before the write.
 - Canary in `X-Hermes-Turn-Lease` is absent from the audit log and the error body.
 - Unknown argument key is `invalid_arguments`. Spoofed `session_id` is ignored.
 - String `"true"` for `local` does not opt in.
@@ -730,16 +774,17 @@ Offline tests use `<HERMES_PYTHON>` and `node` with no npm packages. They do not
 
 **V5 — Carriage unit tests.** No stock T3 process.
 
-- Runtime: local opted-in `antigravity-hermes` / `grok-hermes` / `omp-hermes` text gains the marker prefix; `turn_id` is the loop id; `codex-hermes`, `claude-hermes`, `opencode-hermes`, a custom instance id, a remote host, and a non-opted-in local host receive equal text with no marker. `steer_active` text has no marker.
-- CLI: `--allow-session-leases` on a non-local host exits non-zero and does not write. `--no-allow-session-leases` clears the flag. `list` output has no `sha256` and no plaintext token.
-- Shim: `session/new` URL is `http://127.0.0.1:<port>/mcp` with no bearer in the child entry. `session/prompt` forwarded to the fake child has no lease substring. The proxy's upstream request carries Bearer and `X-Hermes-Turn-Lease`. After the prompt returns, the next proxied call has no lease header. A non-loopback `Host` is `421` and the fake upstream sees no request. A child URL that points at `http://192.0.2.1/` is not fetched. A malformed `session/prompt` line that contains the marker is not written to the child.
-- Extension: input hook strips the marker; `tools/call` sets the header; errors do not contain the token.
+- Runtime: user text that already contains a marker is stripped before any prepend. Local opted-in `antigravity-hermes` / `grok-hermes` / `omp-hermes` text then gains one leading marker line of 43 characters. `turn_id` is the loop id. `codex-hermes`, `claude-hermes`, `opencode-hermes`, a custom instance id, a remote host, and a non-opted-in local host receive text with every pasted marker removed and no new marker. `steer_active` text has pasted markers removed and no new marker.
+- CLI: `--allow-session-leases` on a non-local host exits non-zero and does not write. Host id `stdio` is refused. `--no-allow-session-leases` clears the flag. `list` output has no `sha256` and no plaintext token.
+- Shim: `session/new` URL is `http://127.0.0.1:<port>/mcp/<43-char secret>` and the child `mcpServers` entry has no `headers` and no bearer. A request whose path does not constant-time-match that secret is `404` and the fake upstream sees nothing. A non-empty `Origin` is `403` or `421` with no upstream call. `session/prompt` forwarded to the fake child has no lease substring. Only the leading marker line is stored; a second marker in the body is stripped and not stored. The proxy's upstream request on that session's path carries Bearer and that session's `X-Hermes-Turn-Lease`, not another session's lease. After the prompt returns, the next proxied call has no lease header. A non-loopback `Host` is `421`. A child URL that points at `http://192.0.2.1/` is not fetched. A malformed `session/prompt` line that contains the marker is not written to the child. Logs do not contain the path secret, the Bearer, or the lease.
+- Extension: the input hook stores only the leading line and strips every other match; `tools/call` sets the header; the stored lease is cleared on completion, cancel, error, disconnect, and process exit; errors do not contain the token.
 
 **V6 — Epilogue.** `tests/agent/test_delegated_runtime_envelope.py`.
 
 - Midpoint: on a returned delegated result, `post_llm_call` runs once with that `turn_id` and `finalize_turn` is not called.
 - Fallback: `post_llm_call` inside the envelope is not called, `finalize_turn` is left to the generic loop, and the lease is already revoked.
 - Exception: lease revoked, epilogue not called.
+- `_notify_stdio_lease_clear` raising still leaves the lease revoked.
 - Interrupt dict: epilogue runs, lease revoked.
 - A pending delegate completion is marked delivered by the drain and is not delivered twice.
 
@@ -796,7 +841,7 @@ Project main for this chunk is `integrate/delegated-mcp-tools`. Item branches cu
 
 DMT-3 and DMT-4 can proceed in parallel after their dependencies. Design Gate accepts this LLD before an item branch lands production code. Trial files under `poc/` stay disposable and are not the patch.
 
-**Rollout.** Session leases default off (`allow_session_leases` false, and the HTTP server ignores the flag unless `local` is true). Stdio session tools appear only when the parent listener is up; until DMT-3 the stdio surface is the existing 19 tools. An operator enables one local host with `hermes t3 tools-token update <host-id> --allow-session-leases`. Remote hosts are unchanged.
+**Rollout.** Session leases default off (`allow_session_leases` false). The HTTP server lists session tools only when JSON `local` is true and live `is_local_t3_target` for that `host_id` is true. Stdio session tools appear only when the parent listener is up; until DMT-3 the stdio surface is the existing 19 tools. An operator enables one local host with `hermes t3 tools-token update <host-id> --allow-session-leases`. Remote hosts are unchanged.
 
 **Rollback.** `hermes t3 tools-token update <host-id> --no-allow-session-leases` drops session tools from that host's `tools/list` on the next mtime reload without rotating the Bearer. A bad item reverts with git on `integrate/delegated-mcp-tools`. New token-file keys are ignored by an older binary. Missing keys are treated as false by the new binary, so the file does not need a migration. No `state.db` migration.
 
@@ -806,10 +851,10 @@ DMT-3 and DMT-4 can proceed in parallel after their dependencies. Design Gate ac
 
 - Model-supplied `session_id`, `sender`, `caller_kind`, `host_id`, and caller `profile` do not authorize.
 - Session dispatch runs only with a live lease, inside `context.copy().run`, under that lease's `home_key`.
-- Stdio secrets travel only in the MCP server environment or on the authenticated socket.
-- HTTP session tools require local opt-in plus a lease bound to that token's `host_id`.
-- The lease marker is prepended only for `LEASE_AWARE_INSTANCE_IDS` on an opted-in local host, and the stripper removes it before the model prompt.
-- `cronjob_manage` and `session_role` mutations require `caller_kind=operator`.
+- Stdio secrets for the socket and the per-child bootstrap travel only in the MCP server environment or on the authenticated socket. The turn lease travels only on `hello_ok` / `lease_set`, never in `environ`.
+- HTTP session tools require JSON `local`, a live `is_local_t3_target` pass for that `host_id`, and a lease bound to that token's `host_id`.
+- The lease marker is one leading line, prepended only for `LEASE_AWARE_INSTANCE_IDS` on an opted-in local host, and only on `launchThread` and turn-starting `dispatch_message`. `steer_active` is not prefixed. The stripper removes every marker before the model prompt.
+- `cronjob_manage` and `session_role` mutations require `caller_kind=operator` and `require_operator(lease.session_id)`.
 - `intercom(action="ask")` returns inside 59 seconds. `memory` returns at `stage_write`.
 - `_delegated_runtime_turn` does not call `finalize_turn` on the delegated success path, and `finally` always revokes.
 - No `state.db` migration. Slice 1 HTTP behavior and the 19 stdio tools keep working.
