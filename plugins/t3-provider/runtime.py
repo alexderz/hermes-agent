@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import inspect
 import logging
 import os
 import re
@@ -33,8 +34,10 @@ try:
         T3TokenStoreError,
         load_t3_provider_config,
     )
+    from .history_seed import build_t3_initial_message
     from .model_route import T3ModelRoute, T3RouteError, parse_t3_model_route
     from .projector import T3EventProjector, T3TurnResult
+    from .project_sync import is_local_t3_target, resolve_hermes_project_context
     from .rpc_client import (
         T3AuthError,
         T3ConnectionError,
@@ -54,8 +57,10 @@ except ImportError:  # pragma: no cover - direct / standalone import
         T3TokenStoreError,
         load_t3_provider_config,
     )
+    from history_seed import build_t3_initial_message  # type: ignore[no-redef]
     from model_route import T3ModelRoute, T3RouteError, parse_t3_model_route  # type: ignore[no-redef]
     from projector import T3EventProjector, T3TurnResult  # type: ignore[no-redef]
+    from project_sync import is_local_t3_target, resolve_hermes_project_context  # type: ignore[no-redef]
     from rpc_client import (  # type: ignore[no-redef]
         T3AuthError,
         T3ConnectionError,
@@ -654,6 +659,36 @@ async def _open_target_client(
     return peer_client, peer_record.environment_id, peer_record.base_url
 
 
+async def _ensure_turn_project(client: Any, cwd: str, project_ctx: Any) -> str:
+    """Call ``ensure_project``, passing multi-directory kwargs when the client accepts them.
+
+    Stub clients in tests sometimes take only ``workspace_root``. A local Hermes
+    project still supplies its primary root; a missing project or a remote host
+    keeps the previous ``ensure_project(cwd)`` call.
+    """
+    if project_ctx is None:
+        return await client.ensure_project(cwd)
+    kwargs = {
+        "title": project_ctx.name,
+        "tracked_folders": project_ctx.tracked_folders,
+        "match_paths": project_ctx.match_paths,
+    }
+    fn = client.ensure_project
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return await fn(project_ctx.workspace_root, **kwargs)
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()):
+        return await fn(project_ctx.workspace_root, **kwargs)
+    accepted = {
+        param.name
+        for param in signature.parameters.values()
+        if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    filtered = {key: value for key, value in kwargs.items() if key in accepted}
+    return await fn(project_ctx.workspace_root, **filtered)
+
+
 async def _run_turn_async(
     agent: Any,
     *,
@@ -685,6 +720,16 @@ async def _run_turn_async(
         )
         agent._t3_client = client
 
+        # Local targets reuse the Hermes project (every tracked directory).
+        # Remote peers must not see this profile's projects.db or folder list.
+        project_ctx = None
+        if is_local_t3_target(
+            host_alias=route.host,
+            local_host_alias=config.local_host_alias,
+            base_url=_base_url,
+        ):
+            project_ctx = resolve_hermes_project_context(cwd, hermes_home=get_hermes_home())
+
         ctrl = _TurnControl(loop=loop, client=client)
         agent._t3_active_control = ctrl
         if getattr(agent, "_interrupt_requested", False):
@@ -709,7 +754,7 @@ async def _run_turn_async(
                 "exit_reason": "interrupted",
             }
 
-        project_id = await client.ensure_project(cwd)
+        project_id = await _ensure_turn_project(client, cwd, project_ctx)
         stored_binding = _load_t3_binding(agent)
 
         resuming = False
@@ -837,11 +882,22 @@ async def _run_turn_async(
                 }
             projector = _make_projector(agent, initial_sequence=0)
             ctrl.projector_ref[0] = projector
+            # Seed prior Hermes turns only when launching a fresh T3 thread.
+            # ``messages`` stays the real transcript; follow-up turns send the
+            # raw user message through ``dispatch_message``.
+            launch_text = build_t3_initial_message(
+                user_message,
+                messages,
+                session_id=getattr(agent, "session_id", None),
+                cwd=cwd,
+                project_name=project_ctx.name if project_ctx else None,
+                project_folders=project_ctx.match_paths if project_ctx else (),
+            )
             launched = await client.launch_thread(
                 project_id=project_id,
                 instance_id=route.instance_id,
                 model=route.model,
-                text=user_message,
+                text=launch_text,
                 runtime_mode=config.runtime_mode_for_host(route.host),
                 interaction_mode="default",
                 workspace_strategy={"type": "root"},

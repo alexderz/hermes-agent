@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sqlite3
 import sys
 import threading
 import time
@@ -11,6 +13,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+import runtime
 
 _PLUGIN_DIR = str(Path(__file__).resolve().parents[1])
 if _PLUGIN_DIR not in sys.path:
@@ -141,7 +145,7 @@ class ScriptedT3Client:
         self.calls.append(("close", self.base_url))
 
     async def ensure_project(self, workspace_root: str, **kwargs: Any) -> str:
-        self.calls.append(("ensure_project", workspace_root))
+        self.calls.append(("ensure_project", {"workspace_root": workspace_root, **kwargs}))
         return self._project_id
 
     async def launch_thread(self, **kwargs: Any) -> dict[str, Any]:
@@ -304,6 +308,8 @@ def test_fresh_thread_ordered_launch_subscribe_tag_and_binding_persistence(tmp_p
     assert idx_launch < idx_sub < idx_tag
 
     launch_payload = calls[idx_launch][1]
+    assert launch_payload["text"] == "Run tests"
+    assert "prior_hermes_session_history" not in launch_payload["text"]
     assert launch_payload["runtime_mode"] == "full-access"
     assert launch_payload["interaction_mode"] == "default"
     assert launch_payload["workspace_strategy"] == {"type": "root"}
@@ -1274,3 +1280,406 @@ async def test_background_steer_does_not_overwrite_terminal_run_status_after_rec
     await ctrl._send_steer("thr-1", "In-flight late steer")
     assert proj.run_status == "completed"
     assert [p for n, p in calls if n == "dispatch_message"] == []
+
+
+def _completed_reply(text: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "kind": "event",
+            "sequence": 1,
+            "event": {
+                "type": "turn-item.updated",
+                "payload": {"type": "assistant_message", "itemId": "m1", "text": text},
+            },
+        },
+        {
+            "kind": "event",
+            "sequence": 2,
+            "event": {"type": "run.updated", "payload": {"runId": "r1", "status": "completed"}},
+        },
+    ]
+
+
+def _write_project_db(home: Path, primary: Path, folders: list[tuple[Path, str, bool]]) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(home / "projects.db")
+    conn.executescript(
+        """
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            primary_path TEXT,
+            archived INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE project_folders (
+            project_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            label TEXT,
+            is_primary INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO projects (id, slug, name, primary_path, archived) VALUES (?, ?, ?, ?, 0)",
+        ("proj-hermes-1", "alpha", "Alpha", str(primary)),
+    )
+    for path, label, is_primary in folders:
+        conn.execute(
+            "INSERT INTO project_folders (project_id, path, label, is_primary) VALUES (?, ?, ?, ?)",
+            ("proj-hermes-1", str(path), label, 1 if is_primary else 0),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _ensure_payload(calls: list[tuple[str, Any]]) -> dict[str, Any]:
+    payloads = [payload for name, payload in calls if name == "ensure_project"]
+    assert len(payloads) == 1
+    assert isinstance(payloads[0], dict)
+    return payloads[0]
+
+
+def _launch_text(calls: list[tuple[str, Any]]) -> str:
+    payloads = [payload for name, payload in calls if name == "launch_thread"]
+    assert len(payloads) == 1
+    return str(payloads[0]["text"])
+
+
+def test_local_multi_dir_project_sync_and_history_seed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    primary = tmp_path / "primary"
+    sibling = tmp_path / "sibling"
+    package = primary / "pkg"
+    primary.mkdir()
+    sibling.mkdir()
+    package.mkdir()
+    home = tmp_path / "hermes-home"
+    _write_project_db(
+        home,
+        primary,
+        [
+            (primary, "Primary", True),
+            (sibling, "Sibling", False),
+            (package, "Pkg", False),
+        ],
+    )
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: home)
+
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+    messages = [
+        {"role": "user", "content": "earlier question"},
+        {"role": "assistant", "content": "remember the build"},
+        {"role": "user", "content": "continue the build"},
+    ]
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=package,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda base_url, *, access_token, **kw: ScriptedT3Client(
+            base_url,
+            access_token=access_token,
+            calls=calls,
+            stream_items=_completed_reply("Synced"),
+        ),
+        session_id="sess-local",
+    )
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="continue the build",
+        original_user_message="continue the build",
+        messages=messages,
+        effective_task_id="task-local",
+    )
+    assert res["completed"] is True
+
+    payload = _ensure_payload(calls)
+    primary_norm = os.path.normpath(str(primary))
+    package_norm = os.path.normpath(str(package))
+    sibling_norm = os.path.normpath(str(sibling))
+    assert payload["workspace_root"] == primary_norm
+    assert payload["title"] == "Alpha"
+    tracked = {entry["path"]: entry["name"] for entry in payload["tracked_folders"]}
+    assert primary_norm not in tracked
+    assert tracked[package_norm] == "Pkg"
+    assert tracked[sibling_norm] == "Sibling"
+    assert list(payload["match_paths"])[:3] == [primary_norm, package_norm, sibling_norm]
+
+    text = _launch_text(calls)
+    assert "prior_hermes_session_history" in text
+    assert "remember the build" in text
+    assert "Project: Alpha" in text
+    assert f"Project folders: {primary_norm}, {package_norm}, {sibling_norm}" in text
+    assert text.endswith("[CURRENT USER MESSAGE]\ncontinue the build")
+    assert all("prior_hermes_session_history" not in str(row.get("content")) for row in messages)
+    assert messages[0]["content"] == "earlier question"
+    assert messages[1]["content"] == "remember the build"
+
+    binding = agent._sessions.get_model_config_value("sess-local", T3_BINDING_KEY)
+    assert binding["cwd"] == os.path.realpath(str(package))
+    assert binding["project_id"] == "proj-1"
+    assert binding["host"] == "primary"
+    assert binding["model"] == "gpt-5.4"
+    assert set(binding) == {
+        "host",
+        "environment_id",
+        "project_id",
+        "thread_id",
+        "instance_id",
+        "model",
+        "cwd",
+        "last_sequence",
+    }
+
+
+def test_remote_peer_does_not_read_local_projects_or_send_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _forbid_local_lookup(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise AssertionError("remote turn read local projects")
+
+    monkeypatch.setattr(runtime, "resolve_hermes_project_context", _forbid_local_lookup)
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+    peer_record = T3TokenRecord(
+        access_token="tok-peer-a",
+        expires_at=time.time() + 3600,
+        environment_id="env-peer-a",
+        base_url="https://peer.example.test",
+    )
+
+    def factory(base_url: str, *, access_token: str, **kw: Any) -> ScriptedT3Client:
+        if base_url == "http://127.0.0.1:3773":
+            return ScriptedT3Client(
+                base_url,
+                access_token=access_token,
+                calls=calls,
+                peer_links=[
+                    {
+                        "environmentId": "env-peer-a",
+                        "label": "peer-a",
+                        "status": "connected",
+                        "urls": ["https://peer.example.test"],
+                    }
+                ],
+                peer_token_record=peer_record,
+            )
+        return ScriptedT3Client(
+            base_url,
+            access_token=access_token,
+            calls=calls,
+            stream_items=_completed_reply("Remote done"),
+            launched_thread_id="thr-peer-1",
+            project_id="proj-peer-1",
+        )
+
+    agent = FakeAgent(
+        model="t3/peer-a/codex/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=factory,
+    )
+    messages = [
+        {"role": "user", "content": "earlier"},
+        {"role": "assistant", "content": "local secret context"},
+        {"role": "user", "content": "Run remotely"},
+    ]
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="Run remotely",
+        original_user_message="Run remotely",
+        messages=messages,
+        effective_task_id="task-remote-sync",
+    )
+    assert res["completed"] is True
+    payload = _ensure_payload(calls)
+    assert payload == {"workspace_root": os.path.realpath(str(tmp_path))}
+    text = _launch_text(calls)
+    assert "local secret context" in text
+    assert "tracked_folders" not in payload
+    assert "match_paths" not in payload
+    assert all("prior_hermes_session_history" not in str(row.get("content")) for row in messages)
+
+
+def test_existing_session_seeds_history_on_fresh_thread_without_mutating_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: tmp_path / "empty-home")
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+    messages = [
+        {"role": "system", "content": "hidden system prompt"},
+        {"role": "user", "content": "earlier question"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "tool", "content": "tool output from the hermes session"},
+        {"role": "user", "content": "continue please"},
+    ]
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda base_url, *, access_token, **kw: ScriptedT3Client(
+            base_url,
+            access_token=access_token,
+            calls=calls,
+            stream_items=_completed_reply("Seeded"),
+        ),
+        session_id="sess-seed",
+    )
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="continue please",
+        original_user_message="continue please",
+        messages=messages,
+        effective_task_id="task-seed",
+    )
+    assert res["completed"] is True
+    text = _launch_text(calls)
+    assert text.startswith("Prior conversation from this Hermes session")
+    assert "Hermes session: sess-seed" in text
+    assert "[USER]\nearlier question" in text
+    assert "[ASSISTANT]\nearlier answer" in text
+    assert "[TOOL RESULT]\ntool output from the hermes session" in text
+    assert "hidden system prompt" not in text
+    assert text.endswith("[CURRENT USER MESSAGE]\ncontinue please")
+    assert messages[1]["content"] == "earlier question"
+    assert messages[2]["content"] == "earlier answer"
+    assert all("prior_hermes_session_history" not in str(row.get("content")) for row in messages)
+    binding = agent._sessions.get_model_config_value("sess-seed", T3_BINDING_KEY)
+    assert binding["cwd"] == os.path.realpath(str(tmp_path))
+    assert binding["thread_id"] == "thr-fresh-1"
+
+
+def test_follow_up_turn_sends_raw_user_message_without_reseeding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: tmp_path / "empty-home")
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda base_url, *, access_token, **kw: ScriptedT3Client(
+            base_url,
+            access_token=access_token,
+            calls=calls,
+            stream_items=_completed_reply("Continued"),
+            projection_by_thread={"thr-existing": {"runs": [], "messages": []}},
+        ),
+    )
+    agent._sessions.patch_model_config(
+        "sess-1",
+        {
+            T3_BINDING_KEY: {
+                "host": "primary",
+                "environment_id": "env-primary",
+                "project_id": "proj-1",
+                "thread_id": "thr-existing",
+                "instance_id": "omp-hermes",
+                "model": "gpt-5.4",
+                "cwd": os.path.realpath(str(tmp_path)),
+                "last_sequence": 0,
+            }
+        },
+    )
+    messages = [
+        {"role": "user", "content": "earlier question"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "user", "content": "Next step"},
+    ]
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="Next step",
+        original_user_message="Next step",
+        messages=messages,
+        effective_task_id="task-follow",
+    )
+    assert res["completed"] is True
+    names = [name for name, _ in calls]
+    assert "launch_thread" not in names
+    dispatch = next(payload for name, payload in calls if name == "dispatch_message")
+    assert dispatch["text"] == "Next step"
+    assert "prior_hermes_session_history" not in dispatch["text"]
+    assert "earlier answer" not in dispatch["text"]
+    assert all("prior_hermes_session_history" not in str(row.get("content")) for row in messages)
+
+
+def test_rebind_and_missing_thread_launch_fresh_seed_with_previous_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: tmp_path / "empty-home")
+
+    def _run(reason: str) -> tuple[str, list[dict[str, Any]]]:
+        calls: list[tuple[str, Any]] = []
+        work = tmp_path / reason
+        work.mkdir()
+        store = _seed_primary_token(work)
+        cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+        messages = [
+            {"role": "user", "content": "first turn"},
+            {"role": "assistant", "content": "previous T3 reply"},
+            {"role": "user", "content": "after the switch"},
+        ]
+        agent = FakeAgent(
+            model="t3/omp/gpt-5.4",
+            cwd=work,
+            config=cfg,
+            token_store=store,
+            client_factory=lambda base_url, *, access_token, _calls=calls, _reason=reason, **kw: ScriptedT3Client(
+                base_url,
+                access_token=access_token,
+                calls=_calls,
+                stream_items=_completed_reply("Rebound"),
+                missing_threads={"thr-old"} if _reason == "missing" else set(),
+                launched_thread_id=f"thr-{_reason}",
+            ),
+            session_id=f"sess-{reason}",
+        )
+        agent._sessions.patch_model_config(
+            f"sess-{reason}",
+            {
+                T3_BINDING_KEY: {
+                    "host": "primary",
+                    "environment_id": "env-primary",
+                    "project_id": "proj-1",
+                    "thread_id": "thr-old",
+                    "instance_id": "omp-hermes",
+                    "model": "old-model" if reason == "rebind" else "gpt-5.4",
+                    "cwd": os.path.realpath(str(work)),
+                    "last_sequence": 4,
+                }
+            },
+        )
+        res = run_t3_delegated_turn(
+            agent,
+            user_message="after the switch",
+            original_user_message="after the switch",
+            messages=messages,
+            effective_task_id=f"task-{reason}",
+        )
+        assert res["completed"] is True, reason
+        text = _launch_text(calls)
+        assert "launch_thread" in [name for name, _ in calls]
+        binding = agent._sessions.get_model_config_value(f"sess-{reason}", T3_BINDING_KEY)
+        assert binding["thread_id"] == f"thr-{reason}"
+        assert binding["model"] == "gpt-5.4"
+        assert binding["cwd"] == os.path.realpath(str(work))
+        assert all("prior_hermes_session_history" not in str(row.get("content")) for row in messages)
+        return text, messages
+
+    for reason in ("rebind", "missing"):
+        text, messages = _run(reason)
+        assert "previous T3 reply" in text
+        assert "prior_hermes_session_history" in text
+        assert text.endswith("[CURRENT USER MESSAGE]\nafter the switch")
+        assert messages[1]["content"] == "previous T3 reply"

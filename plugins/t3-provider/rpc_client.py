@@ -23,7 +23,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -54,6 +54,11 @@ except ImportError:  # pragma: no cover - direct / standalone import
         T3TokenRecord,
         T3TokenStorePermissionError,
     )
+
+try:
+    from .project_sync import MAX_TRACKED_FOLDERS, folder_contains_workspace, path_forms
+except ImportError:  # pragma: no cover - direct / standalone import
+    from project_sync import MAX_TRACKED_FOLDERS, folder_contains_workspace, path_forms  # type: ignore[no-redef]
 
 __all__ = [
     "OAUTH_GRANT_TYPE",
@@ -394,6 +399,241 @@ def _extract_ws_status_code(exc: BaseException) -> int | None:
 
 def _normalize_workspace_path(path: str) -> str:
     return os.path.normpath(path).rstrip("/") or "/"
+
+
+def _project_record_id(proj: Mapping[str, Any]) -> str | None:
+    for key in ("id", "projectId"):
+        val = proj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _project_root_norm(proj: Mapping[str, Any]) -> str:
+    raw = proj.get("workspaceRoot")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = proj.get("workspace_root")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    return _normalize_workspace_path(raw)
+
+
+def _paths_equivalent(left: str, right: str) -> bool:
+    if _normalize_workspace_path(left) == _normalize_workspace_path(right):
+        return True
+    return bool(set(path_forms(left)) & set(path_forms(right)))
+
+
+def _explicit_tracked_norms(proj: Mapping[str, Any]) -> set[str]:
+    """Normalized paths of tracked folders the user (or Hermes) added explicitly.
+
+    ``discovered: true`` entries are automatic child-repo discoveries and must
+    not hijack a more specific project.
+    """
+    raw = proj.get("trackedFolders")
+    if raw is None:
+        raw = proj.get("tracked_folders")
+    if not isinstance(raw, list):
+        return set()
+    norms: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("discovered") is True:
+            continue
+        path = entry.get("path")
+        if isinstance(path, str) and path.strip():
+            norms.add(_normalize_workspace_path(path))
+    return norms
+
+
+def _all_tracked_paths(proj: Mapping[str, Any]) -> list[str]:
+    raw = proj.get("trackedFolders")
+    if raw is None:
+        raw = proj.get("tracked_folders")
+    if not isinstance(raw, list):
+        return []
+    paths: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        path = entry.get("path")
+        if isinstance(path, str) and path.strip():
+            paths.append(path)
+    return paths
+
+
+def _prefer_active(matches: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    if not matches:
+        return None
+    for proj in matches:
+        if proj.get("archivedAt") is None:
+            return proj
+    return matches[0]
+
+
+def _match_listed_project(
+    projects: Sequence[Mapping[str, Any]],
+    norm_root: str,
+    match_paths: Sequence[str] | None,
+) -> dict[str, Any] | None:
+    """Find a reusable T3 project for ``norm_root``.
+
+    Soft-deleted rows are ignored. Active projects (``archivedAt is None``)
+    win over archived ones within each criterion. Criteria, in order:
+
+    1. Exact normalized ``workspaceRoot`` equals ``norm_root``.
+    2. Exact normalized ``workspaceRoot`` equals a ``match_paths`` entry.
+    3. An explicit (not ``discovered``) tracked folder equals ``norm_root``,
+       then any ``match_paths`` entry.
+    """
+    candidates: list[Mapping[str, Any]] = []
+    for proj in projects:
+        if not isinstance(proj, Mapping):
+            continue
+        if proj.get("deletedAt") is not None:
+            continue
+        if _project_record_id(proj) is None:
+            continue
+        candidates.append(proj)
+
+    def pick(matches: list[Mapping[str, Any]]) -> dict[str, Any] | None:
+        chosen = _prefer_active(matches)
+        return dict(chosen) if chosen is not None else None
+
+    hit = pick([proj for proj in candidates if _project_root_norm(proj) == norm_root])
+    if hit is not None:
+        return hit
+
+    ordered: list[str] = []
+    seen = {norm_root}
+    for raw in match_paths or ():
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        norm = _normalize_workspace_path(raw)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        ordered.append(norm)
+
+    for norm in ordered:
+        hit = pick([proj for proj in candidates if _project_root_norm(proj) == norm])
+        if hit is not None:
+            return hit
+
+    hit = pick([proj for proj in candidates if norm_root in _explicit_tracked_norms(proj)])
+    if hit is not None:
+        return hit
+    for norm in ordered:
+        hit = pick([proj for proj in candidates if norm in _explicit_tracked_norms(proj)])
+        if hit is not None:
+            return hit
+    return None
+
+
+def _coerce_track_entry(entry: Mapping[str, Any]) -> dict[str, str] | None:
+    if not isinstance(entry, Mapping):
+        return None
+    raw = entry.get("path")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    expanded = os.path.expanduser(raw.strip())
+    if not os.path.isabs(expanded):
+        return None
+    forms = path_forms(raw)
+    if not forms or not os.path.isabs(forms[0]):
+        return None
+    norm = forms[0]
+    name_raw = entry.get("name")
+    if isinstance(name_raw, str) and name_raw.strip():
+        name = name_raw.strip()
+    else:
+        label = entry.get("label")
+        name = label.strip() if isinstance(label, str) and label.strip() else (Path(norm).name or norm)
+    if not name.strip():
+        name = norm
+    return {"path": norm, "name": name.strip()}
+
+
+def _select_track_folders(
+    entries: Sequence[Mapping[str, Any]] | None,
+    *,
+    root: str,
+    already: Sequence[str] = (),
+    limit: int = MAX_TRACKED_FOLDERS,
+) -> list[dict[str, str]]:
+    """Absolute tracked folders that T3 can attach to ``root``.
+
+    Drops the root itself, ancestors of the root, paths already tracked, and
+    realpath duplicates. Caps the result at ``limit`` (128).
+    """
+    already_forms: set[str] = set()
+    for path in already:
+        if isinstance(path, str) and path.strip():
+            already_forms.update(path_forms(path))
+    seen: set[str] = set()
+    selected: list[dict[str, str]] = []
+    for entry in entries or ():
+        coerced = _coerce_track_entry(entry)
+        if coerced is None:
+            continue
+        path = coerced["path"]
+        if folder_contains_workspace(path, root):
+            continue
+        forms = set(path_forms(path))
+        if forms & already_forms or forms & seen:
+            continue
+        seen.update(forms)
+        selected.append(coerced)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def _workspace_track_entry(workspace_root: str) -> dict[str, str]:
+    norm = path_forms(workspace_root)[0] if path_forms(workspace_root) else _normalize_workspace_path(workspace_root)
+    return {"path": norm, "name": Path(norm).name or norm}
+
+
+def _missing_track_folders(
+    tracked_folders: Sequence[Mapping[str, str]] | None,
+    workspace_root: str,
+    matched: Mapping[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Folders to add onto an existing T3 project without clobbering manual ones."""
+    if matched is not None:
+        matched_root = _project_root_norm(matched) or _normalize_workspace_path(workspace_root)
+        already = _all_tracked_paths(matched)
+    else:
+        matched_root = _normalize_workspace_path(workspace_root)
+        already = []
+    desired: list[Mapping[str, Any]] = []
+    # The Hermes primary root becomes a tracked folder when this T3 project was
+    # registered under a different directory, unless that primary contains the
+    # T3 root (T3 rejects ancestors of workspaceRoot).
+    if not _paths_equivalent(workspace_root, matched_root) and not folder_contains_workspace(workspace_root, matched_root):
+        desired.append(_workspace_track_entry(workspace_root))
+    if tracked_folders:
+        desired.extend(tracked_folders)
+    return _select_track_folders(desired, root=matched_root, already=already)
+
+
+def _is_project_conflict(exc: T3RpcCallError) -> bool:
+    return (
+        exc.error_tag == "ProjectConflictError"
+        or "ProjectConflictError" in str(exc)
+        or "already belongs to project" in str(exc)
+    )
+
+
+def _normalize_projects_payload(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, Mapping):
+        projects = payload.get("projects")
+        if isinstance(projects, list):
+            return [item for item in projects if isinstance(item, dict)]
+    return []
 
 
 def _select_peer_url(link: Mapping[str, Any]) -> str:
@@ -836,77 +1076,337 @@ class T3RpcClient:
         return result if isinstance(result, dict) else {}
 
     async def projects_list(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
-        """Call ``projects.list`` and normalize the list shape."""
-        raw = await self.request("projects.list", {}, timeout=timeout)
-        if isinstance(raw, list):
-            return [item for item in raw if isinstance(item, dict)]
-        if isinstance(raw, Mapping):
-            for key in ("projects", "items"):
-                val = raw.get(key)
-                if isinstance(val, list):
-                    return [item for item in val if isinstance(item, dict)]
-        return []
+        """List project snapshots via ``GET /api/projects``.
+
+        T3 Code does not serve ``projects.list`` over Effect-RPC (that tag fails
+        with ``Unknown request tag``). The bearer token is sent only when the
+        base URL is loopback or TLS. Both ``{"projects": [...]}`` and a bare
+        list are normalized to a list of dicts.
+        """
+        if not _is_loopback_or_tls(self.base_url):
+            raise T3TransportSecurityError(
+                "Refusing to send a T3 bearer token to GET /api/projects over a "
+                "non-loopback non-TLS transport"
+            )
+        token = (self._access_token or "").strip()
+        if not token:
+            raise _auth_error("Missing T3 access token")
+
+        endpoint = f"{self._http_base}/api/projects"
+        eff_timeout = self.request_timeout_s if timeout is None else float(timeout)
+        owns_client = self._http_client is None
+        client = (
+            self._http_client
+            if self._http_client is not None
+            else httpx.AsyncClient(timeout=eff_timeout, verify=True)
+        )
+        try:
+            try:
+                resp = await client.get(
+                    endpoint,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/json",
+                    },
+                    timeout=eff_timeout,
+                )
+            except httpx.HTTPError as exc:
+                raise T3ConnectionError(
+                    f"Failed to list T3 projects at {self._http_base}: {type(exc).__name__}"
+                ) from exc
+
+            if resp.status_code in {401, 403}:
+                raise _auth_error(f"T3 project list rejected (HTTP {resp.status_code})")
+            if resp.status_code >= 400:
+                raise T3RpcError(f"T3 project list failed with HTTP {resp.status_code}")
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise T3RpcError("T3 project list returned invalid JSON") from exc
+        finally:
+            if owns_client:
+                await client.aclose()
+        return _normalize_projects_payload(payload)
+
+    async def update_project(
+        self,
+        project_id: str,
+        *,
+        title: str | None = None,
+        workspace_root: str | None = None,
+        tracked_folders: Sequence[Mapping[str, str]] | None = None,
+        track_folders: Sequence[Mapping[str, str]] | None = None,
+        untrack_folders: Sequence[Mapping[str, str]] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Apply ``project.update`` via ``projects.mutate``.
+
+        ``track_folders`` is additive: folders the user already tracked in T3
+        stay in place while missing Hermes directories are added.
+        """
+        if not isinstance(project_id, str) or not project_id.strip():
+            raise ValueError("project_id must be a non-empty string")
+        payload: dict[str, Any] = {
+            "type": "project.update",
+            "commandId": str(uuid.uuid4()),
+            "projectId": project_id.strip(),
+        }
+        if title is not None:
+            payload["title"] = title
+        if workspace_root is not None:
+            payload["workspaceRoot"] = workspace_root
+        if tracked_folders is not None:
+            payload["trackedFolders"] = [dict(entry) for entry in tracked_folders if isinstance(entry, Mapping)]
+        if track_folders is not None:
+            payload["trackFolders"] = [dict(entry) for entry in track_folders if isinstance(entry, Mapping)]
+        if untrack_folders is not None:
+            payload["untrackFolders"] = [dict(entry) for entry in untrack_folders if isinstance(entry, Mapping)]
+        return await self.request("projects.mutate", payload, timeout=timeout)
+
+    async def _create_project_record(
+        self,
+        candidate_id: str,
+        proj_title: str,
+        workspace_root: str,
+        tracked: Sequence[Mapping[str, str]],
+        *,
+        timeout: float | None,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "type": "project.create",
+            "commandId": str(uuid.uuid4()),
+            "projectId": candidate_id,
+            "title": proj_title,
+            "workspaceRoot": workspace_root,
+        }
+        if tracked:
+            payload["trackedFolders"] = [dict(entry) for entry in tracked]
+        res = await self.request("projects.mutate", payload, timeout=timeout)
+        if isinstance(res, Mapping) and isinstance(res.get("projectId"), str) and res["projectId"].strip():
+            return res["projectId"].strip()
+        return candidate_id
+
+    async def _lookup_project_snapshot(
+        self,
+        project_id: str,
+        *,
+        timeout: float | None,
+    ) -> dict[str, Any] | None:
+        try:
+            projects = await self.projects_list(timeout=timeout)
+        except (T3AuthError, T3TransportSecurityError):
+            raise
+        except (T3RpcError, T3ConnectionError) as exc:
+            logger.debug(
+                "T3 project listing failed while syncing folders (%s)",
+                type(exc).__name__,
+            )
+            return None
+        for proj in projects:
+            if proj.get("deletedAt") is not None:
+                continue
+            if _project_record_id(proj) == project_id:
+                return proj
+        return None
+
+    async def _resolve_conflict_project(
+        self,
+        exc: T3RpcCallError,
+        norm_root: str,
+        match_paths: Sequence[str] | None,
+        *,
+        timeout: float | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        for key in ("existingProjectId", "projectId", "existing_project_id"):
+            val = exc.error_data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip(), None
+        match = _PROJECT_CONFLICT_RE.search(str(exc))
+        if match:
+            return match.group(1), None
+        try:
+            projects = await self.projects_list(timeout=timeout)
+        except (T3AuthError, T3TransportSecurityError):
+            raise
+        except (T3RpcError, T3ConnectionError):
+            return None, None
+        found = _match_listed_project(projects, norm_root, match_paths)
+        if found is None:
+            return None, None
+        return _project_record_id(found), found
+
+    async def _track_folders_best_effort(
+        self,
+        project_id: str,
+        folders: Sequence[Mapping[str, str]],
+        *,
+        timeout: float | None,
+    ) -> None:
+        """Add folders additively. A rejected directory does not abort the turn."""
+        pending = [dict(folder) for folder in folders if isinstance(folder, Mapping)]
+        if not pending:
+            return
+        try:
+            await self.update_project(project_id, track_folders=pending, timeout=timeout)
+            return
+        except (T3AuthError, T3TransportSecurityError):
+            raise
+        except T3RpcCallError as exc:
+            logger.warning(
+                "T3 project.update trackFolders failed for %s (%s); adding folders one by one",
+                project_id,
+                exc.error_tag or type(exc).__name__,
+            )
+        except (T3RpcError, T3ConnectionError) as exc:
+            logger.warning(
+                "T3 project.update trackFolders failed for %s (%s); adding folders one by one",
+                project_id,
+                type(exc).__name__,
+            )
+        for folder in pending:
+            try:
+                await self.update_project(project_id, track_folders=[folder], timeout=timeout)
+            except (T3AuthError, T3TransportSecurityError):
+                raise
+            except (T3RpcError, T3ConnectionError) as exc:
+                logger.warning(
+                    "T3 rejected tracked folder %s for project %s (%s)",
+                    folder.get("path"),
+                    project_id,
+                    getattr(exc, "error_tag", None) or type(exc).__name__,
+                )
+
+    async def _sync_conflict_folders(
+        self,
+        existing_id: str,
+        snapshot: dict[str, Any] | None,
+        workspace_root: str,
+        tracked_folders: Sequence[Mapping[str, str]] | None,
+        filtered: Sequence[Mapping[str, str]],
+        *,
+        timeout: float | None,
+    ) -> None:
+        if snapshot is None:
+            snapshot = await self._lookup_project_snapshot(existing_id, timeout=timeout)
+        missing = (
+            _missing_track_folders(tracked_folders, workspace_root, snapshot)
+            if snapshot is not None
+            else list(filtered)
+        )
+        if missing:
+            await self._track_folders_best_effort(existing_id, missing, timeout=timeout)
 
     async def ensure_project(
         self,
         workspace_root: str,
         *,
         title: str | None = None,
+        tracked_folders: Sequence[Mapping[str, str]] | None = None,
+        match_paths: Sequence[str] | None = None,
         project_id: str | None = None,
         timeout: float | None = None,
     ) -> str:
-        """Idempotently create or reuse a T3 project for ``workspace_root``.
+        """Reuse or create a T3 project for ``workspace_root``.
 
-        If ``projects.mutate`` (`project.create`) fails with ``ProjectConflictError``,
-        reuses the existing ``projectId`` from error metadata/message or falls back
-        to ``projects.list``.
+        Existing projects are matched by normalized ``workspaceRoot``, then by
+        ``match_paths``, then by explicit tracked folders (``discovered`` rows
+        are ignored). A match gets any missing Hermes directories via additive
+        ``trackFolders``. Creation sends tracked folders when they are valid,
+        and falls back to a bare project plus per-folder updates when T3 rejects
+        the batch. ``ProjectConflictError`` resolves the existing id and syncs
+        folders the same way.
         """
         if not isinstance(workspace_root, str) or not workspace_root.strip():
             raise ValueError("workspace_root must be a non-empty string")
         norm_root = _normalize_workspace_path(workspace_root)
+        try:
+            listed: list[dict[str, Any]] | None = await self.projects_list(timeout=timeout)
+        except (T3AuthError, T3TransportSecurityError):
+            raise
+        except (T3RpcError, T3ConnectionError) as exc:
+            logger.debug(
+                "T3 project listing failed (%s); falling through to project.create",
+                type(exc).__name__,
+            )
+            listed = None
+
+        if listed is not None:
+            matched = _match_listed_project(listed, norm_root, match_paths)
+            if matched is not None:
+                existing_id = _project_record_id(matched)
+                if existing_id is None:
+                    raise T3RpcError("Matched T3 project is missing an id")
+                missing = _missing_track_folders(tracked_folders, workspace_root, matched)
+                if missing:
+                    await self._track_folders_best_effort(existing_id, missing, timeout=timeout)
+                return existing_id
+
+        filtered = _select_track_folders(tracked_folders, root=workspace_root)
         candidate_id = project_id or f"proj-hermes-{uuid.uuid4().hex[:8]}"
         proj_title = title or Path(norm_root).name or "Hermes Workspace"
         try:
-            res = await self.request(
-                "projects.mutate",
-                {
-                    "type": "project.create",
-                    "commandId": str(uuid.uuid4()),
-                    "projectId": candidate_id,
-                    "title": proj_title,
-                    "workspaceRoot": workspace_root,
-                },
+            return await self._create_project_record(
+                candidate_id,
+                proj_title,
+                workspace_root,
+                filtered,
                 timeout=timeout,
             )
-            if isinstance(res, Mapping) and isinstance(res.get("projectId"), str) and res["projectId"]:
-                return res["projectId"]
-            return candidate_id
         except T3RpcCallError as exc:
-            is_conflict = (
-                (exc.error_tag == "ProjectConflictError")
-                or ("ProjectConflictError" in str(exc))
-                or ("already belongs to project" in str(exc))
-            )
-            if not is_conflict:
+            if _is_project_conflict(exc):
+                existing_id, snapshot = await self._resolve_conflict_project(
+                    exc,
+                    norm_root,
+                    match_paths,
+                    timeout=timeout,
+                )
+                if existing_id is None:
+                    raise
+                await self._sync_conflict_folders(
+                    existing_id,
+                    snapshot,
+                    workspace_root,
+                    tracked_folders,
+                    filtered,
+                    timeout=timeout,
+                )
+                return existing_id
+            if not filtered:
                 raise
-
-            for key in ("existingProjectId", "projectId", "existing_project_id"):
-                val = exc.error_data.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-
-            match = _PROJECT_CONFLICT_RE.search(str(exc))
-            if match:
-                return match.group(1)
-
-            # Fallback to projects.list lookup by normalized workspaceRoot.
-            for proj in await self.projects_list(timeout=timeout):
-                p_root = proj.get("workspaceRoot") or proj.get("workspace_root") or ""
-                if isinstance(p_root, str) and p_root and _normalize_workspace_path(p_root) == norm_root:
-                    pid = proj.get("id") or proj.get("projectId")
-                    if isinstance(pid, str) and pid.strip():
-                        return pid.strip()
-            raise
+            logger.warning(
+                "T3 project.create with tracked folders failed (%s); retrying without tracked folders",
+                exc.error_tag or type(exc).__name__,
+            )
+            try:
+                created = await self._create_project_record(
+                    candidate_id,
+                    proj_title,
+                    workspace_root,
+                    [],
+                    timeout=timeout,
+                )
+            except T3RpcCallError as retry_exc:
+                if not _is_project_conflict(retry_exc):
+                    raise
+                existing_id, snapshot = await self._resolve_conflict_project(
+                    retry_exc,
+                    norm_root,
+                    match_paths,
+                    timeout=timeout,
+                )
+                if existing_id is None:
+                    raise
+                await self._sync_conflict_folders(
+                    existing_id,
+                    snapshot,
+                    workspace_root,
+                    tracked_folders,
+                    filtered,
+                    timeout=timeout,
+                )
+                return existing_id
+            await self._track_folders_best_effort(created, filtered, timeout=timeout)
+            return created
 
     async def launch_thread(
         self,

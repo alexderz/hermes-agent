@@ -9,6 +9,7 @@ import logging
 import stat
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -30,12 +31,14 @@ from rpc_client import (
     T3ConnectionError,
     T3RpcCallError,
     T3RpcClient,
+    T3RpcError,
     T3TransportSecurityError,
     exchange_pairing_code,
     http_to_ws_url,
     mint_ws_ticket,
     validate_t3_base_url,
 )
+import rpc_client
 
 
 # --------------------------------------------------------------------------- #
@@ -428,12 +431,24 @@ async def _run_mock_ws_server(server: _MockT3WsServer):
         yield f"http://127.0.0.1:{port}"
 
 
-def _ticket_http_client(ticket: str = "wst-mock-999", status: int = 200) -> httpx.AsyncClient:
+def _ticket_http_client(
+    ticket: str = "wst-mock-999",
+    status: int = 200,
+    *,
+    projects_handler: Any = None,
+) -> httpx.AsyncClient:
+    """Mock HTTP client for ticket minting and optional ``GET /api/projects``."""
+    projects_seen = {"n": 0}
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/auth/websocket-ticket/rpc":
             if status != 200:
                 return httpx.Response(status, json={"error": "err"})
             return httpx.Response(200, json={"ticket": ticket})
+        if request.url.path == "/api/projects" and projects_handler is not None:
+            index = projects_seen["n"]
+            projects_seen["n"] += 1
+            return projects_handler(request, index)
         return httpx.Response(404)
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -523,10 +538,26 @@ async def test_bearer_header_fallback_loopback_allowed_but_tailscale_http_refuse
 async def test_ensure_project_reuses_existing_on_conflict(mode: str, expected_id: str) -> None:
     server = _MockT3WsServer()
     server.project_conflict_mode = mode
-    async with _run_mock_ws_server(server) as base_url, _ticket_http_client() as http_client:
+
+    def projects_handler(request: httpx.Request, index: int) -> httpx.Response:
+        # Discovery misses so project.create still runs; the conflict fallback
+        # then resolves "list" mode from the second GET /api/projects.
+        if mode != "list" or index == 0:
+            return httpx.Response(404 if mode != "list" else 200, json={"projects": []})
+        assert request.method == "GET"
+        assert request.headers.get("authorization") == "Bearer tok"
+        return httpx.Response(
+            200,
+            json={"projects": [{"id": "proj-from-list", "workspaceRoot": "/tmp/demo-repo/"}]},
+        )
+
+    async with _run_mock_ws_server(server) as base_url, _ticket_http_client(
+        projects_handler=projects_handler
+    ) as http_client:
         async with T3RpcClient(base_url, "tok", http_client=http_client) as client:
             pid = await client.ensure_project("/tmp/demo-repo")
             assert pid == expected_id
+    assert not any(frame.get("tag") == "projects.list" for frame in server.received_frames)
 
 
 @pytest.mark.asyncio
@@ -749,3 +780,756 @@ async def test_connect_refused_after_explicit_close() -> None:
         await client.close()
         with pytest.raises(T3ConnectionError, match="closed"):
             await client.connect()
+
+
+# --------------------------------------------------------------------------- #
+# HTTP project listing and multi-directory ensure_project                     #
+# --------------------------------------------------------------------------- #
+
+
+class _RecordingHttp:
+    """Minimal client stand-in that records GET calls and never touches the network."""
+
+    def __init__(self, response: httpx.Response | None = None, *, error: Exception | None = None) -> None:
+        self.response = response if response is not None else httpx.Response(200, json={"projects": []})
+        self.error = error
+        self.calls: list[dict[str, Any]] = []
+        self.closed = 0
+
+    async def get(self, url: str, headers: dict[str, str] | None = None, timeout: float | None = None) -> httpx.Response:
+        self.calls.append({"url": url, "headers": dict(headers or {}), "timeout": timeout})
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+class _DirectoryClient(T3RpcClient):
+    """T3 client whose project list and mutate calls stay in memory."""
+
+    def __init__(self, projects: list[dict[str, Any]] | None = None) -> None:
+        super().__init__("http://127.0.0.1:3773", "tok", use_ws_ticket=False)
+        self.projects = list(projects or [])
+        self._lists: list[Any] = []
+        self.list_error: Exception | None = None
+        self.list_calls = 0
+        self.mutations: list[dict[str, Any]] = []
+        self.create_errors: list[Exception] = []
+        self.fail_batch = False
+        self.reject_paths: set[str] = set()
+        self.fail_update_auth = False
+        self.auth_on_paths: set[str] = set()
+
+    async def projects_list(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
+        del timeout
+        self.list_calls += 1
+        if self._lists:
+            item = self._lists.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return [dict(proj) for proj in item]
+        if self.list_error is not None:
+            raise self.list_error
+        return [dict(proj) for proj in self.projects]
+
+    async def request(
+        self,
+        method: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        allow_reconnect: bool = True,
+    ) -> Any:
+        del timeout, allow_reconnect
+        body = dict(payload or {})
+        body["_method"] = method
+        self.mutations.append(body)
+        kind = body.get("type")
+        if kind == "project.create":
+            if self.create_errors:
+                raise self.create_errors.pop(0)
+            return {"projectId": body["projectId"]}
+        if kind == "project.update":
+            folders = [folder for folder in (body.get("trackFolders") or []) if isinstance(folder, dict)]
+            if self.fail_update_auth:
+                raise T3AuthError("unauthorized. Re-authenticate with `hermes t3 pair`.")
+            if len(folders) == 1 and folders[0].get("path") in self.auth_on_paths:
+                raise T3AuthError("unauthorized. Re-authenticate with `hermes t3 pair`.")
+            if self.fail_batch and len(folders) > 1:
+                raise T3RpcCallError(
+                    "projects.mutate",
+                    "batch invalid",
+                    error_tag="ProjectInvalidError",
+                )
+            for folder in folders:
+                if folder.get("path") in self.reject_paths:
+                    raise T3RpcCallError(
+                        "projects.mutate",
+                        "folder invalid",
+                        error_tag="ProjectInvalidError",
+                    )
+            return {"ok": True}
+        raise AssertionError(method)
+
+
+def _project(
+    project_id: str,
+    workspace_root: str,
+    *,
+    tracked: list[dict[str, Any]] | None = None,
+    archived_at: str | None = None,
+    deleted_at: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": project_id,
+        "workspaceRoot": workspace_root,
+        "trackedFolders": list(tracked or []),
+        "archivedAt": archived_at,
+        "deletedAt": deleted_at,
+    }
+
+
+def _creates(client: _DirectoryClient) -> list[dict[str, Any]]:
+    return [body for body in client.mutations if body.get("type") == "project.create"]
+
+
+def _updates(client: _DirectoryClient) -> list[dict[str, Any]]:
+    return [body for body in client.mutations if body.get("type") == "project.update"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"projects": [{"id": "p1", "workspaceRoot": "/work/alpha"}, "skip-me"]},
+        [{"id": "p1", "workspaceRoot": "/work/alpha"}, "skip-me", 3],
+    ],
+)
+async def test_projects_list_http_normalizes_snapshot_and_bare_list(body: Any) -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["path"] = request.url.path
+        seen["authorization"] = request.headers.get("authorization")
+        seen["accept"] = request.headers.get("accept")
+        return httpx.Response(200, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = T3RpcClient("http://127.0.0.1:3773", "tok", http_client=http_client, use_ws_ticket=False)
+        listed = await client.projects_list(timeout=4.0)
+
+    assert listed == [{"id": "p1", "workspaceRoot": "/work/alpha"}]
+    assert seen["method"] == "GET"
+    assert seen["path"] == "/api/projects"
+    assert seen["authorization"] == "Bearer tok"
+    assert seen["accept"] == "application/json"
+
+
+@pytest.mark.asyncio
+async def test_projects_list_keeps_injected_client_open_for_reuse() -> None:
+    class _Spy:
+        def __init__(self) -> None:
+            self.closed = 0
+            self.calls = 0
+
+        async def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> httpx.Response:
+            del url, headers, timeout
+            self.calls += 1
+            return httpx.Response(200, json={"projects": [{"id": "p1"}]})
+
+        async def aclose(self) -> None:
+            self.closed += 1
+
+    http_client = _Spy()
+    client = T3RpcClient(
+        "https://peer.example.test",
+        "tok",
+        http_client=http_client,  # type: ignore[arg-type]
+        use_ws_ticket=False,
+    )
+    first = await client.projects_list()
+    second = await client.projects_list()
+    assert first == second == [{"id": "p1"}]
+    assert http_client.calls == 2
+    assert http_client.closed == 0
+
+
+@pytest.mark.asyncio
+async def test_projects_list_owned_client_uses_tls_verify(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args
+            captured["kwargs"] = kwargs
+
+        async def get(self, url: str, headers: dict[str, str] | None = None, timeout: float | None = None) -> httpx.Response:
+            captured["url"] = url
+            captured["headers"] = dict(headers or {})
+            return httpx.Response(200, json=[])
+
+        async def aclose(self) -> None:
+            captured["closed"] = True
+
+    monkeypatch.setattr(rpc_client.httpx, "AsyncClient", _FakeClient)
+    client = T3RpcClient("https://peer.example.test", "tok", use_ws_ticket=False)
+    assert await client.projects_list() == []
+    assert captured["kwargs"]["verify"] is True
+    assert captured["url"] == "https://peer.example.test/api/projects"
+    assert captured["headers"]["Authorization"] == "Bearer tok"
+    assert captured["closed"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_projects_list_auth_status_mentions_pair(status: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": "denied"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = T3RpcClient("http://127.0.0.1:3773", "tok", http_client=http_client, use_ws_ticket=False)
+        with pytest.raises(T3AuthError, match="hermes t3 pair"):
+            await client.projects_list()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(404, json={"error": "missing"}),
+        httpx.Response(500, content=b"nope"),
+        httpx.Response(200, content=b"not-json"),
+    ],
+)
+async def test_projects_list_http_failures_raise_rpc_error(response: httpx.Response) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = T3RpcClient("http://127.0.0.1:3773", "tok", http_client=http_client, use_ws_ticket=False)
+        with pytest.raises(T3RpcError) as exc_info:
+            await client.projects_list()
+    assert not isinstance(exc_info.value, T3AuthError)
+
+
+@pytest.mark.asyncio
+async def test_projects_list_connect_error_and_missing_token_and_insecure_transport() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = T3RpcClient("http://127.0.0.1:3773", "tok", http_client=http_client, use_ws_ticket=False)
+        with pytest.raises(T3ConnectionError):
+            await client.projects_list()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = T3RpcClient("http://127.0.0.1:3773", "  ", http_client=http_client, use_ws_ticket=False)
+        with pytest.raises(T3AuthError, match="hermes t3 pair"):
+            await client.projects_list()
+
+    recorder = _RecordingHttp()
+    insecure = T3RpcClient(
+        "http://worker.tailnet.ts.net:3773",
+        "secret-token",
+        http_client=recorder,  # type: ignore[arg-type]
+        use_ws_ticket=False,
+    )
+    with pytest.raises(T3TransportSecurityError):
+        await insecure.projects_list()
+    assert recorder.calls == []
+    assert "secret-token" not in repr(recorder.calls)
+
+
+@pytest.mark.asyncio
+async def test_projects_list_empty_or_unexpected_payload_is_empty_list() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": [{"id": "ignored"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = T3RpcClient("http://127.0.0.1:3773", "tok", http_client=http_client, use_ws_ticket=False)
+        assert await client.projects_list() == []
+
+
+@pytest.mark.asyncio
+async def test_update_project_sends_project_update_payload() -> None:
+    client = _DirectoryClient()
+    await client.update_project(
+        " proj-1 ",
+        title="Alpha",
+        workspace_root="/work/alpha",
+        tracked_folders=[{"path": "/work/a", "name": "a"}],
+        track_folders=[{"path": "/work/b", "name": "b"}],
+        untrack_folders=[{"path": "/work/c", "name": "c"}],
+    )
+    body = client.mutations[0]
+    assert body["_method"] == "projects.mutate"
+    assert body["type"] == "project.update"
+    assert body["projectId"] == "proj-1"
+    uuid.UUID(body["commandId"])
+    assert body["title"] == "Alpha"
+    assert body["workspaceRoot"] == "/work/alpha"
+    assert body["trackedFolders"] == [{"path": "/work/a", "name": "a"}]
+    assert body["trackFolders"] == [{"path": "/work/b", "name": "b"}]
+    assert body["untrackFolders"] == [{"path": "/work/c", "name": "c"}]
+
+    bare = _DirectoryClient()
+    await bare.update_project("proj-2")
+    assert set(bare.mutations[0]) == {"_method", "type", "commandId", "projectId"}
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_prefers_exact_root_then_match_paths_then_explicit_folders() -> None:
+    exact = _DirectoryClient(
+        [
+            _project("arch-root", "/work/alpha", archived_at="2020-01-01T00:00:00Z"),
+            _project(
+                "active-tracked",
+                "/work/other",
+                tracked=[{"path": "/work/alpha", "name": "alpha"}],
+            ),
+        ]
+    )
+    assert await exact.ensure_project("/work/alpha") == "arch-root"
+    assert exact.mutations == []
+
+    ordered = _DirectoryClient(
+        [
+            _project("second", "/work/second"),
+            _project("first", "/work/first"),
+        ]
+    )
+    assert await ordered.ensure_project(
+        "/work/cwd",
+        match_paths=["/work/missing", "/work/first", "/work/second"],
+    ) == "first"
+
+    by_folder = _DirectoryClient(
+        [
+            _project(
+                "umbrella",
+                "/work/unrelated",
+                tracked=[{"path": "/work/beta", "name": "beta", "discovered": False}],
+            )
+        ]
+    )
+    assert await by_folder.ensure_project("/work/cwd", match_paths=["/work/beta"]) == "umbrella"
+
+    discovered = _DirectoryClient(
+        [
+            _project(
+                "umbrella",
+                "/work",
+                tracked=[{"path": "/work/alpha", "name": "alpha", "discovered": True}],
+            )
+        ]
+    )
+    created = await discovered.ensure_project("/work/alpha", title="Alpha")
+    assert created != "umbrella"
+    assert _creates(discovered)[0]["workspaceRoot"] == "/work/alpha"
+    assert _creates(discovered)[0]["title"] == "Alpha"
+    assert "trackedFolders" not in _creates(discovered)[0]
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_ignores_deleted_and_reuses_only_archived_match() -> None:
+    deleted = _DirectoryClient(
+        [
+            _project("dead", "/work/alpha", deleted_at="2020-01-01T00:00:00Z"),
+            _project("other", "/work/other"),
+        ]
+    )
+    created = await deleted.ensure_project("/work/alpha", project_id="proj-given")
+    assert created == "proj-given"
+    assert _creates(deleted)[0]["projectId"] == "proj-given"
+
+    archived = _DirectoryClient([_project("arch", "/work/alpha", archived_at="2020-01-01T00:00:00Z")])
+    assert await archived.ensure_project("/work/alpha") == "arch"
+    assert archived.mutations == []
+
+    active = _DirectoryClient(
+        [
+            _project("arch", "/work/alpha", archived_at="2020-01-01T00:00:00Z"),
+            _project("live", "/work/alpha"),
+        ]
+    )
+    assert await active.ensure_project("/work/alpha") == "live"
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_additive_track_folders_skips_present_and_ancestors() -> None:
+    client = _DirectoryClient(
+        [
+            _project(
+                "proj-live",
+                "/work/alpha",
+                tracked=[
+                    {"path": "/work/beta", "name": "beta"},
+                    {"path": "/work/seen", "name": "seen", "discovered": True},
+                ],
+            )
+        ]
+    )
+    project_id = await client.ensure_project(
+        "/work/alpha",
+        title="Alpha",
+        tracked_folders=[
+            {"path": "/work", "name": "parent"},
+            {"path": "/work/alpha", "name": "root"},
+            {"path": "/work/beta/", "name": "beta"},
+            {"path": "/work/seen", "name": "seen"},
+            {"path": "/work/gamma", "name": " gamma "},
+            {"path": "relative/nope", "name": "rel"},
+        ],
+    )
+    assert project_id == "proj-live"
+    updates = _updates(client)
+    assert len(updates) == 1
+    assert updates[0]["projectId"] == "proj-live"
+    assert updates[0]["trackFolders"] == [{"path": "/work/gamma", "name": "gamma"}]
+    assert "trackedFolders" not in updates[0]
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_tracks_alternate_root_and_caps_folders() -> None:
+    client = _DirectoryClient([_project("proj-leaf", "/work/leaf")])
+    extras = [{"path": f"/work/f{index:03d}", "name": f"f{index:03d}"} for index in range(130)]
+    project_id = await client.ensure_project(
+        "/work/primary",
+        match_paths=["/work/leaf"],
+        tracked_folders=[{"path": "/work", "name": "parent"}, *extras],
+    )
+    assert project_id == "proj-leaf"
+    folders = _updates(client)[0]["trackFolders"]
+    assert len(folders) == 128
+    assert folders[0] == {"path": "/work/primary", "name": "primary"}
+    assert folders[1]["path"] == "/work/f000"
+    assert all(folder["path"] != "/work" for folder in folders)
+    assert "/work/f128" not in {folder["path"] for folder in folders}
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_per_folder_fallback_on_update_and_auth_abort() -> None:
+    client = _DirectoryClient([_project("proj-live", "/work/alpha")])
+    client.fail_batch = True
+    client.reject_paths = {"/work/bad"}
+    project_id = await client.ensure_project(
+        "/work/alpha",
+        tracked_folders=[
+            {"path": "/work/good", "name": "good"},
+            {"path": "/work/bad", "name": "bad"},
+        ],
+    )
+    assert project_id == "proj-live"
+    batches = [body["trackFolders"] for body in _updates(client)]
+    assert batches[0] == [
+        {"path": "/work/good", "name": "good"},
+        {"path": "/work/bad", "name": "bad"},
+    ]
+    assert batches[1:] == [
+        [{"path": "/work/good", "name": "good"}],
+        [{"path": "/work/bad", "name": "bad"}],
+    ]
+
+    authed = _DirectoryClient([_project("proj-live", "/work/alpha")])
+    authed.fail_update_auth = True
+    with pytest.raises(T3AuthError, match="hermes t3 pair"):
+        await authed.ensure_project(
+            "/work/alpha",
+            tracked_folders=[
+                {"path": "/work/good", "name": "good"},
+                {"path": "/work/other", "name": "other"},
+            ],
+        )
+    assert len(_updates(authed)) == 1
+
+    partial = _DirectoryClient([_project("proj-live", "/work/alpha")])
+    partial.fail_batch = True
+    partial.auth_on_paths = {"/work/bad"}
+    with pytest.raises(T3AuthError, match="hermes t3 pair"):
+        await partial.ensure_project(
+            "/work/alpha",
+            tracked_folders=[
+                {"path": "/work/good", "name": "good"},
+                {"path": "/work/bad", "name": "bad"},
+                {"path": "/work/later", "name": "later"},
+            ],
+        )
+    attempted = [body["trackFolders"] for body in _updates(partial)]
+    assert attempted == [
+        [
+            {"path": "/work/good", "name": "good"},
+            {"path": "/work/bad", "name": "bad"},
+            {"path": "/work/later", "name": "later"},
+        ],
+        [{"path": "/work/good", "name": "good"}],
+        [{"path": "/work/bad", "name": "bad"}],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_create_retries_without_folders_then_adds_one_by_one() -> None:
+    client = _DirectoryClient()
+    client._lists = [[]]
+    client.create_errors = [
+        T3RpcCallError("projects.mutate", "invalid folders", error_tag="ProjectInvalidError")
+    ]
+    client.fail_batch = True
+    client.reject_paths = {"/work/bad"}
+    project_id = await client.ensure_project(
+        "/work/alpha",
+        title="Alpha",
+        tracked_folders=[
+            {"path": "/work", "name": "parent"},
+            {"path": "/work/alpha", "name": "root"},
+            {"path": "/work/good", "name": "good"},
+            {"path": "/work/bad", "name": "bad"},
+            {"path": "relative/nope", "name": "rel"},
+        ],
+    )
+    assert project_id.startswith("proj-hermes-")
+    creates = _creates(client)
+    assert creates[0]["trackedFolders"] == [
+        {"path": "/work/good", "name": "good"},
+        {"path": "/work/bad", "name": "bad"},
+    ]
+    assert "trackedFolders" not in creates[1]
+    assert creates[1]["projectId"] == creates[0]["projectId"]
+    assert [body["trackFolders"] for body in _updates(client)] == [
+        [
+            {"path": "/work/good", "name": "good"},
+            {"path": "/work/bad", "name": "bad"},
+        ],
+        [{"path": "/work/good", "name": "good"}],
+        [{"path": "/work/bad", "name": "bad"}],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_conflict_metadata_syncs_and_list_failure_reraises() -> None:
+    client = _DirectoryClient()
+    client._lists = [
+        [],
+        [
+            _project(
+                "proj-existing",
+                "/work/alpha",
+                tracked=[{"path": "/work/beta", "name": "beta"}],
+            )
+        ],
+    ]
+    client.create_errors = [
+        T3RpcCallError(
+            "projects.mutate",
+            "Workspace already mapped",
+            error_tag="ProjectConflictError",
+            error_data={"existingProjectId": "proj-existing"},
+        )
+    ]
+    project_id = await client.ensure_project(
+        "/work/alpha",
+        tracked_folders=[
+            {"path": "/work/beta", "name": "beta"},
+            {"path": "/work/gamma", "name": "gamma"},
+        ],
+    )
+    assert project_id == "proj-existing"
+    assert len(_creates(client)) == 1
+    assert _updates(client)[0]["trackFolders"] == [{"path": "/work/gamma", "name": "gamma"}]
+
+    unresolved = _DirectoryClient()
+    unresolved._lists = [[], T3ConnectionError("list down")]
+    unresolved.create_errors = [
+        T3RpcCallError(
+            "projects.mutate",
+            "Duplicate workspace root",
+            error_tag="ProjectConflictError",
+        )
+    ]
+    with pytest.raises(T3RpcCallError, match="Duplicate workspace root") as exc_info:
+        await unresolved.ensure_project(
+            "/work/alpha",
+            tracked_folders=[{"path": "/work/gamma", "name": "gamma"}],
+        )
+    assert exc_info.value.error_tag == "ProjectConflictError"
+    assert _updates(unresolved) == []
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_conflict_without_id_uses_second_list() -> None:
+    client = _DirectoryClient()
+    client._lists = [
+        [],
+        [_project("proj-from-list", "/work/alpha")],
+    ]
+    client.create_errors = [
+        T3RpcCallError(
+            "projects.mutate",
+            "Duplicate workspace root",
+            error_tag="ProjectConflictError",
+        )
+    ]
+    project_id = await client.ensure_project(
+        "/work/alpha/",
+        tracked_folders=[{"path": "/work/gamma", "name": "gamma"}],
+    )
+    assert project_id == "proj-from-list"
+    assert _updates(client)[0]["trackFolders"] == [{"path": "/work/gamma", "name": "gamma"}]
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_conflict_on_folderless_retry_still_syncs() -> None:
+    client = _DirectoryClient()
+    client._lists = [
+        [],
+        [_project("proj-x", "/work/alpha")],
+    ]
+    client.create_errors = [
+        T3RpcCallError("projects.mutate", "invalid folders", error_tag="ProjectInvalidError"),
+        T3RpcCallError(
+            "projects.mutate",
+            "Workspace already belongs to project proj-x.",
+            error_tag="ProjectConflictError",
+            error_data={"existingProjectId": "proj-x"},
+        ),
+    ]
+    project_id = await client.ensure_project(
+        "/work/alpha",
+        tracked_folders=[{"path": "/work/gamma", "name": "gamma"}],
+    )
+    assert project_id == "proj-x"
+    assert [body.get("trackedFolders") for body in _creates(client)] == [
+        [{"path": "/work/gamma", "name": "gamma"}],
+        None,
+    ]
+    assert _updates(client)[0]["projectId"] == "proj-x"
+    assert _updates(client)[0]["trackFolders"] == [{"path": "/work/gamma", "name": "gamma"}]
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_list_auth_and_transport_do_not_create() -> None:
+    authed = _DirectoryClient()
+    authed.list_error = T3AuthError("unauthorized. Re-authenticate with `hermes t3 pair`.")
+    with pytest.raises(T3AuthError):
+        await authed.ensure_project("/work/alpha")
+    assert authed.mutations == []
+
+    blocked = _DirectoryClient()
+    blocked.list_error = T3TransportSecurityError("insecure")
+    with pytest.raises(T3TransportSecurityError):
+        await blocked.ensure_project("/work/alpha")
+    assert blocked.mutations == []
+
+    flaky = _DirectoryClient()
+    flaky.list_error = T3RpcError("T3 project list failed with HTTP 404")
+    created = await flaky.ensure_project("/work/alpha", project_id="proj-after-list")
+    assert created == "proj-after-list"
+    assert _creates(flaky)[0]["type"] == "project.create"
+
+    down = _DirectoryClient()
+    down.list_error = T3ConnectionError("socket down")
+    assert (await down.ensure_project("/work/alpha")).startswith("proj-hermes-")
+    assert len(_creates(down)) == 1
+
+
+@pytest.mark.asyncio
+async def test_http_project_list_reuses_project_and_patches_folders_without_ws_list() -> None:
+    server = _MockT3WsServer()
+
+    def projects_handler(request: httpx.Request, index: int) -> httpx.Response:
+        del index
+        assert request.method == "GET"
+        assert request.url.path == "/api/projects"
+        assert request.headers.get("authorization") == "Bearer tok"
+        assert request.headers.get("accept") == "application/json"
+        return httpx.Response(
+            200,
+            json={
+                "projects": [
+                    {
+                        "id": "proj-http-existing",
+                        "workspaceRoot": "/tmp/demo-repo",
+                        "trackedFolders": [{"path": "/tmp/demo-kept", "name": "kept"}],
+                        "archivedAt": None,
+                        "deletedAt": None,
+                    }
+                ]
+            },
+        )
+
+    async with _run_mock_ws_server(server) as base_url, _ticket_http_client(
+        projects_handler=projects_handler
+    ) as http_client:
+        async with T3RpcClient(base_url, "tok", http_client=http_client) as client:
+            project_id = await client.ensure_project(
+                "/tmp/demo-repo",
+                title="Demo",
+                tracked_folders=[
+                    {"path": "/tmp/demo-kept", "name": "kept"},
+                    {"path": "/tmp/demo-extra", "name": "extra"},
+                ],
+            )
+    assert project_id == "proj-http-existing"
+    mutations = [
+        frame["payload"]
+        for frame in server.received_frames
+        if frame.get("_tag") == "Request" and frame.get("tag") == "projects.mutate"
+    ]
+    assert len(mutations) == 1
+    assert mutations[0]["type"] == "project.update"
+    assert mutations[0]["projectId"] == "proj-http-existing"
+    assert mutations[0]["trackFolders"] == [{"path": "/tmp/demo-extra", "name": "extra"}]
+    assert not any(frame.get("tag") == "projects.list" for frame in server.received_frames)
+
+
+@pytest.mark.asyncio
+async def test_http_project_list_error_falls_through_to_create() -> None:
+    server = _MockT3WsServer()
+
+    def projects_handler(request: httpx.Request, index: int) -> httpx.Response:
+        del request, index
+        return httpx.Response(503, json={"error": "unavailable"})
+
+    async with _run_mock_ws_server(server) as base_url, _ticket_http_client(
+        projects_handler=projects_handler
+    ) as http_client:
+        async with T3RpcClient(base_url, "tok", http_client=http_client) as client:
+            project_id = await client.ensure_project("/tmp/demo-repo")
+    assert project_id.startswith("proj-hermes-")
+    creates = [
+        frame["payload"]
+        for frame in server.received_frames
+        if frame.get("tag") == "projects.mutate" and frame["payload"].get("type") == "project.create"
+    ]
+    assert len(creates) == 1
+    assert creates[0]["workspaceRoot"] == "/tmp/demo-repo"
+    assert not any(frame.get("tag") == "projects.list" for frame in server.received_frames)
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_reraises_http_list_auth_and_insecure_url() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": "denied"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = T3RpcClient("http://127.0.0.1:3773", "tok", http_client=http_client, use_ws_ticket=False)
+        with pytest.raises(T3AuthError, match="hermes t3 pair"):
+            await client.ensure_project("/work/alpha")
+
+    recorder = _RecordingHttp()
+    insecure = T3RpcClient(
+        "http://worker.tailnet.ts.net:3773",
+        "secret-token",
+        http_client=recorder,  # type: ignore[arg-type]
+        use_ws_ticket=False,
+    )
+    with pytest.raises(T3TransportSecurityError):
+        await insecure.ensure_project("/work/alpha")
+    assert recorder.calls == []
