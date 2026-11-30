@@ -59,7 +59,6 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 from agent.transports.hermes_tools_mcp_server import (
     EXPOSED_TOOLS,
     HERMES_TOOLS_MCP_SERVER_NAME,
-    _signature_from_schema,
 )
 from utils.files import atomic_json_write, warn_if_credential_file_broadly_readable
 
@@ -90,6 +89,37 @@ HTTP_TOOL_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
     "web_extract": frozenset({"urls", "char_limit"}),
     "vision_analyze": frozenset({"image_url", "question", "region"}),
 }
+
+# Canonical session-tool order. Names here are never members of HTTP_EXPOSED_TOOLS.
+SESSION_TOOL_ORDER: tuple[str, ...] = (
+    "intercom",
+    "memory",
+    "session_context",
+    "session_question_register",
+    "session_question_resolve",
+    "session_question_withdraw",
+    "session_search",
+    "delegate_task",
+    "session_role",
+    "cronjob_manage",
+    "todo_list",
+)
+_SESSION_CONTEXT_URI = "hermes://session/context"
+_SESSION_SENTENCE = (
+    "Session tools are turn-leased, and file and shell work stays on the harness."
+)
+_PUBLIC_SESSION_CODES = frozenset(
+    {
+        "lease_required",
+        "lease_rejected",
+        "lease_revoked",
+        "session_mismatch",
+        "invalid_arguments",
+        "caller_forbidden",
+        "secret_refused",
+    }
+)
+_MISSING = object()
 
 # Dedicated HTTP-specific server instructions (never reuse stdio instructions).
 HTTP_SERVER_INSTRUCTIONS: str = (
@@ -137,6 +167,18 @@ _CURRENT_AUTH_RECORD: contextvars.ContextVar[Optional[HostTokenRecord]] = contex
     "hermes_tools_http_auth_record",
     default=None,
 )
+_CURRENT_LEASE_HEADER: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "hermes_tools_http_lease_header",
+    default="",
+)
+_CURRENT_LEASE_OVERLONG: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "hermes_tools_http_lease_overlong",
+    default=False,
+)
+_CURRENT_BEARER: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "hermes_tools_http_bearer",
+    default="",
+)
 
 
 class HostTokenExistsError(ValueError):
@@ -177,6 +219,180 @@ def _validate_allowed_tools(allowed_tools: Optional[Iterable[str]]) -> list[str]
             f"Disallowed tool(s) not in HTTP_EXPOSED_TOOLS: {', '.join(disallowed)}"
         )
     return sorted(normalized)
+
+
+def _json_bool(value: Any) -> bool:
+    """JSON booleans only. String "true", 1, and a missing key are false."""
+    return value is True
+
+
+def _reject_reserved_stdio(host_id: str) -> None:
+    if host_id == "stdio":
+        raise ValueError("host_id 'stdio' is reserved")
+
+
+def _validate_session_subset(session_allowed_tools: Iterable[str]) -> list[str]:
+    if isinstance(session_allowed_tools, (str, bytes)):
+        raise ValueError(
+            "session_allowed_tools must be an iterable of tool names, not a string"
+        )
+    chosen: set[str] = set()
+    for item in session_allowed_tools:
+        if not isinstance(item, str) or item not in SESSION_TOOL_ORDER:
+            raise ValueError(
+                "session_allowed_tools must be a non-empty subset of the "
+                f"session tools, got {item!r}"
+            )
+        chosen.add(item)
+    if not chosen:
+        raise ValueError(
+            "session_allowed_tools must contain at least one session tool"
+        )
+    return [name for name in SESSION_TOOL_ORDER if name in chosen]
+
+
+def _load_t3_file(filename: str, mod_name: str) -> Any:
+    """Load one t3-provider module by file path. The package name is hyphenated."""
+    import importlib.util
+    import sys
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "plugins" / "t3-provider"
+    spec = importlib.util.spec_from_file_location(
+        mod_name,
+        plugin_dir / filename,
+        submodule_search_locations=[str(plugin_dir)],
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load t3-provider/{filename}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_T3_SYNC_MODULE: Any = None
+_T3_CONFIG_MODULE: Any = None
+
+
+def _t3_sync_module() -> Any:
+    global _T3_SYNC_MODULE
+    if _T3_SYNC_MODULE is None:
+        _T3_SYNC_MODULE = _load_t3_file("project_sync.py", "_hermes_t3_project_sync")
+    return _T3_SYNC_MODULE
+
+
+def _t3_config_module() -> Any:
+    global _T3_CONFIG_MODULE
+    if _T3_CONFIG_MODULE is None:
+        import sys
+
+        model_route = _load_t3_file("model_route.py", "_hermes_t3_model_route")
+        sys.modules.setdefault("model_route", model_route)
+        _T3_CONFIG_MODULE = _load_t3_file("config.py", "_hermes_t3_provider_config")
+    return _T3_CONFIG_MODULE
+
+
+def _live_t3_config() -> Any | None:
+    """Return the live t3 provider config, or None when it cannot be loaded."""
+    try:
+        from hermes_cli.config import load_config
+
+        return _t3_config_module().load_t3_provider_config(load_config())
+    except Exception:
+        logger.debug("t3 provider config is unavailable")
+        return None
+
+
+def live_is_local_t3_target(host_id: str) -> bool:
+    """True when the live host config names this id as the local t3 target."""
+    config = _live_t3_config()
+    if config is None or not isinstance(host_id, str) or not host_id:
+        return False
+    try:
+        hosts = getattr(config, "hosts", None) or {}
+        host_cfg = hosts.get(host_id)
+        explicit_local = bool(host_cfg is not None and host_cfg.local is True)
+        return bool(
+            _t3_sync_module().is_local_t3_target(
+                host_alias=host_id,
+                local_host_alias=getattr(config, "local_host_alias", ""),
+                base_url=config.url_for_host(host_id),
+                explicit_local=explicit_local,
+            )
+        )
+    except Exception:
+        logger.debug("t3 locality check failed")
+        return False
+
+
+def _record_field(record: HostTokenRecord | Mapping[str, Any], name: str) -> Any:
+    if isinstance(record, Mapping):
+        return record.get(name, False)
+    return getattr(record, name, False)
+
+
+def session_leases_enabled(
+    host_id: str, record: HostTokenRecord | Mapping[str, Any]
+) -> bool:
+    """Shared opt-in predicate for tools/list, session tools/call, and token updates."""
+    return (
+        _json_bool(_record_field(record, "local"))
+        and _json_bool(_record_field(record, "allow_session_leases"))
+        and live_is_local_t3_target(host_id)
+    )
+
+
+def effective_session_tools(record: HostTokenRecord) -> tuple[str, ...]:
+    """Session tools for this record.
+
+    An omitted list means the full set when the record is opted in.
+    """
+    if not session_leases_enabled(record.host_id, record):
+        return ()
+    stored = record.session_allowed_tools
+    if stored is None:
+        return SESSION_TOOL_ORDER
+    allowed = {item for item in stored if isinstance(item, str)}
+    return tuple(name for name in SESSION_TOOL_ORDER if name in allowed)
+
+
+def _stored_session_names(value: Any) -> list[str]:
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        chosen = set(value)
+        return [name for name in SESSION_TOOL_ORDER if name in chosen]
+    return []
+
+
+def _scrub_public_text(text: str) -> str:
+    """Redact like HERMES_REDACT_SECRETS, then drop presented credentials."""
+    cleaned = text
+    try:
+        from agent.redact import redact_sensitive_text
+
+        redacted = redact_sensitive_text(text)
+        if isinstance(redacted, str):
+            cleaned = redacted
+    except Exception:
+        logger.debug("hermes-tools HTTP redaction failed")
+    header = _CURRENT_LEASE_HEADER.get()
+    bearer = _CURRENT_BEARER.get()
+    if header:
+        cleaned = cleaned.replace(header, "")
+    if bearer:
+        cleaned = cleaned.replace(bearer, "")
+    return cleaned
+
+
+def _session_error(tool: str, code: str) -> str:
+    return json.dumps({"error": code, "tool": tool}, ensure_ascii=False)
+
+
+def _is_public_session_error(text: str) -> bool:
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, dict) and parsed.get("error") in _PUBLIC_SESSION_CODES
 
 
 class _DynamicStderrHandler(logging.StreamHandler):
@@ -376,6 +592,10 @@ class HostTokenRecord:
     created_at: str
     revoked: bool = False
     revoked_at: Optional[str] = None
+    local: bool = False
+    allow_session_leases: bool = False
+    # None means the key was absent. () means present but not a list of strings.
+    session_allowed_tools: tuple[str, ...] | None = None
 
 
 def _ensure_secure_parent_dir(file_path: Path, *, label: str = "token store") -> None:
@@ -476,18 +696,28 @@ def create_host_token(
     allowed_tools: Optional[Iterable[str]] = None,
     force: bool = False,
     audit_logger: Optional[logging.Logger] = None,
+    allow_session_leases: bool = False,
+    session_allowed_tools: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
     """Create (or atomically rotate with ``force=True``) a per-host Bearer token.
 
     Generates a 256-bit random token (``secrets.token_urlsafe(32)``), persists ONLY its
     SHA-256 hex digest into ``store_path`` with mode ``0600`` (parent ``0700``), and emits
-    a redacted audit log entry. Returns a dict containing the one-time plaintext ``token``
-    alongside non-secret metadata (``host_id``, ``allowed_tools``, ``created_at``, ``revoked``,
-    ``replaced``).
+    a redacted audit log entry. ``local`` is written from the live host check. There is
+    no local switch. Returns the one-time plaintext ``token`` plus non-secret metadata.
     """
     path = Path(store_path)
     hid = _validate_host_id(host_id)
+    _reject_reserved_stdio(hid)
     tools = _validate_allowed_tools(allowed_tools)
+    local_bit = live_is_local_t3_target(hid)
+    flag = allow_session_leases is True
+    if flag and not local_bit:
+        raise ValueError("session leases require a local host")
+    if session_allowed_tools is None:
+        session_tools = list(SESSION_TOOL_ORDER) if flag else []
+    else:
+        session_tools = _validate_session_subset(session_allowed_tools)
     with _token_store_lock(path):
         records = _read_raw_token_store(path)
         existing = records.get(hid)
@@ -507,6 +737,9 @@ def create_host_token(
             "allowed_tools": tools,
             "created_at": created_at,
             "revoked": False,
+            "local": local_bit,
+            "allow_session_leases": flag,
+            "session_allowed_tools": session_tools,
         }
         _write_token_store(path, records)
     _emit_audit_event(
@@ -526,6 +759,65 @@ def create_host_token(
         "created_at": created_at,
         "revoked": False,
         "replaced": replaced,
+        "local": local_bit,
+        "allow_session_leases": flag,
+        "session_allowed_tools": list(session_tools),
+    }
+
+
+def update_host_token(
+    store_path: str | Path,
+    host_id: str,
+    *,
+    allow_session_leases: bool | None = None,
+    session_allowed_tools: Optional[Iterable[str]] = None,
+    audit_logger: Optional[logging.Logger] = None,
+) -> dict[str, Any]:
+    """Update session-lease fields for an active row. Does not rotate the secret."""
+    del audit_logger  # reserved for callers; the secret and hash are never logged here
+    path = Path(store_path)
+    hid = _validate_host_id(host_id)
+    _reject_reserved_stdio(hid)
+    local_bit = live_is_local_t3_target(hid)
+    with _token_store_lock(path):
+        records = _read_raw_token_store(path)
+        if hid not in records:
+            raise KeyError(f"No token entry found for host_id={hid!r}")
+        entry = dict(records[hid])
+        if bool(entry.get("revoked", False)):
+            raise ValueError(f"Token for host_id={hid!r} is revoked")
+        if allow_session_leases is None:
+            flag = entry.get("allow_session_leases") is True
+        else:
+            flag = allow_session_leases is True
+        if flag and not local_bit:
+            raise ValueError("session leases require a local host")
+        if session_allowed_tools is not None:
+            chosen: Any = _validate_session_subset(session_allowed_tools)
+        else:
+            stored = entry.get("session_allowed_tools", _MISSING)
+            stored_is_list = isinstance(stored, list) and all(
+                isinstance(item, str) for item in stored
+            )
+            if flag and not stored_is_list:
+                chosen = list(SESSION_TOOL_ORDER)
+            elif "session_allowed_tools" in entry:
+                chosen = entry["session_allowed_tools"]
+            else:
+                chosen = []
+        entry["local"] = bool(local_bit)
+        entry["allow_session_leases"] = flag
+        entry["session_allowed_tools"] = chosen
+        records[hid] = entry
+        _write_token_store(path, records)
+    return {
+        "host_id": hid,
+        "created_at": entry.get("created_at"),
+        "allowed_tools": list(entry.get("allowed_tools") or []),
+        "revoked": False,
+        "local": bool(local_bit),
+        "allow_session_leases": flag,
+        "session_allowed_tools": _stored_session_names(chosen),
     }
 
 
@@ -579,6 +871,11 @@ def list_host_tokens(store_path: str | Path) -> list[dict[str, Any]]:
                 "allowed_tools": list(entry.get("allowed_tools") or []),
                 "revoked": bool(entry.get("revoked", False)),
                 "revoked_at": entry.get("revoked_at"),
+                "local": _json_bool(entry.get("local")),
+                "allow_session_leases": _json_bool(entry.get("allow_session_leases")),
+                "session_allowed_tools": _stored_session_names(
+                    entry.get("session_allowed_tools")
+                ),
             }
         )
     return items
@@ -697,6 +994,16 @@ class HostTokenStore:
                     allowed = HTTP_EXPOSED_TOOLS
                 if not allowed:
                     continue
+                if "session_allowed_tools" not in entry:
+                    session_tools: tuple[str, ...] | None = None
+                else:
+                    raw_session = entry.get("session_allowed_tools")
+                    if isinstance(raw_session, list) and all(
+                        isinstance(item, str) for item in raw_session
+                    ):
+                        session_tools = tuple(raw_session)
+                    else:
+                        session_tools = ()
                 active.append(
                     HostTokenRecord(
                         host_id=hid,
@@ -704,6 +1011,11 @@ class HostTokenStore:
                         allowed_tools=allowed,
                         created_at=str(entry.get("created_at") or ""),
                         revoked=False,
+                        local=_json_bool(entry.get("local")),
+                        allow_session_leases=_json_bool(
+                            entry.get("allow_session_leases")
+                        ),
+                        session_allowed_tools=session_tools,
                     )
                 )
             self._active_records = tuple(active)
@@ -934,11 +1246,17 @@ def build_http_mcp_server(
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     tool_dispatcher: Optional[Callable[[str, dict[str, Any]], Any]] = None,
     tool_defs: Optional[Mapping[str, dict[str, Any]]] = None,
+    broker: Any = None,
 ) -> Any:
-    """Create the Streamable HTTP MCP server exposing ONLY ``HTTP_EXPOSED_TOOLS``."""
+    """Create the Streamable HTTP MCP server.
+
+    Slice 1 tools are always registered. Session tools and the session context
+    resource are registered only when an in-process broker is attached.
+    """
     try:
         from mcp.server import MCPServer
         from mcp.server.mcpserver.exceptions import ToolError
+        from mcp.types import CallToolResult, TextContent
     except ImportError as exc:  # pragma: no cover - install hint
         raise ImportError(f"hermes-tools HTTP server requires the 'mcp' package: {exc}") from exc
 
@@ -954,16 +1272,95 @@ def build_http_mcp_server(
 
     resolved_defs = dict(tool_defs) if tool_defs is not None else _default_tool_defs()
 
+    def _dispatch_lock(agent: Any) -> threading.Lock:
+        current = getattr(agent, "_delegated_mcp_dispatch_lock", None)
+        if type(current) is threading.Lock:
+            return current
+        created = threading.Lock()
+        try:
+            stored = agent.__dict__.setdefault("_delegated_mcp_dispatch_lock", created)
+        except Exception:
+            setattr(agent, "_delegated_mcp_dispatch_lock", created)
+            return created
+        if type(stored) is threading.Lock:
+            return stored
+        return created
+
+    async def _session_call_text(name: str, arguments: dict[str, Any]) -> str:
+        record = _CURRENT_AUTH_RECORD.get()
+        if record is None or name not in effective_session_tools(record):
+            return _session_error(name, "lease_rejected")
+        if _CURRENT_LEASE_OVERLONG.get():
+            return _session_error(name, "lease_rejected")
+        header = _CURRENT_LEASE_HEADER.get()
+        if not header:
+            return _session_error(name, "lease_required")
+        if len(header) > 128:
+            return _session_error(name, "lease_rejected")
+        try:
+            lease = broker.validate_lease(header, expected_host_id=record.host_id)
+        except Exception:
+            return _session_error(name, "lease_rejected")
+        agent = lease.agent_ref()
+        if agent is None:
+            return _session_error(name, "lease_revoked")
+        lock = _dispatch_lock(agent)
+
+        def _under_lock() -> str:
+            from agent.transports.delegated_mcp_tools import invoke_session_tool
+
+            lock.acquire()
+            try:
+                try:
+                    broker.validate_lease(header, expected_host_id=record.host_id)
+                except Exception:
+                    return _session_error(name, "lease_revoked")
+                produced = invoke_session_tool(name, arguments, lease)
+            finally:
+                lock.release()
+            if isinstance(produced, str):
+                return produced
+            return json.dumps(produced, ensure_ascii=False)
+
+        text = await asyncio.wait_for(
+            asyncio.to_thread(_under_lock), timeout=call_timeout_s
+        )
+        return _scrub_public_text(text)
+
     class _FilteredHTTPMCPServer(MCPServer):
         async def list_tools(self) -> list[Any]:
             tools = await super().list_tools()
+            by_name = {tool.name: tool for tool in tools}
             record = _CURRENT_AUTH_RECORD.get()
             if record is None:
                 return []
+            names = [
+                name
+                for name in HTTP_EXPOSED_TOOLS_ORDERED
+                if name in record.allowed_tools and name in by_name
+            ]
+            if broker is not None and session_leases_enabled(record.host_id, record):
+                names.extend(
+                    name
+                    for name in effective_session_tools(record)
+                    if name in by_name
+                )
+            return [by_name[name] for name in names]
+
+        async def list_resources(self) -> list[Any]:
+            resources = await super().list_resources()
+            record = _CURRENT_AUTH_RECORD.get()
+            visible = (
+                broker is not None
+                and record is not None
+                and session_leases_enabled(record.host_id, record)
+            )
+            if visible:
+                return resources
             return [
-                t
-                for t in tools
-                if t.name in HTTP_EXPOSED_TOOLS and t.name in record.allowed_tools
+                item
+                for item in resources
+                if str(item.uri) != _SESSION_CONTEXT_URI
             ]
 
         async def call_tool(
@@ -972,22 +1369,40 @@ def build_http_mcp_server(
             record = _CURRENT_AUTH_RECORD.get()
             if record is None:
                 raise ToolError("Unauthorized")
-            if name not in HTTP_EXPOSED_TOOLS or name not in record.allowed_tools:
-                raise ToolError(f"Tool {name!r} is not permitted for this token")
-            try:
-                _normalize_and_check_tool_params(name, arguments or {})
-            except ValueError as exc:
-                raise ToolError(str(exc)) from exc
-            return await super().call_tool(name, arguments, context)
+            if name in HTTP_EXPOSED_TOOLS:
+                if name not in record.allowed_tools:
+                    raise ToolError(f"Tool {name!r} is not permitted for this token")
+                try:
+                    _normalize_and_check_tool_params(name, arguments or {})
+                except ValueError as exc:
+                    raise ToolError(_scrub_public_text(str(exc))) from exc
+                return await super().call_tool(name, arguments, context)
+            if broker is not None and name in SESSION_TOOL_ORDER:
+                try:
+                    text = await _session_call_text(name, arguments or {})
+                except TimeoutError as exc:
+                    raise ToolError(
+                        f"Tool {name} timed out after {call_timeout_s:g}s"
+                    ) from exc
+                encoded = text.encode("utf-8")
+                if len(encoded) > max_response_bytes:
+                    raise ToolError(
+                        f"Tool {name} response exceeded {max_response_bytes} byte limit"
+                    )
+                if _is_public_session_error(text):
+                    raise ToolError(text)
+                return CallToolResult(
+                    content=[TextContent(type="text", text=text)],
+                    is_error=False,
+                )
+            raise ToolError(f"Tool {name!r} is not permitted for this token")
 
     mcp = _FilteredHTTPMCPServer(
         HERMES_TOOLS_MCP_SERVER_NAME,
         instructions=HTTP_SERVER_INSTRUCTIONS,
     )
 
-    def _make_handler(tool_name: str, schema: dict[str, Any], description: str):
-        sig, annots = _signature_from_schema(schema)
-
+    def _make_handler(tool_name: str, description: str):
         async def _dispatch(**kwargs: Any) -> str:
             record = _CURRENT_AUTH_RECORD.get()
             if record is None or tool_name not in HTTP_EXPOSED_TOOLS or tool_name not in record.allowed_tools:
@@ -1003,7 +1418,7 @@ def build_http_mcp_server(
                 elif tool_name == "skill_view":
                     cleaned = _validate_skill_view_args(cleaned)
             except ValueError as exc:
-                raise ToolError(str(exc)) from exc
+                raise ToolError(_scrub_public_text(str(exc))) from exc
 
             async def _invoke() -> Any:
                 if inspect.iscoroutinefunction(dispatch_fn):
@@ -1021,7 +1436,9 @@ def build_http_mcp_server(
                 raise
             except Exception as exc:
                 logger.warning("HTTP tool %s raised %s", tool_name, type(exc).__name__)
-                raise ToolError(f"Tool {tool_name} execution failed") from exc
+                raise ToolError(
+                    _scrub_public_text(f"Tool {tool_name} execution failed")
+                ) from exc
 
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
             encoded = text.encode("utf-8")
@@ -1033,9 +1450,9 @@ def build_http_mcp_server(
 
         _dispatch.__name__ = tool_name
         _dispatch.__doc__ = description
-        _dispatch.__signature__ = sig
-        _dispatch.__annotations__ = {**annots, "return": str}
         return _dispatch
+
+    from agent.transports.mcp_schema import register_passthrough_tool
 
     registered: list[str] = []
     for name in HTTP_EXPOSED_TOOLS_ORDERED:
@@ -1045,9 +1462,63 @@ def build_http_mcp_server(
             continue
         description = spec.get("description") or f"Hermes {name} tool"
         filtered_schema = _filter_schema_properties(name, spec.get("parameters"))
-        handler = _make_handler(name, filtered_schema, description)
-        mcp.add_tool(handler, name=name, description=description)
+        handler = _make_handler(name, description)
+        register_passthrough_tool(
+            mcp,
+            name=name,
+            description=description,
+            parameters=filtered_schema,
+            handler=handler,
+        )
+        mcp._tool_manager._tools[name].is_async = True
         registered.append(name)
+
+    if broker is not None:
+        from agent.transports.delegated_mcp_tools import register_session_tools
+
+        scratch = MCPServer("hermes-session-spec")
+        register_session_tools(scratch)
+
+        for session_name in SESSION_TOOL_ORDER:
+            spec_tool = scratch._tool_manager._tools[session_name]
+            parameters = spec_tool.parameters
+            if not isinstance(parameters, dict):
+                parameters = dict(parameters)
+
+            async def _session_stub(
+                _name: str = session_name, **_kwargs: Any
+            ) -> str:
+                raise ToolError(f"Tool {_name!r} is not permitted for this token")
+
+            register_passthrough_tool(
+                mcp,
+                name=session_name,
+                description=spec_tool.description or session_name,
+                parameters=parameters,
+                handler=_session_stub,
+            )
+            mcp._tool_manager._tools[session_name].is_async = True
+
+        @mcp.resource(_SESSION_CONTEXT_URI, mime_type="application/json")
+        async def read_session_context() -> str:
+            return await _session_call_text("session_context", {})
+
+    _lowlevel = mcp._lowlevel_server
+    _original_init = _lowlevel.create_initialization_options
+
+    def _create_initialization_options(*args: Any, **kwargs: Any) -> Any:
+        opts = _original_init(*args, **kwargs)
+        record = _CURRENT_AUTH_RECORD.get()
+        instructions = HTTP_SERVER_INSTRUCTIONS
+        if (
+            broker is not None
+            and record is not None
+            and session_leases_enabled(record.host_id, record)
+        ):
+            instructions = f"{HTTP_SERVER_INSTRUCTIONS} {_SESSION_SENTENCE}"
+        return opts.model_copy(update={"instructions": instructions})
+
+    _lowlevel.create_initialization_options = _create_initialization_options
 
     logger.info(
         "hermes-tools HTTP MCP server registered %d/%d tools: %s",
@@ -1215,24 +1686,25 @@ class HermesToolsHTTPASGI:
         ok: bool,
         status_code: int,
         started: float,
+        correlation: Optional[str] = None,
     ) -> None:
         duration_ms = round((self._clock() - started) * 1000.0, 2)
         bounded_method = method[:MAX_AUDIT_METHOD_LEN] if isinstance(method, str) else method
         bounded_tool = tool_name[:MAX_AUDIT_TOOL_NAME_LEN] if isinstance(tool_name, str) else tool_name
-        _emit_audit_event(
-            self.audit_logger,
-            {
-                "arg_bytes": arg_bytes,
-                "duration_ms": duration_ms,
-                "host_id": host_id,
-                "method": bounded_method,
-                "ok": ok,
-                "source_ip": source_ip,
-                "status_code": status_code,
-                "timestamp": _utc_now_iso(),
-                "tool_name": bounded_tool,
-            },
-        )
+        event = {
+            "arg_bytes": arg_bytes,
+            "duration_ms": duration_ms,
+            "host_id": host_id,
+            "method": bounded_method,
+            "ok": ok,
+            "source_ip": source_ip,
+            "status_code": status_code,
+            "timestamp": _utc_now_iso(),
+            "tool_name": bounded_tool,
+        }
+        if correlation:
+            event["correlation"] = correlation
+        _emit_audit_event(self.audit_logger, event)
 
     async def __call__(self, scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -1240,6 +1712,7 @@ class HermesToolsHTTPASGI:
             return
 
         started = self._clock()
+        correlation: Optional[str] = None
         http_method = str(scope.get("method") or "HTTP")
         raw_headers = scope.get("headers") or []
         client = scope.get("client")
@@ -1259,7 +1732,7 @@ class HermesToolsHTTPASGI:
                 arg_bytes=0,
                 ok=False,
                 status_code=431,
-                started=started,
+                correlation=correlation, started=started,
             )
             return
 
@@ -1275,6 +1748,11 @@ class HermesToolsHTTPASGI:
         source_ip = resolve_source_ip(
             scope, headers, trusted_proxy_loopback=self.trusted_proxy_loopback
         )
+        lease_raw = headers.get("x-hermes-turn-lease", "")
+        lease_overlong = bool(lease_raw) and len(lease_raw) > 128
+        lease_value = "" if lease_overlong or not lease_raw else lease_raw
+        if lease_value:
+            correlation = hashlib.sha256(lease_value.encode("utf-8")).hexdigest()[:8]
 
         # 2. DNS rebinding defense: Host allowlist + empty Origin allowlist (421).
         host_hdr = headers.get("host", "").strip().lower()
@@ -1291,7 +1769,7 @@ class HermesToolsHTTPASGI:
                 arg_bytes=0,
                 ok=False,
                 status_code=421,
-                started=started,
+                correlation=correlation, started=started,
             )
             return
 
@@ -1314,7 +1792,7 @@ class HermesToolsHTTPASGI:
                 arg_bytes=0,
                 ok=False,
                 status_code=429,
-                started=started,
+                correlation=correlation, started=started,
             )
             return
 
@@ -1337,7 +1815,7 @@ class HermesToolsHTTPASGI:
                 arg_bytes=0,
                 ok=False,
                 status_code=401,
-                started=started,
+                correlation=correlation, started=started,
             )
             return
 
@@ -1360,7 +1838,7 @@ class HermesToolsHTTPASGI:
                 arg_bytes=0,
                 ok=False,
                 status_code=429,
-                started=started,
+                correlation=correlation, started=started,
             )
             return
 
@@ -1380,7 +1858,7 @@ class HermesToolsHTTPASGI:
                         arg_bytes=0,
                         ok=False,
                         status_code=413,
-                        started=started,
+                        correlation=correlation, started=started,
                     )
                     return
             except ValueError:
@@ -1409,7 +1887,7 @@ class HermesToolsHTTPASGI:
                     arg_bytes=0,
                     ok=False,
                     status_code=413,
-                    started=started,
+                    correlation=correlation, started=started,
                 )
                 return
             body_chunks.extend(chunk)
@@ -1442,7 +1920,7 @@ class HermesToolsHTTPASGI:
                 arg_bytes=arg_bytes,
                 ok=False,
                 status_code=429,
-                started=started,
+                correlation=correlation, started=started,
             )
             return
 
@@ -1488,6 +1966,9 @@ class HermesToolsHTTPASGI:
             await send(message)
 
         ctx_token = _CURRENT_AUTH_RECORD.set(record)
+        lease_ctx = _CURRENT_LEASE_HEADER.set(lease_value)
+        over_ctx = _CURRENT_LEASE_OVERLONG.set(lease_overlong)
+        bearer_ctx = _CURRENT_BEARER.set(presented_token)
         try:
             await self.app(scope, _replay_receive, _capped_send)
             if response_overflow:
@@ -1497,6 +1978,9 @@ class HermesToolsHTTPASGI:
                 )
         finally:
             _CURRENT_AUTH_RECORD.reset(ctx_token)
+            _CURRENT_LEASE_HEADER.reset(lease_ctx)
+            _CURRENT_LEASE_OVERLONG.reset(over_ctx)
+            _CURRENT_BEARER.reset(bearer_ctx)
             with self._in_flight_lock:
                 remaining = self._in_flight.get(record.host_id, 1) - 1
                 if remaining <= 0:
@@ -1515,7 +1999,7 @@ class HermesToolsHTTPASGI:
             arg_bytes=arg_bytes,
             ok=ok,
             status_code=final_status,
-            started=started,
+            correlation=correlation, started=started,
         )
 
 
@@ -1542,6 +2026,7 @@ def create_hermes_tools_http_app(
     tool_dispatcher: Optional[Callable[[str, dict[str, Any]], Any]] = None,
     tool_defs: Optional[Mapping[str, dict[str, Any]]] = None,
     clock: Callable[[], float] = time.monotonic,
+    broker: Any = None,
 ) -> tuple[HermesToolsHTTPASGI, Any, HostTokenStore]:
     """Validate bind settings and assemble the complete ASGI application.
 
@@ -1565,6 +2050,7 @@ def create_hermes_tools_http_app(
         max_response_bytes=max_response_bytes,
         tool_dispatcher=tool_dispatcher,
         tool_defs=tool_defs,
+        broker=broker,
     )
     inner_app = mcp_server.streamable_http_app(
         streamable_http_path=streamable_http_path,
@@ -1763,7 +2249,11 @@ __all__ = [
     "list_host_tokens",
     "main",
     "resolve_source_ip",
+    "SESSION_TOOL_ORDER",
+    "live_is_local_t3_target",
     "revoke_host_token",
+    "session_leases_enabled",
+    "update_host_token",
     "validate_bind_host",
     "validate_http_vision_image_url",
 ]
