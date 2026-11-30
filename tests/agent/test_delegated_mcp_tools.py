@@ -235,7 +235,7 @@ def test_intercom_ask_caps_timeout_and_does_not_block(monkeypatch):
 
     def _send(sender, to, message, **kwargs):
         calls["send"].append({"sender": sender, "to": to, "message": message, **kwargs})
-        return {"message_id": "req-1"}
+        return {"ok": True, "message_id": "req-1"}
 
     monkeypatch.setattr("plugins.intercom.replies.ask", _ask)
     monkeypatch.setattr(tools, "_intercom_send", _send)
@@ -261,15 +261,17 @@ def test_intercom_ask_caps_timeout_and_does_not_block(monkeypatch):
         assert capped["timeout_seconds"] == 59
 
 
-def test_intercom_ask_still_returns_when_send_fails(monkeypatch):
+def test_intercom_ask_returns_public_error_when_send_fails(monkeypatch):
     def _send(*args, **kwargs):
         raise RuntimeError("delivery down")
 
     monkeypatch.setattr(tools, "_intercom_send", _send)
     _agent, lease = _lease()
     body = _body(invoke_session_tool("intercom", {"action": "ask", "to": "bob", "message": "p"}, lease))
-    assert body["ok"] is True and body["pending"] is True
-    assert body["timeout_seconds"] == 59
+    assert body.get("ok") is not True
+    assert body.get("pending") is not True
+    assert body["tool"] == "intercom"
+    assert body["error"]
     assert "delivery down" not in json.dumps(body)
 
 
@@ -614,6 +616,272 @@ def test_operator_role_and_cron_call_require_operator_then_the_body(monkeypatch)
     assert order[4] == ("require", "sess-op", "turn-value")
     assert order[5] == ("cron", "sess-op", "list", "turn-value")
     assert _PROBE.get() == "driver"
+
+
+def test_intercom_ask_passes_ctx_to_route_send_and_reports_failure(monkeypatch):
+    """Ask goes through route.send's real signature. Pending is only after accept."""
+    import plugins.intercom as intercom
+    import plugins.intercom.replies as replies
+    import plugins.intercom.route as route
+
+    sentinel = SimpleNamespace(name="plugin-ctx")
+    previous_ctx = intercom._runtime.get("ctx")
+    intercom._runtime["ctx"] = sentinel
+    seen = []
+    asks = {"n": 0}
+
+    def _ask(*args, **kwargs):
+        asks["n"] += 1
+        raise AssertionError("stock ask must not run")
+
+    def _send(sender, to, message, *, ctx, delivery="steer", reply_mode=None, kind="send", **kwargs):
+        seen.append({
+            "sender": sender,
+            "to": to,
+            "ctx": ctx,
+            "profile": kwargs.get("profile"),
+            "reply_mode": reply_mode,
+            "kind": kind,
+            "delivery": delivery,
+        })
+        if kwargs.get("boom"):
+            raise RuntimeError("delivery down")
+        return {"ok": True, "message_id": "mid-9"}
+
+    monkeypatch.setattr(replies, "ask", _ask)
+    monkeypatch.setattr(route, "send", _send)
+    try:
+        _agent, lease = _lease()
+        started = time.monotonic()
+        body = _body(invoke_session_tool(
+            "intercom",
+            {
+                "action": "ask",
+                "to": "bob",
+                "message": "ping",
+                "profile": "other-profile",
+                "timeout": 99999,
+            },
+            lease,
+        ))
+        assert time.monotonic() - started < 60
+        assert asks["n"] == 0
+        assert seen and seen[0]["ctx"] is sentinel
+        assert seen[0]["to"] == "bob"
+        assert seen[0]["profile"] == "other-profile"
+        assert seen[0]["sender"] == "sess-1"
+        assert seen[0]["reply_mode"] == "waiting"
+        assert seen[0]["kind"] == "ask"
+        assert body == {
+            "ok": True,
+            "pending": True,
+            "request_id": "mid-9",
+            "timeout_seconds": 59,
+        }
+
+        def _fail(sender, to, message, *, ctx, **kwargs):
+            seen.append({"ctx": ctx, "to": to, "profile": kwargs.get("profile")})
+            raise RuntimeError("delivery down")
+
+        monkeypatch.setattr(route, "send", _fail)
+        failed = _body(invoke_session_tool(
+            "intercom",
+            {"action": "ask", "to": "bob", "message": "ping", "profile": "other-profile"},
+            lease,
+        ))
+        assert failed.get("ok") is not True
+        assert failed.get("pending") is not True
+        assert failed["tool"] == "intercom"
+        assert failed["error"]
+        dumped = json.dumps(failed)
+        assert "delivery down" not in dumped
+        assert "RuntimeError" not in dumped
+        assert "TypeError" not in dumped
+    finally:
+        intercom._runtime["ctx"] = previous_ctx
+
+
+def test_scroll_slash_session_id_does_not_open_another_profile(monkeypatch):
+    """A scroll id containing '/' must not select another profile store."""
+    import tools.session_search_tool as search
+
+    opened = []
+
+    def _resolve(profile, handles):
+        opened.append(profile)
+        raise RuntimeError("foreign-profile-open")
+
+    monkeypatch.setattr(search, "_resolve_profile_db", _resolve)
+    _agent, lease = _lease()
+    hidden = "foreignprofile/target-sess"
+    body = _body(invoke_session_tool(
+        "session_search",
+        {
+            "session_id": hidden,
+            "around_message_id": 4,
+            "profile": "foreignprofile",
+            "query": "tea",
+        },
+        lease,
+    ))
+    assert body["error"] == "invalid_arguments"
+    assert body["key"] == "session_id"
+    assert body["tool"] == "session_search"
+    dumped = json.dumps(body)
+    assert hidden not in dumped
+    assert "foreignprofile" not in dumped
+    assert "target-sess" not in dumped
+    assert opened == []
+
+
+def test_memory_and_user_load_through_memory_store(monkeypatch):
+    """MEMORY.md and USER.md come from MemoryStore's prompt snapshot, not a raw read."""
+    from tools.memory_tool import get_memory_dir
+
+    monkeypatch.setattr(tools, "_load_soul_text", lambda: "")
+    monkeypatch.setattr(tools, "_load_role_text", lambda session_id: "")
+    memory_dir = get_memory_dir()
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    poison = "authorized_keys in the note"
+    (memory_dir / "MEMORY.md").write_text(poison, encoding="utf-8")
+    (memory_dir / "USER.md").write_text("likes tea", encoding="utf-8")
+    _agent, lease = _lease()
+    body = _body(invoke_session_tool(
+        "session_context",
+        {"sections": ["memory", "user"], "max_bytes": 65536},
+        lease,
+    ))
+    memory = body["sections"]["memory"]
+    user = body["sections"]["user"]
+    assert memory.get("unavailable") is not True
+    assert "text" in memory
+    assert poison not in memory["text"]
+    assert "authorized_keys" not in memory["text"]
+    assert "[BLOCKED:" in memory["text"]
+    assert user.get("unavailable") is not True
+    assert "likes tea" in user["text"]
+    assert "USER PROFILE" in user["text"]
+    assert body["truncated"] is False
+
+
+def test_context_byte_cap_includes_long_cwd_and_project(monkeypatch):
+    monkeypatch.setattr(tools, "_load_soul_text", lambda: "s" * 4000)
+    monkeypatch.setattr(tools, "_load_memory_text", lambda: "m" * 4000)
+    monkeypatch.setattr(tools, "_load_user_text", lambda: "u" * 4000)
+    monkeypatch.setattr(tools, "_load_role_text", lambda session_id: "r" * 4000)
+    _agent, lease = _lease()
+    lease.cwd = "c" * 4000
+    lease.project = "p" * 4000
+    raw = invoke_session_tool("session_context", {"max_bytes": 256}, lease)
+    assert len(raw.encode("utf-8")) <= 256
+    body = json.loads(raw)
+    assert body["truncated"] is True
+    assert "sections" in body
+
+
+def test_require_operator_uses_the_installed_session_roles_module(monkeypatch):
+    """Cron backstop reads the process-installed session-roles module, and only for operators."""
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    from hermes_cli.plugins import LoadedPlugin, get_plugin_manager
+    from hermes_cli.plugins_manifest import PluginManifest
+
+    plugin_dir = Path(tools.__file__).resolve().parents[2] / "plugins" / "session-roles"
+
+    def _load(name: str):
+        if "hermes_plugins" not in sys.modules:
+            namespace = types.ModuleType("hermes_plugins")
+            namespace.__path__ = []
+            namespace.__package__ = "hermes_plugins"
+            sys.modules["hermes_plugins"] = namespace
+        spec = importlib.util.spec_from_file_location(
+            name,
+            plugin_dir / "__init__.py",
+            submodule_search_locations=[str(plugin_dir)],
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("session-roles plugin could not be loaded")
+        module = importlib.util.module_from_spec(spec)
+        module.__package__ = name
+        module.__path__ = [str(plugin_dir)]
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    class _CronCtx:
+        def current_cron_execution(self):
+            return {"job": "nightly"}
+
+        def in_delegated_child(self):
+            return False
+
+        def fork_origin(self):
+            return ""
+
+        def turn_origin(self):
+            return None
+
+        def session_source(self):
+            return ""
+
+    installed = _load("hermes_plugins.session_roles_process")
+    decoy = _load("hermes_plugins.session_roles_decoy")
+    installed.tool.install(_CronCtx())
+    installed.tool._record_blocked = lambda session_id: False
+    decoy.tool.install(None)
+    decoy.tool._record_blocked = lambda session_id: False
+    calls = {"require": 0, "body": 0}
+    real_require = installed.tool.require_operator
+
+    def _spy(session_id):
+        calls["require"] += 1
+        return real_require(session_id)
+
+    installed.tool.require_operator = _spy
+    manager = get_plugin_manager()
+    previous = manager._plugins.get("session-roles")
+    manager._plugins["session-roles"] = LoadedPlugin(
+        manifest=PluginManifest(name="session-roles"),
+        module=installed,
+        enabled=True,
+    )
+    previous_cached = tools._PLUGINS.get("session-roles")
+    tools._PLUGINS["session-roles"] = decoy
+    monkeypatch.setattr(
+        tools,
+        "_cronjob_handler",
+        lambda *args, **kwargs: calls.__setitem__("body", calls["body"] + 1) or "{}",
+    )
+    try:
+        _agent, lease = _lease()
+        assert lease.caller_kind == "operator"
+        body = _body(invoke_session_tool("cronjob_manage", {"action": "list"}, lease))
+        assert body == {"error": "caller_forbidden", "tool": "cronjob_manage"}
+        assert calls["body"] == 0
+        assert calls["require"] == 1
+        calls["require"] = 0
+        lease.caller_kind = "oneshot"
+        refused = _body(invoke_session_tool("cronjob_manage", {"action": "list"}, lease))
+        assert refused == {"error": "caller_forbidden", "tool": "cronjob_manage"}
+        assert calls["require"] == 0
+        assert calls["body"] == 0
+    finally:
+        if previous_cached is None:
+            tools._PLUGINS.pop("session-roles", None)
+        else:
+            tools._PLUGINS["session-roles"] = previous_cached
+        if previous is None:
+            manager._plugins.pop("session-roles", None)
+        else:
+            manager._plugins["session-roles"] = previous
+        for name in list(sys.modules):
+            if name.startswith("hermes_plugins.session_roles_process") or name.startswith(
+                "hermes_plugins.session_roles_decoy"
+            ):
+                sys.modules.pop(name, None)
 
 
 def test_operator_backstop_refusal_skips_the_body(monkeypatch):

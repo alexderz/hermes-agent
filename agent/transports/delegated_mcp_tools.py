@@ -229,6 +229,17 @@ def _intercom_send(sender: Any, to: Any, message: Any, **kwargs: Any) -> Any:
     return send(sender, to, message, **kwargs)
 
 
+def _intercom_ctx() -> Any:
+    """The plugin context ``handle`` already uses for scope and settings."""
+    from plugins.intercom import _runtime
+
+    return _runtime.get("ctx")
+
+
+def _ask_refused() -> str:
+    return tool_error("intercom", "unavailable")
+
+
 def _ask_budget(timeout: Any) -> int:
     if type(timeout) is int and timeout > 0:
         return min(timeout, _ASK_CAP_SECONDS)
@@ -239,12 +250,12 @@ def _intercom(lease: Any, args: dict[str, Any]) -> str:
     def _body() -> str:
         if args.get("action") == "ask":
             budget = _ask_budget(args.get("timeout"))
-            request_id = secrets.token_hex(8)
             try:
                 receipt = _intercom_send(
                     lease.session_id,
                     args.get("to"),
                     args.get("message") or "",
+                    ctx=_intercom_ctx(),
                     delivery=args.get("delivery") or "steer",
                     reply_mode="waiting",
                     kind="ask",
@@ -252,10 +263,13 @@ def _intercom(lease: Any, args: dict[str, Any]) -> str:
                     profile=args.get("profile"),
                     gist=args.get("gist"),
                 )
-                if isinstance(receipt, dict) and receipt.get("message_id"):
-                    request_id = str(receipt["message_id"])
             except Exception as exc:
                 logger.debug("delegated_mcp intercom ask failed type=%s", type(exc).__name__)
+                return _ask_refused()
+            if not isinstance(receipt, dict) or receipt.get("ok") is not True:
+                return _ask_refused()
+            message_id = receipt.get("message_id")
+            request_id = str(message_id) if message_id else secrets.token_hex(8)
             return json.dumps({
                 "ok": True,
                 "pending": True,
@@ -296,21 +310,20 @@ def _load_soul_text() -> str:
     return "" if not text else str(text)
 
 
-def _read_profile_note(name: str) -> str:
-    from tools.memory_tool import get_memory_dir
+def _load_profile_note(target: str) -> str:
+    """Sanitized prompt block from the profile MemoryStore, inside the lease context."""
+    from tools.memory_tool import load_on_disk_store
 
-    path = get_memory_dir() / name
-    if not path.is_file():
-        return ""
-    return path.read_text(encoding="utf-8")
+    text = load_on_disk_store().format_for_system_prompt(target)
+    return "" if not text else str(text)
 
 
 def _load_memory_text() -> str:
-    return _read_profile_note("MEMORY.md")
+    return _load_profile_note("memory")
 
 
 def _load_user_text() -> str:
-    return _read_profile_note("USER.md")
+    return _load_profile_note("user")
 
 
 def _load_role_text(session_id: str) -> str:
@@ -339,12 +352,15 @@ def _fit_context(payload: dict[str, Any], max_bytes: int) -> str:
     def _dump() -> str:
         return json.dumps(payload, ensure_ascii=False)
 
+    def _nbytes() -> int:
+        return len(_dump().encode("utf-8"))
+
     payload["truncated"] = False
-    if len(_dump().encode("utf-8")) <= max_bytes:
+    if _nbytes() <= max_bytes:
         return _dump()
     payload["truncated"] = True
-    while len(_dump().encode("utf-8")) > max_bytes:
-        shrunk = False
+
+    def _shrink_one() -> bool:
         for body in payload["sections"].values():
             if not isinstance(body, dict):
                 continue
@@ -352,17 +368,31 @@ def _fit_context(payload: dict[str, Any], max_bytes: int) -> str:
                 if isinstance(value, str) and value:
                     cut = max(1, len(value) // 2)
                     body[key] = value[:-cut]
-                    shrunk = True
-                    break
-            if shrunk:
-                break
-        if not shrunk:
-            break
+                    return True
+        return False
+
+    while _nbytes() > max_bytes and _shrink_one():
+        pass
+
+    def _drop_one_string() -> bool:
+        for body in payload["sections"].values():
+            if not isinstance(body, dict):
+                continue
+            for key, value in list(body.items()):
+                if isinstance(value, str):
+                    body.pop(key, None)
+                    return True
+        return False
+
+    while _nbytes() > max_bytes and _drop_one_string():
+        pass
+    while _nbytes() > max_bytes and payload["sections"]:
+        payload["sections"].pop(next(reversed(payload["sections"])))
     raw = _dump()
     if len(raw.encode("utf-8")) > max_bytes:
-        for body in payload["sections"].values():
-            if isinstance(body, dict) and isinstance(body.get("text"), str):
-                body["text"] = ""
+        payload.clear()
+        payload["sections"] = {}
+        payload["truncated"] = True
         raw = _dump()
     return raw
 
@@ -437,13 +467,18 @@ def _session_search(**kwargs: Any) -> str:
 
 
 def _search(lease: Any, args: dict[str, Any]) -> str:
+    session_id = args.get("session_id") if "session_id" in args else None
+    # session_search treats "profile/id" as another profile when profile is empty.
+    if isinstance(session_id, str) and "/" in session_id:
+        return tool_error("session_search", "invalid_arguments", key="session_id")
+
     def _body() -> str:
         return _session_search(
             query=args.get("query", ""),
             role_filter=args.get("role_filter"),
             limit=args.get("limit"),
             current_session_id=lease.session_id,
-            session_id=args.get("session_id") if "session_id" in args else None,
+            session_id=session_id,
             around_message_id=args.get("around_message_id"),
             window=args.get("window", 5),
             sort=args.get("sort"),
@@ -476,11 +511,30 @@ def _delegate(lease: Any, args: dict[str, Any]) -> str:
     return _run(lease, _body)
 
 
+def _installed_session_roles() -> Any:
+    """The session-roles package the process registered, not a second import."""
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+
+        loaded = get_plugin_manager()._plugins.get("session-roles")
+        module = getattr(loaded, "module", None) if loaded is not None else None
+        if module is not None:
+            return module
+    except Exception as exc:
+        logger.debug("delegated_mcp session-roles lookup failed type=%s", type(exc).__name__)
+    return None
+
+
 def _require_operator(session_id: str | None) -> str | None:
-    module = _plugin("session-roles")
+    module = _installed_session_roles()
+    if module is None:
+        return "unavailable"
     require = getattr(module, "require_operator", None)
-    if require is None:
-        require = module.tool.require_operator
+    if not callable(require):
+        tool_mod = getattr(module, "tool", None)
+        require = getattr(tool_mod, "require_operator", None) if tool_mod is not None else None
+    if not callable(require):
+        return "unavailable"
     return require(session_id)
 
 

@@ -223,7 +223,9 @@ def issue_lease(
 
 
 def _scan(token: Any) -> DelegatedMcpLease | None:
-    valid = isinstance(token, str) and len(token) <= 128
+    # hmac.compare_digest rejects non-ASCII str. Those tokens are not comparable:
+    # scan the dummy only, still under the lock, and leave the row unmatched.
+    valid = isinstance(token, str) and len(token) <= 128 and token.isascii()
     presented = token if valid else _DUMMY_LEASE
     matched: DelegatedMcpLease | None = None
     with _LOCK:

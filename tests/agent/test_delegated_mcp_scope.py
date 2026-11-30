@@ -508,6 +508,30 @@ def test_raising_context_probe_is_oneshot_and_skips_the_record(monkeypatch, capl
     assert "probe secret value" not in caplog.text
 
 
+def test_non_ascii_token_compares_the_dummy_and_rejects(monkeypatch):
+    """A non-ASCII token must not reach hmac.compare_digest as a mixed-type pair."""
+    _agent, lease = _issue()
+    calls = []
+    real = hmac.compare_digest
+
+    def _spy(left, right):
+        calls.append((left, right))
+        return real(left, right)
+
+    monkeypatch.setattr(hmac, "compare_digest", _spy)
+    presented = "lease-" + "é"
+    assert len(presented) <= 128
+    with pytest.raises(DelegatedMcpLeaseError) as raised:
+        validate_lease(presented, expected_host_id="stdio")
+    assert raised.value.code == "lease_rejected"
+    assert str(raised.value) == "lease rejected"
+    assert calls
+    assert all(left == scope._DUMMY_LEASE and isinstance(right, str) for left, right in calls)
+    assert calls[-1] == (scope._DUMMY_LEASE, scope._DUMMY_LEASE)
+    assert presented not in {side for pair in calls for side in pair}
+    assert validate_lease(lease.token, expected_host_id="stdio").token == lease.token
+
+
 def test_empty_host_mismatch_keeps_a_dead_row_until_parent_check(caplog):
     def _ephemeral():
         agent = _Agent()
