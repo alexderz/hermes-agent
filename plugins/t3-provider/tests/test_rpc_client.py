@@ -1533,3 +1533,90 @@ async def test_ensure_project_reraises_http_list_auth_and_insecure_url() -> None
     with pytest.raises(T3TransportSecurityError):
         await insecure.ensure_project("/work/alpha")
     assert recorder.calls == []
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_respects_existing_128_folder_capacity() -> None:
+    full_existing = [{"path": f"/work/old-{i:03d}", "name": f"old-{i:03d}"} for i in range(128)]
+    full_client = _DirectoryClient([_project("proj-full", "/work/root", tracked=full_existing)])
+    pid = await full_client.ensure_project(
+        "/work/root",
+        tracked_folders=[{"path": "/work/new-a", "name": "new-a"}],
+    )
+    assert pid == "proj-full"
+    assert _updates(full_client) == []
+
+    partial_existing = [{"path": f"/work/old-{i:03d}", "name": f"old-{i:03d}"} for i in range(126)]
+    partial_client = _DirectoryClient([_project("proj-part", "/work/root", tracked=partial_existing)])
+    pid2 = await partial_client.ensure_project(
+        "/work/root",
+        tracked_folders=[
+            {"path": "/work/new-1", "name": "new-1"},
+            {"path": "/work/new-2", "name": "new-2"},
+            {"path": "/work/new-3", "name": "new-3"},
+        ],
+    )
+    assert pid2 == "proj-part"
+    assert len(_updates(partial_client)) == 1
+    assert _updates(partial_client)[0]["trackFolders"] == [
+        {"path": "/work/new-1", "name": "new-1"},
+        {"path": "/work/new-2", "name": "new-2"},
+    ]
+
+    conflict_client = _DirectoryClient([])
+    conflict_client._lists = [
+        T3RpcError("transient"),
+        [_project("proj-full", "/work/root", tracked=full_existing)],
+    ]
+    conflict_client.create_errors = [
+        T3RpcCallError(
+            "projects.mutate",
+            "already belongs to project proj-full",
+            error_tag="ProjectConflictError",
+            error_data={"existingProjectId": "proj-full"},
+        )
+    ]
+    resolved = await conflict_client.ensure_project(
+        "/work/root",
+        tracked_folders=[{"path": "/work/new-a", "name": "new-a"}],
+    )
+    assert resolved == "proj-full"
+    assert _updates(conflict_client) == []
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_matches_symlink_equivalent_local_paths_only(tmp_path: Path) -> None:
+    real_root = tmp_path / "real-root"
+    real_root.mkdir()
+    link_root = tmp_path / "link-root"
+    link_root.symlink_to(real_root, target_is_directory=True)
+
+    real_side = tmp_path / "real-side"
+    real_side.mkdir()
+    link_side = tmp_path / "link-side"
+    link_side.symlink_to(real_side, target_is_directory=True)
+
+    # Local loopback client matches symlinked workspaceRoot and explicit trackedFolder.
+    by_root = _DirectoryClient([_project("proj-link-root", str(link_root))])
+    assert await by_root.ensure_project(str(real_root)) == "proj-link-root"
+    assert _creates(by_root) == []
+
+    by_tracked = _DirectoryClient(
+        [_project("proj-link-side", str(tmp_path / "other"), tracked=[{"path": str(link_side), "name": "side"}])]
+    )
+    assert await by_tracked.ensure_project(str(real_side)) == "proj-link-side"
+    assert _creates(by_tracked) == []
+
+    # Remote client (or resolve_symlinks=False) does NOT consult local filesystem symlinks.
+    remote_client = _DirectoryClient([_project("proj-link-root", str(link_root))])
+    remote_client.base_url = "https://peer.example.test"
+    created = await remote_client.ensure_project(str(real_root), project_id="proj-remote-new")
+    assert created == "proj-remote-new"
+    assert len(_creates(remote_client)) == 1
+
+    loopback_remote = _DirectoryClient([_project("proj-link-root", str(link_root))])
+    created_explicit = await loopback_remote.ensure_project(
+        str(real_root), project_id="proj-tunneled-new", resolve_symlinks=False
+    )
+    assert created_explicit == "proj-tunneled-new"
+    assert len(_creates(loopback_remote)) == 1

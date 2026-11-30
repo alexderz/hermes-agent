@@ -88,6 +88,23 @@ def normalize_abs_path(path: str) -> str:
     return normalized or os.sep
 
 
+def normalize_strict_abs_path(path: str | None) -> str:
+    """User-expanded, slash-normalized path when already absolute; ``""`` if relative.
+
+    Database entries must never acquire the agent process's working directory
+    through ``os.path.abspath``.
+    """
+    if not isinstance(path, str) or not path.strip():
+        return ""
+    expanded = os.path.expanduser(path.strip())
+    if not os.path.isabs(expanded):
+        return ""
+    normalized = os.path.normpath(expanded)
+    if normalized != os.sep:
+        normalized = normalized.rstrip("/\\")
+    return normalized or os.sep
+
+
 def path_forms(path: str) -> tuple[str, ...]:
     """Normalized path plus its realpath, when that form differs."""
     norm = normalize_abs_path(path)
@@ -171,15 +188,26 @@ def _folder_name(path: str, label: str | None) -> str:
 
 
 def _open_projects_readonly(hermes_home: Path) -> sqlite3.Connection | None:
-    """Open ``projects.db`` read-only. Never creates the file and never migrates."""
+    """Open ``projects.db`` read-only. Never creates files and never migrates."""
     path = Path(hermes_home) / "projects.db"
     conn: sqlite3.Connection | None = None
     try:
         if not path.is_file():
             return None
-        # file: URI keeps "?" and "#" in the home path encoded; mode=ro never writes.
-        uri = path.resolve().as_uri() + "?mode=ro"
+        resolved = path.resolve()
+        wal_path = Path(f"{resolved}-wal")
+        shm_path = Path(f"{resolved}-shm")
+        # file: URI keeps "?" and "#" in the home path encoded. When no WAL/SHM
+        # sidecars exist, all committed rows are already in the main DB file and
+        # immutable=1 prevents SQLite from creating -wal/-shm sidecars on a
+        # cleanly closed WAL database. When either sidecar already exists, stay
+        # on plain mode=ro so live uncheckpointed WAL frames remain visible.
+        if not wal_path.exists() and not shm_path.exists():
+            uri = resolved.as_uri() + "?mode=ro&immutable=1"
+        else:
+            uri = resolved.as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
+        conn.execute("PRAGMA query_only = ON")
         conn.row_factory = sqlite3.Row
         return conn
     except (OSError, sqlite3.Error, ValueError):
@@ -196,28 +224,30 @@ def _load_projects(conn: sqlite3.Connection) -> list[_Project]:
     grouped: dict[str, _Project] = {}
     for row in rows:
         project_id = row["project_id"]
-        path = row["path"]
+        raw_path = row["path"]
         if not isinstance(project_id, str) or not project_id.strip():
             continue
-        if not isinstance(path, str) or not path.strip():
+        folder_path = normalize_strict_abs_path(raw_path if isinstance(raw_path, str) else None)
+        if not folder_path:
             continue
         project = grouped.get(project_id)
         if project is None:
             slug = row["slug"] if isinstance(row["slug"], str) else ""
             name = row["name"] if isinstance(row["name"], str) else ""
-            primary = row["primary_path"] if isinstance(row["primary_path"], str) else None
+            raw_primary = row["primary_path"] if isinstance(row["primary_path"], str) else None
+            primary = normalize_strict_abs_path(raw_primary) or None
             project = _Project(
                 project_id=project_id.strip(),
                 slug=slug.strip(),
                 name=name.strip(),
-                primary_path=primary.strip() if isinstance(primary, str) and primary.strip() else None,
+                primary_path=primary,
                 folders=[],
             )
             grouped[project_id] = project
         label = row["label"] if isinstance(row["label"], str) else None
         project.folders.append(
             _Folder(
-                path=path.strip(),
+                path=folder_path,
                 label=label,
                 is_primary=bool(row["is_primary"]),
             )
@@ -234,7 +264,10 @@ def _select_project(projects: Sequence[_Project], cwd: str) -> _Project | None:
     chosen: _Project | None = None
     for project in projects:
         for folder in project.folders:
-            length = _match_length(folder.path, cwd_forms)
+            strict_folder = normalize_strict_abs_path(folder.path)
+            if not strict_folder:
+                continue
+            length = _match_length(strict_folder, cwd_forms)
             if length is None:
                 continue
             # Ascending key: longest path, then primary, then lexicographically smallest slug.
@@ -249,14 +282,14 @@ def _choose_workspace_root(project: _Project, cwd: str) -> str:
     """Primary path when it is an accessible directory, else a project folder, else cwd."""
     cwd_norm = normalize_abs_path(cwd)
     if project.primary_path:
-        primary = normalize_abs_path(project.primary_path)
+        primary = normalize_strict_abs_path(project.primary_path)
         if primary and _accessible_dir(primary):
             return primary
 
     cwd_forms = set(path_forms(cwd))
     accessible: list[tuple[_Folder, str]] = []
     for folder in project.folders:
-        norm = normalize_abs_path(folder.path)
+        norm = normalize_strict_abs_path(folder.path)
         if norm and _accessible_dir(norm):
             accessible.append((folder, norm))
     if not accessible:
@@ -276,11 +309,11 @@ def _build_tracked_folders(project: _Project, workspace_root: str, cwd: str) -> 
     candidates: list[tuple[str, str | None]] = []
     ordered = sorted(
         project.folders,
-        key=lambda folder: (0 if folder.is_primary else 1, normalize_abs_path(folder.path)),
+        key=lambda folder: (0 if folder.is_primary else 1, normalize_strict_abs_path(folder.path)),
     )
     for folder in ordered:
-        norm = normalize_abs_path(folder.path)
-        if not norm or not os.path.isabs(norm) or not _accessible_dir(norm):
+        norm = normalize_strict_abs_path(folder.path)
+        if not norm or not _accessible_dir(norm):
             continue
         candidates.append((norm, folder.label))
 
@@ -313,20 +346,23 @@ def _build_tracked_folders(project: _Project, workspace_root: str, cwd: str) -> 
 
 
 def _build_match_paths(project: _Project, workspace_root: str, cwd: str) -> tuple[str, ...]:
-    """Workspace, cwd, then every project folder, deduplicated, normalized."""
+    """Workspace, cwd, then every absolute project folder, deduplicated, normalized."""
     ordered: list[str] = []
 
-    def add(path: str | None) -> None:
+    def add(path: str | None, *, strict: bool = False) -> None:
         if not isinstance(path, str) or not path.strip():
             return
-        norm = normalize_abs_path(path)
+        norm = normalize_strict_abs_path(path) if strict else normalize_abs_path(path)
         if norm and norm not in ordered:
             ordered.append(norm)
 
     add(workspace_root)
     add(cwd)
-    for folder in sorted(project.folders, key=lambda item: (0 if item.is_primary else 1, normalize_abs_path(item.path))):
-        add(folder.path)
+    for folder in sorted(
+        project.folders,
+        key=lambda item: (0 if item.is_primary else 1, normalize_strict_abs_path(item.path)),
+    ):
+        add(folder.path, strict=True)
     return tuple(ordered)
 
 
@@ -396,15 +432,17 @@ def _hostname_is_loopback(hostname: str) -> bool:
 
 
 def is_local_t3_target(*, host_alias: str, local_host_alias: str, base_url: str | None) -> bool:
-    """True for the configured local host or a loopback T3 base URL.
+    """True only when the route targets the local T3 host, not an explicit remote peer.
 
-    Remote peer hosts are false even when they are reachable on a private
-    network. Callers must not read the local ``projects.db`` or send local
-    tracked folders to a remote peer.
+    An explicit non-local ``host_alias`` always takes precedence over URL
+    locality, so a remote peer reached through a loopback port forward never
+    reads local ``projects.db`` or receives local tracked folders. Loopback URL
+    detection is used only when no host alias distinguishes local vs remote.
     """
-    if isinstance(host_alias, str) and isinstance(local_host_alias, str):
-        if host_alias.strip() and host_alias.strip() == local_host_alias.strip():
-            return True
+    host = host_alias.strip() if isinstance(host_alias, str) else ""
+    local = local_host_alias.strip() if isinstance(local_host_alias, str) else ""
+    if host and local:
+        return host == local
     if not isinstance(base_url, str) or not base_url.strip():
         return False
     try:

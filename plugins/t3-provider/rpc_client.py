@@ -56,9 +56,21 @@ except ImportError:  # pragma: no cover - direct / standalone import
     )
 
 try:
-    from .project_sync import MAX_TRACKED_FOLDERS, folder_contains_workspace, path_forms
+    from .project_sync import (
+        MAX_TRACKED_FOLDERS,
+        _hostname_is_loopback,
+        folder_contains_workspace,
+        is_within_root,
+        path_forms,
+    )
 except ImportError:  # pragma: no cover - direct / standalone import
-    from project_sync import MAX_TRACKED_FOLDERS, folder_contains_workspace, path_forms  # type: ignore[no-redef]
+    from project_sync import (  # type: ignore[no-redef]
+        MAX_TRACKED_FOLDERS,
+        _hostname_is_loopback,
+        folder_contains_workspace,
+        is_within_root,
+        path_forms,
+    )
 
 __all__ = [
     "OAUTH_GRANT_TYPE",
@@ -418,14 +430,39 @@ def _project_root_norm(proj: Mapping[str, Any]) -> str:
     return _normalize_workspace_path(raw)
 
 
-def _paths_equivalent(left: str, right: str) -> bool:
+def _is_loopback_base_url(url: str) -> bool:
+    try:
+        hostname = urlsplit(url.strip()).hostname or ""
+    except ValueError:
+        return False
+    return _hostname_is_loopback(hostname)
+
+
+def _path_form_set(path: str, *, resolve_symlinks: bool) -> set[str]:
+    if not isinstance(path, str) or not path.strip():
+        return set()
+    if resolve_symlinks:
+        return set(path_forms(path))
+    norm = _normalize_workspace_path(path)
+    return {norm} if norm else set()
+
+
+def _paths_equivalent(left: str, right: str, *, resolve_symlinks: bool = False) -> bool:
     if _normalize_workspace_path(left) == _normalize_workspace_path(right):
         return True
+    if not resolve_symlinks:
+        return False
     return bool(set(path_forms(left)) & set(path_forms(right)))
 
 
-def _explicit_tracked_norms(proj: Mapping[str, Any]) -> set[str]:
-    """Normalized paths of tracked folders the user (or Hermes) added explicitly.
+def _folder_contains(folder: str, workspace_root: str, *, resolve_symlinks: bool = False) -> bool:
+    if resolve_symlinks:
+        return folder_contains_workspace(folder, workspace_root)
+    return is_within_root(_normalize_workspace_path(workspace_root), _normalize_workspace_path(folder))
+
+
+def _explicit_tracked_forms(proj: Mapping[str, Any], *, resolve_symlinks: bool = False) -> set[str]:
+    """Path forms of tracked folders the user (or Hermes) added explicitly.
 
     ``discovered: true`` entries are automatic child-repo discoveries and must
     not hijack a more specific project.
@@ -435,7 +472,7 @@ def _explicit_tracked_norms(proj: Mapping[str, Any]) -> set[str]:
         raw = proj.get("tracked_folders")
     if not isinstance(raw, list):
         return set()
-    norms: set[str] = set()
+    forms: set[str] = set()
     for entry in raw:
         if not isinstance(entry, Mapping):
             continue
@@ -443,8 +480,8 @@ def _explicit_tracked_norms(proj: Mapping[str, Any]) -> set[str]:
             continue
         path = entry.get("path")
         if isinstance(path, str) and path.strip():
-            norms.add(_normalize_workspace_path(path))
-    return norms
+            forms.update(_path_form_set(path, resolve_symlinks=resolve_symlinks))
+    return forms
 
 
 def _all_tracked_paths(proj: Mapping[str, Any]) -> list[str]:
@@ -476,14 +513,16 @@ def _match_listed_project(
     projects: Sequence[Mapping[str, Any]],
     norm_root: str,
     match_paths: Sequence[str] | None,
+    *,
+    resolve_symlinks: bool = False,
 ) -> dict[str, Any] | None:
     """Find a reusable T3 project for ``norm_root``.
 
     Soft-deleted rows are ignored. Active projects (``archivedAt is None``)
     win over archived ones within each criterion. Criteria, in order:
 
-    1. Exact normalized ``workspaceRoot`` equals ``norm_root``.
-    2. Exact normalized ``workspaceRoot`` equals a ``match_paths`` entry.
+    1. ``workspaceRoot`` equals ``norm_root`` (or symlink-equivalent when ``resolve_symlinks``).
+    2. ``workspaceRoot`` equals a ``match_paths`` entry.
     3. An explicit (not ``discovered``) tracked folder equals ``norm_root``,
        then any ``match_paths`` entry.
     """
@@ -501,31 +540,41 @@ def _match_listed_project(
         chosen = _prefer_active(matches)
         return dict(chosen) if chosen is not None else None
 
-    hit = pick([proj for proj in candidates if _project_root_norm(proj) == norm_root])
+    root_forms = _path_form_set(norm_root, resolve_symlinks=resolve_symlinks)
+    proj_root_forms = [
+        (proj, _path_form_set(_project_root_norm(proj), resolve_symlinks=resolve_symlinks))
+        for proj in candidates
+    ]
+
+    hit = pick([proj for proj, forms in proj_root_forms if forms & root_forms])
     if hit is not None:
         return hit
 
-    ordered: list[str] = []
-    seen = {norm_root}
+    ordered_forms: list[set[str]] = []
+    seen: set[str] = set(root_forms)
     for raw in match_paths or ():
         if not isinstance(raw, str) or not raw.strip():
             continue
-        norm = _normalize_workspace_path(raw)
-        if norm in seen:
+        forms = _path_form_set(raw, resolve_symlinks=resolve_symlinks)
+        if not forms or forms <= seen:
             continue
-        seen.add(norm)
-        ordered.append(norm)
+        seen.update(forms)
+        ordered_forms.append(forms)
 
-    for norm in ordered:
-        hit = pick([proj for proj in candidates if _project_root_norm(proj) == norm])
+    for target_forms in ordered_forms:
+        hit = pick([proj for proj, forms in proj_root_forms if forms & target_forms])
         if hit is not None:
             return hit
 
-    hit = pick([proj for proj in candidates if norm_root in _explicit_tracked_norms(proj)])
+    proj_tracked_forms = [
+        (proj, _explicit_tracked_forms(proj, resolve_symlinks=resolve_symlinks))
+        for proj in candidates
+    ]
+    hit = pick([proj for proj, forms in proj_tracked_forms if forms & root_forms])
     if hit is not None:
         return hit
-    for norm in ordered:
-        hit = pick([proj for proj in candidates if norm in _explicit_tracked_norms(proj)])
+    for target_forms in ordered_forms:
+        hit = pick([proj for proj, forms in proj_tracked_forms if forms & target_forms])
         if hit is not None:
             return hit
     return None
@@ -540,10 +589,9 @@ def _coerce_track_entry(entry: Mapping[str, Any]) -> dict[str, str] | None:
     expanded = os.path.expanduser(raw.strip())
     if not os.path.isabs(expanded):
         return None
-    forms = path_forms(raw)
-    if not forms or not os.path.isabs(forms[0]):
+    norm = _normalize_workspace_path(expanded)
+    if not norm or not os.path.isabs(norm):
         return None
-    norm = forms[0]
     name_raw = entry.get("name")
     if isinstance(name_raw, str) and name_raw.strip():
         name = name_raw.strip()
@@ -561,16 +609,20 @@ def _select_track_folders(
     root: str,
     already: Sequence[str] = (),
     limit: int = MAX_TRACKED_FOLDERS,
+    resolve_symlinks: bool = False,
 ) -> list[dict[str, str]]:
     """Absolute tracked folders that T3 can attach to ``root``.
 
     Drops the root itself, ancestors of the root, paths already tracked, and
-    realpath duplicates. Caps the result at ``limit`` (128).
+    duplicate paths. Caps the result at ``limit`` (returning ``[]`` when
+    ``limit <= 0``).
     """
+    if limit <= 0:
+        return []
     already_forms: set[str] = set()
     for path in already:
         if isinstance(path, str) and path.strip():
-            already_forms.update(path_forms(path))
+            already_forms.update(_path_form_set(path, resolve_symlinks=resolve_symlinks))
     seen: set[str] = set()
     selected: list[dict[str, str]] = []
     for entry in entries or ():
@@ -578,9 +630,9 @@ def _select_track_folders(
         if coerced is None:
             continue
         path = coerced["path"]
-        if folder_contains_workspace(path, root):
+        if _folder_contains(path, root, resolve_symlinks=resolve_symlinks):
             continue
-        forms = set(path_forms(path))
+        forms = _path_form_set(path, resolve_symlinks=resolve_symlinks)
         if forms & already_forms or forms & seen:
             continue
         seen.update(forms)
@@ -591,7 +643,7 @@ def _select_track_folders(
 
 
 def _workspace_track_entry(workspace_root: str) -> dict[str, str]:
-    norm = path_forms(workspace_root)[0] if path_forms(workspace_root) else _normalize_workspace_path(workspace_root)
+    norm = _normalize_workspace_path(os.path.expanduser(workspace_root.strip()))
     return {"path": norm, "name": Path(norm).name or norm}
 
 
@@ -599,6 +651,8 @@ def _missing_track_folders(
     tracked_folders: Sequence[Mapping[str, str]] | None,
     workspace_root: str,
     matched: Mapping[str, Any] | None,
+    *,
+    resolve_symlinks: bool = False,
 ) -> list[dict[str, str]]:
     """Folders to add onto an existing T3 project without clobbering manual ones."""
     if matched is not None:
@@ -607,15 +661,26 @@ def _missing_track_folders(
     else:
         matched_root = _normalize_workspace_path(workspace_root)
         already = []
+    remaining = max(0, MAX_TRACKED_FOLDERS - len(already))
+    if remaining <= 0:
+        return []
     desired: list[Mapping[str, Any]] = []
     # The Hermes primary root becomes a tracked folder when this T3 project was
     # registered under a different directory, unless that primary contains the
     # T3 root (T3 rejects ancestors of workspaceRoot).
-    if not _paths_equivalent(workspace_root, matched_root) and not folder_contains_workspace(workspace_root, matched_root):
+    if not _paths_equivalent(workspace_root, matched_root, resolve_symlinks=resolve_symlinks) and not _folder_contains(
+        workspace_root, matched_root, resolve_symlinks=resolve_symlinks
+    ):
         desired.append(_workspace_track_entry(workspace_root))
     if tracked_folders:
         desired.extend(tracked_folders)
-    return _select_track_folders(desired, root=matched_root, already=already)
+    return _select_track_folders(
+        desired,
+        root=matched_root,
+        already=already,
+        limit=remaining,
+        resolve_symlinks=resolve_symlinks,
+    )
 
 
 def _is_project_conflict(exc: T3RpcCallError) -> bool:
@@ -1215,6 +1280,7 @@ class T3RpcClient:
         norm_root: str,
         match_paths: Sequence[str] | None,
         *,
+        resolve_symlinks: bool,
         timeout: float | None,
     ) -> tuple[str | None, dict[str, Any] | None]:
         for key in ("existingProjectId", "projectId", "existing_project_id"):
@@ -1230,7 +1296,9 @@ class T3RpcClient:
             raise
         except (T3RpcError, T3ConnectionError):
             return None, None
-        found = _match_listed_project(projects, norm_root, match_paths)
+        found = _match_listed_project(
+            projects, norm_root, match_paths, resolve_symlinks=resolve_symlinks
+        )
         if found is None:
             return None, None
         return _project_record_id(found), found
@@ -1284,12 +1352,18 @@ class T3RpcClient:
         tracked_folders: Sequence[Mapping[str, str]] | None,
         filtered: Sequence[Mapping[str, str]],
         *,
+        resolve_symlinks: bool,
         timeout: float | None,
     ) -> None:
         if snapshot is None:
             snapshot = await self._lookup_project_snapshot(existing_id, timeout=timeout)
         missing = (
-            _missing_track_folders(tracked_folders, workspace_root, snapshot)
+            _missing_track_folders(
+                tracked_folders,
+                workspace_root,
+                snapshot,
+                resolve_symlinks=resolve_symlinks,
+            )
             if snapshot is not None
             else list(filtered)
         )
@@ -1304,20 +1378,26 @@ class T3RpcClient:
         tracked_folders: Sequence[Mapping[str, str]] | None = None,
         match_paths: Sequence[str] | None = None,
         project_id: str | None = None,
+        resolve_symlinks: bool | None = None,
         timeout: float | None = None,
     ) -> str:
         """Reuse or create a T3 project for ``workspace_root``.
 
         Existing projects are matched by normalized ``workspaceRoot``, then by
         ``match_paths``, then by explicit tracked folders (``discovered`` rows
-        are ignored). A match gets any missing Hermes directories via additive
-        ``trackFolders``. Creation sends tracked folders when they are valid,
-        and falls back to a bare project plus per-folder updates when T3 rejects
-        the batch. ``ProjectConflictError`` resolves the existing id and syncs
-        folders the same way.
+        are ignored). When ``resolve_symlinks`` is true (default for loopback
+        targets), symlink-equivalent local directories also match; remote
+        targets compare normalized paths only without consulting the local
+        filesystem. A match gets any missing Hermes directories via additive
+        ``trackFolders`` within remaining 128-folder capacity.
         """
         if not isinstance(workspace_root, str) or not workspace_root.strip():
             raise ValueError("workspace_root must be a non-empty string")
+        use_symlinks = (
+            _is_loopback_base_url(self.base_url)
+            if resolve_symlinks is None
+            else bool(resolve_symlinks)
+        )
         norm_root = _normalize_workspace_path(workspace_root)
         try:
             listed: list[dict[str, Any]] | None = await self.projects_list(timeout=timeout)
@@ -1331,17 +1411,28 @@ class T3RpcClient:
             listed = None
 
         if listed is not None:
-            matched = _match_listed_project(listed, norm_root, match_paths)
+            matched = _match_listed_project(
+                listed, norm_root, match_paths, resolve_symlinks=use_symlinks
+            )
             if matched is not None:
                 existing_id = _project_record_id(matched)
                 if existing_id is None:
                     raise T3RpcError("Matched T3 project is missing an id")
-                missing = _missing_track_folders(tracked_folders, workspace_root, matched)
+                missing = _missing_track_folders(
+                    tracked_folders,
+                    workspace_root,
+                    matched,
+                    resolve_symlinks=use_symlinks,
+                )
                 if missing:
                     await self._track_folders_best_effort(existing_id, missing, timeout=timeout)
                 return existing_id
 
-        filtered = _select_track_folders(tracked_folders, root=workspace_root)
+        filtered = _select_track_folders(
+            tracked_folders,
+            root=workspace_root,
+            resolve_symlinks=use_symlinks,
+        )
         candidate_id = project_id or f"proj-hermes-{uuid.uuid4().hex[:8]}"
         proj_title = title or Path(norm_root).name or "Hermes Workspace"
         try:
@@ -1358,6 +1449,7 @@ class T3RpcClient:
                     exc,
                     norm_root,
                     match_paths,
+                    resolve_symlinks=use_symlinks,
                     timeout=timeout,
                 )
                 if existing_id is None:
@@ -1368,6 +1460,7 @@ class T3RpcClient:
                     workspace_root,
                     tracked_folders,
                     filtered,
+                    resolve_symlinks=use_symlinks,
                     timeout=timeout,
                 )
                 return existing_id
@@ -1392,6 +1485,7 @@ class T3RpcClient:
                     retry_exc,
                     norm_root,
                     match_paths,
+                    resolve_symlinks=use_symlinks,
                     timeout=timeout,
                 )
                 if existing_id is None:
@@ -1402,6 +1496,7 @@ class T3RpcClient:
                     workspace_root,
                     tracked_folders,
                     filtered,
+                    resolve_symlinks=use_symlinks,
                     timeout=timeout,
                 )
                 return existing_id

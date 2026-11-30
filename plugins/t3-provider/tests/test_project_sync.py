@@ -502,11 +502,15 @@ def test_tracked_folder_filters_ancestor_equal_duplicate_and_cap(tmp_path: Path)
     ("host_alias", "local_alias", "base_url", "expected"),
     [
         ("primary", "primary", "https://peer.example.test", True),
+        ("primary", "primary", "http://127.0.0.1:3775", True),
         ("primary", "primary", None, True),
-        ("peer-a", "primary", "http://127.0.0.1:3773", True),
-        ("peer-a", "primary", "http://localhost:3773", True),
-        ("peer-a", "primary", "http://[::1]:3773", True),
-        ("peer-a", "primary", "http://127.0.0.2:9", True),
+        ("", "primary", "http://127.0.0.1:3773", True),
+        ("", "primary", "http://localhost:3773", True),
+        ("", "primary", "http://[::1]:3773", True),
+        ("", "primary", "http://127.0.0.2:9", True),
+        ("peer-a", "primary", "http://127.0.0.1:3773", False),
+        ("peer-a", "primary", "http://localhost:4773", False),
+        ("peer-a", "primary", "http://[::1]:4773", False),
         ("peer-a", "primary", "https://peer.example.test", False),
         ("peer-a", "primary", "http://192.0.2.20:3773", False),
         ("peer-a", "primary", "http://worker.tailnet.ts.net:3773", False),
@@ -519,3 +523,87 @@ def test_is_local_t3_target(host_alias: str, local_alias: str, base_url: str | N
         is_local_t3_target(host_alias=host_alias, local_host_alias=local_alias, base_url=base_url)
         is expected
     )
+
+
+def test_wal_mode_zero_sidecar_writes_and_live_wal_reads(tmp_path: Path) -> None:
+    alpha = tmp_path / "alpha"
+    beta = tmp_path / "beta"
+    gamma = tmp_path / "gamma"
+    alpha.mkdir()
+    beta.mkdir()
+    gamma.mkdir()
+
+    home = tmp_path / "home-wal"
+    db_path = _write_db(
+        home,
+        [
+            _project(
+                "p1",
+                "alpha",
+                "Alpha",
+                [{"path": str(alpha), "is_primary": 1}, {"path": str(beta), "label": "Beta"}],
+                primary_path=str(alpha),
+            )
+        ],
+    )
+    # Switch to WAL mode and close cleanly so no -wal/-shm sidecars exist.
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.close()
+    assert sorted(p.name for p in home.iterdir()) == ["projects.db"]
+
+    ctx = resolve_hermes_project_context(str(beta), hermes_home=home)
+    assert ctx is not None
+    assert ctx.slug == "alpha"
+    assert sorted(p.name for p in home.iterdir()) == ["projects.db"]
+
+    # Now keep a live writer open with an uncheckpointed WAL commit.
+    writer = sqlite3.connect(db_path)
+    try:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO project_folders (project_id, path, label, is_primary) VALUES (?, ?, ?, ?)",
+            ("p1", str(gamma), "Gamma", 0),
+        )
+        writer.commit()
+        assert (home / "projects.db-wal").exists()
+        live_ctx = resolve_hermes_project_context(str(gamma), hermes_home=home)
+        assert live_ctx is not None
+        assert live_ctx.slug == "alpha"
+        assert any(entry["path"] == os.path.normpath(str(gamma)) for entry in live_ctx.tracked_folders)
+    finally:
+        writer.close()
+
+
+def test_relative_db_paths_never_resolve_against_process_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc_cwd = tmp_path / "proc-cwd"
+    decoy = proc_cwd / "unrelated"
+    decoy.mkdir(parents=True)
+    real_dir = tmp_path / "real-proj"
+    real_dir.mkdir()
+
+    home = tmp_path / "home-rel"
+    _write_db(
+        home,
+        [
+            _project(
+                "p1",
+                "real",
+                "Real",
+                [
+                    {"path": str(real_dir), "is_primary": 1},
+                    {"path": "unrelated", "label": "Decoy"},
+                ],
+                primary_path="unrelated",
+            )
+        ],
+    )
+    monkeypatch.chdir(proc_cwd)
+    ctx = resolve_hermes_project_context(str(real_dir), hermes_home=home)
+    assert ctx is not None
+    assert ctx.workspace_root == os.path.normpath(str(real_dir))
+    assert os.path.normpath(str(decoy)) not in ctx.match_paths
+    assert all(entry["path"] != os.path.normpath(str(decoy)) for entry in ctx.tracked_folders)
+    assert resolve_hermes_project_context(str(decoy), hermes_home=home) is None

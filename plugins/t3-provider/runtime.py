@@ -15,7 +15,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,7 +37,7 @@ try:
     from .history_seed import build_t3_initial_message
     from .model_route import T3ModelRoute, T3RouteError, parse_t3_model_route
     from .projector import T3EventProjector, T3TurnResult
-    from .project_sync import is_local_t3_target, resolve_hermes_project_context
+    from .project_sync import is_local_t3_target, is_within_root, path_forms, resolve_hermes_project_context
     from .rpc_client import (
         T3AuthError,
         T3ConnectionError,
@@ -60,7 +60,7 @@ except ImportError:  # pragma: no cover - direct / standalone import
     from history_seed import build_t3_initial_message  # type: ignore[no-redef]
     from model_route import T3ModelRoute, T3RouteError, parse_t3_model_route  # type: ignore[no-redef]
     from projector import T3EventProjector, T3TurnResult  # type: ignore[no-redef]
-    from project_sync import is_local_t3_target, resolve_hermes_project_context  # type: ignore[no-redef]
+    from project_sync import is_local_t3_target, is_within_root, path_forms, resolve_hermes_project_context  # type: ignore[no-redef]
     from rpc_client import (  # type: ignore[no-redef]
         T3AuthError,
         T3ConnectionError,
@@ -321,6 +321,20 @@ def _is_steer_settled_error(exc: T3RpcCallError, projector: T3EventProjector) ->
     return any(phrase in haystack for phrase in _STEER_SETTLED_PHRASES)
 
 
+def _cwd_within_paths(cwd: str, allowed_roots: Sequence[str]) -> bool:
+    cwd_forms = path_forms(cwd)
+    if not cwd_forms:
+        return False
+    for root in allowed_roots:
+        if not isinstance(root, str) or not root.strip():
+            continue
+        for root_form in path_forms(root):
+            for cwd_form in cwd_forms:
+                if is_within_root(cwd_form, root_form):
+                    return True
+    return False
+
+
 def _binding_matches(
     binding: Mapping[str, Any],
     *,
@@ -328,6 +342,7 @@ def _binding_matches(
     environment_id: str,
     project_id: str,
     cwd: str,
+    project_match_paths: Sequence[str] = (),
 ) -> bool:
     thread_id = binding.get("thread_id")
     if not isinstance(thread_id, str) or not thread_id.strip():
@@ -343,8 +358,12 @@ def _binding_matches(
     if binding.get("model") != route.model:
         return False
     stored_cwd = binding.get("cwd")
-    if isinstance(stored_cwd, str) and stored_cwd.strip() and _normalize_cwd(stored_cwd) != cwd:
-        return False
+    if isinstance(stored_cwd, str) and stored_cwd.strip():
+        if project_match_paths:
+            if _normalize_cwd(stored_cwd) != cwd and not _cwd_within_paths(stored_cwd, project_match_paths):
+                return False
+        elif _normalize_cwd(stored_cwd) != cwd:
+            return False
     return True
 
 
@@ -659,33 +678,55 @@ async def _open_target_client(
     return peer_client, peer_record.environment_id, peer_record.base_url
 
 
-async def _ensure_turn_project(client: Any, cwd: str, project_ctx: Any) -> str:
+async def _ensure_turn_project(
+    client: Any,
+    cwd: str,
+    project_ctx: Any,
+    *,
+    is_local: bool = False,
+) -> str:
     """Call ``ensure_project``, passing multi-directory kwargs when the client accepts them.
 
     Stub clients in tests sometimes take only ``workspace_root``. A local Hermes
-    project still supplies its primary root; a missing project or a remote host
-    keeps the previous ``ensure_project(cwd)`` call.
+    project supplies its primary root and tracked folders; a missing project or
+    a remote host keeps ``cwd`` as the workspace root while explicitly forwarding
+    ``resolve_symlinks=is_local`` to clients that declare it.
     """
-    if project_ctx is None:
-        return await client.ensure_project(cwd)
-    kwargs = {
-        "title": project_ctx.name,
-        "tracked_folders": project_ctx.tracked_folders,
-        "match_paths": project_ctx.match_paths,
-    }
     fn = client.ensure_project
     try:
         signature = inspect.signature(fn)
     except (TypeError, ValueError):
-        return await fn(project_ctx.workspace_root, **kwargs)
-    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()):
-        return await fn(project_ctx.workspace_root, **kwargs)
-    accepted = {
-        param.name
-        for param in signature.parameters.values()
-        if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        signature = None
+
+    explicit_params: set[str] = set()
+    has_var_kw = False
+    if signature is not None:
+        has_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in signature.parameters.values()
+        )
+        explicit_params = {
+            param.name
+            for param in signature.parameters.values()
+            if param.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+
+    if project_ctx is None:
+        if "resolve_symlinks" in explicit_params:
+            return await fn(cwd, resolve_symlinks=is_local)
+        return await fn(cwd)
+
+    kwargs: dict[str, Any] = {
+        "title": project_ctx.name,
+        "tracked_folders": project_ctx.tracked_folders,
+        "match_paths": project_ctx.match_paths,
     }
-    filtered = {key: value for key, value in kwargs.items() if key in accepted}
+    if "resolve_symlinks" in explicit_params:
+        kwargs["resolve_symlinks"] = is_local
+    if signature is None or has_var_kw:
+        return await fn(project_ctx.workspace_root, **kwargs)
+    filtered = {key: value for key, value in kwargs.items() if key in explicit_params}
     return await fn(project_ctx.workspace_root, **filtered)
 
 
@@ -722,13 +763,16 @@ async def _run_turn_async(
 
         # Local targets reuse the Hermes project (every tracked directory).
         # Remote peers must not see this profile's projects.db or folder list.
-        project_ctx = None
-        if is_local_t3_target(
+        is_local_target = is_local_t3_target(
             host_alias=route.host,
             local_host_alias=config.local_host_alias,
             base_url=_base_url,
-        ):
-            project_ctx = resolve_hermes_project_context(cwd, hermes_home=get_hermes_home())
+        )
+        project_ctx = (
+            resolve_hermes_project_context(cwd, hermes_home=get_hermes_home())
+            if is_local_target
+            else None
+        )
 
         ctrl = _TurnControl(loop=loop, client=client)
         agent._t3_active_control = ctrl
@@ -754,7 +798,7 @@ async def _run_turn_async(
                 "exit_reason": "interrupted",
             }
 
-        project_id = await _ensure_turn_project(client, cwd, project_ctx)
+        project_id = await _ensure_turn_project(client, cwd, project_ctx, is_local=is_local_target)
         stored_binding = _load_t3_binding(agent)
 
         resuming = False
@@ -769,6 +813,7 @@ async def _run_turn_async(
                 environment_id=environment_id,
                 project_id=project_id,
                 cwd=cwd,
+                project_match_paths=project_ctx.match_paths if project_ctx is not None else (),
             ):
                 candidate_tid = str(stored_binding["thread_id"])
                 try:

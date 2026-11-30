@@ -1683,3 +1683,169 @@ def test_rebind_and_missing_thread_launch_fresh_seed_with_previous_turns(
         assert "prior_hermes_session_history" in text
         assert text.endswith("[CURRENT USER MESSAGE]\nafter the switch")
         assert messages[1]["content"] == "previous T3 reply"
+
+
+def test_remote_peer_via_loopback_forward_does_not_sync_local_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _forbid_local_lookup(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise AssertionError("remote peer over loopback tunnel must not read local projects.db")
+
+    monkeypatch.setattr(runtime, "resolve_hermes_project_context", _forbid_local_lookup)
+    alpha = tmp_path / "alpha"
+    alpha.mkdir()
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    peer_record = T3TokenRecord(
+        access_token="tok-peer-tunnel",
+        expires_at=time.time() + 3600,
+        environment_id="env-remote-tunnel",
+        base_url="http://127.0.0.1:4773",
+    )
+    store.save("peer-tunnel", peer_record)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+
+    def factory(base_url: str, *, access_token: str, **kw: Any) -> ScriptedT3Client:
+        if base_url == "http://127.0.0.1:3773":
+            return ScriptedT3Client(
+                base_url,
+                access_token=access_token,
+                calls=calls,
+                peer_links=[
+                    {
+                        "environmentId": "env-remote-tunnel",
+                        "label": "peer-tunnel",
+                        "status": "connected",
+                        "urls": ["http://127.0.0.1:4773"],
+                    }
+                ],
+                peer_token_record=peer_record,
+            )
+        return ScriptedT3Client(
+            base_url,
+            access_token=access_token,
+            calls=calls,
+            stream_items=_completed_reply("Remote reply"),
+        )
+
+    agent = FakeAgent(
+        model="t3/peer-tunnel/omp/gpt-5.4",
+        cwd=alpha,
+        config=cfg,
+        token_store=store,
+        client_factory=factory,
+    )
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="hello tunnel",
+        original_user_message="hello tunnel",
+        messages=[{"role": "user", "content": "hello tunnel"}],
+        effective_task_id="task-tunnel",
+    )
+    assert res["completed"] is True
+    payload = _ensure_payload(calls)
+    assert payload["workspace_root"] == os.path.realpath(str(alpha))
+    assert "tracked_folders" not in payload
+    assert "match_paths" not in payload
+    assert "title" not in payload
+
+
+def test_multi_directory_sibling_folder_switch_continues_same_t3_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alpha = tmp_path / "alpha"
+    beta = tmp_path / "beta"
+    unrelated = tmp_path / "unrelated"
+    alpha.mkdir()
+    beta.mkdir()
+    unrelated.mkdir()
+    home = tmp_path / "hermes-home"
+    _write_project_db(home, alpha, [(alpha, "Alpha", True), (beta, "Beta", False)])
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: home)
+
+    calls: list[tuple[str, Any]] = []
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+    turn_index = {"n": 0}
+
+    def make_client(base_url: str, *, access_token: str, **kw: Any) -> ScriptedT3Client:
+        turn_index["n"] += 1
+        n = turn_index["n"]
+        base_seq = (n - 1) * 10
+        stream_items = [
+            {
+                "kind": "event",
+                "sequence": base_seq + 1,
+                "event": {
+                    "type": "turn-item.updated",
+                    "payload": {"type": "assistant_message", "itemId": f"m{n}", "text": f"reply-{n}"},
+                },
+            },
+            {
+                "kind": "event",
+                "sequence": base_seq + 2,
+                "event": {"type": "run.updated", "payload": {"runId": f"r{n}", "status": "completed"}},
+            },
+        ]
+        launch_count = sum(1 for name, _ in calls if name == "launch_thread")
+        return ScriptedT3Client(
+            base_url,
+            access_token=access_token,
+            calls=calls,
+            project_id="proj-multi" if agent.session_cwd != str(unrelated) else "proj-other",
+            stream_items=stream_items,
+            launched_thread_id=f"thr-{launch_count + 1}",
+            projection_by_thread={"thr-1": {"runs": [{"id": "r1"}], "messages": []}},
+        )
+
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=alpha,
+        config=cfg,
+        token_store=store,
+        client_factory=make_client,
+    )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "first in alpha"}]
+    res1 = run_t3_delegated_turn(
+        agent,
+        user_message="first in alpha",
+        original_user_message="first in alpha",
+        messages=messages,
+        effective_task_id="task-1",
+    )
+    assert res1["completed"] is True
+
+    # Move into sibling folder beta of the SAME Hermes project -> continue thr-1.
+    agent.session_cwd = str(beta)
+    messages.append({"role": "user", "content": "second in beta"})
+    res2 = run_t3_delegated_turn(
+        agent,
+        user_message="second in beta",
+        original_user_message="second in beta",
+        messages=messages,
+        effective_task_id="task-2",
+    )
+    assert res2["completed"] is True
+    launches_after_2 = [payload for name, payload in calls if name == "launch_thread"]
+    dispatches_after_2 = [payload for name, payload in calls if name == "dispatch_message"]
+    assert len(launches_after_2) == 1
+    assert len(dispatches_after_2) == 1
+    assert dispatches_after_2[0]["thread_id"] == "thr-1"
+    assert dispatches_after_2[0]["text"] == "second in beta"
+
+    # Move into an unrelated directory outside the project -> launch fresh thread with history.
+    agent.session_cwd = str(unrelated)
+    messages.append({"role": "user", "content": "third outside"})
+    res3 = run_t3_delegated_turn(
+        agent,
+        user_message="third outside",
+        original_user_message="third outside",
+        messages=messages,
+        effective_task_id="task-3",
+    )
+    assert res3["completed"] is True
+    launches_after_3 = [payload for name, payload in calls if name == "launch_thread"]
+    assert len(launches_after_3) == 2
+    assert "prior_hermes_session_history" in launches_after_3[1]["text"]
+    assert "second in beta" in launches_after_3[1]["text"]
