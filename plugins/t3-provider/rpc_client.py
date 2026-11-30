@@ -1350,22 +1350,24 @@ class T3RpcClient:
         snapshot: dict[str, Any] | None,
         workspace_root: str,
         tracked_folders: Sequence[Mapping[str, str]] | None,
-        filtered: Sequence[Mapping[str, str]],
         *,
         resolve_symlinks: bool,
         timeout: float | None,
     ) -> None:
         if snapshot is None:
             snapshot = await self._lookup_project_snapshot(existing_id, timeout=timeout)
-        missing = (
-            _missing_track_folders(
-                tracked_folders,
-                workspace_root,
-                snapshot,
-                resolve_symlinks=resolve_symlinks,
+        if snapshot is None:
+            logger.debug(
+                "Deferring additive tracked-folder sync for conflict project %s because "
+                "existing project snapshot is unavailable",
+                existing_id,
             )
-            if snapshot is not None
-            else list(filtered)
+            return
+        missing = _missing_track_folders(
+            tracked_folders,
+            workspace_root,
+            snapshot,
+            resolve_symlinks=resolve_symlinks,
         )
         if missing:
             await self._track_folders_best_effort(existing_id, missing, timeout=timeout)
@@ -1459,7 +1461,6 @@ class T3RpcClient:
                     snapshot,
                     workspace_root,
                     tracked_folders,
-                    filtered,
                     resolve_symlinks=use_symlinks,
                     timeout=timeout,
                 )
@@ -1495,7 +1496,6 @@ class T3RpcClient:
                     snapshot,
                     workspace_root,
                     tracked_folders,
-                    filtered,
                     resolve_symlinks=use_symlinks,
                     timeout=timeout,
                 )

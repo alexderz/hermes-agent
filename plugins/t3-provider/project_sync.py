@@ -1,8 +1,9 @@
 """Read-only Hermes project lookup for local T3 workspace sync.
 
-Opens ``<hermes_home>/projects.db`` with a SQLite ``mode=ro`` URI and never
-migrates or writes. A missing, unreadable, or unexpected database yields
-``None`` so a turn can still create a single-directory T3 project.
+Reads ``<hermes_home>/projects.db`` through a verified temporary snapshot copy
+and never writes, migrates, or creates SQLite sidecar files in ``hermes_home``.
+A missing, unreadable, or unexpected database yields ``None`` so a turn can
+still create a single-directory T3 project.
 """
 
 from __future__ import annotations
@@ -10,7 +11,10 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import shutil
 import sqlite3
+import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -187,35 +191,107 @@ def _folder_name(path: str, label: str | None) -> str:
     return path
 
 
-def _open_projects_readonly(hermes_home: Path) -> sqlite3.Connection | None:
-    """Open ``projects.db`` read-only. Never creates files and never migrates."""
+_SNAPSHOT_COPY_ATTEMPTS = 3
+
+
+def _regular_file_sig(path: Path) -> tuple[bool, int, int, int, int] | None:
+    """Return ``(exists, ino, size, mtime_ns, ctime_ns)``, or ``None`` for non-regular files."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return (False, 0, 0, 0, 0)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (True, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _load_projects_from_home(hermes_home: Path) -> list[_Project] | None:
+    """Load active projects from a consistent, zero-write temp snapshot of ``projects.db``.
+
+    Copies ``projects.db`` plus any ``-wal`` / ``-journal`` sidecars into a
+    private temporary directory, verifying file stat signatures before and
+    after the copy so torn mid-write snapshots are retried or discarded. SQLite
+    then performs full WAL replay or hot-journal rollback recovery strictly on
+    the disposable copy, guaranteeing zero writes or sidecar creation in
+    ``hermes_home`` and never reading uncommitted rollback-journal pages.
+    """
     path = Path(hermes_home) / "projects.db"
-    conn: sqlite3.Connection | None = None
     try:
         if not path.is_file():
             return None
         resolved = path.resolve()
-        wal_path = Path(f"{resolved}-wal")
-        shm_path = Path(f"{resolved}-shm")
-        # file: URI keeps "?" and "#" in the home path encoded. When no WAL/SHM
-        # sidecars exist, all committed rows are already in the main DB file and
-        # immutable=1 prevents SQLite from creating -wal/-shm sidecars on a
-        # cleanly closed WAL database. When either sidecar already exists, stay
-        # on plain mode=ro so live uncheckpointed WAL frames remain visible.
-        if not wal_path.exists() and not shm_path.exists():
-            uri = resolved.as_uri() + "?mode=ro&immutable=1"
-        else:
-            uri = resolved.as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
-        conn.execute("PRAGMA query_only = ON")
-        conn.row_factory = sqlite3.Row
-        return conn
-    except (OSError, sqlite3.Error, ValueError):
-        if conn is not None:
+    except OSError:
+        return None
+
+    wal_path = Path(f"{resolved}-wal")
+    journal_path = Path(f"{resolved}-journal")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="hermes-t3-projects-ro-") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            tmp_db = tmp_dir / "projects.db"
+            tmp_wal = tmp_dir / "projects.db-wal"
+            tmp_journal = tmp_dir / "projects.db-journal"
+
+            copied = False
+            for _ in range(_SNAPSHOT_COPY_ATTEMPTS):
+                before = (
+                    _regular_file_sig(resolved),
+                    _regular_file_sig(wal_path),
+                    _regular_file_sig(journal_path),
+                )
+                if any(sig is None for sig in before):
+                    return None
+                assert before[0] is not None and before[1] is not None and before[2] is not None
+                if not before[0][0]:
+                    return None
+
+                for leftover in (tmp_db, tmp_wal, tmp_journal):
+                    try:
+                        leftover.unlink()
+                    except FileNotFoundError:
+                        pass
+
+                try:
+                    shutil.copyfile(resolved, tmp_db)
+                    if before[1][0]:
+                        shutil.copyfile(wal_path, tmp_wal)
+                    if before[2][0]:
+                        shutil.copyfile(journal_path, tmp_journal)
+                except FileNotFoundError:
+                    # A sidecar disappeared mid-copy (e.g. checkpoint/commit); retry.
+                    continue
+
+                after = (
+                    _regular_file_sig(resolved),
+                    _regular_file_sig(wal_path),
+                    _regular_file_sig(journal_path),
+                )
+                if before == after:
+                    copied = True
+                    break
+
+            if not copied:
+                logger.debug("Hermes projects.db changed concurrently during snapshot copy")
+                return None
+
+            conn: sqlite3.Connection | None = None
             try:
-                conn.close()
-            except (OSError, sqlite3.Error):
-                pass
+                conn = sqlite3.connect(str(tmp_db))
+                conn.row_factory = sqlite3.Row
+                return _load_projects(conn)
+            except sqlite3.Error as exc:
+                logger.debug("Hermes projects.db lookup failed: %s", type(exc).__name__)
+                return None
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except (OSError, sqlite3.Error):
+                        pass
+    except (OSError, sqlite3.Error, ValueError):
         return None
 
 
@@ -385,20 +461,9 @@ def resolve_hermes_project_context(
     else:
         home = Path(hermes_home)
 
-    conn = _open_projects_readonly(home)
-    if conn is None:
+    projects = _load_projects_from_home(home)
+    if projects is None:
         return None
-    try:
-        try:
-            projects = _load_projects(conn)
-        except sqlite3.Error as exc:
-            logger.debug("Hermes projects.db lookup failed: %s", type(exc).__name__)
-            return None
-    finally:
-        try:
-            conn.close()
-        except (OSError, sqlite3.Error):
-            pass
 
     project = _select_project(projects, cwd)
     if project is None:

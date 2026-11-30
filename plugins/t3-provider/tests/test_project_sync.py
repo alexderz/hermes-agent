@@ -331,12 +331,11 @@ def test_readonly_uri_does_not_migrate_or_write(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(project_sync.sqlite3, "connect", spy)
     ctx = resolve_hermes_project_context(str(folder), hermes_home=home)
     assert ctx is not None and ctx.project_id == "p1"
-    assert seen["uri"] is True
-    target = str(seen["target"])
-    assert target.startswith("file:")
-    assert "mode=ro" in target
+    target = Path(str(seen["target"])).resolve()
+    assert target != db_path.resolve()
+    assert home.resolve() not in target.parents
     assert db_path.read_bytes() == before
-    assert not db_path.with_name("projects.db-wal").exists()
+    assert sorted(p.name for p in home.iterdir()) == ["projects.db"]
 
 
 def test_primary_path_fallback_order(tmp_path: Path) -> None:
@@ -607,3 +606,153 @@ def test_relative_db_paths_never_resolve_against_process_cwd(
     assert os.path.normpath(str(decoy)) not in ctx.match_paths
     assert all(entry["path"] != os.path.normpath(str(decoy)) for entry in ctx.tracked_folders)
     assert resolve_hermes_project_context(str(decoy), hermes_home=home) is None
+
+
+def test_hot_rollback_journal_rolls_back_uncommitted_data_without_writes(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    alpha = tmp_path / "alpha"
+    decoy = tmp_path / "decoy"
+    alpha.mkdir()
+    decoy.mkdir()
+    home = tmp_path / "home-hot"
+    db_path = _write_db(
+        home,
+        [
+            _project(
+                "p1",
+                "alpha",
+                "Committed Alpha",
+                [{"path": str(alpha), "is_primary": 1}],
+                primary_path=str(alpha),
+            )
+        ],
+    )
+    child = (
+        "import os, sqlite3, sys; "
+        "c = sqlite3.connect(sys.argv[1]); "
+        "c.execute('PRAGMA cache_size=1'); "
+        "c.execute('BEGIN IMMEDIATE'); "
+        "c.execute('UPDATE projects SET name=?, primary_path=?', ('UNCOMMITTED', sys.argv[2])); "
+        "c.executemany('INSERT INTO project_folders VALUES (?,?,?,?)', "
+        "[('p1', '/unused/' + str(i), 'x' * 3000, 0) for i in range(100)]); "
+        "os._exit(0)"
+    )
+    subprocess.run([sys.executable, "-c", child, str(db_path), str(decoy)], check=True)
+    journal_path = home / "projects.db-journal"
+    assert journal_path.is_file()
+    before_files = sorted(p.name for p in home.iterdir())
+    before_db = db_path.read_bytes()
+    before_journal = journal_path.read_bytes()
+
+    ctx = resolve_hermes_project_context(str(alpha), hermes_home=home)
+    assert ctx is not None
+    assert ctx.name == "Committed Alpha"
+    assert ctx.workspace_root == os.path.normpath(str(alpha))
+    assert sorted(p.name for p in home.iterdir()) == before_files
+    assert db_path.read_bytes() == before_db
+    assert journal_path.read_bytes() == before_journal
+
+
+def test_wal_only_crash_state_reads_committed_without_creating_shm(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    alpha = tmp_path / "alpha"
+    alpha.mkdir()
+    home = tmp_path / "home-wal-only"
+    db_path = _write_db(
+        home,
+        [
+            _project(
+                "p1",
+                "alpha",
+                "Initial",
+                [{"path": str(alpha), "is_primary": 1}],
+                primary_path=str(alpha),
+            )
+        ],
+    )
+    child = (
+        "import os, sqlite3, sys; "
+        "c = sqlite3.connect(sys.argv[1]); "
+        "c.execute('PRAGMA locking_mode=EXCLUSIVE'); "
+        "c.execute('PRAGMA journal_mode=WAL'); "
+        "c.execute('PRAGMA wal_autocheckpoint=0'); "
+        "c.execute('UPDATE projects SET name=?', ('WAL Committed',)); "
+        "c.commit(); "
+        "os._exit(0)"
+    )
+    subprocess.run([sys.executable, "-c", child, str(db_path)], check=True)
+    assert sorted(p.name for p in home.iterdir()) == ["projects.db", "projects.db-wal"]
+    before_db = db_path.read_bytes()
+    before_wal = (home / "projects.db-wal").read_bytes()
+
+    ctx = resolve_hermes_project_context(str(alpha), hermes_home=home)
+    assert ctx is not None
+    assert ctx.name == "WAL Committed"
+    assert sorted(p.name for p in home.iterdir()) == ["projects.db", "projects.db-wal"]
+    assert db_path.read_bytes() == before_db
+    assert (home / "projects.db-wal").read_bytes() == before_wal
+
+
+def test_concurrent_writer_during_snapshot_retries_or_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import project_sync as ps
+
+    alpha = tmp_path / "alpha"
+    alpha.mkdir()
+    home = tmp_path / "home-race"
+    db_path = _write_db(
+        home,
+        [
+            _project(
+                "p1",
+                "alpha",
+                "Before Race",
+                [{"path": str(alpha), "is_primary": 1}],
+                primary_path=str(alpha),
+            )
+        ],
+    )
+    init = sqlite3.connect(db_path)
+    init.execute("PRAGMA journal_mode=WAL")
+    init.close()
+
+    real_copy = shutil.copyfile
+    writer = sqlite3.connect(db_path)
+    try:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        calls = {"n": 0}
+
+        def commit_on_first_copy(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+            res = real_copy(src, dst, *args, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                writer.execute("UPDATE projects SET name=?", ("After Race",))
+                writer.commit()
+            return res
+
+        monkeypatch.setattr(ps.shutil, "copyfile", commit_on_first_copy)
+        ctx = resolve_hermes_project_context(str(alpha), hermes_home=home)
+        assert ctx is not None
+        assert ctx.name == "After Race"
+        assert calls["n"] >= 2
+
+        # Continuous concurrent mutation across all retry attempts fails closed to None.
+        counter = {"i": 0}
+
+        def always_mutate(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+            res = real_copy(src, dst, *args, **kwargs)
+            counter["i"] += 1
+            writer.execute("UPDATE projects SET name=?", (f"Churn-{counter['i']}",))
+            writer.commit()
+            return res
+
+        monkeypatch.setattr(ps.shutil, "copyfile", always_mutate)
+        assert resolve_hermes_project_context(str(alpha), hermes_home=home) is None
+    finally:
+        writer.close()

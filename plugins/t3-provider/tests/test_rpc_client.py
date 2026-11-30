@@ -1583,6 +1583,28 @@ async def test_ensure_project_respects_existing_128_folder_capacity() -> None:
     assert resolved == "proj-full"
     assert _updates(conflict_client) == []
 
+    # Conflict metadata + unavailable follow-up snapshot lookup keeps existing ID
+    # but defers folder sync because existing occupancy is unknown.
+    blind_conflict = _DirectoryClient([])
+    blind_conflict._lists = [
+        [],
+        T3ConnectionError("list unavailable"),
+    ]
+    blind_conflict.create_errors = [
+        T3RpcCallError(
+            "projects.mutate",
+            "already belongs to project proj-full",
+            error_tag="ProjectConflictError",
+            error_data={"existingProjectId": "proj-full"},
+        )
+    ]
+    resolved_blind = await blind_conflict.ensure_project(
+        "/work/root",
+        tracked_folders=[{"path": "/work/new-a", "name": "new-a"}],
+    )
+    assert resolved_blind == "proj-full"
+    assert _updates(blind_conflict) == []
+
 
 @pytest.mark.asyncio
 async def test_ensure_project_matches_symlink_equivalent_local_paths_only(tmp_path: Path) -> None:
