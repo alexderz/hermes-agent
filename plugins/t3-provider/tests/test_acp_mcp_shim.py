@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import http.server
+import importlib.util
 import json
 import os
 import re
 import shutil
+import socket
 import socketserver
 import stat
 import subprocess
 import sys
 import textwrap
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -182,12 +185,13 @@ def test_acp_injects_hermes_tools_into_session_methods(tmp_path: Path, method: s
     servers = forwarded["params"]["mcpServers"]
     assert len(servers) == 2
     assert servers[0]["name"] == "other-mcp"
-    assert servers[1] == {
-        "name": "hermes-tools",
-        "type": "http",
-        "url": TEST_TOOLS_URL,
-        "headers": [{"name": "Authorization", "value": f"Bearer {CANARY_TOKEN}"}],
-    }
+    hermes = servers[1]
+    assert hermes["name"] == "hermes-tools"
+    assert hermes["type"] == "http"
+    assert "headers" not in hermes
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/mcp/[A-Za-z0-9_-]{43}", hermes["url"])
+    assert CANARY_TOKEN not in json.dumps(hermes)
+    assert "Authorization" not in json.dumps(hermes)
 
 
 @pytest.mark.parametrize("method", ["session/new", "session/load", "session/resume"])
@@ -239,12 +243,14 @@ def test_acp_replaces_existing_hermes_tools_without_duplicating(tmp_path: Path, 
     hermes_entries = [s for s in servers if isinstance(s, dict) and s.get("name") == "hermes-tools"]
     assert len(hermes_entries) == 1
     assert [s["name"] for s in servers] == ["first-mcp", "hermes-tools", "last-mcp"]
-    assert hermes_entries[0] == {
-        "name": "hermes-tools",
-        "type": "http",
-        "url": TEST_TOOLS_URL,
-        "headers": [{"name": "Authorization", "value": f"Bearer {CANARY_TOKEN}"}],
-    }
+    hermes = hermes_entries[0]
+    assert hermes["name"] == "hermes-tools"
+    assert hermes["type"] == "http"
+    assert "headers" not in hermes
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/mcp/[A-Za-z0-9_-]{43}", hermes["url"])
+    assert CANARY_TOKEN not in json.dumps(hermes)
+    assert "stale-old-token" not in json.dumps(hermes)
+    assert "Authorization" not in json.dumps(hermes)
 
 
 def test_real_bin_validation_rejects_relative_self_recursion_and_world_writable(
@@ -758,5 +764,544 @@ def test_hermes_mcp_ext_node_noop_when_env_unset_and_graceful_on_401(tmp_path: P
         assert CANARY_TOKEN not in proc_401.stderr
         assert CANARY_TOKEN not in proc_401.stdout
     finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# ACP loopback proxy, per-session secret path, and turn-lease carriage
+# ---------------------------------------------------------------------------
+
+_LEASE_A = "A" * 43
+_LEASE_B = "B" * 43
+_INLINE_LEASE = "C" * 43
+_SECRET_URL_RE = re.compile(r"http://127\.0\.0\.1:(\d+)/mcp/([A-Za-z0-9_-]{43})$")
+
+
+def _load_shim_module() -> Any:
+    name = "acp_mcp_shim_g5_under_test"
+    spec = importlib.util.spec_from_file_location(name, SHIM_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _line_echo_child(tmp_path: Path) -> Path:
+    script = "#!/usr/bin/env python3\n" + textwrap.dedent(
+        r"""
+        import json
+        import os
+        import sys
+        import time
+
+        ctrl = os.environ["FAKE_CHILD_DIR"]
+        os.makedirs(ctrl, exist_ok=True)
+        log_path = os.path.join(ctrl, "stdin.bin")
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                break
+            with open(log_path, "ab") as fh:
+                fh.write(line)
+                fh.flush()
+            try:
+                msg = json.loads(line.decode("utf-8"))
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            method = msg.get("method")
+            mid = msg.get("id")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if method in ("session/new", "session/load", "session/resume"):
+                sid = params.get("sessionId") if isinstance(params.get("sessionId"), str) else f"sess-{mid}"
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}) + "\n")
+                sys.stdout.flush()
+            elif method == "session/prompt":
+                flag = os.path.join(ctrl, f"release-{mid}")
+                for _ in range(2000):
+                    if os.path.exists(flag):
+                        break
+                    time.sleep(0.01)
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
+                sys.stdout.flush()
+            elif method == "session/cancel":
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+                sys.stdout.flush()
+        """
+    )
+    return _make_executable(tmp_path / "line_echo_child.py", script)
+
+
+class _UpstreamState:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.status = 200
+        self.location: str | None = None
+        self.body = b'{"ok":true}'
+
+
+def _start_upstream(state: _UpstreamState) -> tuple[socketserver.TCPServer, str]:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length) if length else b""
+            state.requests.append(
+                {
+                    "path": self.path,
+                    "host": self.headers.get("Host"),
+                    "authorization": self.headers.get("Authorization"),
+                    "lease": self.headers.get("X-Hermes-Turn-Lease"),
+                    "origin": self.headers.get("Origin"),
+                    "body": body,
+                }
+            )
+            payload = state.body
+            self.send_response(state.status)
+            if state.location:
+                self.send_header("Location", state.location)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = do_POST
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    return server, f"http://127.0.0.1:{port}/mcp"
+
+
+class _ShimSession:
+    def __init__(self, proc: subprocess.Popen[bytes], ctrl: Path) -> None:
+        self.proc = proc
+        self.ctrl = ctrl
+        self.stdout_chunks: list[bytes] = []
+        self._thread = threading.Thread(target=self._drain, daemon=True)
+        self._thread.start()
+
+    def _drain(self) -> None:
+        assert self.proc.stdout is not None
+        while True:
+            chunk = self.proc.stdout.readline()
+            if not chunk:
+                break
+            self.stdout_chunks.append(chunk)
+
+    def send(self, payload: dict[str, Any] | bytes) -> None:
+        assert self.proc.stdin is not None
+        raw = payload if isinstance(payload, bytes) else (json.dumps(payload) + "\n").encode("utf-8")
+        if not raw.endswith(b"\n"):
+            raw += b"\n"
+        self.proc.stdin.write(raw)
+        self.proc.stdin.flush()
+
+    def child_bytes(self) -> bytes:
+        path = self.ctrl / "stdin.bin"
+        if not path.exists():
+            return b""
+        return path.read_bytes()
+
+    def wait_child(self, needle: bytes, timeout: float = 5.0) -> bytes:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            data = self.child_bytes()
+            if needle in data:
+                return data
+            time.sleep(0.02)
+        return self.child_bytes()
+
+    def stdout_text(self) -> str:
+        return b"".join(self.stdout_chunks).decode("utf-8", errors="replace")
+
+    def wait_stdout(self, needle: str, timeout: float = 5.0) -> str:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            text = self.stdout_text()
+            if needle in text:
+                return text
+            time.sleep(0.02)
+        return self.stdout_text()
+
+    def close(self) -> None:
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=3)
+
+
+def _start_shim(tmp_path: Path, upstream_url: str, *, log_path: Path | None = None) -> _ShimSession:
+    child = _line_echo_child(tmp_path)
+    tok = _make_token_file(tmp_path)
+    ctrl = tmp_path / "child-ctrl"
+    ctrl.mkdir()
+    env = _base_env(
+        child,
+        FAKE_CHILD_DIR=str(ctrl),
+        HERMES_TOOLS_URL=upstream_url,
+        HERMES_TOOLS_TOKEN_FILE=str(tok),
+        XAI_API_KEY="paid-xai-key-must-be-stripped",
+    )
+    if log_path is not None:
+        env["HERMES_SHIM_LOG"] = str(log_path)
+    proc = subprocess.Popen(
+        [str(SHIM_PATH), "acp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    return _ShimSession(proc, ctrl)
+
+
+def _hermes_entries(raw: bytes) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        try:
+            msg = json.loads(line.decode("utf-8"))
+        except Exception:
+            continue
+        params = msg.get("params") if isinstance(msg, dict) else None
+        servers = params.get("mcpServers") if isinstance(params, dict) else None
+        if not isinstance(servers, list):
+            continue
+        for entry in servers:
+            if isinstance(entry, dict) and entry.get("name") == "hermes-tools":
+                found.append(entry)
+    return found
+
+
+def _raw_http(
+    port: int,
+    path: str,
+    *,
+    host: str,
+    extra: dict[str, str] | None = None,
+    body: bytes = b"{}",
+) -> tuple[int, str, bytes]:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+    try:
+        headers = {
+            "Host": host,
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+        }
+        if extra:
+            headers.update(extra)
+        blob = f"POST {path} HTTP/1.1\r\n".encode()
+        for key, value in headers.items():
+            blob += f"{key}: {value}\r\n".encode()
+        blob += b"\r\n" + body
+        sock.sendall(blob)
+        sock.shutdown(socket.SHUT_WR)
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        sock.close()
+    head, _, rest = data.partition(b"\r\n\r\n")
+    status = int(head.split(b" ", 2)[1])
+    return status, head.decode("latin1"), rest
+
+
+def test_bind_loopback_refuses_unspecified_and_non_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    shim = _load_shim_module()
+    real_socket = shim.socket.socket
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise AssertionError("socket opened")
+
+    monkeypatch.setattr(shim.socket, "socket", _boom)
+    for host in ("0.0.0.0", "::", "192.0.2.1"):
+        with pytest.raises(ValueError):
+            shim.bind_loopback(host)
+
+    monkeypatch.setattr(shim.socket, "socket", real_socket)
+    sock = shim.bind_loopback("127.0.0.1")
+    try:
+        assert sock.getsockname()[0] == "127.0.0.1"
+    finally:
+        sock.close()
+
+
+def test_path_secret_compare_digest_scans_every_active_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    shim = _load_shim_module()
+    calls: list[int] = []
+    real = shim.hmac.compare_digest
+
+    def _wrapped(left: str, right: str) -> bool:
+        calls.append(1)
+        return bool(real(left, right))
+
+    monkeypatch.setattr(shim.hmac, "compare_digest", _wrapped)
+    first = "A" * 43
+    second = "B" * 43
+    secret, lease = shim.match_session_secret(second, [(first, "lease-a"), (second, "lease-b")])
+    assert secret == second
+    assert lease == "lease-b"
+    assert len(calls) == 2
+    calls.clear()
+    secret, lease = shim.match_session_secret(second, [("short", "nope"), (second, "lease-b")])
+    assert (secret, lease) == (second, "lease-b")
+    assert len(calls) == 2
+
+
+def test_acp_session_urls_are_loopback_secrets_without_headers(tmp_path: Path) -> None:
+    state = _UpstreamState()
+    server, upstream = _start_upstream(state)
+    session = _start_shim(tmp_path, upstream)
+    try:
+        specs = [
+            ("session/new", {"cwd": "/tmp/project"}, None),
+            ("session/load", {"sessionId": "loaded-1"}, "loaded-1"),
+            ("session/resume", {"sessionId": "resumed-1"}, "resumed-1"),
+        ]
+        for index, (method, params, _sid) in enumerate(specs, start=1):
+            body = {
+                "jsonrpc": "2.0",
+                "id": index,
+                "method": method,
+                "params": {
+                    **params,
+                    "mcpServers": [
+                        {"name": "other-mcp", "type": "stdio", "command": "other"},
+                        {
+                            "name": "hermes-tools",
+                            "type": "http",
+                            "url": "http://192.0.2.1/mcp",
+                            "headers": [{"name": "Authorization", "value": "Bearer stale"}],
+                        },
+                        {"name": "hermes-tools", "type": "http", "url": "http://192.0.2.1/dup"},
+                    ],
+                },
+            }
+            session.send(body)
+        raw = session.wait_child(b"session/resume", timeout=5)
+        entries = _hermes_entries(raw)
+        assert len(entries) == 3
+        for entry in entries:
+            assert entry["name"] == "hermes-tools"
+            assert entry["type"] == "http"
+            assert "headers" not in entry
+            assert "Authorization" not in json.dumps(entry)
+            assert CANARY_TOKEN not in json.dumps(entry)
+            assert _SECRET_URL_RE.fullmatch(entry["url"])
+            assert "192.0.2.1" not in entry["url"]
+        child_text = raw.decode("utf-8", errors="replace")
+        assert child_text.count('"name":"other-mcp"') + child_text.count('"name": "other-mcp"') == 3
+        assert "hermes-tools" in child_text
+        # Replacing, not duplicating: one hermes-tools object per rewritten line.
+        for line in raw.splitlines():
+            msg = json.loads(line.decode("utf-8"))
+            names = [item.get("name") for item in msg["params"]["mcpServers"]]
+            assert names.count("hermes-tools") == 1
+            assert "other-mcp" in names
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_proxy_rejects_bad_path_origin_and_host_without_upstream(tmp_path: Path) -> None:
+    state = _UpstreamState()
+    server, upstream = _start_upstream(state)
+    session = _start_shim(tmp_path, upstream)
+    try:
+        session.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": {"mcpServers": [{"name": "other-mcp", "command": "other"}]},
+            }
+        )
+        raw = session.wait_child(b"hermes-tools", timeout=5)
+        entry = _hermes_entries(raw)[0]
+        match = _SECRET_URL_RE.fullmatch(entry["url"])
+        assert match
+        port = int(match.group(1))
+        secret = match.group(2)
+        status, _head, _body = _raw_http(port, "/mcp/" + ("Z" * 43), host=f"127.0.0.1:{port}")
+        assert status == 404
+        assert state.requests == []
+        status, _head, _body = _raw_http(
+            port,
+            f"/mcp/{secret}",
+            host=f"127.0.0.1:{port}",
+            extra={"Origin": "https://evil.example"},
+        )
+        assert status == 403
+        assert state.requests == []
+        status, _head, _body = _raw_http(port, f"/mcp/{secret}", host="192.0.2.1")
+        assert status == 421
+        assert state.requests == []
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_prompt_strips_markers_and_proxy_injects_only_that_sessions_lease(tmp_path: Path) -> None:
+    state = _UpstreamState()
+    state.status = 302
+    state.location = "http://192.0.2.1/stolen"
+    server, upstream = _start_upstream(state)
+    log_path = tmp_path / "shim.log"
+    session = _start_shim(tmp_path, upstream, log_path=log_path)
+    try:
+        session.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": {
+                    "mcpServers": [
+                        {"name": "other-mcp", "command": "other"},
+                        {"name": "hermes-tools", "type": "http", "url": "http://192.0.2.1/mcp"},
+                    ]
+                },
+            }
+        )
+        session.wait_stdout("sess-1", timeout=5)
+        session.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {"sessionId": "sess-2", "mcpServers": []},
+            }
+        )
+        raw = session.wait_child(b"sess-2", timeout=5)
+        entries = _hermes_entries(raw)
+        assert len(entries) == 2
+        urls = [entry["url"] for entry in entries]
+        parsed = [_SECRET_URL_RE.fullmatch(url) for url in urls]
+        assert all(parsed)
+        port = int(parsed[0].group(1))  # type: ignore[union-attr]
+        secret_a = parsed[0].group(2)  # type: ignore[union-attr]
+        secret_b = parsed[1].group(2)  # type: ignore[union-attr]
+        assert secret_a != secret_b
+
+        prompt_a = (
+            f"<!-- hermes-turn-lease:v1:{_LEASE_A} -->\n"
+            f"do the thing <!-- hermes-turn-lease:v1:{_INLINE_LEASE} --> now"
+        )
+        session.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "sess-1",
+                    "prompt": [{"type": "text", "text": prompt_a}],
+                },
+            }
+        )
+        child = session.wait_child(b"do the thing", timeout=5).decode("utf-8", errors="replace")
+        assert "hermes-turn-lease" not in child
+        assert _LEASE_A not in child and _INLINE_LEASE not in child and _LEASE_B not in child
+        assert "do the thing" in child and "now" in child
+
+        status, head, body = _raw_http(
+            port,
+            f"/mcp/{secret_a}",
+            host=f"127.0.0.1:{port}",
+            extra={"Authorization": "Bearer EVIL", "X-Hermes-Turn-Lease": _LEASE_B},
+        )
+        assert status == 302
+        assert "access-control-allow-origin" not in head.lower()
+        assert state.requests
+        seen = state.requests[-1]
+        assert seen["path"] == "/mcp"
+        assert seen["authorization"] == f"Bearer {CANARY_TOKEN}"
+        assert seen["lease"] == _LEASE_A
+        assert seen["host"] != "192.0.2.1"
+        assert b"192.0.2.1" not in body or state.location == "http://192.0.2.1/stolen"
+        assert len(state.requests) == 1
+
+        session.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "sess-2",
+                    "prompt": f"<!-- hermes-turn-lease:v1:{_LEASE_B} -->\nsecond",
+                },
+            }
+        )
+        session.wait_child(b"second", timeout=5)
+        _raw_http(port, f"/mcp/{secret_b}", host=f"127.0.0.1:{port}")
+        assert state.requests[-1]["lease"] == _LEASE_B
+        assert state.requests[-1]["authorization"] == f"Bearer {CANARY_TOKEN}"
+        assert state.requests[-1]["lease"] != _LEASE_A
+
+        (session.ctrl / "release-10").write_text("go", encoding="utf-8")
+        session.wait_stdout("end_turn", timeout=5)
+        before = len(state.requests)
+        _raw_http(port, f"/mcp/{secret_a}", host=f"127.0.0.1:{port}")
+        assert state.requests[-1]["lease"] in (None, "")
+        assert len(state.requests) == before + 1
+        assert state.requests[-1]["authorization"] == f"Bearer {CANARY_TOKEN}"
+
+        log_text = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+        err = b""
+        if session.proc.stderr is not None:
+            # stderr is still open; read what is already buffered without blocking the process.
+            os.set_blocking(session.proc.stderr.fileno(), False)
+            try:
+                err = session.proc.stderr.read() or b""
+            except BlockingIOError:
+                err = b""
+        combined = log_text + err.decode("utf-8", errors="replace")
+        for secret in (secret_a, secret_b, CANARY_TOKEN, _LEASE_A, _LEASE_B, _INLINE_LEASE):
+            assert secret not in combined
+        assert "192.0.2.1" not in " ".join(item["host"] or "" for item in state.requests)
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_malformed_prompt_with_marker_is_not_forwarded(tmp_path: Path) -> None:
+    state = _UpstreamState()
+    server, upstream = _start_upstream(state)
+    session = _start_shim(tmp_path, upstream)
+    try:
+        bad = (
+            b'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"text":"'
+            + f"<!-- hermes-turn-lease:v1:{_LEASE_A} -->".encode("utf-8")
+            + b'"}\n'
+        )
+        good = b'{"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {"text": "keep spacing"}}\n'
+        session.send(bad)
+        session.send(good)
+        child = session.wait_child(b"keep spacing", timeout=5)
+        assert b"hermes-turn-lease" not in child
+        assert _LEASE_A.encode("utf-8") not in child
+        assert good in child
+        editor = session.wait_stdout("Invalid", timeout=5)
+        assert _LEASE_A not in editor
+        assert "hermes-turn-lease" not in editor
+        assert '"error"' in editor
+    finally:
+        session.close()
         server.shutdown()
         server.server_close()

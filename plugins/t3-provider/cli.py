@@ -3,7 +3,7 @@
 Provides:
 - ``hermes t3 pair [--url URL] [--label LABEL] [--host HOST]``
 - ``hermes t3 status [--json]``
-- ``hermes t3 tools-token {create,revoke,list}``
+- ``hermes t3 tools-token {create,update,revoke,list}``
 
 Security invariants:
 - Pairing codes and tokens are NEVER accepted via CLI argv.
@@ -30,9 +30,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 from agent.transports.hermes_tools_http import (
     HTTP_EXPOSED_TOOLS,
+    SESSION_TOOL_ORDER,
     create_host_token,
     list_host_tokens,
     revoke_host_token,
+    update_host_token,
 )
 from hermes_cli.config import load_config
 from hermes_constants import get_hermes_home
@@ -48,6 +50,7 @@ try:
         T3TokenStoreError,
         load_t3_provider_config,
     )
+    from .project_sync import is_local_t3_target
     from .rpc_client import (
         T3AuthError,
         T3ConnectionError,
@@ -68,6 +71,7 @@ except ImportError:  # pragma: no cover - direct / standalone import
         T3TokenStoreError,
         load_t3_provider_config,
     )
+    from project_sync import is_local_t3_target  # type: ignore[no-redef]
     from rpc_client import (  # type: ignore[no-redef]
         T3AuthError,
         T3ConnectionError,
@@ -504,18 +508,76 @@ def _resolve_tools_store_path(args: argparse.Namespace) -> Path:
     return default_tools_token_store_path()
 
 
+def _host_is_local_t3_target(host_id: str) -> bool:
+    """Live locality for the tools-token CLI. A loopback URL alone is not local."""
+    try:
+        cfg = load_t3_provider_config(_load_raw_config())
+        hosts = getattr(cfg, "hosts", None) or {}
+        host_cfg = hosts.get(host_id) if isinstance(hosts, Mapping) else None
+        explicit_local = bool(host_cfg is not None and host_cfg.local is True)
+        return bool(
+            is_local_t3_target(
+                host_alias=host_id,
+                local_host_alias=cfg.local_host_alias,
+                base_url=cfg.url_for_host(host_id),
+                explicit_local=explicit_local,
+            )
+        )
+    except Exception:
+        return False
+
+
+def _parse_session_tools(raw: str | None) -> list[str] | None:
+    """Return canonical session-tool names, or None when the flag was omitted."""
+    if raw is None:
+        return None
+    names = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not names:
+        raise ValueError("session tools must be a non-empty subset of the session tools")
+    unknown = [name for name in names if name not in SESSION_TOOL_ORDER]
+    if unknown:
+        raise ValueError(
+            "session tools must be a non-empty subset of the session tools, "
+            f"got {unknown[0]!r}"
+        )
+    chosen = set(names)
+    return [name for name in SESSION_TOOL_ORDER if name in chosen]
+
+
+def _refuse_stdio_host(host_id: str) -> bool:
+    if host_id == "stdio":
+        print("Error: host id 'stdio' is reserved", file=sys.stderr)
+        return True
+    return False
+
+
 def _cmd_tools_token_create(args: argparse.Namespace) -> int:
+    if _refuse_stdio_host(args.host_id):
+        return 1
     store_path = _resolve_tools_store_path(args)
     allowed_tools: list[str] | None = None
     raw_tools = getattr(args, "tools", None)
     if isinstance(raw_tools, str) and raw_tools.strip():
         allowed_tools = [t.strip() for t in raw_tools.split(",") if t.strip()]
+    allow_session_leases = bool(getattr(args, "allow_session_leases", False))
+    try:
+        session_tools = _parse_session_tools(getattr(args, "session_tools", None))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if allow_session_leases and not _host_is_local_t3_target(args.host_id):
+        print("Error: session leases require a local host", file=sys.stderr)
+        return 1
+    if allow_session_leases and session_tools is None:
+        session_tools = list(SESSION_TOOL_ORDER)
     try:
         result = create_host_token(
             store_path,
             args.host_id,
             allowed_tools=allowed_tools,
             force=bool(getattr(args, "force", False)),
+            allow_session_leases=allow_session_leases,
+            session_allowed_tools=session_tools,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -529,6 +591,40 @@ def _cmd_tools_token_create(args: argparse.Namespace) -> int:
         f"(allowed_tools={','.join(result['allowed_tools'])}; store={store_path}). "
         "This plaintext token is shown once — install it into a 0600 file owned by the T3 user.",
         file=sys.stderr,
+    )
+    return 0
+
+
+def _cmd_tools_token_update(args: argparse.Namespace) -> int:
+    if _refuse_stdio_host(args.host_id):
+        return 1
+    store_path = _resolve_tools_store_path(args)
+    allow_session_leases = getattr(args, "allow_session_leases", None)
+    try:
+        session_tools = _parse_session_tools(getattr(args, "session_tools", None))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if allow_session_leases is True and not _host_is_local_t3_target(args.host_id):
+        print("Error: session leases require a local host", file=sys.stderr)
+        return 1
+    # An omitted tool list on an opted-in update must be the full canonical set.
+    # The store keeps an existing empty list when the argument is left unset.
+    if allow_session_leases is True and session_tools is None:
+        session_tools = list(SESSION_TOOL_ORDER)
+    update_kwargs: dict[str, Any] = {}
+    if allow_session_leases is not None:
+        update_kwargs["allow_session_leases"] = allow_session_leases
+    if session_tools is not None:
+        update_kwargs["session_allowed_tools"] = session_tools
+    try:
+        result = update_host_token(store_path, args.host_id, **update_kwargs)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"Updated hermes-tools session lease settings for host '{result['host_id']}' "
+        f"(allow_session_leases={result['allow_session_leases']})."
     )
     return 0
 
@@ -562,8 +658,14 @@ def _cmd_tools_token_list(args: argparse.Namespace) -> int:
     for entry in entries:
         state = "revoked" if entry["revoked"] else "active"
         tools_str = ",".join(entry.get("allowed_tools") or [])
+        session_tools = ",".join(entry.get("session_allowed_tools") or [])
         print(
-            f"{entry['host_id']}\t{state}\tcreated={entry.get('created_at') or '-'}\ttools={tools_str}"
+            f"{entry['host_id']}\t{state}\tcreated={entry.get('created_at') or '-'}\t"
+            f"revoked={str(bool(entry.get('revoked'))).lower()}\t"
+            f"allowed_tools={tools_str}\t"
+            f"local={str(bool(entry.get('local'))).lower()}\t"
+            f"allow_session_leases={str(bool(entry.get('allow_session_leases'))).lower()}\t"
+            f"session_allowed_tools={session_tools}"
         )
     return 0
 
@@ -606,7 +708,46 @@ def setup_t3_parser(parser: argparse.ArgumentParser) -> None:
         help=f"Comma-separated allowed tool subset (default: {','.join(sorted(HTTP_EXPOSED_TOOLS))})",
     )
     tt_create.add_argument("--store", default=None, help="Override path to hermes-tools-tokens.json")
+    tt_create.add_argument(
+        "--allow-session-leases",
+        action="store_true",
+        help="Opt this local host into session leases",
+    )
+    tt_create.add_argument(
+        "--session-tools",
+        default=None,
+        help="Comma-separated session tool subset (default: every session tool when leases are enabled)",
+    )
     tt_create.set_defaults(t3_handler=_cmd_tools_token_create)
+
+    tt_update = tt_sub.add_parser(
+        "update",
+        help="Update session-lease settings for an active host token without rotating it",
+    )
+    tt_update.add_argument("host_id", help="Host identifier to update")
+    lease_flags = tt_update.add_mutually_exclusive_group()
+    lease_flags.add_argument(
+        "--allow-session-leases",
+        dest="allow_session_leases",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Opt this local host into session leases",
+    )
+    lease_flags.add_argument(
+        "--no-allow-session-leases",
+        dest="allow_session_leases",
+        action="store_const",
+        const=False,
+        help="Clear session leases for this host",
+    )
+    tt_update.add_argument(
+        "--session-tools",
+        default=None,
+        help="Comma-separated session tool subset (default: every session tool when enabling leases)",
+    )
+    tt_update.add_argument("--store", default=None, help="Override path to hermes-tools-tokens.json")
+    tt_update.set_defaults(t3_handler=_cmd_tools_token_update)
 
     tt_revoke = tt_sub.add_parser(
         "revoke",

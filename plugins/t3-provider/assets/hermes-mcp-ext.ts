@@ -1,10 +1,68 @@
 // Pi / Oh My Pi extension bridging authenticated Streamable HTTP `hermes-tools` MCP.
 // Zero external npm imports; reads HERMES_TOOLS_URL and HERMES_TOOLS_TOKEN from process.env.
 
-declare const process: { env: Record<string, string | undefined> };
+declare const process: {
+  env: Record<string, string | undefined>;
+  on: (event: string, listener: (...args: any[]) => void) => void;
+  emit: (event: string, ...args: any[]) => boolean;
+};
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MAX_TOOL_LIST_PAGES = 10;
+
+let turnLease: string | null = null;
+
+export function applyTurnLeaseMarker(text: string): { text: string; token: string | null } {
+  const source = text == null ? "" : typeof text === "string" ? text : String(text);
+  const leading = /^<!-- hermes-turn-lease:v1:([A-Za-z0-9_-]{43}) -->$/;
+  const any = /<!-- hermes-turn-lease:v1:[A-Za-z0-9_-]{43} -->/g;
+  const prefix = "<!-- hermes-turn-lease:v1:";
+  let stored: string | null = null;
+  const nl = source.indexOf("\n");
+  const first = nl === -1 ? source : source.slice(0, nl);
+  const rest = nl === -1 ? "" : source.slice(nl + 1);
+  const line = first.endsWith("\r") ? first.slice(0, -1) : first;
+  let body = source;
+  if (line.startsWith(prefix)) {
+    const match = leading.exec(line);
+    stored = match ? match[1] : null;
+    body = nl === -1 ? "" : rest;
+  }
+  return { text: body.replace(any, ""), token: stored };
+}
+
+function scrubSecrets(text: string): string {
+  let out = text;
+  const bearer = process.env.HERMES_TOOLS_TOKEN || "";
+  if (bearer) out = out.split(bearer).join("[redacted]");
+  if (turnLease) out = out.split(turnLease).join("[redacted]");
+  return out;
+}
+
+function absorbTurnLease(event: any): void {
+  if (!event || typeof event !== "object") return;
+  let stored: string | null = null;
+  let saw = false;
+  for (const key of ["prompt", "text", "input"]) {
+    if (typeof event[key] === "string") {
+      const applied = applyTurnLeaseMarker(event[key]);
+      event[key] = applied.text;
+      if (!saw) {
+        stored = applied.token;
+        saw = true;
+      }
+    }
+  }
+  if (saw) turnLease = stored;
+}
+
+try {
+  process.on("exit", () => {
+    turnLease = null;
+  });
+} catch {
+  // The host may not expose process events.
+}
 
 function fallbackSchema(Type: any): any {
   return Type?.Unknown
@@ -33,6 +91,16 @@ export function jsonSchemaToTypeBox(Type: any, schema: any): any {
       return Type.Object(props);
     }
     return fallbackSchema(Type);
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const primitive = schema.enum.every((v: any) =>
+      v === null || ["string", "number", "boolean"].includes(typeof v));
+    if (primitive && typeof Type?.Union === "function" && typeof Type?.Literal === "function") {
+      return Type.Union(schema.enum.map((v: any) => Type.Literal(v)));
+    }
+    if (typeof Type?.String === "function") {
+      return Type.String({ description: schema.description, enum: schema.enum });
+    }
   }
   if (schema.type === "string" && typeof Type?.String === "function") {
     return Type.String({ description: schema.description });
@@ -96,20 +164,31 @@ function createMcpClient(url: string, token: string) {
       "Accept": "application/json, text/event-stream",
       "Authorization": `Bearer ${token}`,
     };
+    if (method === "tools/call" && turnLease) {
+      headers["X-Hermes-Turn-Lease"] = turnLease;
+    }
     if (sessionId) {
       headers["Mcp-Session-Id"] = sessionId;
     }
 
-    const resp = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: nextId++,
-        method,
-        params,
-      }),
-    });
+    let resp: any;
+    try {
+      resp = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: nextId++,
+          method,
+          params,
+        }),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "unknown error";
+      const cleaned = scrubSecrets(message);
+      turnLease = null;
+      throw new Error(cleaned);
+    }
 
     const returnedSessionId = resp.headers.get("mcp-session-id");
     if (returnedSessionId) {
@@ -117,7 +196,9 @@ function createMcpClient(url: string, token: string) {
     }
 
     if (!resp.ok) {
-      throw new Error(`hermes-tools HTTP ${resp.status} during ${method}`);
+      const cleaned = scrubSecrets(`hermes-tools HTTP ${resp.status} during ${method}`);
+      turnLease = null;
+      throw new Error(cleaned);
     }
 
     const contentType = (resp.headers.get("content-type") || "").toLowerCase();
@@ -132,6 +213,33 @@ function createMcpClient(url: string, token: string) {
 }
 
 export default async function hermesToolsExtension(pi: any): Promise<void> {
+  if (typeof pi?.on === "function") {
+    const onInput = (event: any) => {
+      try {
+        absorbTurnLease(event);
+      } catch {
+        // A bad event must not keep a lease or throw into the host.
+      }
+    };
+    for (const name of ["before_agent_start", "input", "before_prompt"]) {
+      try {
+        pi.on(name, onInput);
+      } catch {
+        // Host rejected this hook.
+      }
+    }
+    const clear = () => {
+      turnLease = null;
+    };
+    for (const name of ["agent_end", "turn_end", "cancel", "disconnect"]) {
+      try {
+        pi.on(name, clear);
+      } catch {
+        // Host rejected this hook.
+      }
+    }
+  }
+
   const url = process.env.HERMES_TOOLS_URL?.trim();
   const token = process.env.HERMES_TOOLS_TOKEN?.trim();
   if (!url || !token) {
@@ -148,7 +256,7 @@ export default async function hermesToolsExtension(pi: any): Promise<void> {
       clientInfo: { name: "hermes-mcp-ext", version: "1.0.0" },
     });
     if (initResp?.error) {
-      console.error(`hermes-mcp-ext: initialize failed (code=${initResp.error.code ?? "unknown"})`);
+      console.error(scrubSecrets(`hermes-mcp-ext: initialize failed (code=${initResp.error.code ?? "unknown"})`));
       return;
     }
 
@@ -157,7 +265,7 @@ export default async function hermesToolsExtension(pi: any): Promise<void> {
       const listParams: Record<string, unknown> = cursor ? { cursor } : {};
       const listed = await client.rpc("tools/list", listParams);
       if (listed?.error) {
-        console.error(`hermes-mcp-ext: tools/list failed (code=${listed.error.code ?? "unknown"})`);
+        console.error(scrubSecrets(`hermes-mcp-ext: tools/list failed (code=${listed.error.code ?? "unknown"})`));
         return;
       }
       const pageTools = Array.isArray(listed?.result?.tools) ? listed.result.tools : [];
@@ -169,7 +277,7 @@ export default async function hermesToolsExtension(pi: any): Promise<void> {
     }
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "unknown error";
-    console.error(`hermes-mcp-ext: startup discovery failed (${message})`);
+    console.error(scrubSecrets(`hermes-mcp-ext: startup discovery failed (${message})`));
     return;
   }
 
@@ -196,19 +304,33 @@ export default async function hermesToolsExtension(pi: any): Promise<void> {
             arguments: params || {},
           });
           if (res?.error) {
+            const text = scrubSecrets(`Error: ${JSON.stringify(res.error)}`);
+            turnLease = null;
             return {
-              content: [{ type: "text", text: `Error: ${JSON.stringify(res.error)}` }],
+              content: [{ type: "text", text }],
               isError: true,
             };
           }
-          const content = Array.isArray(res?.result?.content)
+          const isError = Boolean(res?.result?.isError);
+          let content = Array.isArray(res?.result?.content)
             ? res.result.content
             : [{ type: "text", text: JSON.stringify(res?.result ?? null) }];
-          return { content, isError: Boolean(res?.result?.isError) };
+          if (isError) {
+            content = content.map((item: any) => {
+              if (item && typeof item.text === "string") {
+                return { ...item, text: scrubSecrets(item.text) };
+              }
+              return item;
+            });
+            turnLease = null;
+          }
+          return { content, isError };
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : "unknown error";
+          const text = scrubSecrets(`Error: ${message}`);
+          turnLease = null;
           return {
-            content: [{ type: "text", text: `Error: ${message}` }],
+            content: [{ type: "text", text }],
             isError: true,
           };
         }

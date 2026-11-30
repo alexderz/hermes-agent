@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import json
 import os
+import socket
 import sqlite3
 import sys
 import threading
@@ -14,11 +17,11 @@ from typing import Any
 
 import pytest
 
-import runtime
-
 _PLUGIN_DIR = str(Path(__file__).resolve().parents[1])
 if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
+
+import runtime
 
 from config import T3ClientTokenStore, T3HostConfig, T3ProviderConfig, T3TokenRecord
 from projector import EMPTY_COMPLETION_REAUTH_HINT
@@ -1997,3 +2000,525 @@ def test_configured_local_sibling_host_syncs_multidir_and_continues_thread(
     assert len(dispatches) == 1
     assert dispatches[0]["thread_id"] == "thr-sibling-1"
     assert dispatches[0]["text"] == "second in beta"
+
+
+# ---------------------------------------------------------------------------
+# Turn-lease carriage (one leading marker line, strip-before-prepend)
+# ---------------------------------------------------------------------------
+
+_LEASE = "L" + ("a" * 42)
+_PASTED = "P" + ("b" * 42)
+_INLINE = "I" + ("c" * 42)
+_TURN_ID = "turn-loop-1"
+_SESSION_ELEVEN = (
+    "intercom",
+    "memory",
+    "session_context",
+    "session_question_register",
+    "session_question_resolve",
+    "session_question_withdraw",
+    "session_search",
+    "delegate_task",
+    "session_role",
+    "cronjob_manage",
+    "todo_list",
+)
+
+
+def _marker(token: str) -> str:
+    return f"<!-- hermes-turn-lease:v1:{token} -->"
+
+
+def _dirty_user(body: str = "hello from the user") -> str:
+    return f"{_marker(_PASTED)}\n{body}\nnote {_marker(_INLINE)} end"
+
+
+def _clean_user(body: str = "hello from the user") -> str:
+    return f"{body}\nnote  end"
+
+
+def _opted_row(*, local: object = True, allow: object = True, revoked: bool = False) -> dict[str, Any]:
+    return {
+        "sha256": "ab" * 32,
+        "allowed_tools": ["skills_list"],
+        "created_at": "2026-01-01T00:00:00.000000Z",
+        "revoked": revoked,
+        "local": local,
+        "allow_session_leases": allow,
+        "session_allowed_tools": list(_SESSION_ELEVEN),
+    }
+
+
+def _install_token_rows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rows: dict[str, Any]) -> None:
+    home = tmp_path / "lease-home"
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: home)
+    path = home / "plugin-data" / "t3-provider" / "hermes-tools-tokens.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rows), encoding="utf-8")
+
+
+def _live_config(monkeypatch: pytest.MonkeyPatch, raw: dict[str, Any]) -> None:
+    monkeypatch.setattr(runtime, "load_config", lambda: raw)
+
+
+def _primary_live(**section: Any) -> dict[str, Any]:
+    body = {"primary_url": "http://127.0.0.1:3773", "local_host_alias": "primary"}
+    body.update(section)
+    return {"t3_provider": body}
+
+
+def _run_scripted_turn(
+    tmp_path: Path,
+    *,
+    model: str,
+    user_message: str,
+    messages: list[dict[str, Any]] | None = None,
+    cfg: T3ProviderConfig | None = None,
+    turn_id: Any = _TURN_ID,
+    lease: Any = "present",
+    binding: dict[str, Any] | None = None,
+    session_id: str = "sess-lease",
+    stream_fn: Any = None,
+    on_dispatch: Any = None,
+    peer_links: list[dict[str, Any]] | None = None,
+    peer_record: T3TokenRecord | None = None,
+    calls: list[tuple[str, Any]] | None = None,
+) -> tuple[dict[str, Any], list[tuple[str, Any]], FakeAgent]:
+    call_log: list[tuple[str, Any]] = calls if calls is not None else []
+    store = _seed_primary_token(tmp_path)
+    if peer_record is not None:
+        store.save(peer_record.environment_id if False else "peer-tunnel", peer_record)
+    config = cfg or T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+
+    def factory(base_url: str, *, access_token: str, **kw: Any) -> ScriptedT3Client:
+        if peer_links is not None and base_url == config.primary_url.rstrip("/"):
+            return ScriptedT3Client(
+                base_url,
+                access_token=access_token,
+                calls=call_log,
+                peer_links=peer_links,
+                peer_token_record=peer_record,
+            )
+        return ScriptedT3Client(
+            base_url,
+            access_token=access_token,
+            calls=call_log,
+            stream_items=None if stream_fn else _completed_reply("Done"),
+            stream_fn=stream_fn,
+            on_dispatch=on_dispatch,
+            projection_by_thread={"thr-existing": {"runs": [], "messages": []}},
+        )
+
+    agent = FakeAgent(
+        model=model,
+        cwd=tmp_path,
+        config=config,
+        token_store=store,
+        client_factory=factory,
+        session_id=session_id,
+    )
+    if lease == "present":
+        agent._delegated_mcp_lease = SimpleNamespace(token=_LEASE, turn_id=_TURN_ID)
+    elif lease is not None:
+        agent._delegated_mcp_lease = lease
+    if binding is not None:
+        agent._sessions.patch_model_config(session_id, {T3_BINDING_KEY: binding})
+    transcript = messages if messages is not None else [{"role": "user", "content": user_message}]
+    result = run_t3_delegated_turn(
+        agent,
+        user_message=user_message,
+        original_user_message=user_message,
+        messages=transcript,
+        effective_task_id="task-lease",
+        turn_id=turn_id,
+    )
+    return result, call_log, agent
+
+
+def test_strip_lease_marker_grammar_stores_only_exact_leading_line() -> None:
+    stored, cleaned = runtime.strip_lease_marker(_dirty_user("body"))
+    assert stored == _PASTED
+    assert cleaned == _clean_user("body")
+    assert _INLINE not in (stored or "")
+
+    short = "<!-- hermes-turn-lease:v1:short -->\nkeep " + _marker(_INLINE)
+    stored_short, cleaned_short = runtime.strip_lease_marker(short)
+    assert stored_short is None
+    assert cleaned_short == "keep "
+    assert _INLINE not in cleaned_short
+
+    stored_mid, cleaned_mid = runtime.strip_lease_marker("plain\n" + _marker(_INLINE))
+    assert stored_mid is None
+    assert _INLINE not in cleaned_mid
+    assert cleaned_mid.startswith("plain")
+
+
+def test_lease_aware_instance_ids_are_a_code_constant() -> None:
+    from config import LEASE_AWARE_INSTANCE_IDS
+
+    expected = frozenset({"antigravity-hermes", "grok-hermes", "omp-hermes"})
+    assert LEASE_AWARE_INSTANCE_IDS == expected
+    assert runtime.LEASE_AWARE_INSTANCE_IDS is LEASE_AWARE_INSTANCE_IDS or runtime.LEASE_AWARE_INSTANCE_IDS == expected
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["t3/omp/gpt-5.4", "t3/grok/grok-2", "t3/antigravity/gemini-4"],
+)
+def test_opted_in_local_launch_prepends_one_leading_lease_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    _install_token_rows(monkeypatch, tmp_path, {"primary": _opted_row()})
+    _live_config(monkeypatch, _primary_live())
+    dirty = _dirty_user()
+    messages = [{"role": "user", "content": dirty}]
+    res, calls, _agent = _run_scripted_turn(tmp_path, model=model, user_message=dirty, messages=messages)
+    assert res["completed"] is True
+    text = _launch_text(calls)
+    assert text == f"{_marker(_LEASE)}\n{_clean_user()}"
+    assert text.splitlines()[0] == _marker(_LEASE)
+    assert len(_LEASE) == 43
+    assert _PASTED not in text and _INLINE not in text
+    assert "tok-primary-valid" not in text
+    assert "Bearer" not in text
+    assert messages[0] == {"role": "user", "content": dirty}
+    assert _LEASE not in json.dumps(messages)
+
+
+def test_launch_strips_history_markers_then_prepends_above_the_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_token_rows(monkeypatch, tmp_path, {"primary": _opted_row()})
+    _live_config(monkeypatch, _primary_live())
+    dirty = _dirty_user("continue please")
+    messages = [
+        {"role": "user", "content": f"earlier {_marker(_INLINE)}"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "user", "content": dirty},
+    ]
+    _res, calls, _agent = _run_scripted_turn(
+        tmp_path,
+        model="t3/omp/gpt-5.4",
+        user_message=dirty,
+        messages=messages,
+        session_id="sess-seed",
+    )
+    text = _launch_text(calls)
+    assert text.startswith(_marker(_LEASE) + "\nPrior conversation from this Hermes session")
+    assert _PASTED not in text and _INLINE not in text
+    assert "[CURRENT USER MESSAGE]\n" + _clean_user("continue please") in text
+    assert messages[0]["content"] == f"earlier {_marker(_INLINE)}"
+
+
+def test_turn_id_mismatch_or_missing_lease_strips_without_prepend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_token_rows(monkeypatch, tmp_path, {"primary": _opted_row()})
+    _live_config(monkeypatch, _primary_live())
+    dirty = _dirty_user()
+    for kwargs in (
+        {"turn_id": "other-turn"},
+        {"lease": None},
+    ):
+        messages = [{"role": "user", "content": dirty}]
+        _res, calls, _agent = _run_scripted_turn(
+            tmp_path,
+            model="t3/omp/gpt-5.4",
+            user_message=dirty,
+            messages=messages,
+            **kwargs,
+        )
+        text = _launch_text(calls)
+        assert text == _clean_user()
+        assert "hermes-turn-lease" not in text
+        assert messages[0]["content"] == dirty
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["t3/codex/gpt-5.4", "t3/claude/claude-sonnet", "t3/opencode/gpt-5.4"],
+)
+def test_strip_free_harnesses_never_gain_a_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    _install_token_rows(monkeypatch, tmp_path, {"primary": _opted_row()})
+    _live_config(monkeypatch, _primary_live())
+    dirty = _dirty_user()
+    _res, calls, _agent = _run_scripted_turn(tmp_path, model=model, user_message=dirty)
+    text = _launch_text(calls)
+    assert text == _clean_user()
+    assert "hermes-turn-lease" not in text
+
+
+def test_instance_map_does_not_inherit_awareness_but_resolved_id_can(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_token_rows(monkeypatch, tmp_path, {"primary": _opted_row()})
+    mapped_away = T3ProviderConfig(
+        primary_url="http://127.0.0.1:3773",
+        local_host_alias="primary",
+        instance_map={"antigravity": "some-other-id"},
+    )
+    _live_config(monkeypatch, _primary_live(instance_map={"antigravity": "some-other-id"}))
+    dirty = _dirty_user()
+    _res, calls, _agent = _run_scripted_turn(
+        tmp_path, model="t3/antigravity/gemini-4", user_message=dirty, cfg=mapped_away
+    )
+    assert _launch_text(calls) == _clean_user()
+
+    mapped_in = T3ProviderConfig(
+        primary_url="http://127.0.0.1:3773",
+        local_host_alias="primary",
+        instance_map={"codex": "omp-hermes"},
+    )
+    _live_config(monkeypatch, _primary_live(instance_map={"codex": "omp-hermes"}))
+    _res, calls, _agent = _run_scripted_turn(
+        tmp_path, model="t3/codex/gpt-5.4", user_message=dirty, cfg=mapped_in
+    )
+    assert _launch_text(calls) == f"{_marker(_LEASE)}\n{_clean_user()}"
+
+
+def test_remote_loopback_and_non_opted_in_rows_strip_without_prepend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dirty = _dirty_user("hello tunnel")
+    peer_record = T3TokenRecord(
+        access_token="tok-peer-tunnel",
+        expires_at=time.time() + 3600,
+        environment_id="env-remote-tunnel",
+        base_url="http://127.0.0.1:4773",
+    )
+    _install_token_rows(
+        monkeypatch,
+        tmp_path,
+        {"peer-tunnel": _opted_row(), "primary": _opted_row()},
+    )
+    _live_config(monkeypatch, _primary_live())
+    _res, calls, _agent = _run_scripted_turn(
+        tmp_path,
+        model="t3/peer-tunnel/omp/gpt-5.4",
+        user_message=dirty,
+        peer_links=[
+            {
+                "environmentId": "env-remote-tunnel",
+                "label": "peer-tunnel",
+                "status": "connected",
+                "urls": ["http://127.0.0.1:4773"],
+            }
+        ],
+        peer_record=peer_record,
+    )
+    assert _launch_text(calls) == _clean_user("hello tunnel")
+    assert "hermes-turn-lease" not in _launch_text(calls)
+
+    cases: list[dict[str, Any]] = [
+        {"primary": _opted_row(allow=False)},
+        {"primary": _opted_row(local=False)},
+        {"primary": _opted_row(allow="true", local="true")},
+        {"primary": {"sha256": "ab" * 32, "allowed_tools": ["skills_list"], "created_at": "t", "revoked": False}},
+        {"primary": _opted_row(revoked=True)},
+    ]
+    for rows in cases:
+        home = tmp_path / "lease-home"
+        path = home / "plugin-data" / "t3-provider" / "hermes-tools-tokens.json"
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        _res, calls, _agent = _run_scripted_turn(tmp_path, model="t3/omp/gpt-5.4", user_message=dirty)
+        assert _launch_text(calls) == _clean_user("hello tunnel")
+
+    empty = tmp_path / "no-tokens"
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: empty)
+    _res, calls, _agent = _run_scripted_turn(tmp_path, model="t3/omp/gpt-5.4", user_message=dirty)
+    assert "hermes-turn-lease" not in _launch_text(calls)
+
+    _install_token_rows(monkeypatch, tmp_path, {"primary": _opted_row()})
+    _live_config(monkeypatch, _primary_live(local_host_alias="elsewhere"))
+    _res, calls, _agent = _run_scripted_turn(tmp_path, model="t3/omp/gpt-5.4", user_message=dirty)
+    assert _launch_text(calls) == _clean_user("hello tunnel")
+
+
+def test_resume_dispatch_uses_the_same_prepend_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_token_rows(monkeypatch, tmp_path, {"primary": _opted_row()})
+    _live_config(monkeypatch, _primary_live())
+    dirty = _dirty_user("Next step")
+    messages = [
+        {"role": "user", "content": "earlier question"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "user", "content": dirty},
+    ]
+    binding = {
+        "host": "primary",
+        "environment_id": "env-primary",
+        "project_id": "proj-1",
+        "thread_id": "thr-existing",
+        "instance_id": "omp-hermes",
+        "model": "gpt-5.4",
+        "cwd": os.path.realpath(str(tmp_path)),
+        "last_sequence": 0,
+    }
+    res, calls, _agent = _run_scripted_turn(
+        tmp_path,
+        model="t3/omp/gpt-5.4",
+        user_message=dirty,
+        messages=messages,
+        binding=binding,
+        session_id="sess-1",
+    )
+    assert res["completed"] is True
+    assert "launch_thread" not in [name for name, _ in calls]
+    dispatch = next(payload for name, payload in calls if name == "dispatch_message")
+    assert dispatch["text"] == f"{_marker(_LEASE)}\n{_clean_user('Next step')}"
+    assert "prior_hermes_session_history" not in dispatch["text"]
+    assert messages[2]["content"] == dirty
+
+
+def test_steer_strips_pasted_markers_and_is_not_prefixed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_token_rows(monkeypatch, tmp_path, {"primary": _opted_row()})
+    _live_config(monkeypatch, _primary_live())
+    calls: list[tuple[str, Any]] = []
+    steer_fallback_done = threading.Event()
+    pasted = f"Switch {_marker(_PASTED)} now"
+
+    def _on_dispatch(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["target_run_id"] == "run-1":
+            raise T3RpcCallError(
+                "orchestration.dispatchCommand", "targetRunId already settled", error_tag="Conflict"
+            )
+        steer_fallback_done.set()
+        return {"ok": True}
+
+    agent_holder: list[FakeAgent] = []
+
+    async def _stream_with_steer(thread_id: str):
+        del thread_id
+        yield {
+            "kind": "event",
+            "sequence": 1,
+            "event": {"type": "run.updated", "payload": {"runId": "run-1", "status": "running"}},
+        }
+        await asyncio.sleep(0.02)
+        assert agent_holder[0].redirect(pasted) is True
+        for _ in range(50):
+            if steer_fallback_done.is_set():
+                break
+            await asyncio.sleep(0.01)
+        yield {
+            "kind": "event",
+            "sequence": 2,
+            "event": {
+                "type": "turn-item.updated",
+                "payload": {"type": "assistant_message", "itemId": "m1", "text": "Steered ok"},
+            },
+        }
+        yield {
+            "kind": "event",
+            "sequence": 3,
+            "event": {"type": "run.updated", "payload": {"runId": "run-1", "status": "completed"}},
+        }
+
+    store = _seed_primary_token(tmp_path)
+    cfg = T3ProviderConfig(primary_url="http://127.0.0.1:3773", local_host_alias="primary")
+    agent = FakeAgent(
+        model="t3/omp/gpt-5.4",
+        cwd=tmp_path,
+        config=cfg,
+        token_store=store,
+        client_factory=lambda base_url, *, access_token, **kw: ScriptedT3Client(
+            base_url,
+            access_token=access_token,
+            calls=calls,
+            stream_fn=_stream_with_steer,
+            on_dispatch=_on_dispatch,
+        ),
+    )
+    agent._delegated_mcp_lease = SimpleNamespace(token=_LEASE, turn_id=_TURN_ID)
+    agent_holder.append(agent)
+    res = run_t3_delegated_turn(
+        agent,
+        user_message="Start work",
+        original_user_message="Start work",
+        messages=[{"role": "user", "content": "Start work"}],
+        effective_task_id="task-steer",
+        turn_id=_TURN_ID,
+    )
+    assert res["completed"] is True
+    assert _launch_text(calls).startswith(_marker(_LEASE) + "\n")
+    assert "tok-primary-valid" not in _launch_text(calls)
+    dispatches = [payload for name, payload in calls if name == "dispatch_message"]
+    assert dispatches == [
+        {"thread_id": "thr-fresh-1", "text": "Switch  now", "target_run_id": "run-1"},
+        {"thread_id": "thr-fresh-1", "text": "Switch  now", "target_run_id": None},
+    ]
+    for payload in dispatches:
+        assert "hermes-turn-lease" not in payload["text"]
+        assert _LEASE not in payload["text"]
+
+
+def test_short_leading_line_is_dropped_and_inline_token_is_not_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_token_rows(monkeypatch, tmp_path, {"primary": _opted_row()})
+    _live_config(monkeypatch, _primary_live())
+    dirty = "<!-- hermes-turn-lease:v1:short -->\n" + _marker(_INLINE) + "body"
+    _res, calls, _agent = _run_scripted_turn(tmp_path, model="t3/grok/grok-2", user_message=dirty)
+    text = _launch_text(calls)
+    assert text == f"{_marker(_LEASE)}\nbody"
+    assert "short" not in text
+    assert _INLINE not in text
+
+
+def test_plugin_spec_lease_host_id_returns_route_host_without_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.delegated_runtime import unregister_delegated_runtime
+    from providers import get_provider_profile, unregister_provider
+
+    plugin_dir = Path(__file__).resolve().parents[1]
+    module_name = "t3_lease_host_probe"
+    spec_loader = importlib.util.spec_from_file_location(
+        module_name,
+        plugin_dir / "__init__.py",
+        submodule_search_locations=[str(plugin_dir)],
+    )
+    assert spec_loader is not None and spec_loader.loader is not None
+    module = importlib.util.module_from_spec(spec_loader)
+    module.__path__ = [str(plugin_dir)]  # type: ignore[attr-defined]
+    sys.modules[module_name] = module
+    captured: list[Any] = []
+
+    class _Ctx:
+        def on_unload(self, fn: Any) -> None:
+            del fn
+
+        def register_delegated_runtime(self, spec: Any) -> None:
+            captured.append(spec)
+
+        def register_cli_command(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+    try:
+        spec_loader.loader.exec_module(module)
+        module.register(_Ctx())
+        assert captured and callable(captured[0].lease_host_id)
+
+        def _refuse(*args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            raise AssertionError("socket opened")
+
+        monkeypatch.setattr(socket, "socket", _refuse)
+        monkeypatch.setattr(socket, "create_connection", _refuse)
+        agent = SimpleNamespace(
+            model="t3/primary/omp/demo",
+            _t3_config=T3ProviderConfig(local_host_alias="primary"),
+        )
+        assert captured[0].lease_host_id(agent) == "primary"
+    finally:
+        unregister_delegated_runtime("t3_delegated")
+        if get_provider_profile("t3") is not None:
+            unregister_provider("t3")
+        for key in list(sys.modules):
+            if key == module_name or key.startswith(module_name + "."):
+                sys.modules.pop(key, None)

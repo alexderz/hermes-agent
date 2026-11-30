@@ -32,6 +32,7 @@ try:
         T3TokenExpiredError,
         T3TokenPinMismatchError,
         T3TokenStoreError,
+        LEASE_AWARE_INSTANCE_IDS,
         load_t3_provider_config,
     )
     from .history_seed import build_t3_initial_message
@@ -55,6 +56,7 @@ except ImportError:  # pragma: no cover - direct / standalone import
         T3TokenExpiredError,
         T3TokenPinMismatchError,
         T3TokenStoreError,
+        LEASE_AWARE_INSTANCE_IDS,
         load_t3_provider_config,
     )
     from history_seed import build_t3_initial_message  # type: ignore[no-redef]
@@ -72,14 +74,21 @@ except ImportError:  # pragma: no cover - direct / standalone import
     )
 
 __all__ = [
+    "LEASE_AWARE_INSTANCE_IDS",
     "T3_BINDING_KEY",
     "close_t3_session",
     "run_t3_delegated_turn",
+    "strip_lease_marker",
+    "t3_lease_host_id",
 ]
 
 logger = logging.getLogger(__name__)
 
 T3_BINDING_KEY = "t3_binding"
+_LEADING = re.compile(r"^<!-- hermes-turn-lease:v1:([A-Za-z0-9_-]{43}) -->$")
+_ANY = re.compile(r"<!-- hermes-turn-lease:v1:[A-Za-z0-9_-]{43} -->")
+_PREFIX = "<!-- hermes-turn-lease:v1:"
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _INTERRUPT_GRACE_TIMEOUT_S = 5.0
 _CLOSE_SESSION_STOP_WAIT_S = 2.0
 _THREAD_MISSING_KEYWORDS = (
@@ -179,6 +188,123 @@ def _select_peer_url_from_link(link: Mapping[str, Any]) -> str:
                 first_err = exc
     assert first_err is not None
     raise first_err
+
+
+def strip_lease_marker(text: str) -> tuple[str | None, str]:
+    """Store only an exact leading lease line, then strip every other marker."""
+    text = "" if text is None else (text if isinstance(text, str) else str(text))
+    stored = None
+    first, sep, rest = text.partition("\n")
+    line = first[:-1] if first.endswith("\r") else first
+    if line.startswith(_PREFIX):
+        m = _LEADING.fullmatch(line)
+        stored = m.group(1) if m else None
+        text = rest if sep else ""
+    return stored, _ANY.sub("", text)
+
+
+def _with_leading_lease(body: str, token: str | None) -> str:
+    if not token:
+        return body
+    return f"<!-- hermes-turn-lease:v1:{token} -->\n{body}"
+
+
+def _messages_for_seed(messages: list[dict[str, Any]], user_message: str) -> list[dict[str, Any]]:
+    """Give the seeder a stripped copy of the current user row without mutating ``messages``."""
+    if not messages:
+        return messages
+    last = messages[-1]
+    if not isinstance(last, Mapping) or last.get("role") != "user":
+        return messages
+    content = last.get("content")
+    if content == user_message:
+        return messages
+    _ignored, stripped = strip_lease_marker("" if content is None else content if isinstance(content, str) else str(content))
+    if stripped.strip() != user_message.strip():
+        return messages
+    copied = dict(last)
+    copied["content"] = user_message
+    return [*messages[:-1], copied]
+
+
+def _tools_row(host_id: str) -> dict[str, Any] | None:
+    """Read one host row through the public token-store listing. Never opens the file itself."""
+    try:
+        try:
+            from .cli import default_tools_token_store_path
+        except ImportError:
+            from cli import default_tools_token_store_path  # type: ignore[no-redef]
+        from agent.transports.hermes_tools_http import list_host_tokens
+
+        path = default_tools_token_store_path({}, hermes_home=get_hermes_home())
+        for row in list_host_tokens(path):
+            if isinstance(row, Mapping) and row.get("host_id") == host_id:
+                return dict(row)
+    except Exception:
+        logger.debug("T3 tools-token row is unavailable for %s", host_id, exc_info=True)
+        return None
+    return None
+
+
+def _live_host_is_local(host_id: str) -> bool:
+    """Re-read disk config. The agent route config does not satisfy this check."""
+    try:
+        raw = load_config()
+    except Exception:
+        return False
+    if not isinstance(raw, Mapping):
+        return False
+    try:
+        cfg = load_t3_provider_config(raw)
+        hosts = getattr(cfg, "hosts", None) or {}
+        host_cfg = hosts.get(host_id) if isinstance(hosts, Mapping) else None
+        explicit_local = bool(host_cfg is not None and host_cfg.local is True)
+        return bool(
+            is_local_t3_target(
+                host_alias=host_id,
+                local_host_alias=cfg.local_host_alias,
+                base_url=cfg.url_for_host(host_id),
+                explicit_local=explicit_local,
+            )
+        )
+    except Exception:
+        logger.debug("T3 live locality check failed for %s", host_id, exc_info=True)
+        return False
+
+
+def _turn_lease_token(agent: Any, route: T3ModelRoute, turn_id: Any, is_local_target: bool) -> str | None:
+    """Broker token to prepend, or None when this turn must go out unmarked."""
+    if not is_local_target:
+        return None
+    if route.instance_id not in LEASE_AWARE_INSTANCE_IDS:
+        return None
+    if turn_id is None:
+        return None
+    lease = getattr(agent, "_delegated_mcp_lease", None)
+    if lease is None:
+        return None
+    token = getattr(lease, "token", None)
+    if not isinstance(token, str) or _TOKEN_RE.fullmatch(token) is None:
+        return None
+    if str(getattr(lease, "turn_id", None)) != str(turn_id):
+        return None
+    row = _tools_row(route.host)
+    if not isinstance(row, Mapping):
+        return None
+    if row.get("revoked") is True:
+        return None
+    if row.get("local") is not True or row.get("allow_session_leases") is not True:
+        return None
+    if not _live_host_is_local(route.host):
+        return None
+    return token
+
+
+def t3_lease_host_id(agent: Any) -> str:
+    """Return the resolved T3 route host. Does not open a socket."""
+    config = _load_runtime_config(agent)
+    raw_model = str(getattr(agent, "model", "") or "").strip()
+    return _resolve_route(raw_model, config).host
 
 
 def _load_runtime_config(agent: Any) -> T3ProviderConfig:
@@ -498,6 +624,7 @@ class _TurnControl:
             self.wake_event.set()
 
     async def _send_steer(self, thread_id: str, text: str) -> None:
+        _ignored, text = strip_lease_marker(text)
         with self.lock:
             if self.interrupt_requested or self.receive_loop_exited:
                 return
@@ -740,7 +867,7 @@ async def _run_turn_async(
     should_review_memory: bool,
     turn_id: Any,
 ) -> dict[str, Any]:
-    del original_user_message, effective_task_id, should_review_memory, turn_id
+    del original_user_message, effective_task_id, should_review_memory
     loop = asyncio.get_running_loop()
     config = _load_runtime_config(agent)
     token_store = _get_token_store(agent)
@@ -776,6 +903,8 @@ async def _run_turn_async(
             if is_local_target
             else None
         )
+        _ignored_marker, user_message = strip_lease_marker(user_message)
+        lease_token = _turn_lease_token(agent, route, turn_id, is_local_target)
 
         ctrl = _TurnControl(loop=loop, client=client)
         agent._t3_active_control = ctrl
@@ -895,7 +1024,9 @@ async def _run_turn_async(
             # Yield once so subscribeThread sends its Request frame before message.dispatch.
             await asyncio.sleep(0)
             try:
-                await client.dispatch_message(bound_thread_id, user_message)
+                await client.dispatch_message(
+                    bound_thread_id, _with_leading_lease(user_message, lease_token)
+                )
                 thread_id = bound_thread_id
                 ctrl.set_thread_id(thread_id)
             except T3RpcCallError as exc:
@@ -935,12 +1066,14 @@ async def _run_turn_async(
             # raw user message through ``dispatch_message``.
             launch_text = build_t3_initial_message(
                 user_message,
-                messages,
+                _messages_for_seed(messages, user_message),
                 session_id=getattr(agent, "session_id", None),
                 cwd=cwd,
                 project_name=project_ctx.name if project_ctx else None,
                 project_folders=project_ctx.match_paths if project_ctx else (),
             )
+            _ignored_history, launch_text = strip_lease_marker(launch_text)
+            launch_text = _with_leading_lease(launch_text, lease_token)
             launched = await client.launch_thread(
                 project_id=project_id,
                 instance_id=route.instance_id,
