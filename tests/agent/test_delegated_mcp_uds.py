@@ -1011,3 +1011,234 @@ def test_session_names_are_the_canonical_eleven():
         "cronjob_manage",
         "todo_list",
     )
+
+
+def _cancel_event_for(lease):
+    """Event published on the lease or its agent for the in-flight call."""
+    owners = []
+    agent = lease.agent_ref() if lease is not None else None
+    if agent is not None:
+        owners.append(agent)
+    if lease is not None:
+        owners.append(lease)
+    for owner in owners:
+        event = getattr(owner, "_delegated_mcp_cancel", None)
+        if callable(getattr(event, "wait", None)) and callable(getattr(event, "is_set", None)):
+            return event
+    return None
+
+
+def test_bootstrap_scan_survives_typeerror_and_overlong(bridge, monkeypatch):
+    """A non-comparable bootstrap still finishes the dummy scan and returns no hit."""
+    bridge.register_child(_Agent("scan-a"))
+    bridge.register_child(_Agent("scan-b"))
+    real = hmac.compare_digest
+    seen: list = []
+
+    def _boom(left, right):
+        seen.append(left)
+        raise TypeError("boom")
+
+    monkeypatch.setattr(hmac, "compare_digest", _boom)
+    try:
+        matched = bridge._match_bootstrap("plain-ascii")
+    except TypeError:
+        matched = "raised"
+    assert matched is None
+    assert len(seen) == 3
+
+    seen.clear()
+
+    def _digest(left, right):
+        seen.append(left)
+        return real(left, right)
+
+    monkeypatch.setattr(hmac, "compare_digest", _digest)
+    assert bridge._match_bootstrap("x" * 129) is None
+    assert bridge._match_bootstrap("not-ascii-\u2603") is None
+    assert bridge._match_bootstrap(object()) is None
+    assert seen
+    assert all(left == bridge._DUMMY_BOOTSTRAP for left in seen)
+
+
+def test_non_ascii_bootstrap_rejects_peer_and_keeps_demux(bridge, monkeypatch):
+    """One non-ASCII hello is bootstrap_rejected. The next valid peer still handshakes."""
+    agent = _Agent("ascii-peer")
+    secret = bridge.register_child(agent)
+    bridge.register_child(_Agent("ascii-other"))
+    assert bridge.acquire_listener() is True
+    real = hmac.compare_digest
+    seen: list = []
+
+    def _digest(left, right):
+        seen.append(left)
+        return real(left, right)
+
+    monkeypatch.setattr(hmac, "compare_digest", _digest)
+    sock = _connect(bridge)
+    buf = bytearray()
+    try:
+        before = len(seen)
+        _send(sock, {"type": "hello", "bootstrap": "not-ascii-\u2603", "pid": 1})
+        frame = _read_frame(sock, buf, timeout=1.0)
+        assert isinstance(frame, dict)
+        assert frame["type"] == "error"
+        assert frame["code"] == "bootstrap_rejected"
+        assert frame["id"] is None
+        scanned = seen[before:]
+        assert len(scanned) == 3
+        assert all(left == bridge._DUMMY_BOOTSTRAP for left in scanned)
+        sock.settimeout(0.5)
+        assert sock.recv(16) == b""
+        assert any(
+            thread.name == "delegated-mcp-bridge" and thread.is_alive()
+            for thread in threading.enumerate()
+        )
+        raw = _Raw(bridge, secret)
+        try:
+            assert raw.hello["type"] == "hello_ok"
+        finally:
+            raw.close()
+    finally:
+        sock.close()
+
+
+class _ShortWriteSocket:
+    """One short non-blocking send, then park the caller. sendall always parks."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+        self.attempts = 0
+        self.first: bytes | None = None
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+    def sendall(self, data, flags=0):
+        self.attempts += 1
+        if self.first is None:
+            self.first = bytes(data)
+        time.sleep(3)
+        return self._sock.sendall(data, flags)
+
+    def send(self, data, flags=0):
+        self.attempts += 1
+        if self.first is None:
+            self.first = bytes(data)
+        if not data:
+            return 0
+        return 1 if len(data) > 1 else len(data)
+
+
+def _retained_write(conn) -> bytes:
+    pending = getattr(conn, "pending", None)
+    if pending:
+        return bytes(pending)
+    queued = getattr(conn.outbox, "queue", None)
+    if queued:
+        return bytes(queued[0])
+    return b""
+
+
+def test_partial_write_does_not_block_demux(bridge):
+    """Accepted sockets are non-blocking, and a short write does not stall the bridge."""
+    agent = _Agent("nonblock-a")
+    other = _Agent("nonblock-b")
+    secret_a = bridge.register_child(agent)
+    secret_b = bridge.register_child(other)
+    assert bridge.acquire_listener() is True
+    raw = _Raw(bridge, secret_a)
+    try:
+        conn = next(item for item in bridge._conns if item.agent() is agent)
+        assert conn.sock.getblocking() is False
+        stall = _ShortWriteSocket(conn.sock)
+        conn.sock = stall
+        bridge.enqueue_lease_frame(agent, SimpleNamespace(token="n" * 43), clear=False)
+        deadline = time.monotonic() + 1.0
+        while stall.attempts == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert stall.first
+        # One short send must return to the accept loop. A tight retry would
+        # consume the whole frame before the next peer can handshake.
+        time.sleep(0.15)
+        assert stall.attempts < len(stall.first)
+        retained = _retained_write(conn)
+        assert retained
+        assert stall.first.endswith(retained)
+        assert len(retained) < len(stall.first)
+        started = time.monotonic()
+        sock = _connect(bridge, timeout=1.0)
+        buf = bytearray()
+        try:
+            _send(sock, {"type": "hello", "bootstrap": secret_b, "pid": 1})
+            frame = _read_frame(sock, buf, timeout=1.0)
+        finally:
+            sock.close()
+        assert time.monotonic() - started < 1.5
+        assert isinstance(frame, dict)
+        assert frame["type"] == "hello_ok"
+        assert conn.closed is False
+        assert stall.attempts < len(stall.first)
+        assert any(
+            thread.name == "delegated-mcp-bridge" and thread.is_alive()
+            for thread in threading.enumerate()
+        )
+    finally:
+        raw.close()
+
+
+def test_watchdog_publishes_cancel_event_for_inflight_body(bridge, monkeypatch):
+    """The in-flight handler observes this call's cancel event and the lock is released."""
+    monkeypatch.setattr(bridge, "DEFAULT_CALL_TIMEOUT_S", 0.3)
+    agent = _Agent("cancel-pub")
+    secret = bridge.register_child(agent)
+    assert bridge.acquire_listener() is True
+    lease = _arm(agent, "turn-cancel")
+    entered = threading.Event()
+    finished = threading.Event()
+    observed: dict = {}
+
+    def _spy(active_lease, name, arguments):
+        event = _cancel_event_for(active_lease)
+        entered.set()
+        if event is None:
+            time.sleep(2.0)
+            observed["saw"] = False
+            finished.set()
+            return "stuck"
+        observed["unset_at_entry"] = not event.is_set()
+        observed["saw"] = bool(event.wait(2.0))
+        observed["stopped"] = bool(event.is_set())
+        finished.set()
+        return "stopped"
+
+    monkeypatch.setattr(bridge, "_invoke_session_tool", _spy)
+    raw = _Raw(bridge, secret)
+    try:
+        frame = raw.call("todo_list", {"merge": False}, lease=lease.token, timeout=2)
+        assert entered.wait(1)
+        assert frame["type"] == "tool_result"
+        assert frame["ok"] is False
+        assert frame["text"] == "tool_timeout"
+        assert finished.wait(0.5)
+        assert observed["saw"] is True
+        assert observed["stopped"] is True
+        assert observed["unset_at_entry"] is True
+        lock = agent._delegated_mcp_dispatch_lock
+        assert lock.acquire(timeout=0.5)
+        lock.release()
+        assert getattr(agent, "_delegated_mcp_cancel", None) is None
+
+        def _second(active_lease, name, arguments):
+            observed["second"] = name
+            return "second-ok"
+
+        monkeypatch.setattr(bridge, "_invoke_session_tool", _second)
+        again = raw.call("todo_list", {"merge": False}, lease=lease.token, timeout=2)
+        assert again["type"] == "tool_result"
+        assert again["ok"] is True
+        assert again["text"] == "second-ok"
+        assert observed["second"] == "todo_list"
+        assert finished.is_set()
+    finally:
+        raw.close()

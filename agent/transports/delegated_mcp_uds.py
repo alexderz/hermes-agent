@@ -31,6 +31,8 @@ MAX_FRAME_BYTES = 1 << 20
 WRITER_QUEUE_MAX = 16
 LIST_CONNECT_BUDGET_S = 1.0
 HOST_ID = "stdio"
+_BOOTSTRAP_MAX_LEN = 128
+_CANCEL_ATTR = "_delegated_mcp_cancel"
 
 _SOCK_NAME = "bridge.sock"
 _DUMMY_BOOTSTRAP = secrets.token_urlsafe(32)
@@ -66,6 +68,7 @@ class _Conn:
         self.ready = False
         self.closed = False
         self.rejected = False
+        self.pending: bytes | None = None
 
     def agent(self) -> Any:
         ref = self._agent
@@ -382,34 +385,76 @@ def unregister_child(agent: Any) -> None:
         _children[:] = [row for row in _children if row[2] is not agent]
 
 
+def _bootstrap_comparable(presented: Any) -> bool:
+    # hmac.compare_digest rejects a non-ASCII str. Same cap as the lease scan.
+    return (
+        isinstance(presented, str)
+        and len(presented) <= _BOOTSTRAP_MAX_LEN
+        and presented.isascii()
+    )
+
+
+def _digest(left: str, right: str) -> bool:
+    """One compare. A TypeError is a miss so the rest of the scan still runs."""
+    try:
+        return bool(hmac.compare_digest(left, right))
+    except TypeError:
+        return False
+
+
 def _match_bootstrap(presented: Any) -> Any:
     """Scan every registered secret, then one dummy. No early exit on a hit."""
     with _state:
         snapshot = list(_children)
+    valid = _bootstrap_comparable(presented)
     hits: list[weakref.ref] = []
-    presented_is_str = isinstance(presented, str)
     for secret, ref, _agent in snapshot:
-        if presented_is_str:
-            if hmac.compare_digest(presented, secret):
+        if valid and isinstance(presented, str):
+            if _digest(presented, secret):
                 hits.append(ref)
         else:
-            hmac.compare_digest(_DUMMY_BOOTSTRAP, secret)
-    hmac.compare_digest(_DUMMY_BOOTSTRAP, _DUMMY_BOOTSTRAP)
-    if len(hits) != 1:
+            _digest(_DUMMY_BOOTSTRAP, secret)
+    _digest(_DUMMY_BOOTSTRAP, _DUMMY_BOOTSTRAP)
+    if not valid or len(hits) != 1:
         return None
     return hits[0]()
 
 
-def _transmit(sock: socket.socket, data: bytes) -> None:
-    sock.sendall(data)
+def _transmit(sock: socket.socket, data: bytes) -> int | None:
+    """One non-blocking send. A patched sender may return None once it accepts ``data``."""
+    return sock.send(data)
+
+
+def _apply_send(conn: _Conn, data: bytes) -> bool:
+    """Write ``data`` without blocking. False parks the unsent tail on this connection."""
+    try:
+        sent = _transmit(conn.sock, data)
+    except BlockingIOError:
+        conn.pending = data
+        return False
+    except OSError:
+        _drop(conn)
+        return False
+    if sent is None or sent >= len(data):
+        conn.pending = None
+        return True
+    if sent < 0:
+        sent = 0
+    conn.pending = data[sent:]
+    return False
 
 
 def _write_direct(conn: _Conn, payload: dict) -> None:
+    if conn.closed:
+        return
     data = (json.dumps(payload) + "\n").encode()
-    try:
-        _transmit(conn.sock, data)
-    except OSError:
-        _drop(conn)
+    if conn.pending:
+        try:
+            conn.outbox.put_nowait(data)
+        except queue.Full:
+            return
+        return
+    _apply_send(conn, data)
 
 
 def _enqueue_out(conn: _Conn, payload: dict) -> None:
@@ -529,13 +574,26 @@ def _fail_frame(conn: _Conn) -> None:
 
 
 def _read_conn(conn: _Conn) -> None:
+    try:
+        _read_conn_body(conn)
+    except Exception:
+        # One bad frame must not kill the process-wide accept loop.
+        _drop(conn)
+
+
+def _read_conn_body(conn: _Conn) -> None:
     if conn.closed:
         return
     if conn.rejected:
         try:
-            conn.sock.recv(65536)
+            chunk = conn.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except TimeoutError:
+            return
         except OSError:
-            pass
+            _drop(conn)
+            return
         _drop(conn)
         return
     try:
@@ -571,6 +629,16 @@ def _accept(runtime: _Runtime) -> None:
         sock, _addr = runtime.sock.accept()
     except OSError:
         return
+    # accept does not inherit the listener's O_NONBLOCK. A blocking send on
+    # this fd would stall every other child on the demux thread.
+    try:
+        sock.setblocking(False)
+    except OSError:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        return
     uid = _peer_uid(sock)
     if uid is None or uid != os.geteuid():
         # Keep the fd until the peer writes, then close with no reply. An
@@ -585,22 +653,29 @@ def _accept(runtime: _Runtime) -> None:
         _conns.append(conn)
 
 
+def _drain_conn(conn: _Conn) -> None:
+    while not conn.closed:
+        if conn.pending:
+            data = conn.pending
+        else:
+            try:
+                data = conn.outbox.get_nowait()
+            except queue.Empty:
+                return
+        if not _apply_send(conn, data):
+            return
+
+
 def _drain_all() -> None:
     with _conn_lock:
         conns = list(_conns)
     for conn in conns:
         if conn.closed:
             continue
-        while True:
-            try:
-                data = conn.outbox.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                _transmit(conn.sock, data)
-            except OSError:
-                _drop(conn)
-                break
+        try:
+            _drain_conn(conn)
+        except Exception:
+            _drop(conn)
 
 
 def _demux(runtime: _Runtime) -> None:
@@ -620,10 +695,14 @@ def _demux(runtime: _Runtime) -> None:
         if runtime.stop.is_set():
             break
         if runtime.sock in readable:
-            _accept(runtime)
+            try:
+                _accept(runtime)
+            except Exception:
+                continue
         for conn in conns:
-            if conn.sock in readable:
-                _read_conn(conn)
+            if conn.closed or conn.sock not in readable:
+                continue
+            _read_conn(conn)
 
 
 def _dispatch_lock(agent: Any) -> threading.Lock:
@@ -640,6 +719,28 @@ def _invoke_session_tool(lease: Any, name: Any, arguments: Any) -> str:
     return invoke_session_tool(name, arguments, lease)
 
 
+def _publish_call_cancel(agent: Any, lease: Any, cancel: threading.Event) -> None:
+    """Hand this call's event to the body before the tool runs."""
+    for owner in (agent, lease):
+        if owner is None:
+            continue
+        try:
+            setattr(owner, _CANCEL_ATTR, cancel)
+        except (AttributeError, TypeError):
+            continue
+
+
+def _clear_call_cancel(agent: Any, lease: Any, cancel: threading.Event) -> None:
+    for owner in (agent, lease):
+        if owner is None:
+            continue
+        try:
+            if getattr(owner, _CANCEL_ATTR, None) is cancel:
+                setattr(owner, _CANCEL_ATTR, None)
+        except (AttributeError, TypeError):
+            continue
+
+
 def _worker_main(worker: _Worker) -> None:
     while not worker.stop.is_set():
         try:
@@ -654,6 +755,8 @@ def _worker_main(worker: _Worker) -> None:
 def _run_call(agent: Any, item: dict) -> None:
     lock = _dispatch_lock(agent)
     lock.acquire()
+    lease = None
+    cancel: threading.Event | None = None
     try:
         conn = item["conn"]
         call_id = item["id"]
@@ -675,12 +778,17 @@ def _run_call(agent: Any, item: dict) -> None:
         box: dict[str, Any] = {}
         done = threading.Event()
         cancel = item["cancel"]
+        # Publish before invoke. The body waits on this Event; clearing the
+        # attribute afterward does not unset the Event it already holds.
+        _publish_call_cancel(agent, lease, cancel)
 
         def _body() -> None:
             try:
                 if cancel.is_set():
                     return
                 box["text"] = _invoke_session_tool(lease, item["name"], item["arguments"])
+                if cancel.is_set():
+                    return
             except Exception as exc:  # noqa: BLE001 — worker turns this into a public code
                 box["error"] = exc
             finally:
@@ -699,6 +807,8 @@ def _run_call(agent: Any, item: dict) -> None:
             text = "" if text is None else str(text)
         _result(conn, call_id, ok=True, text=text)
     finally:
+        if cancel is not None:
+            _clear_call_cancel(agent, lease, cancel)
         lock.release()
 
 
