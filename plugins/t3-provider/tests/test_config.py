@@ -94,6 +94,7 @@ def test_provider_config_from_nested_and_direct_dict() -> None:
         {"reconnect_max_attempts": True},
         {"reconnect_window_s": -1.0},
         {"hosts": {"BAD_HOST": "https://peer.example.test"}},
+        {"hosts": {"sibling": {"url": "http://127.0.0.1:3775", "local": None}}},
         {"hosts": {"sibling": {"url": "http://127.0.0.1:3775", "local": "true"}}},
         {"hosts": {"sibling": {"url": "http://127.0.0.1:3775", "local": 1}}},
         {"hosts": {"sibling": {"url": "http://127.0.0.1:3775", "local": []}}},

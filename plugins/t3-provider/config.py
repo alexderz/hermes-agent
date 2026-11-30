@@ -198,15 +198,15 @@ class T3HostConfig:
         if rt_mode is not None and (not isinstance(rt_mode, str) or not rt_mode.strip()):
             raise T3ConfigError(f"t3_provider.hosts.{alias}.runtime_mode must be a non-empty string")
         inst_map = _parse_instance_map(raw.get("instance_map"), f"t3_provider.hosts.{alias}.instance_map")
-        raw_local = raw.get("local")
-        if raw_local is None:
+        if "local" not in raw:
             is_local = False
-        elif isinstance(raw_local, bool):
-            is_local = raw_local
         else:
-            raise T3ConfigError(
-                f"t3_provider.hosts.{alias}.local must be a boolean, got {raw_local!r}"
-            )
+            raw_local = raw["local"]
+            if not isinstance(raw_local, bool):
+                raise T3ConfigError(
+                    f"t3_provider.hosts.{alias}.local must be a boolean, got {raw_local!r}"
+                )
+            is_local = raw_local
         return cls(
             alias=alias,
             url=url.strip() if isinstance(url, str) else None,
