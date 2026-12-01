@@ -703,11 +703,17 @@ def test_turn_cwd_and_project(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _turn_cwd(agent) == "/from-scope"
 
 
-def test_notify_import_and_full_queue(spies: SimpleNamespace) -> None:
+def test_notify_import_and_full_queue(
+    spies: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import agent.conversation_loop as cl
+    import agent.transports as transports
 
     module_name = "agent.transports.delegated_mcp_uds"
-    sys.modules.pop(module_name, None)
+    # ``agent = _agent()`` shadows the package. ``import ... as uds`` resolves
+    # this module's attribute, so patch the module object together with sys.modules.
+    monkeypatch.setitem(sys.modules, module_name, None)
+    monkeypatch.delattr(transports, "delegated_mcp_uds", raising=False)
     agent = _agent()
     lease = spies.lease
     assert cl._notify_stdio_lease_set(agent, lease) is None
@@ -725,15 +731,13 @@ def test_notify_import_and_full_queue(spies: SimpleNamespace) -> None:
     assert agent._delegated_mcp_lease is None
 
     bare = type(sys)("agent.transports.delegated_mcp_uds")
-    sys.modules[module_name] = bare
+    monkeypatch.setitem(sys.modules, module_name, bare)
+    monkeypatch.setattr(transports, "delegated_mcp_uds", bare, raising=False)
     spies.revoked.clear()
-    try:
-        assert cl._notify_stdio_lease_set(agent, lease) is None
-        returned = cl._delegated_runtime_turn(agent, _state(), _spec(run_turn))
-        assert returned is result
-        assert spies.revoked == ["tok-1"]
-    finally:
-        sys.modules.pop(module_name, None)
+    assert cl._notify_stdio_lease_set(agent, lease) is None
+    returned = cl._delegated_runtime_turn(agent, _state(), _spec(run_turn))
+    assert returned is result
+    assert spies.revoked == ["tok-1"]
 
     calls: list[tuple[Any, ...]] = []
 
@@ -749,22 +753,20 @@ def test_notify_import_and_full_queue(spies: SimpleNamespace) -> None:
     fake.enqueue_lease_frame = enqueue
     fake.join = join
     fake.Thread = SimpleNamespace(join=join)
-    sys.modules[module_name] = fake
+    monkeypatch.setitem(sys.modules, module_name, fake)
+    monkeypatch.setattr(transports, "delegated_mcp_uds", fake, raising=False)
     spies.revoked.clear()
-    try:
-        returned = cl._delegated_runtime_turn(agent, _state(), _spec(run_turn))
-        assert returned is result
-        assert calls == [("enqueue", False), ("enqueue", True)]
-        assert spies.revoked == ["tok-1"]
-        assert agent._delegated_mcp_lease is None
-        blob = "\n".join(
-            inspect.getsource(fn)
-            for fn in (cl._stdio_lease_push, cl._notify_stdio_lease_set, cl._notify_stdio_lease_clear)
-        )
-        assert "join" not in blob
-        assert "queue.get" not in blob
-    finally:
-        sys.modules.pop(module_name, None)
+    returned = cl._delegated_runtime_turn(agent, _state(), _spec(run_turn))
+    assert returned is result
+    assert calls == [("enqueue", False), ("enqueue", True)]
+    assert spies.revoked == ["tok-1"]
+    assert agent._delegated_mcp_lease is None
+    blob = "\n".join(
+        inspect.getsource(fn)
+        for fn in (cl._stdio_lease_push, cl._notify_stdio_lease_set, cl._notify_stdio_lease_clear)
+    )
+    assert "join" not in blob
+    assert "queue.get" not in blob
 
 
 def test_order_and_no_poc(monkeypatch: pytest.MonkeyPatch) -> None:
