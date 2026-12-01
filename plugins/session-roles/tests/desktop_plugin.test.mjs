@@ -10,7 +10,7 @@ const dir = mkdtempSync(join(tmpdir(), 'session-roles-desktop-'))
 writeFileSync(
   join(dir, 'sdk-stub.js'),
   `
-export const SESSION_ROW_AREAS = { trailing: 'session-row.trailing' }
+export const SESSION_ROW_AREAS = { leading: 'session-row.leading', trailing: 'session-row.trailing' }
 export function Tip(props) { return props }
 export const host = {
   state: { profile: { get() { return 'default' } } },
@@ -21,16 +21,6 @@ export const queryClient = {
 }
 export function useQuery() { return globalThis.__QUERY }
 export function useValue(atom) { return atom.get() }
-`,
-)
-writeFileSync(
-  join(dir, 'react-stub.js'),
-  `
-export function useState(init) {
-  const value = typeof init === 'function' ? init() : init
-  return [value, () => {}]
-}
-export function useEffect() {}
 `,
 )
 writeFileSync(
@@ -47,7 +37,6 @@ export function jsxs(type, props, key) {
 
 const rewritten = source
   .replaceAll("from '@hermes/plugin-sdk'", "from './sdk-stub.js'")
-  .replaceAll("from 'react'", "from './react-stub.js'")
   .replaceAll("from 'react/jsx-runtime'", "from './jsx-stub.js'")
 writeFileSync(join(dir, 'plugin.js'), rewritten)
 
@@ -99,17 +88,17 @@ const state = {
   active_segment_to_root: { tip: 'root' },
 }
 
-const wide = resolveBadge(state, 'root', false)
-assert(wide.label === 'project-owner', 'wide label')
-assert(wide.paths[0] === crown, 'locked crown, not rpc geometry')
-assert(wide.iconColor === COLOR_PALETTE.teal.icon, 'teal icon')
-assert(wide.labelColor === '#94d2cb', 'teal label')
-assert(wide.strokeWidth === '1.6', 'crown stroke')
-assert(resolveBadge(state, 'tip', true).label === 'owner', 'narrow owner via segment')
-assert(resolveBadge(state, 'missing', false) === null, 'untagged')
+const owner = resolveBadge(state, 'root')
+assert(owner.name === 'project-owner', 'owner role name')
+assert(owner.label === undefined, 'icon only, no text label')
+assert(owner.paths[0] === crown, 'locked crown, not rpc geometry')
+assert(owner.iconColor === COLOR_PALETTE.teal.icon, 'teal icon')
+assert(owner.strokeWidth === '1.6', 'crown stroke')
+assert(resolveBadge(state, 'tip').name === 'project-owner', 'owner via active segment')
+assert(resolveBadge(state, 'missing') === null, 'untagged')
 
 state.assignments.root.role = null
-assert(resolveBadge(state, 'root', false) === null, 'tombstone')
+assert(resolveBadge(state, 'root') === null, 'tombstone')
 state.assignments.root.role = 'project-owner'
 
 state.roles[0].icon = {
@@ -118,37 +107,41 @@ state.roles[0].icon = {
   circles: [{ cx: 2, cy: 2, r: 0.4 }],
   color: 'amber',
 }
-const custom = resolveBadge(state, 'root', false)
+const custom = resolveBadge(state, 'root')
 assert(custom.paths[0] === 'M1 1h4', 'custom override')
 assert(custom.iconColor === '#f59e0b', 'amber')
 assert(custom.strokeWidth === '1.55', 'custom stroke')
 
 state.roles[0].icon = { source: 'custom', paths: ['<bad>'], color: 'amber' }
-assert(resolveBadge(state, 'root', false).paths[0] === crown, 'invalid custom falls back')
+assert(resolveBadge(state, 'root').paths[0] === crown, 'invalid custom falls back')
 
 state.assignments.reviewer = { role: 'reviewer', source: 'explicit', invalid_reason: null }
 state.roles.push({ name: 'reviewer', icon: { source: 'fallback', paths: HEXAGON.paths, color: 'sapphire' } })
-const hex = resolveBadge(state, 'reviewer', true)
-assert(hex.label === 'reviewer', 'custom slug')
-assert(hex.labelMaxWidth === '72px', 'narrow clamp')
+const hex = resolveBadge(state, 'reviewer')
+assert(hex.name === 'reviewer', 'custom slug')
+assert(hex.label === undefined, 'no text label on custom role')
 assert(hex.paths[0] === HEXAGON.paths[0], 'hexagon')
-assert(resolveBadge(state, 'reviewer', false).labelMaxWidth === '112px', 'wide clamp')
 
 state.assignments.reviewer.invalid_reason = 'rendered section is too long.'
-const warn = resolveBadge(state, 'reviewer', false)
+const warn = resolveBadge(state, 'reviewer')
 assert(warn.invalid && warn.iconColor === '#fb7185', 'rose warning')
 assert(warn.tip === 'Role reviewer invalid: rendered section is too long.', 'warning tip')
 const warned = renderBadge(warn)
 assert(warned.type.name === 'Tip' || warned.props.label === warn.tip, 'tip wrapper')
-const bang = warned.props.children.props.children[0]
+const bang = warned.props.children.props.children
+assert(!Array.isArray(bang), 'single invalid glyph, no text sibling')
 assert(bang.props.children === '!', 'bang')
+assert(bang.props['aria-hidden'] === 'true', 'bang aria-hidden')
 assert(warned.props.children.props['aria-label'] === warn.tip, 'aria')
 
-const drawn = renderBadge(wide)
-const svg = drawn.props.children.props.children[0]
+const drawn = renderBadge(owner)
+const svg = drawn.props.children.props.children
+assert(!Array.isArray(svg), 'icon-only child, no label span')
 assert(svg.type === 'svg', 'svg element')
+assert(svg.props['aria-hidden'] === 'true', 'svg aria-hidden')
 assert(svg.props.viewBox === '0 0 16 16', 'viewBox')
 assert(svg.props.width === '13' && svg.props.height === '13', '13px')
+assert(svg.props.style.display === 'block', 'svg display block')
 assert(svg.props.dangerouslySetInnerHTML === undefined, 'no innerHTML')
 assert(svg.props.children.some((child) => child.type === 'path'), 'path node')
 
@@ -157,23 +150,13 @@ const orch = {
   roles: [{ name: 'orchestrator', icon: { source: 'builtin', paths: ['M0 0'], color: 'teal' } }],
   active_segment_to_root: {},
 }
-const fan = resolveBadge(orch, 'root', true)
-assert(fan.label === 'orch', 'narrow orch')
+const fan = resolveBadge(orch, 'root')
+assert(fan.name === 'orchestrator', 'orch role name')
+assert(fan.label === undefined, 'icon only for orch')
 assert(fan.circles[0].r === 1.6, 'dispatch circle')
 assert(fan.paths.length === 6, 'fan paths')
 assert(fan.iconColor === '#c084fc', 'amethyst')
 
-function media(matches) {
-  return {
-    matches,
-    addEventListener() {},
-    removeEventListener() {},
-    addListener() {},
-    removeListener() {},
-  }
-}
-
-globalThis.window = { matchMedia: () => media(false) }
 globalThis.__QUERY = { isLoading: true }
 assert(RoleBadge({ sessionId: 'root' }) === null, 'loading')
 globalThis.__QUERY = { isError: true, isLoading: false, data: state }
@@ -187,11 +170,11 @@ assert(RoleBadge({ sessionId: 'root' }) === null, 'empty state')
 globalThis.__QUERY = { isLoading: false, isError: false, data: 'nope' }
 assert(RoleBadge({ sessionId: 'root' }) === null, 'bad payload')
 
-globalThis.window = { matchMedia: () => media(true) }
 globalThis.__QUERY = { isLoading: false, isError: false, data: state }
 state.assignments.reviewer.invalid_reason = null
 const badge = RoleBadge({ sessionId: 'reviewer' })
 assert(badge.props.label === 'Role: reviewer', 'live badge tip')
+assert(badge.props.children.props.children.type === 'svg', 'live badge renders svg only')
 
 const seen = { events: [], slots: [] }
 descriptor.register({
@@ -207,7 +190,7 @@ assert(seen.events.includes('plugin.session-roles.assignments.changed'), 'assign
 assert(seen.events.includes('plugin.session-roles.roles.changed'), 'role event')
 assert(globalThis.__INVALIDATED.queryKey[0] === 'session-roles', 'invalidate prefix')
 assert(seen.slots[0].id === 'session-roles.badge', 'slot id')
-assert(seen.slots[0].area === 'session-row.trailing', 'trailing area')
+assert(seen.slots[0].area === 'session-row.leading', 'leading area')
 assert(seen.slots[0].data.render({ sessionId: 'root' }).type === RoleBadge, 'data.render')
 assert(source.includes('dangerouslySetInnerHTML') === false, 'source has no innerHTML')
 

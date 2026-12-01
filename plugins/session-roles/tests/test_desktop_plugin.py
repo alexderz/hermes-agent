@@ -22,20 +22,17 @@ def test_plugin_js_imports_and_locked_geometry():
     assert "querySelector" not in text
     assert "eval(" not in text
     assert "session-roles.badge" in text
-    assert "SESSION_ROW_AREAS.trailing" in text
+    assert "SESSION_ROW_AREAS.leading" in text
+    assert "SESSION_ROW_AREAS.trailing" not in text
     assert "M2.2 12.5h11.6l1-7.2-3.3 2.5L8 3.2 4.5 7.8 1.2 5.3l1 7.2z" in text
     assert "M4.6 8h9.2" in text
     assert "M8 2l5.2 3v6L8 14l-5.2-3V5L8 2z" in text
-    assert "(max-width: 420px)" in text
-    assert "return '72px'" in text
-    assert "return '112px'" in text
     for token in (
         "#2dd4bf",
-        "#94d2cb",
         "#c084fc",
-        "#c9a7eb",
         "#38bdf8",
-        "#9dc5dc",
+        "#34d399",
+        "#f59e0b",
         "#fb7185",
     ):
         assert token in text

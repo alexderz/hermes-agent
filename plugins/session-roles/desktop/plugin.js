@@ -1,15 +1,14 @@
 import { SESSION_ROW_AREAS, Tip, host, queryClient, useQuery, useValue } from '@hermes/plugin-sdk'
-import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\s]+$/
 const COLORS = {
-  teal: { icon: '#2dd4bf', label: '#94d2cb' },
-  amethyst: { icon: '#c084fc', label: '#c9a7eb' },
-  sapphire: { icon: '#38bdf8', label: '#9dc5dc' },
-  emerald: { icon: '#34d399', label: '#86e0b8' },
-  amber: { icon: '#f59e0b', label: '#f3c97b' },
-  rose: { icon: '#fb7185', label: '#f6a6b2' },
+  teal: { icon: '#2dd4bf' },
+  amethyst: { icon: '#c084fc' },
+  sapphire: { icon: '#38bdf8' },
+  emerald: { icon: '#34d399' },
+  amber: { icon: '#f59e0b' },
+  rose: { icon: '#fb7185' },
 }
 const COLOR_NAMES = new Set(Object.keys(COLORS))
 
@@ -47,12 +46,18 @@ export const HEXAGON = {
 const BADGE_STYLE = {
   display: 'inline-flex',
   alignItems: 'center',
-  gap: '4px',
-  fontSize: '11.5px',
-  fontWeight: 500,
+  justifyContent: 'center',
   lineHeight: 1,
   flexShrink: 0,
-  minWidth: 0,
+}
+
+const INVALID_STYLE = {
+  color: '#fb7185',
+  fontSize: '12px',
+  fontWeight: 700,
+  lineHeight: 1,
+  width: '13px',
+  textAlign: 'center',
 }
 
 function finiteIn(value, low, high) {
@@ -106,19 +111,6 @@ function lookupAssignment(state, sessionId) {
   return null
 }
 
-function shortLabel(name, narrow) {
-  if (!narrow) return name
-  if (name === 'project-owner') return 'owner'
-  if (name === 'orchestrator') return 'orch'
-  return name
-}
-
-function labelMaxWidth(name, narrow) {
-  if (!narrow) return '112px'
-  if (name === 'project-owner' || name === 'orchestrator') return null
-  return '72px'
-}
-
 function roleIcon(state, name) {
   const roles = (state && state.roles) || []
   for (const role of roles) {
@@ -141,24 +133,20 @@ function chooseIcon(name, icon) {
   return { spec: HEXAGON, strokeWidth: HEXAGON.strokeWidth }
 }
 
-export function resolveBadge(state, sessionId, narrow) {
+export function resolveBadge(state, sessionId) {
   const entry = lookupAssignment(state, sessionId)
   if (!entry || !entry.role) return null
   const name = String(entry.role)
-  const label = shortLabel(name, !!narrow)
   const icon = roleIcon(state, name)
   if (entry.invalid_reason) {
     const reason = String(entry.invalid_reason)
     const tip = `Role ${name} invalid: ${reason}`
     return {
       name,
-      label,
       invalid: true,
       tip,
       aria: tip,
       iconColor: '#fb7185',
-      labelColor: '#fb7185',
-      labelMaxWidth: labelMaxWidth(name, !!narrow),
       paths: [],
       circles: [],
       strokeWidth: '1.55',
@@ -169,13 +157,10 @@ export function resolveBadge(state, sessionId, narrow) {
   const tip = `Role: ${name}`
   return {
     name,
-    label,
     invalid: false,
     tip,
     aria: tip,
     iconColor: tone.icon,
-    labelColor: tone.label,
-    labelMaxWidth: labelMaxWidth(name, !!narrow),
     paths: chosen.spec.paths,
     circles: chosen.spec.circles || [],
     strokeWidth: chosen.strokeWidth,
@@ -198,6 +183,7 @@ function iconElement(model) {
     }))
   })
   return jsxs('svg', {
+    'aria-hidden': 'true',
     viewBox: '0 0 16 16',
     width: '13',
     height: '13',
@@ -206,57 +192,24 @@ function iconElement(model) {
     strokeWidth: model.strokeWidth,
     strokeLinecap: 'round',
     strokeLinejoin: 'round',
-    style: { color: model.iconColor, flexShrink: 0 },
+    style: { color: model.iconColor, display: 'block', flexShrink: 0 },
     children,
   })
 }
 
 export function renderBadge(model) {
   if (!model) return null
-  const labelStyle = {
-    color: model.labelColor,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    minWidth: 0,
-  }
-  if (model.labelMaxWidth) labelStyle.maxWidth = model.labelMaxWidth
-  const children = []
-  if (model.invalid) {
-    children.push(jsx('span', { style: { color: '#fb7185' }, children: '!' }))
-  } else {
-    children.push(iconElement(model))
-  }
-  children.push(jsx('span', { style: labelStyle, children: model.label }))
+  const glyph = model.invalid
+    ? jsx('span', { 'aria-hidden': 'true', style: INVALID_STYLE, children: '!' })
+    : iconElement(model)
   return jsx(Tip, {
     label: model.tip,
-    children: jsxs('span', {
+    children: jsx('span', {
       style: BADGE_STYLE,
       'aria-label': model.aria,
-      children,
+      children: glyph,
     }),
   })
-}
-
-export function useNarrowViewport() {
-  const query = '(max-width: 420px)'
-  const [narrow, setNarrow] = useState(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return false
-    return window.matchMedia(query).matches
-  })
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return undefined
-    const media = window.matchMedia(query)
-    const onChange = () => setNarrow(media.matches)
-    onChange()
-    if (media.addEventListener) media.addEventListener('change', onChange)
-    else if (media.addListener) media.addListener(onChange)
-    return () => {
-      if (media.removeEventListener) media.removeEventListener('change', onChange)
-      else if (media.removeListener) media.removeListener(onChange)
-    }
-  }, [])
-  return narrow
 }
 
 export function RoleBadge({ sessionId }) {
@@ -267,10 +220,9 @@ export function RoleBadge({ sessionId }) {
     staleTime: 15000,
     refetchInterval: 60000,
   }) || {}
-  const narrow = useNarrowViewport()
   try {
     if (query.isError || query.isLoading || !query.data) return null
-    return renderBadge(resolveBadge(query.data, sessionId, narrow))
+    return renderBadge(resolveBadge(query.data, sessionId))
   } catch (err) {
     return null
   }
@@ -287,7 +239,7 @@ const plugin = {
     ctx.onEvent('plugin.session-roles.roles.changed', invalidate)
     ctx.register({
       id: 'session-roles.badge',
-      area: SESSION_ROW_AREAS.trailing,
+      area: SESSION_ROW_AREAS.leading,
       data: {
         render: ({ sessionId }) => jsx(RoleBadge, { sessionId }),
       },
