@@ -95,7 +95,7 @@ def test_list_tools_input_schema_equals_hermes_schema():
     questions = listed["session_question_register"]["properties"]["questions"]
     item = questions["items"]
     assert item["required"] == ["question"]
-    assert item["properties"]["secret_kind"]["enum"] == ["", "secret_env", "secret_file"]
+    assert item["properties"]["secret_kind"]["enum"] == ["secret_env", "secret_file"]
     operations = listed["memory"]["properties"]["operations"]
     assert operations["items"]["properties"]["action"]["enum"] == ["add", "patch", "remove"]
     assert operations["items"]["additionalProperties"] is False

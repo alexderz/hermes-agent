@@ -84,6 +84,20 @@ def _body(raw):
     return json.loads(raw)
 
 
+def _enum_lists(node):
+    found = []
+    if isinstance(node, dict):
+        enum = node.get("enum")
+        if isinstance(enum, list):
+            found.append(enum)
+        for value in node.values():
+            found.extend(_enum_lists(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_enum_lists(item))
+    return found
+
+
 def test_docstring_and_public_codes():
     text = tools.__doc__ or ""
     assert "prompt" in text
@@ -152,12 +166,32 @@ def test_register_session_tools_order_and_schemas(monkeypatch):
     assert memory["additionalProperties"] is False
     assert memory["properties"]["action"]["enum"] == ["add", "patch", "remove"]
     secret_kind = by_name["session_question_register"]["properties"]["questions"]["items"]["properties"]["secret_kind"]
-    assert secret_kind["enum"] == ["", "secret_env", "secret_file"]
+    assert secret_kind["enum"] == ["secret_env", "secret_file"]
     assert "model" not in by_name["cronjob_manage"]["properties"]
     assert "provider" not in by_name["cronjob_manage"]["properties"]
     assert "base_url" not in by_name["cronjob_manage"]["properties"]
     intercom_actions = by_name["intercom"]["properties"]["action"]["enum"]
     assert intercom_actions == ["list", "send", "ask", "reply"]
+
+
+def test_session_tool_enums_exclude_empty_string():
+    server = MCPServer("session-tools")
+    register_session_tools(server)
+    listed = asyncio.run(server.list_tools())
+    by_name = {
+        tool.name: tool.model_dump(by_alias=True)["inputSchema"] for tool in listed
+    }
+    assert tuple(by_name) == SESSION_TOOL_NAMES
+    empties = [
+        (name, enum)
+        for name in SESSION_TOOL_NAMES
+        for enum in _enum_lists(by_name[name])
+        if "" in enum
+    ]
+    assert empties == []
+    questions = by_name["session_question_register"]["properties"]["questions"]
+    secret_kind = questions["items"]["properties"]["secret_kind"]
+    assert secret_kind["enum"] == ["secret_env", "secret_file"]
 
 
 def test_missing_lease_is_lease_required():

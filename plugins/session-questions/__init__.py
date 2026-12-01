@@ -73,7 +73,11 @@ def _register_schema(base: Mapping[str, Any]) -> dict[str, Any]:
             "description": ("Optional paragraph per choice, same order; keep pros and cons inside "
                             "that paragraph."),
         },
-        "secret_kind": {"type": "string", "enum": sorted(SECRET_KINDS)},
+        "secret_kind": {
+            "type": "string",
+            "enum": sorted(kind for kind in SECRET_KINDS if kind),
+            "description": "Optional. Omit for a normal non-secret question.",
+        },
         "secret_facts": {
             "type": "object",
             "description": ("Public facts only: {name} for secret_env, or the planned "
