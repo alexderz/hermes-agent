@@ -26,6 +26,7 @@ __all__ = [
     "DEFAULT_HIDDEN_TAG",
     "DEFAULT_LOCAL_HOST_ALIAS",
     "DEFAULT_PRIMARY_URL",
+    "LEASE_AWARE_INSTANCE_IDS",
     "DEFAULT_RECONNECT_MAX_ATTEMPTS",
     "DEFAULT_RECONNECT_WINDOW_S",
     "DEFAULT_RUNTIME_MODE",
@@ -53,6 +54,9 @@ DEFAULT_CONNECT_TIMEOUT_S = 15.0
 DEFAULT_TURN_TIMEOUT_S: float | None = None
 DEFAULT_RECONNECT_MAX_ATTEMPTS = 3
 DEFAULT_RECONNECT_WINDOW_S = 15.0
+# Harnesses that understand a single leading turn-lease marker. Awareness is the
+# resolved instance id; instance_map does not grant it to any other id.
+LEASE_AWARE_INSTANCE_IDS = frozenset({"antigravity-hermes", "grok-hermes", "omp-hermes"})
 
 _SAFE_TAG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _DIR_PERM_MASK = 0o077  # Disallow any group/other permissions on token dir (0700).
