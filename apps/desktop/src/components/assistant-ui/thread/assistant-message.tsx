@@ -24,7 +24,7 @@ import { useSessionView } from '@/app/chat/session-view'
 import { SETTINGS_ROUTE } from '@/app/routes'
 import { useBillingApi } from '@/app/settings/billing/api'
 import { dispatchedTo } from '@/components/assistant-ui/thread/agent-delivery'
-import { inboundMessageId, replyGist, showReplyGist } from '@/components/assistant-ui/thread/agent-gist'
+import { inboundForbidsReply, inboundMessageId, replyGist, showReplyGist } from '@/components/assistant-ui/thread/agent-gist'
 import { ChangedFilesCard } from '@/components/assistant-ui/thread/changed-files-card'
 import {
   contentHasVisibleText,
@@ -157,9 +157,17 @@ export const AssistantMessage: FC<AssistantMessageProps> = props => {
       }
 
       if (prev.role === 'user') {
-        const match = AGENT_MESSAGE_RE.exec(messageContentText(prev.content as never).trim())
+        const text = messageContentText(prev.content as never).trim()
+        const match = AGENT_MESSAGE_RE.exec(text)
 
         if (!match) {
+          return null
+        }
+
+        // "no reply needed" means this turn is the report to the human. Folding
+        // it hid that report behind "Replied to <sender>" even though nothing
+        // went back.
+        if (inboundForbidsReply(text)) {
           return null
         }
 

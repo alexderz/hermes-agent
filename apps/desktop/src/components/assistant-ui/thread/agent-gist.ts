@@ -54,6 +54,13 @@ export function inboundMessageId(body: string): string | null {
   return header ? (MESSAGE_ID_RE.exec(header)?.[1] ?? null) : null
 }
 
+/** The sender asked for nothing back, so the next turn is for the human, not a reply to them. */
+export function inboundForbidsReply(body: string): boolean {
+  const header = headerLine(body)
+
+  return !!header && header.includes(NO_REPLY_LABEL)
+}
+
 /** True when the reply row should show a gist instead of today's "Replied to" row. */
 export function showReplyGist(body: string): boolean {
   const header = headerLine(body)

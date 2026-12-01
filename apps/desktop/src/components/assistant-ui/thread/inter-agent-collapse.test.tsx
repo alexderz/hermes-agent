@@ -284,8 +284,8 @@ describe('inter-agent collapse gate', () => {
     expect(screen.queryByText('show reply')).toBeNull()
   })
 
-  it('leaves the row after a no reply needed frame unchanged', async () => {
-    const { container } = render(
+  it('shows the human report after a no-reply-needed delivery', async () => {
+    render(
       <Harness
         messages={[
           user('u1', frame('no reply needed')),
@@ -294,10 +294,9 @@ describe('inter-agent collapse gate', () => {
       />
     )
 
-    expect(await screen.findByText(/Replied to/)).toBeTruthy()
-    expect(screen.getByText('show reply')).toBeTruthy()
-    expect(screen.getByText('show message')).toBeTruthy()
-    expect(summaryText(container).some(text => text.includes('The build is green'))).toBe(false)
+    expect(await screen.findByText('The build is green. I wrote this anyway.')).toBeTruthy()
+    expect(screen.queryByText(/Replied to/)).toBeNull()
+    expect(screen.queryByText('show reply')).toBeNull()
   })
 
   it('leaves the row after an ask frame unchanged', async () => {
