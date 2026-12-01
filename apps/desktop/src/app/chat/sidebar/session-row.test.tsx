@@ -2,6 +2,7 @@ import { KeyboardSensor, PointerSensor, useSensor, useSensors } from '@dnd-kit/c
 import { sortableKeyboardCoordinates } from '@dnd-kit/sortable'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { atom } from 'nanostores'
+import { useState } from 'react'
 import type * as React from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -9,7 +10,7 @@ import { registry } from '@/contrib/registry'
 import type { SessionInfo } from '@/hermes'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import type * as ChatRuntime from '@/lib/chat-runtime'
-import { SESSION_ROW_AREAS, type SessionRowSlotProps } from '@/lib/session-row-slots'
+import { SESSION_ROW_AREAS, type SessionRowLeadProps, type SessionRowSlotProps } from '@/lib/session-row-slots'
 import type * as Time from '@/lib/time'
 import type * as ComposerStatusStore from '@/store/composer-status'
 import { $sidebarRowMeta } from '@/store/layout'
@@ -499,5 +500,228 @@ describe('SidebarSessionRow decoration slots', () => {
     })
 
     expect(screen.queryByTestId('lead-deco')).toBeNull()
+  })
+
+  it('lets SESSION_ROW_AREAS.lead replace the status dot with durable id and live dot state', () => {
+    let captured: Omit<SessionRowLeadProps, 'fallback'> | null = null
+
+    act(() => {
+      disposers.push(
+        registry.register({
+          area: SESSION_ROW_AREAS.lead,
+          data: {
+            render: ({ dotState, projectColor, sessionId, statusLabel }: SessionRowLeadProps) => {
+              captured = { dotState, projectColor, sessionId, statusLabel }
+
+              return (
+                <span data-state={dotState} data-testid="custom-lead">
+                  {sessionId}
+                </span>
+              )
+            }
+          },
+          id: 'lead-override',
+          source: 'disk'
+        })
+      )
+    })
+
+    publishSessionState('rt-12', { ...createClientSessionState('live-12'), busy: true })
+
+    const { container } = renderRow(makeSession({ _lineage_root_id: 'root-12', id: 'live-12', title: 'Working' }))
+
+    expect(screen.getByTestId('custom-lead').textContent).toBe('root-12')
+    expect(screen.getByTestId('custom-lead').getAttribute('data-state')).toBe('working')
+    expect(captured).toEqual({
+      dotState: 'working',
+      projectColor: null,
+      sessionId: 'root-12',
+      statusLabel: 'Running'
+    })
+    // The default 6px status dot was replaced rather than rendered beside the icon.
+    expect(container.querySelector('[role="status"]')).toBeNull()
+
+    act(() => {
+      clearAllSessionStates()
+    })
+  })
+
+  it('falls back to the default dot when a lead contribution declines or throws', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    try {
+      act(() => {
+        disposers.push(
+          registry.register({
+            area: SESSION_ROW_AREAS.lead,
+            data: {
+              render: ({ sessionId }: SessionRowLeadProps) => {
+                if (sessionId === 'crash-row') {
+                  throw new Error('boom')
+                }
+
+                return null
+              }
+            },
+            id: 'lead-first',
+            source: 'disk'
+          }),
+          registry.register({
+            area: SESSION_ROW_AREAS.lead,
+            data: {
+              render: ({ fallback, sessionId }: SessionRowLeadProps) =>
+                sessionId === 'second-wins' ? <span data-testid="second-lead">ok</span> : fallback
+            },
+            id: 'lead-second',
+            source: 'disk'
+          })
+        )
+      })
+
+      const { container: plainContainer } = renderRow(makeSession({ id: 'plain-row', title: 'Plain' }))
+
+      expect(plainContainer.querySelector('[data-testid="second-lead"]')).toBeNull()
+      expect(plainContainer.querySelector('.size-1.rounded-full')).not.toBeNull()
+
+      renderRow(makeSession({ id: 'second-wins', title: 'Claimed' }))
+      expect(screen.getByTestId('second-lead').textContent).toBe('ok')
+
+      const { container: crashContainer } = renderRow(makeSession({ id: 'crash-row', title: 'Crashed' }))
+
+      // ErrorBoundary catches the throw and fails open to the next contribution / default dot.
+      expect(crashContainer.querySelector('.size-1.rounded-full')).not.toBeNull()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('hands off to the next lead contribution on throw/false, preserves mount across dotState updates, and recovers on switch or hot-reload', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    let mountCount = 0
+
+    function StatefulLead({ dotState, sessionId }: SessionRowLeadProps) {
+      const [mounted] = useState(() => ++mountCount)
+
+      return (
+        <span data-mount={mounted} data-state={dotState} data-testid="stateful-lead">
+          {sessionId}
+        </span>
+      )
+    }
+
+    try {
+      let disposeFirst: (() => void) | null = null
+
+      act(() => {
+        disposeFirst = registry.register({
+          area: SESSION_ROW_AREAS.lead,
+          data: {
+            render: (props: SessionRowLeadProps) => {
+              if (props.sessionId === 'boom-then-second' || props.sessionId === 'hot-reload') {
+                throw new Error('broken plugin')
+              }
+
+              if (props.sessionId === 'false-row') {
+                return false
+              }
+
+              return <StatefulLead {...props} />
+            }
+          },
+          id: 'lead-primary',
+          source: 'disk'
+        })
+        disposers.push(
+          () => disposeFirst?.(),
+          registry.register({
+            area: SESSION_ROW_AREAS.lead,
+            data: {
+              render: ({ fallback, sessionId }: SessionRowLeadProps) =>
+                sessionId === 'boom-then-second' ? <span data-testid="backup-lead">backup</span> : fallback
+            },
+            id: 'lead-backup',
+            source: 'disk'
+          })
+        )
+      })
+
+      // Returning false falls open to the default dot rather than leaving an empty cell.
+      const falseView = renderRow(makeSession({ id: 'false-row', title: 'False' }))
+
+      expect(falseView.container.querySelector('.size-1.rounded-full')).not.toBeNull()
+      falseView.unmount()
+
+      // Throwing in lead-primary hands off to lead-backup.
+      const backupView = renderRow(makeSession({ id: 'boom-then-second', title: 'Fallback' }))
+
+      expect(backupView.getByTestId('backup-lead').textContent).toBe('backup')
+      backupView.unmount()
+
+      // Re-rendering the SAME row across session switch and dotState updates:
+      // 1) throws on 'hot-reload' -> falls back to dot
+      // 2) switches in place to 'healthy' -> ErrorBoundary resets and renders StatefulLead
+      // 3) dotState flips idle -> working -> StatefulLead stays mounted (mountCount unchanged)
+      const view = renderRow(makeSession({ id: 'hot-reload', title: 'Shared tab' }))
+
+      expect(view.container.querySelector('.size-1.rounded-full')).not.toBeNull()
+
+      view.rerender(
+        <SidebarSessionRow
+          isPinned={false}
+          isSelected={false}
+          onArchive={noop}
+          onDelete={noop}
+          onPin={noop}
+          onResume={noop}
+          onToggleUnread={noop}
+          session={makeSession({ id: 'healthy', title: 'Shared tab' })}
+          unread={false}
+        />
+      )
+      expect(screen.getByTestId('stateful-lead').getAttribute('data-mount')).toBe('1')
+      expect(screen.getByTestId('stateful-lead').getAttribute('data-state')).toBe('idle')
+
+      act(() => {
+        publishSessionState('rt-healthy', { ...createClientSessionState('healthy'), busy: true })
+      })
+      expect(screen.getByTestId('stateful-lead').getAttribute('data-mount')).toBe('1')
+      expect(screen.getByTestId('stateful-lead').getAttribute('data-state')).toBe('working')
+
+      // Hot-reloading the same source:id on 'hot-reload' with a fixed render function recovers immediately.
+      view.rerender(
+        <SidebarSessionRow
+          isPinned={false}
+          isSelected={false}
+          onArchive={noop}
+          onDelete={noop}
+          onPin={noop}
+          onResume={noop}
+          onToggleUnread={noop}
+          session={makeSession({ id: 'hot-reload', title: 'Shared tab' })}
+          unread={false}
+        />
+      )
+      expect(view.container.querySelector('.size-1.rounded-full')).not.toBeNull()
+
+      act(() => {
+        disposeFirst?.()
+        disposeFirst = registry.register({
+          area: SESSION_ROW_AREAS.lead,
+          data: {
+            render: ({ sessionId }: SessionRowLeadProps) => <span data-testid="reloaded-lead">{sessionId}</span>
+          },
+          id: 'lead-primary',
+          source: 'disk'
+        })
+      })
+      expect(view.getByTestId('reloaded-lead').textContent).toBe('hot-reload')
+
+      view.unmount()
+      act(() => {
+        clearAllSessionStates()
+      })
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

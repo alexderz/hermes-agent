@@ -1839,9 +1839,15 @@ export { reasoningEffortLabel } from '@/lib/reasoning-effort'
 export { evaluateRuntimeReadiness, type RuntimeReadinessResult } from '@/lib/runtime-readiness'
 
 /** Row-decoration slots: register a `data` contribution with a `render` for
- *  `SESSION_ROW_AREAS.leading` / `.trailing` to decorate sidebar session rows
- *  (the props carry the row's stored session id). */
-export { SESSION_ROW_AREAS, type SessionRowSlotContribution, type SessionRowSlotProps } from '@/lib/session-row-slots'
+ *  `SESSION_ROW_AREAS.lead` / `.leading` / `.trailing` to decorate or replace
+ *  the status glyph on sidebar session rows (the props carry the durable id). */
+export {
+  SESSION_ROW_AREAS,
+  type SessionRowLeadContribution,
+  type SessionRowLeadProps,
+  type SessionRowSlotContribution,
+  type SessionRowSlotProps
+} from '@/lib/session-row-slots'
 /** A sibling WebSocket beside the route's `/api/ws` (voice PCM, Bot Screen RFB):
  *  same origin, same auth resolution as chat. */
 export { resolveSiblingWsUrl, type SiblingWsRoute } from '@/lib/sibling-ws-url'

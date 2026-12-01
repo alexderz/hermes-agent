@@ -10,7 +10,11 @@ const dir = mkdtempSync(join(tmpdir(), 'session-roles-desktop-'))
 writeFileSync(
   join(dir, 'sdk-stub.js'),
   `
-export const SESSION_ROW_AREAS = { leading: 'session-row.leading', trailing: 'session-row.trailing' }
+export const SESSION_ROW_AREAS = {
+  lead: 'sessionRow.lead',
+  leading: 'sessionRow.leading',
+  trailing: 'sessionRow.trailing',
+}
 export function Tip(props) { return props }
 export const host = {
   state: { profile: { get() { return 'default' } } },
@@ -46,6 +50,7 @@ const {
   BUILTIN_ICONS,
   HEXAGON,
   validateIconSpec,
+  resolveDotTone,
   resolveBadge,
   renderBadge,
   RoleBadge,
@@ -88,14 +93,44 @@ const state = {
   active_segment_to_root: { tip: 'root' },
 }
 
-const owner = resolveBadge(state, 'root')
+// Option C (Quiet Idle + Crisp Active) dot-tone resolution
+assert(COLOR_PALETTE.teal.icon === '#2dd4bf', 'palette preserved')
+const idleProj = resolveDotTone('idle', '#cf2d56')
+assert(idleProj.color === '#cf2d56' && !idleProj.filled && idleProj.opacity === 0.78 && idleProj.strokeWidth === '1.4', 'idle project tone')
+const idleNone = resolveDotTone('idle', null)
+assert(idleNone.color === 'var(--ui-text-quaternary)' && !idleNone.filled && idleNone.opacity === 0.78, 'idle ungrouped tone')
+const workingTone = resolveDotTone('working', '#cf2d56')
+assert(workingTone.color === 'var(--ui-accent)' && workingTone.filled && workingTone.opacity === 1 && workingTone.strokeWidth === '1.65' && workingTone.isLiveStatus, 'working tone')
+const needsInputTone = resolveDotTone('needs-input', '#cf2d56')
+assert(needsInputTone.color === 'var(--color-amber-500, #f59e0b)' && needsInputTone.filled && needsInputTone.isLiveStatus, 'needs-input tone')
+const unreadTone = resolveDotTone('unread', '#cf2d56')
+assert(unreadTone.color === 'var(--ui-success)' && unreadTone.filled && unreadTone.isLiveStatus, 'unread tone')
+const stalledTone = resolveDotTone('stalled', '#cf2d56')
+assert(stalledTone.color === 'var(--ui-accent)' && !stalledTone.filled && stalledTone.hubHollow && stalledTone.opacity === 0.62 && stalledTone.strokeWidth === '1.25' && stalledTone.isLiveStatus, 'stalled tone')
+const bgTone = resolveDotTone('background', '#cf2d56')
+assert(bgTone.color === 'var(--ui-text-tertiary)' && !bgTone.filled && bgTone.hubHollow && bgTone.opacity === 1 && bgTone.isLiveStatus, 'background tone')
+const draftTone = resolveDotTone('draft', '#cf2d56')
+assert(draftTone.color === 'var(--ui-text-quaternary)' && !draftTone.filled && draftTone.hubHollow && !draftTone.isLiveStatus, 'draft tone')
+
+const owner = resolveBadge(state, 'root', { dotState: 'idle', projectColor: '#cf2d56' })
 assert(owner.name === 'project-owner', 'owner role name')
 assert(owner.label === undefined, 'icon only, no text label')
 assert(owner.paths[0] === crown, 'locked crown, not rpc geometry')
-assert(owner.iconColor === COLOR_PALETTE.teal.icon, 'teal icon')
-assert(owner.strokeWidth === '1.6', 'crown stroke')
+assert(owner.iconColor === '#cf2d56', 'idle crown inherits project color')
+assert(owner.opacity === 0.78 && owner.strokeWidth === '1.4' && !owner.filled, 'quiet idle crown')
+assert(owner.ariaRole === 'img', 'idle aria role is img')
 assert(resolveBadge(state, 'tip').name === 'project-owner', 'owner via active segment')
 assert(resolveBadge(state, 'missing') === null, 'untagged')
+
+const ownerWorking = resolveBadge(state, 'root', { dotState: 'working', projectColor: '#cf2d56', statusLabel: 'Running' })
+assert(ownerWorking.iconColor === 'var(--ui-accent)' && ownerWorking.filled && ownerWorking.opacity === 1, 'working crown active')
+assert(ownerWorking.tip === 'Role: project-owner · Running', 'combined role + status tooltip')
+assert(ownerWorking.ariaRole === 'status', 'active aria role is status')
+const drawnWorkingCrown = renderBadge(ownerWorking)
+assert(drawnWorkingCrown.props.children.props.role === 'status', 'rendered span role status')
+const workingPath = drawnWorkingCrown.props.children.props.children.props.children[0]
+assert(workingPath.props.fill === 'currentColor' && workingPath.props.fillOpacity === '0.88', 'closed crown fills when active')
+assert(workingPath.key === 'p0' && workingPath.props.key === undefined, 'key passed as 3rd arg, not inside props')
 
 state.assignments.root.role = null
 assert(resolveBadge(state, 'root') === null, 'tombstone')
@@ -103,38 +138,44 @@ state.assignments.root.role = 'project-owner'
 
 state.roles[0].icon = {
   source: 'custom',
-  paths: ['M1 1h4'],
+  paths: ['M1 1h4', 'M2 2h4v4z'],
   circles: [{ cx: 2, cy: 2, r: 0.4 }],
   color: 'amber',
 }
-const custom = resolveBadge(state, 'root')
-assert(custom.paths[0] === 'M1 1h4', 'custom override')
-assert(custom.iconColor === '#f59e0b', 'amber')
-assert(custom.strokeWidth === '1.55', 'custom stroke')
+const customActive = resolveBadge(state, 'root', { dotState: 'unread', projectColor: '#cf2d56', statusLabel: 'Finished' })
+assert(customActive.paths[0] === 'M1 1h4', 'custom override')
+assert(customActive.iconColor === 'var(--ui-success)', 'custom icon inherits dot status color')
+assert(customActive.strokeWidth === '1.65', 'active custom stroke')
+const customSvgChildren = renderBadge(customActive).props.children.props.children.props.children
+assert(customSvgChildren[0].props.fill === undefined, 'open custom path stays stroke-only')
+assert(customSvgChildren[1].props.fill === 'currentColor', 'closed custom path fills when active')
 
 state.roles[0].icon = { source: 'custom', paths: ['<bad>'], color: 'amber' }
 assert(resolveBadge(state, 'root').paths[0] === crown, 'invalid custom falls back')
 
 state.assignments.reviewer = { role: 'reviewer', source: 'explicit', invalid_reason: null }
 state.roles.push({ name: 'reviewer', icon: { source: 'fallback', paths: HEXAGON.paths, color: 'sapphire' } })
-const hex = resolveBadge(state, 'reviewer')
+const hex = resolveBadge(state, 'reviewer', { dotState: 'idle', projectColor: null })
 assert(hex.name === 'reviewer', 'custom slug')
 assert(hex.label === undefined, 'no text label on custom role')
 assert(hex.paths[0] === HEXAGON.paths[0], 'hexagon')
+assert(hex.iconColor === 'var(--ui-text-quaternary)', 'ungrouped idle uses quaternary')
 
 state.assignments.reviewer.invalid_reason = 'rendered section is too long.'
-const warn = resolveBadge(state, 'reviewer')
+const warn = resolveBadge(state, 'reviewer', { dotState: 'needs-input', statusLabel: 'Needs input' })
 assert(warn.invalid && warn.iconColor === '#fb7185', 'rose warning')
-assert(warn.tip === 'Role reviewer invalid: rendered section is too long.', 'warning tip')
+assert(warn.tip === 'Role reviewer invalid: rendered section is too long. · Needs input', 'warning tip with status')
 const warned = renderBadge(warn)
 assert(warned.type.name === 'Tip' || warned.props.label === warn.tip, 'tip wrapper')
 const bang = warned.props.children.props.children
 assert(!Array.isArray(bang), 'single invalid glyph, no text sibling')
 assert(bang.props.children === '!', 'bang')
 assert(bang.props['aria-hidden'] === 'true', 'bang aria-hidden')
+assert(warned.props.children.props.role === 'status', 'warning span role')
 assert(warned.props.children.props['aria-label'] === warn.tip, 'aria')
 
 const drawn = renderBadge(owner)
+assert(drawn.props.children.props.role === 'img', 'idle span role img')
 const svg = drawn.props.children.props.children
 assert(!Array.isArray(svg), 'icon-only child, no label span')
 assert(svg.type === 'svg', 'svg element')
@@ -142,6 +183,7 @@ assert(svg.props['aria-hidden'] === 'true', 'svg aria-hidden')
 assert(svg.props.viewBox === '0 0 16 16', 'viewBox')
 assert(svg.props.width === '13' && svg.props.height === '13', '13px')
 assert(svg.props.style.display === 'block', 'svg display block')
+assert(svg.props.style.opacity === 0.78, 'idle opacity')
 assert(svg.props.dangerouslySetInnerHTML === undefined, 'no innerHTML')
 assert(svg.props.children.some((child) => child.type === 'path'), 'path node')
 
@@ -150,30 +192,44 @@ const orch = {
   roles: [{ name: 'orchestrator', icon: { source: 'builtin', paths: ['M0 0'], color: 'teal' } }],
   active_segment_to_root: {},
 }
-const fan = resolveBadge(orch, 'root')
-assert(fan.name === 'orchestrator', 'orch role name')
-assert(fan.label === undefined, 'icon only for orch')
-assert(fan.circles[0].r === 1.6, 'dispatch circle')
-assert(fan.paths.length === 6, 'fan paths')
-assert(fan.iconColor === '#c084fc', 'amethyst')
+const fanIdle = resolveBadge(orch, 'root', { dotState: 'idle', projectColor: '#cf2d56' })
+assert(fanIdle.name === 'orchestrator', 'orch role name')
+assert(fanIdle.label === undefined, 'icon only for orch')
+assert(fanIdle.circles[0].r === 1.55, 'idle dispatch circle')
+assert(fanIdle.paths.length === 6 && fanIdle.filledPaths.length === 0, 'idle fan outline paths')
+assert(fanIdle.iconColor === '#cf2d56', 'idle orch inherits project color')
 
+const fanActive = resolveBadge(orch, 'root', { dotState: 'needs-input', projectColor: '#cf2d56' })
+assert(fanActive.paths.length === 3 && fanActive.filledPaths.length === 3, 'active orch shafts + filled arrowheads')
+assert(fanActive.circles[0].r === 1.85, 'active orch bold hub')
+assert(fanActive.iconColor === 'var(--color-amber-500, #f59e0b)', 'needs-input amber')
+const fanActiveSvg = renderBadge(fanActive).props.children.props.children
+assert(fanActiveSvg.props.children.filter((c) => c.type === 'path' && c.props.fill === 'currentColor').length === 3, '3 filled arrowheads')
+
+const fanStalled = resolveBadge(orch, 'root', { dotState: 'stalled', projectColor: '#cf2d56' })
+assert(fanStalled.hubHollow && fanStalled.opacity === 0.62 && fanStalled.circles[0].r === 1.6, 'stalled orch hollow hub')
+const fanStalledCircle = renderBadge(fanStalled).props.children.props.children.props.children.find((c) => c.type === 'circle')
+assert(fanStalledCircle.props.fill === 'none' && fanStalledCircle.props.stroke === 'currentColor', 'hollow hub circle')
+
+const fallbackDot = { type: 'span', props: { className: 'default-dot' } }
 globalThis.__QUERY = { isLoading: true }
-assert(RoleBadge({ sessionId: 'root' }) === null, 'loading')
+assert(RoleBadge({ sessionId: 'root', fallback: fallbackDot }) === fallbackDot, 'loading returns fallback dot')
+assert(RoleBadge({ sessionId: 'root' }) === null, 'loading without fallback returns null')
 globalThis.__QUERY = { isError: true, isLoading: false, data: state }
-assert(RoleBadge({ sessionId: 'root' }) === null, 'rpc error')
+assert(RoleBadge({ sessionId: 'root', fallback: fallbackDot }) === fallbackDot, 'rpc error returns fallback dot')
 globalThis.__QUERY = {
   isLoading: false,
   isError: false,
   data: { assignments: {}, roles: [], active_segment_to_root: {} },
 }
-assert(RoleBadge({ sessionId: 'root' }) === null, 'empty state')
+assert(RoleBadge({ sessionId: 'root', fallback: fallbackDot }) === fallbackDot, 'untagged returns fallback dot')
 globalThis.__QUERY = { isLoading: false, isError: false, data: 'nope' }
-assert(RoleBadge({ sessionId: 'root' }) === null, 'bad payload')
+assert(RoleBadge({ sessionId: 'root', fallback: fallbackDot }) === fallbackDot, 'bad payload returns fallback dot')
 
 globalThis.__QUERY = { isLoading: false, isError: false, data: state }
 state.assignments.reviewer.invalid_reason = null
-const badge = RoleBadge({ sessionId: 'reviewer' })
-assert(badge.props.label === 'Role: reviewer', 'live badge tip')
+const badge = RoleBadge({ sessionId: 'reviewer', dotState: 'working', projectColor: '#cf2d56', statusLabel: 'Running', fallback: fallbackDot })
+assert(badge.props.label === 'Role: reviewer · Running', 'live badge tip')
 assert(badge.props.children.props.children.type === 'svg', 'live badge renders svg only')
 
 const seen = { events: [], slots: [] }
@@ -190,8 +246,47 @@ assert(seen.events.includes('plugin.session-roles.assignments.changed'), 'assign
 assert(seen.events.includes('plugin.session-roles.roles.changed'), 'role event')
 assert(globalThis.__INVALIDATED.queryKey[0] === 'session-roles', 'invalidate prefix')
 assert(seen.slots[0].id === 'session-roles.badge', 'slot id')
-assert(seen.slots[0].area === 'session-row.leading', 'leading area')
-assert(seen.slots[0].data.render({ sessionId: 'root' }).type === RoleBadge, 'data.render')
+assert(seen.slots[0].area === 'sessionRow.lead', 'lead area')
+assert(seen.slots[0].data.render({ sessionId: 'root', dotState: 'idle', projectColor: null, fallback: fallbackDot }).type === RoleBadge, 'data.render')
 assert(source.includes('dangerouslySetInnerHTML') === false, 'source has no innerHTML')
+
+// Prototype-named role slugs stay safe (fall back to hexagon instead of Object.prototype methods)
+const protoState = {
+  assignments: { root: { role: 'toString', source: 'explicit', invalid_reason: null } },
+  roles: [],
+  active_segment_to_root: {},
+}
+const protoBadge = resolveBadge(protoState, 'root', { dotState: 'idle', projectColor: null })
+assert(protoBadge.paths[0] === HEXAGON.paths[0], 'prototype role slug falls back to hexagon')
+
+// RoleBadge catches unexpected exceptions and fails open to fallback dot
+globalThis.__QUERY = {
+  isLoading: false,
+  isError: false,
+  get data() {
+    throw new Error('boom')
+  },
+}
+assert(RoleBadge({ sessionId: 'root', fallback: fallbackDot }) === fallbackDot, 'exception returns fallback dot')
+
+// Older host without SESSION_ROW_AREAS.lead falls back to SESSION_ROW_AREAS.leading
+const legacyDir = mkdtempSync(join(tmpdir(), 'session-roles-desktop-legacy-'))
+writeFileSync(
+  join(legacyDir, 'sdk-stub.js'),
+  `
+export const SESSION_ROW_AREAS = { leading: 'sessionRow.leading', trailing: 'sessionRow.trailing' }
+export function Tip(props) { return props }
+export const host = { state: { profile: { get() { return 'default' } } }, request() { return Promise.resolve(null) } }
+export const queryClient = { invalidateQueries() {} }
+export function useQuery() { return {} }
+export function useValue(atom) { return atom.get() }
+`,
+)
+writeFileSync(join(legacyDir, 'jsx-stub.js'), readFileSync(join(dir, 'jsx-stub.js'), 'utf8'))
+writeFileSync(join(legacyDir, 'plugin.js'), rewritten)
+const legacyPlugin = (await import(pathToFileURL(join(legacyDir, 'plugin.js')).href)).default
+const legacySlots = []
+legacyPlugin.register({ onEvent() {}, register(slot) { legacySlots.push(slot) } })
+assert(legacySlots[0].area === 'sessionRow.leading', 'legacy host falls back to leading area')
 
 console.log('desktop plugin checks passed')

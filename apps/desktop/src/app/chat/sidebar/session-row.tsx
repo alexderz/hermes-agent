@@ -509,7 +509,7 @@ function SidebarSessionRowImpl({
                 )}
               </SidebarRowGrab>
             ) : (
-              <SidebarRowLead className="overflow-hidden">
+              <SidebarRowLead className={branchStem ? 'w-auto' : 'overflow-hidden'}>
                 {lead ?? <SessionStatusDot branchStem={branchStem} session={session} storedSessionId={session.id} />}
               </SidebarRowLead>
             )

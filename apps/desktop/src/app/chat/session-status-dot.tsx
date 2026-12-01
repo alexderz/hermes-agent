@@ -1,8 +1,17 @@
 import { useStore } from '@nanostores/react'
+import type { ReactNode } from 'react'
 
+import { ErrorBoundary } from '@/components/error-boundary'
+import { type Contribution, useContributions } from '@/contrib'
 import { type Translations, useI18n } from '@/i18n'
+import {
+  SESSION_ROW_AREAS,
+  type SessionRowLeadContribution,
+  type SessionRowLeadProps
+} from '@/lib/session-row-slots'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
+import { sessionPinId } from '@/store/session'
 import { $sessionColorById, sessionColorFor } from '@/store/session-color'
 import { $sessionDotStateById, type SessionDotState } from '@/store/session-dot-state'
 import type { SessionInfo } from '@/types/hermes'
@@ -122,9 +131,81 @@ export interface SessionStatusDotProps {
  * An idle session shows its project color; the active states own the dot with
  * their semantic color so an attention cue is never masked by the tint.
  */
+type LeadPropsBase = Omit<SessionRowLeadProps, 'fallback'>
+
+// Monotonic identity per `render` function reference so hot-reloading a plugin
+// under the same `source:id` remounts its boundary and fiber (clearing latched
+// errors and avoiding Rules of Hooks mismatches if the new bundle's hook count
+// changed), while keeping identity 100% stable across dotState/color updates.
+const leadRenderIds = new WeakMap<SessionRowLeadContribution['render'], number>()
+let nextLeadRenderId = 1
+
+function leadRenderKey(render: SessionRowLeadContribution['render']): number {
+  let id = leadRenderIds.get(render)
+
+  if (id === undefined) {
+    id = nextLeadRenderId++
+    leadRenderIds.set(render, id)
+  }
+
+  return id
+}
+
+function LeadSlotInvoke({
+  fallback,
+  leadProps,
+  render
+}: {
+  fallback: ReactNode
+  leadProps: LeadPropsBase
+  render: SessionRowLeadContribution['render']
+}): ReactNode {
+  const rendered = render({ ...leadProps, fallback })
+
+  return rendered === null || rendered === undefined || rendered === false ? fallback : rendered
+}
+
+function LeadSlotChain({
+  contributions,
+  fallback,
+  index,
+  leadProps
+}: {
+  contributions: readonly Contribution[]
+  fallback: ReactNode
+  index: number
+  leadProps: LeadPropsBase
+}): ReactNode {
+  if (index >= contributions.length) {
+    return fallback
+  }
+
+  const contribution = contributions[index]
+  const render = (contribution.data as SessionRowLeadContribution | undefined)?.render
+
+  const next = (
+    <LeadSlotChain contributions={contributions} fallback={fallback} index={index + 1} leadProps={leadProps} />
+  )
+
+  if (typeof render !== 'function') {
+    return next
+  }
+
+  return (
+    <ErrorBoundary
+      fallback={() => next}
+      key={`${contribution.source ?? 'core'}:${contribution.id}:${leadProps.sessionId}:${leadRenderKey(render)}`}
+      label={`contrib:${contribution.id}`}
+    >
+      <LeadSlotInvoke fallback={next} leadProps={leadProps} render={render} />
+    </ErrorBoundary>
+  )
+}
+
 export function SessionStatusDot({ storedSessionId, session, branchStem, className }: SessionStatusDotProps) {
   const { t } = useI18n()
   const r = t.sidebar.row
+  const leadContributions = useContributions(SESSION_ROW_AREAS.lead)
 
   // Subscribe to the shared color map for reactivity; sessionColorFor falls
   // back to the resolver for a session outside the recents page.
@@ -138,6 +219,30 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
   )
 
   const variant = DOT_VARIANTS[dotState]
+  const statusLabel = variant.ariaLabel?.(r)
+  const durableSessionId = session ? sessionPinId(session) : storedSessionId
+
+  const defaultDot =
+    dotState === 'idle' ? (
+      // Rendered even with no color to paint: an empty dot of the same size
+      // keeps every row's title on one left edge, so a session finishing
+      // can't shift the list under the pointer.
+      <span aria-hidden="true" className={variant.className} style={color ? { backgroundColor: color } : undefined} />
+    ) : (
+      <span aria-label={statusLabel} className={variant.className} role={variant.role} title={variant.title?.(r)} />
+    )
+
+  const glyph =
+    leadContributions.length > 0 && durableSessionId ? (
+      <LeadSlotChain
+        contributions={leadContributions}
+        fallback={defaultDot}
+        index={0}
+        leadProps={{ dotState, projectColor: color, sessionId: durableSessionId, statusLabel }}
+      />
+    ) : (
+      defaultDot
+    )
 
   return (
     <span className={cn('flex items-center gap-0.5', className)}>
@@ -146,19 +251,7 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
           {branchStem}
         </span>
       ) : null}
-      {dotState === 'idle' ? (
-        // Rendered even with no color to paint: an empty dot of the same size
-        // keeps every row's title on one left edge, so a session finishing
-        // can't shift the list under the pointer.
-        <span aria-hidden="true" className={variant.className} style={color ? { backgroundColor: color } : undefined} />
-      ) : (
-        <span
-          aria-label={variant.ariaLabel?.(r)}
-          className={variant.className}
-          role={variant.role}
-          title={variant.title?.(r)}
-        />
-      )}
+      {glyph}
     </span>
   )
 }
