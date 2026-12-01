@@ -357,7 +357,9 @@
       "source": "authenticated hermes-tools Streamable HTTP token store (agent/transports/hermes_tools_http.py)",
       "entries": [
         "agent.transports.hermes_tools_http:HTTP_EXPOSED_TOOLS",
+        "agent.transports.hermes_tools_http:SESSION_TOOL_ORDER",
         "agent.transports.hermes_tools_http:create_host_token",
+        "agent.transports.hermes_tools_http:update_host_token",
         "agent.transports.hermes_tools_http:revoke_host_token",
         "agent.transports.hermes_tools_http:list_host_tokens"
       ]

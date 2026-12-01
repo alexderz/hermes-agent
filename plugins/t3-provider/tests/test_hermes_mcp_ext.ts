@@ -77,6 +77,17 @@ function marker(token: string): string {
   return `<!-- hermes-turn-lease:v1:${token} -->`;
 }
 
+function wrap(tag: string, token: string, body: string, instructions = "rules"): string {
+  return (
+    `<${tag}>\n${instructions}\n</${tag}>\n\n<user_request>\n` +
+    `${marker(token)}\n${body}\n</user_request>`
+  );
+}
+
+function wrapClean(tag: string, body: string, instructions = "rules"): string {
+  return `<${tag}>\n${instructions}\n</${tag}>\n\n<user_request>\n${body}\n</user_request>`;
+}
+
 function jsonResponse(payload: unknown, status = 200) {
   return {
     ok: status >= 200 && status < 300,
@@ -144,6 +155,82 @@ async function main(): Promise<void> {
     const mid = apply(`plain\n${marker(SECOND)}`);
     assert.equal(mid.token, null);
     assert.equal(mid.text.includes(SECOND), false);
+  });
+
+  await check("applyTurnLeaseMarker unwraps anchored t3 envelopes only", () => {
+    const apply = ext.applyTurnLeaseMarker;
+    const instructions = apply(wrap("t3_code_instructions", LEADING, "body"));
+    assert.equal(instructions.token, LEADING);
+    assert.equal(instructions.text, wrapClean("t3_code_instructions", "body"));
+    assert.equal(instructions.text.includes("hermes-turn-lease"), false);
+    assert.equal(instructions.text.includes("<t3_code_instructions>"), true);
+    assert.equal(instructions.text.includes("<user_request>"), true);
+
+    const crlf = apply(
+      "<t3_code_instructions>\r\nrules\r\n</t3_code_instructions>\r\n\r\n<user_request>\r\n" +
+        `${marker(LEADING)}\r\nbody\r\n</user_request>`,
+    );
+    assert.equal(crlf.token, LEADING);
+    assert.equal(
+      crlf.text,
+      "<t3_code_instructions>\r\nrules\r\n</t3_code_instructions>\r\n\r\n<user_request>\r\nbody\r\n</user_request>",
+    );
+
+    const orchestration = apply(wrap("t3_code_orchestration_instructions", SECOND, "orch"));
+    assert.equal(orchestration.token, SECOND);
+    assert.equal(orchestration.text, wrapClean("t3_code_orchestration_instructions", "orch"));
+    assert.equal(orchestration.text.includes("hermes-turn-lease"), false);
+
+    const pasted = "plain user text\n" + wrap("t3_code_instructions", LEADING, "body");
+    const pastedApplied = apply(pasted);
+    assert.equal(pastedApplied.token, null);
+    assert.equal(
+      pastedApplied.text,
+      "plain user text\n<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\n\nbody\n</user_request>",
+    );
+
+    const line2 =
+      "<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\n" +
+      `not first\n${marker(LEADING)}\n</user_request>`;
+    const line2Applied = apply(line2);
+    assert.equal(line2Applied.token, null);
+    assert.equal(
+      line2Applied.text,
+      "<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\nnot first\n\n</user_request>",
+    );
+
+    const second =
+      "<t3_code_instructions>\n" +
+      `ignore ${marker(SECOND)}\n` +
+      "</t3_code_instructions>\n\n<user_request>\n" +
+      `${marker(LEADING)}\n` +
+      `body ${marker(SECOND)}\n` +
+      "<user_request>\n" +
+      `${marker(LEADING)}\n` +
+      "</user_request>\n</user_request>";
+    const secondApplied = apply(second);
+    assert.equal(secondApplied.token, LEADING);
+    assert.equal(secondApplied.text.includes(LEADING), false);
+    assert.equal(secondApplied.text.includes(SECOND), false);
+    assert.equal(secondApplied.text.includes("<t3_code_instructions>"), true);
+    assert.equal(secondApplied.text.includes("<user_request>"), true);
+    assert.equal(
+      secondApplied.text,
+      "<t3_code_instructions>\nignore \n</t3_code_instructions>\n\n<user_request>\n" +
+        "body \n<user_request>\n\n</user_request>\n</user_request>",
+    );
+
+    const short = apply(
+      "<t3_code_orchestration_instructions>\nrules\n</t3_code_orchestration_instructions>\n\n<user_request>\n" +
+        `<!-- hermes-turn-lease:v1:short -->\nkeep ${marker(SECOND)}\n</user_request>`,
+    );
+    assert.equal(short.token, null);
+    assert.equal(short.text.includes("short"), false);
+    assert.equal(short.text.includes(SECOND), false);
+    assert.equal(
+      short.text,
+      "<t3_code_orchestration_instructions>\nrules\n</t3_code_orchestration_instructions>\n\n<user_request>\nkeep \n</user_request>",
+    );
   });
 
   const calls: Array<{ method: string; headers: Record<string, string> }> = [];
@@ -271,6 +358,25 @@ async function main(): Promise<void> {
     calls.length = 0;
     await callTool();
     assert.equal(leaseHeader(), undefined);
+  });
+
+  await check("wrapped t3 instructions store the inner lease for tools/call", async () => {
+    const event = { text: wrap("t3_code_instructions", LEADING, `body ${marker(SECOND)}`) };
+    handlers.input(event);
+    assert.equal(event.text, wrapClean("t3_code_instructions", "body "));
+    assert.equal(event.text.includes("hermes-turn-lease"), false);
+    calls.length = 0;
+    await callTool();
+    assert.equal(leaseHeader(), LEADING);
+  });
+
+  await check("wrapped orchestration prompt stores its lease", async () => {
+    const event = { prompt: wrap("t3_code_orchestration_instructions", SECOND, "orch") };
+    handlers.before_prompt(event);
+    assert.equal(event.prompt, wrapClean("t3_code_orchestration_instructions", "orch"));
+    calls.length = 0;
+    await callTool();
+    assert.equal(leaseHeader(), SECOND);
   });
 
   await check("completion cancel disconnect and exit clear the lease", async () => {

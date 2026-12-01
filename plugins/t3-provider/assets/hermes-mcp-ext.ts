@@ -16,19 +16,28 @@ export function applyTurnLeaseMarker(text: string): { text: string; token: strin
   const source = text == null ? "" : typeof text === "string" ? text : String(text);
   const leading = /^<!-- hermes-turn-lease:v1:([A-Za-z0-9_-]{43}) -->$/;
   const any = /<!-- hermes-turn-lease:v1:[A-Za-z0-9_-]{43} -->/g;
-  const prefix = "<!-- hermes-turn-lease:v1:";
+  const markerPrefix = "<!-- hermes-turn-lease:v1:";
+  // Offset 0 only. A wrapper pasted after user text must not yield a lease.
+  const wrapper =
+    /^(<(t3_code_instructions|t3_code_orchestration_instructions)>[\s\S]*?<\/\2>\r?\n\r?\n<user_request>\r?\n)/;
   let stored: string | null = null;
-  const nl = source.indexOf("\n");
-  const first = nl === -1 ? source : source.slice(0, nl);
-  const rest = nl === -1 ? "" : source.slice(nl + 1);
-  const line = first.endsWith("\r") ? first.slice(0, -1) : first;
+  let prefix = "";
   let body = source;
-  if (line.startsWith(prefix)) {
+  const wrapped = wrapper.exec(source);
+  if (wrapped && wrapped.index === 0) {
+    prefix = wrapped[1];
+    body = source.slice(prefix.length);
+  }
+  const nl = body.indexOf("\n");
+  const first = nl === -1 ? body : body.slice(0, nl);
+  const rest = nl === -1 ? "" : body.slice(nl + 1);
+  const line = first.endsWith("\r") ? first.slice(0, -1) : first;
+  if (line.startsWith(markerPrefix)) {
     const match = leading.exec(line);
     stored = match ? match[1] : null;
     body = nl === -1 ? "" : rest;
   }
-  return { text: body.replace(any, ""), token: stored };
+  return { text: (prefix + body).replace(any, ""), token: stored };
 }
 
 function scrubSecrets(text: string): string {

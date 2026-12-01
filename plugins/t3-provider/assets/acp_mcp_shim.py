@@ -10,8 +10,9 @@ MCP server entry on `session/new`, `session/load`, and `session/resume`.
 The entry points at a loopback proxy bound to `127.0.0.1` and an ephemeral
 port. Each ACP session gets its own 256-bit path secret. The proxy checks the
 secret in constant time, then forwards only to `HERMES_TOOLS_URL` with the
-Bearer token read from a `0600` file. A turn lease is taken from a single
-leading marker line on `session/prompt` and sent as `X-Hermes-Turn-Lease`.
+Bearer token read from a `0600` file. A turn lease is taken from one exact
+marker line on `session/prompt` — the first line, or the first line inside a
+leading T3 `<user_request>` envelope — and sent as `X-Hermes-Turn-Lease`.
 
 Security invariants:
 - Validates `HERMES_SHIM_REAL_BIN` is absolute, exists, is a regular executable
@@ -51,6 +52,14 @@ _LEADING = re.compile(r"^<!-- hermes-turn-lease:v1:([A-Za-z0-9_-]{43}) -->$")
 _ANY = re.compile(r"<!-- hermes-turn-lease:v1:[A-Za-z0-9_-]{43} -->")
 _PREFIX = "<!-- hermes-turn-lease:v1:"
 _LEASE_MARK = b"<!-- hermes-turn-lease:v1:"
+# Offset 0 only. A wrapper pasted after user text must not yield a lease.
+_T3_WRAPPER = re.compile(
+    r"\A(<(t3_code_instructions|t3_code_orchestration_instructions)>[\s\S]*?</\2>\r?\n\r?\n<user_request>\r?\n)"
+)
+# Whole block, before marker stripping. A later block never becomes the lease.
+_APP_CONTEXT_BLOCK = re.compile(
+    r"\A<external_[A-Za-z0-9_:-]+(?:\s[^>]*)?>[\s\S]*</external_[A-Za-z0-9_:-]+>\Z"
+)
 _HOP_BY_HOP = frozenset(
     {
         "connection",
@@ -64,20 +73,32 @@ _HOP_BY_HOP = frozenset(
         "content-length",
     }
 )
-_UPSTREAM_TIMEOUT_S = 2.0
+_UPSTREAM_TIMEOUT_S = 90.0
 
 
 def strip_lease_marker(text: str) -> tuple[str | None, str]:
-    """Store only an exact leading lease line, then strip every other marker."""
+    """Store one exact lease line, then strip every marker.
+
+    The stored line is the first line of ``text``, or the first line inside
+    ``<user_request>`` when a T3 instruction wrapper is anchored at offset 0.
+    A marker anywhere else is removed and is not stored. A short or malformed
+    marker line in that slot stores nothing and is still removed.
+    """
     text = "" if text is None else (text if isinstance(text, str) else str(text))
-    stored = None
-    first, sep, rest = text.partition("\n")
+    stored: str | None = None
+    prefix = ""
+    body = text
+    wrapper = _T3_WRAPPER.match(text)
+    if wrapper:
+        prefix = wrapper.group(1)
+        body = text[wrapper.end():]
+    first, sep, rest = body.partition("\n")
     line = first[:-1] if first.endswith("\r") else first
     if line.startswith(_PREFIX):
         match = _LEADING.fullmatch(line)
         stored = match.group(1) if match else None
-        text = rest if sep else ""
-    return stored, _ANY.sub("", text)
+        body = rest if sep else ""
+    return stored, _ANY.sub("", prefix + body)
 
 
 def _fail(msg: str, code: int = 2) -> int:
@@ -407,6 +428,11 @@ def _process_prompt(raw: bytes, sessions: _SessionTable) -> bytes | None:
     stored: str | None = None
     saw = False
     for kind, index, value in fields:
+        # Leading T3 app-context blocks are not the user prompt. Strip markers
+        # and leave the single lease slot for the first real prompt block.
+        if not saw and _APP_CONTEXT_BLOCK.match(value) is not None:
+            _assign_prompt_field(params, kind, index, _ANY.sub("", value))
+            continue
         token, cleaned = strip_lease_marker(value)
         if not saw:
             stored = token

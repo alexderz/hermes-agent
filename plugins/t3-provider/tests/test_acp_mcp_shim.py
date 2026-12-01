@@ -1305,3 +1305,273 @@ def test_malformed_prompt_with_marker_is_not_forwarded(tmp_path: Path) -> None:
         session.close()
         server.shutdown()
         server.server_close()
+
+
+def _lease_line(token: str) -> str:
+    return f"<!-- hermes-turn-lease:v1:{token} -->"
+
+
+def _t3_envelope(tag: str, body: str, *, instructions: str = "rules", lease: str | None = None) -> str:
+    head = f"{_lease_line(lease)}\n" if lease is not None else ""
+    return f"<{tag}>\n{instructions}\n</{tag}>\n\n<user_request>\n{head}{body}\n</user_request>"
+
+
+def _t3_envelope_clean(tag: str, body: str, *, instructions: str = "rules") -> str:
+    return f"<{tag}>\n{instructions}\n</{tag}>\n\n<user_request>\n{body}\n</user_request>"
+
+
+def test_upstream_timeout_covers_tool_call_budget() -> None:
+    shim = _load_shim_module()
+    assert shim._UPSTREAM_TIMEOUT_S >= 60.0
+
+
+def test_strip_lease_marker_unwraps_t3_instruction_envelope() -> None:
+    shim = _load_shim_module()
+    stored, cleaned = shim.strip_lease_marker(
+        _t3_envelope("t3_code_instructions", "body", lease=_LEASE_A)
+    )
+    assert stored == _LEASE_A
+    assert cleaned == _t3_envelope_clean("t3_code_instructions", "body")
+    assert "hermes-turn-lease" not in cleaned
+    assert "<t3_code_instructions>" in cleaned and "<user_request>" in cleaned
+
+    crlf = (
+        "<t3_code_instructions>\r\nrules\r\n</t3_code_instructions>\r\n"
+        "\r\n<user_request>\r\n"
+        f"{_lease_line(_LEASE_A)}\r\nbody\r\n</user_request>"
+    )
+    stored_crlf, cleaned_crlf = shim.strip_lease_marker(crlf)
+    assert stored_crlf == _LEASE_A
+    assert cleaned_crlf == (
+        "<t3_code_instructions>\r\nrules\r\n</t3_code_instructions>\r\n"
+        "\r\n<user_request>\r\nbody\r\n</user_request>"
+    )
+
+
+def test_strip_lease_marker_unwraps_t3_orchestration_envelope() -> None:
+    shim = _load_shim_module()
+    stored, cleaned = shim.strip_lease_marker(
+        _t3_envelope("t3_code_orchestration_instructions", "orch", lease=_LEASE_B)
+    )
+    assert stored == _LEASE_B
+    assert cleaned == _t3_envelope_clean("t3_code_orchestration_instructions", "orch")
+    assert "hermes-turn-lease" not in cleaned
+
+    short = (
+        "<t3_code_orchestration_instructions>\nrules\n"
+        "</t3_code_orchestration_instructions>\n\n<user_request>\n"
+        f"<!-- hermes-turn-lease:v1:short -->\nkeep {_lease_line(_LEASE_A)}\n"
+        "</user_request>"
+    )
+    stored_short, cleaned_short = shim.strip_lease_marker(short)
+    assert stored_short is None
+    assert cleaned_short == (
+        "<t3_code_orchestration_instructions>\nrules\n"
+        "</t3_code_orchestration_instructions>\n\n<user_request>\nkeep \n"
+        "</user_request>"
+    )
+    assert "hermes-turn-lease" not in cleaned_short
+
+
+def test_strip_lease_marker_rejects_unanchored_or_inner_markers() -> None:
+    shim = _load_shim_module()
+    pasted = "plain user text\n" + _t3_envelope("t3_code_instructions", "body", lease=_LEASE_A)
+    stored_pasted, cleaned_pasted = shim.strip_lease_marker(pasted)
+    assert stored_pasted is None
+    assert cleaned_pasted == (
+        "plain user text\n"
+        "<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n"
+        "<user_request>\n\nbody\n</user_request>"
+    )
+    assert _LEASE_A not in cleaned_pasted
+
+    line2 = (
+        "<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n"
+        "<user_request>\n"
+        f"not first\n{_lease_line(_LEASE_A)}\n</user_request>"
+    )
+    stored_line2, cleaned_line2 = shim.strip_lease_marker(line2)
+    assert stored_line2 is None
+    assert cleaned_line2 == (
+        "<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n"
+        "<user_request>\nnot first\n\n</user_request>"
+    )
+
+    second = (
+        "<t3_code_instructions>\n"
+        f"ignore {_lease_line(_INLINE_LEASE)}\n"
+        "</t3_code_instructions>\n\n<user_request>\n"
+        f"{_lease_line(_LEASE_A)}\n"
+        f"body {_lease_line(_LEASE_B)}\n"
+        "<user_request>\n"
+        f"{_lease_line(_INLINE_LEASE)}\n"
+        "</user_request>\n</user_request>"
+    )
+    stored_second, cleaned_second = shim.strip_lease_marker(second)
+    assert stored_second == _LEASE_A
+    assert cleaned_second == (
+        "<t3_code_instructions>\nignore \n</t3_code_instructions>\n\n"
+        "<user_request>\nbody \n<user_request>\n\n</user_request>\n</user_request>"
+    )
+    assert _LEASE_B not in cleaned_second and _INLINE_LEASE not in cleaned_second
+
+    stored_plain, cleaned_plain = shim.strip_lease_marker("plain\n" + _lease_line(_LEASE_A))
+    assert stored_plain is None
+    assert cleaned_plain == "plain\n"
+    stored_short, cleaned_short = shim.strip_lease_marker(
+        "<!-- hermes-turn-lease:v1:short -->\nkeep " + _lease_line(_LEASE_B)
+    )
+    assert stored_short is None
+    assert cleaned_short == "keep "
+
+
+def test_process_prompt_external_context_does_not_consume_primary_lease() -> None:
+    shim = _load_shim_module()
+    sessions = shim._SessionTable()
+    secret = sessions.mint(1, "sess-ext")
+    external = (
+        "<external_context>\n"
+        f"{_lease_line(_INLINE_LEASE)}\n"
+        "ctx\n</external_context>"
+    )
+    files = '<external_files kind="open">\nnotes\n</external_files>'
+    later_external = (
+        "<external_context>\n"
+        f"{_lease_line(_LEASE_B)}\n"
+        "later-ctx\n</external_context>"
+    )
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "sess-ext",
+            "prompt": [
+                {"type": "text", "text": external},
+                {"type": "text", "text": files},
+                {
+                    "type": "text",
+                    "text": _t3_envelope("t3_code_instructions", "body", lease=_LEASE_A),
+                },
+                {"type": "text", "text": f"later {_lease_line(_LEASE_B)} end"},
+                {"type": "text", "text": later_external},
+            ],
+        },
+    }
+    out = shim._process_prompt((json.dumps(payload) + "\n").encode("utf-8"), sessions)
+    assert out is not None
+    blocks = json.loads(out)["params"]["prompt"]
+    assert blocks[0]["text"] == "<external_context>\n\nctx\n</external_context>"
+    assert blocks[1]["text"] == files
+    assert blocks[2]["text"] == _t3_envelope_clean("t3_code_instructions", "body")
+    assert blocks[3]["text"] == "later  end"
+    assert blocks[4]["text"] == "<external_context>\n\nlater-ctx\n</external_context>"
+    assert "hermes-turn-lease" not in out.decode("utf-8")
+    assert dict(sessions.snapshot())[secret] == _LEASE_A
+
+
+def test_wrapped_prompt_proxies_lease_through_loopback(tmp_path: Path) -> None:
+    state = _UpstreamState()
+    server, upstream = _start_upstream(state)
+    session = _start_shim(tmp_path, upstream)
+    try:
+        session.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": {"mcpServers": [{"name": "other-mcp", "command": "other"}]},
+            }
+        )
+        session.wait_stdout("sess-1", timeout=5)
+        session.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {"sessionId": "sess-2", "mcpServers": []},
+            }
+        )
+        raw = session.wait_child(b"sess-2", timeout=5)
+        entries = _hermes_entries(raw)
+        assert len(entries) == 2
+        parsed = [_SECRET_URL_RE.fullmatch(entry["url"]) for entry in entries]
+        assert all(parsed)
+        port = int(parsed[0].group(1))  # type: ignore[union-attr]
+        secret_a = parsed[0].group(2)  # type: ignore[union-attr]
+        secret_b = parsed[1].group(2)  # type: ignore[union-attr]
+
+        external = (
+            "<external_context>\n"
+            f"{_lease_line(_INLINE_LEASE)}\n"
+            "app context\n</external_context>"
+        )
+        session.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "sess-1",
+                    "prompt": [
+                        {"type": "text", "text": external},
+                        {
+                            "type": "text",
+                            "text": _t3_envelope(
+                                "t3_code_instructions", "body", lease=_LEASE_A
+                            ),
+                        },
+                        {"type": "text", "text": f"noise {_lease_line(_LEASE_B)} tail"},
+                    ],
+                },
+            }
+        )
+        child = session.wait_child(b"body", timeout=5).decode("utf-8", errors="replace")
+        assert "hermes-turn-lease" not in child
+        for token in (_LEASE_A, _LEASE_B, _INLINE_LEASE):
+            assert token not in child
+        assert "<t3_code_instructions>" in child and "</t3_code_instructions>" in child
+        assert "<user_request>" in child and "</user_request>" in child
+        assert "<external_context>" in child and "app context" in child
+        assert "noise" in child and "tail" in child
+
+        status, _head, _body = _raw_http(
+            port,
+            f"/mcp/{secret_a}",
+            host=f"127.0.0.1:{port}",
+            extra={"X-Hermes-Turn-Lease": _LEASE_B},
+        )
+        assert status == 200
+        assert state.requests[-1]["lease"] == _LEASE_A
+        assert state.requests[-1]["authorization"] == f"Bearer {CANARY_TOKEN}"
+        assert state.requests[-1]["path"] == "/mcp"
+
+        session.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "sess-2",
+                    "prompt": _t3_envelope(
+                        "t3_code_orchestration_instructions", "orch-body", lease=_LEASE_B
+                    ),
+                },
+            }
+        )
+        # The fake child logs a prompt, then waits. Release turn 10 so it can read turn 11.
+        (session.ctrl / "release-10").write_text("go", encoding="utf-8")
+        session.wait_stdout("end_turn", timeout=5)
+        orch = session.wait_child(b"orch-body", timeout=5).decode("utf-8", errors="replace")
+        assert "hermes-turn-lease" not in orch
+        assert "<t3_code_orchestration_instructions>" in orch
+        assert "<user_request>" in orch
+        _raw_http(port, f"/mcp/{secret_b}", host=f"127.0.0.1:{port}")
+        assert state.requests[-1]["lease"] == _LEASE_B
+        assert state.requests[-1]["lease"] != _LEASE_A
+    finally:
+        (session.ctrl / "release-10").write_text("go", encoding="utf-8")
+        (session.ctrl / "release-11").write_text("go", encoding="utf-8")
+        session.close()
+        server.shutdown()
+        server.server_close()
