@@ -73,7 +73,7 @@ hermes_tools_http:
 > - **Profile-aware paths:** `$HERMES_HOME` (the active Hermes profile home) governs where token files actually live (both `hermes-tools-tokens.json` and paired client tokens under `$HERMES_HOME/plugin-data/t3-provider/tokens/`).
 > - Always configure `audit_log_path` on gateway deployments so every authenticated call and rejected request is recorded in redacted JSONL (tokens, `Authorization` headers, and tool arguments are never logged).
 > - **Hot reload / `SIGHUP` behavior:** `hermes-tools-tokens.json` reloads automatically when its file `mtime`/size/inode changes, so `hermes t3 tools-token revoke <host>` takes effect immediately without restarting `hermes-gateway`. Sending `SIGHUP` to the gateway process also forces an immediate token-store reload (chaining with any existing `SIGHUP` handler when installed).
-> - Only the frozen 5-tool read-only allowlist (`skills_list`, `skill_view`, `web_search`, `web_extract`, `vision_analyze`) is ever exposed over HTTP. Destructive/local-filesystem tools (`terminal`, `read_file`, `write_file`, `memory`, `delegate_task`, `intercom`, `kanban_*`) are never mounted.
+> - The default HTTP surface stays the five Slice 1 tools (`web_search`, `web_extract`, `vision_analyze`, `skill_view`, `skills_list`). File and shell tools and `kanban_*` stay off HTTP. A remote peer still sees those five, including when the JSON flag is hand-edited. Local opt-in is in [Delegated MCP tools](../delegated-mcp-tools/usage.md).
 
 ## 4. Pair Hermes with Primary T3 (`hermes t3 pair`)
 
@@ -104,7 +104,7 @@ Mint a 256-bit random per-host Bearer token (plaintext is printed **once** on st
 ```bash
 # Provision a token and install it into a 0600 file owned by the T3 service user:
 hermes t3 tools-token create primary \
-  | sudo -u t3user install -m 0600 /dev/stdin /home/t3user/.config/t3/hermes-tools.token
+  | sudo -u t3user install -m 0600 /dev/stdin <USER_HOME>/.config/t3/hermes-tools.token
 
 # Optionally restrict a peer host to a subset of the 5 allowed tools:
 hermes t3 tools-token create peer-a --tools skills_list,skill_view \
@@ -112,7 +112,7 @@ hermes t3 tools-token create peer-a --tools skills_list,skill_view \
 
 # Rotate an existing active token atomically (replaces old hash immediately):
 hermes t3 tools-token create primary --force \
-  | sudo -u t3user install -m 0600 /dev/stdin /home/t3user/.config/t3/hermes-tools.token
+  | sudo -u t3user install -m 0600 /dev/stdin <USER_HOME>/.config/t3/hermes-tools.token
 
 # List non-secret token metadata (never prints hashes or tokens):
 hermes t3 tools-token list
@@ -135,7 +135,7 @@ Bundled helper assets live under `plugins/t3-provider/assets/`:
 ### Example wrapper setup
 
 1. Copy `plugins/t3-provider/assets/token-wrapper.sh.tmpl` to an executable script (e.g. `/usr/local/bin/t3-codex-hermes`) and replace:
-   - `__TOKEN_FILE__`: `/home/t3user/.config/t3/hermes-tools.token` (`0600`, owned by T3 user)
+   - `__TOKEN_FILE__`: `<USER_HOME>/.config/t3/hermes-tools.token` (`0600`, owned by T3 user)
    - `__REAL_BIN__`: absolute path to the real harness binary (e.g. `/usr/local/bin/codex`)
    - `__HERMES_TOOLS_URL__`: `http://YOUR_VPN_IP:8765/mcp` (or `https://hermes-tools.example.internal/mcp`)
 2. For ACP harnesses (`antigravity-hermes`, `grok-hermes`), wrap `acp_mcp_shim.py` with `HERMES_SHIM_REAL_BIN`, `HERMES_TOOLS_URL`, and `HERMES_TOOLS_TOKEN_FILE` set in the wrapper environment. Keep the wrapper basename matching what T3 expects (e.g. `agy` for Antigravity). Note that T3 isolates Antigravity OAuth profiles per `instanceId`, so sign in once to `antigravity-hermes` in T3 Settings before delegating turns to it. Because the ACP HTTP `mcpServers` schema carries the Bearer header on `session/new`, Antigravity CLI persists that header inside its own `0700` `userdata/providers/antigravity/<hash>/antigravity-acp/conversations/*.db` store (never in T3 `settings.json`, `statev2.sqlite`, or logs); keep that directory `0700` and revoke/rotate tokens with `hermes t3 tools-token revoke` if a host profile is ever exposed.
