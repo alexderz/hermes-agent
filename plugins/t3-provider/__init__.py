@@ -18,7 +18,7 @@ try:
     )
     from .cli import handle_t3_command, setup_t3_parser
     from .config import DEFAULT_PRIMARY_URL
-    from .runtime import close_t3_session, run_t3_delegated_turn
+    from .runtime import close_t3_session, run_t3_delegated_turn, t3_lease_host_id
 except ImportError:  # pragma: no cover - direct / standalone import
     from catalog import (  # type: ignore[no-redef]
         T3_ACCOUNT_CARD,
@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover - direct / standalone import
     )
     from cli import handle_t3_command, setup_t3_parser  # type: ignore[no-redef]
     from config import DEFAULT_PRIMARY_URL  # type: ignore[no-redef]
-    from runtime import close_t3_session, run_t3_delegated_turn  # type: ignore[no-redef]
+    from runtime import close_t3_session, run_t3_delegated_turn, t3_lease_host_id  # type: ignore[no-redef]
 
 __all__ = [
     "T3_API_MODE",
@@ -73,6 +73,7 @@ def register(ctx: Any) -> None:
         refuses_checkpoint_required=True,
         background_review_fallback_mode=None,
         close_session=close_t3_session,
+        lease_host_id=t3_lease_host_id,
     )
     ctx.register_delegated_runtime(spec)
 

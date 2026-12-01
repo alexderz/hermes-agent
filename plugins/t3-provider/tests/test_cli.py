@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import logging
 import stat
 import sys
 import time
@@ -383,3 +384,261 @@ def test_status_scrubs_url_userinfo_in_peer_urls(tmp_path: Path, monkeypatch: py
         "https://t3-peer.example.internal:8443/rpc",
         {"url": "https://t3-peer-2.example.internal"},
     ]
+
+
+from agent.transports.hermes_tools_http import SESSION_TOOL_ORDER
+
+_ELEVEN = list(SESSION_TOOL_ORDER)
+
+
+def _patch_live_and_cli_config(monkeypatch: pytest.MonkeyPatch, raw: dict[str, Any]) -> None:
+    monkeypatch.setattr(t3_cli, "load_config", lambda: raw)
+    import hermes_cli.config as hermes_config
+
+    monkeypatch.setattr(hermes_config, "load_config", lambda: raw)
+
+
+def _tools_store(hermes_home: Path) -> Path:
+    return hermes_home / "plugin-data" / "t3-provider" / "hermes-tools-tokens.json"
+
+
+def _read_host_row(hermes_home: Path, host_id: str) -> dict[str, Any]:
+    data = json.loads(_tools_store(hermes_home).read_text(encoding="utf-8"))
+    if isinstance(data.get("hosts"), dict) and "sha256" not in data["hosts"]:
+        data = data["hosts"]
+    row = data[host_id]
+    assert isinstance(row, dict)
+    return row
+
+
+def _local_primary_config() -> dict[str, Any]:
+    return {
+        "t3_provider": {
+            "primary_url": "http://127.0.0.1:3773",
+            "local_host_alias": "primary",
+        }
+    }
+
+
+def test_allow_session_leases_refuses_non_local_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    raw = {
+        "t3_provider": {
+            "primary_url": "http://192.0.2.1:3773",
+            "local_host_alias": "primary",
+            "hosts": {"peer": {"url": "http://127.0.0.1:3773", "local": False}},
+        }
+    }
+    _patch_live_and_cli_config(monkeypatch, raw)
+    store = _tools_store(hermes_home)
+    store.parent.mkdir(parents=True)
+    store.write_text("{}\n", encoding="utf-8")
+    before = store.read_bytes()
+
+    rc_peer = _run_cli(["tools-token", "create", "peer", "--allow-session-leases"])
+    captured = capsys.readouterr()
+    assert rc_peer != 0
+    assert "session leases require a local host" in captured.err
+    assert store.read_bytes() == before
+
+    rc_unknown = _run_cli(["tools-token", "create", "unknown-host", "--allow-session-leases"])
+    captured = capsys.readouterr()
+    assert rc_unknown != 0
+    assert "session leases require a local host" in captured.err
+    assert store.read_bytes() == before
+
+
+def test_tools_token_refuses_stdio_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    _patch_live_and_cli_config(monkeypatch, _local_primary_config())
+
+    rc_create = _run_cli(["tools-token", "create", "stdio"])
+    assert rc_create != 0
+    assert "stdio" in capsys.readouterr().err
+    assert not _tools_store(hermes_home).exists()
+
+    rc_update = _run_cli(["tools-token", "update", "stdio", "--no-allow-session-leases"])
+    assert rc_update != 0
+    assert "stdio" in capsys.readouterr().err
+    assert not _tools_store(hermes_home).exists()
+
+
+def test_create_allow_session_leases_stores_eleven_tools_and_audits_without_plaintext(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    _patch_live_and_cli_config(monkeypatch, _local_primary_config())
+
+    with caplog.at_level(logging.INFO, logger="hermes.tools_http.audit"):
+        rc = _run_cli(["tools-token", "create", "primary", "--allow-session-leases"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    plaintext = captured.out.strip()
+    assert plaintext
+    assert plaintext not in captured.err
+    row = _read_host_row(hermes_home, "primary")
+    assert row["local"] is True
+    assert row["allow_session_leases"] is True
+    assert row["session_allowed_tools"] == _ELEVEN
+    assert plaintext not in _tools_store(hermes_home).read_text(encoding="utf-8")
+    assert "sha256" in row
+    assert "token_create" in caplog.text
+    assert plaintext not in caplog.text
+
+    sibling = {
+        "t3_provider": {
+            "primary_url": "http://127.0.0.1:3773",
+            "local_host_alias": "primary",
+            "hosts": {"sibling": {"url": "http://127.0.0.1:3999", "local": True}},
+        }
+    }
+    _patch_live_and_cli_config(monkeypatch, sibling)
+    rc_sib = _run_cli(["tools-token", "create", "sibling", "--allow-session-leases"])
+    assert rc_sib == 0
+    capsys.readouterr()
+    sib_row = _read_host_row(hermes_home, "sibling")
+    assert sib_row["local"] is True
+    assert sib_row["allow_session_leases"] is True
+    assert sib_row["session_allowed_tools"] == _ELEVEN
+
+
+def test_session_tools_subset_is_canonical_and_unknown_names_do_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    _patch_live_and_cli_config(monkeypatch, _local_primary_config())
+
+    rc = _run_cli(
+        ["tools-token", "create", "primary", "--allow-session-leases", "--session-tools", "todo_list,memory,memory"]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    row = _read_host_row(hermes_home, "primary")
+    assert row["session_allowed_tools"] == ["memory", "todo_list"]
+    before = _tools_store(hermes_home).read_bytes()
+
+    rc_unknown = _run_cli(
+        ["tools-token", "create", "other", "--allow-session-leases", "--session-tools", "no_such_tool"]
+    )
+    assert rc_unknown != 0
+    capsys.readouterr()
+    assert _tools_store(hermes_home).read_bytes() == before
+    assert "other" not in json.loads(_tools_store(hermes_home).read_text(encoding="utf-8"))
+
+    rc_empty = _run_cli(
+        ["tools-token", "create", "other", "--allow-session-leases", "--session-tools", ","]
+    )
+    assert rc_empty != 0
+    capsys.readouterr()
+    assert _tools_store(hermes_home).read_bytes() == before
+
+
+def test_update_allow_session_leases_fills_empty_tool_list_and_rollback_keeps_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    _patch_live_and_cli_config(monkeypatch, _local_primary_config())
+
+    rc = _run_cli(["tools-token", "create", "primary"])
+    assert rc == 0
+    created = capsys.readouterr().out.strip()
+    row = _read_host_row(hermes_home, "primary")
+    digest = row["sha256"]
+    assert row["session_allowed_tools"] == []
+    assert row["allow_session_leases"] is False
+
+    rc_upd = _run_cli(["tools-token", "update", "primary", "--allow-session-leases"])
+    assert rc_upd == 0
+    updated_out = capsys.readouterr().out
+    assert created not in updated_out
+    row = _read_host_row(hermes_home, "primary")
+    assert row["allow_session_leases"] is True
+    assert row["session_allowed_tools"] == _ELEVEN
+    assert row["sha256"] == digest
+    assert row["local"] is True
+
+    rc_off = _run_cli(["tools-token", "update", "primary", "--no-allow-session-leases"])
+    assert rc_off == 0
+    capsys.readouterr()
+    row = _read_host_row(hermes_home, "primary")
+    assert row["allow_session_leases"] is False
+    assert row["sha256"] == digest
+
+    remote = {
+        "t3_provider": {
+            "primary_url": "http://192.0.2.1:3773",
+            "local_host_alias": "primary",
+            "hosts": {"peer": {"url": "http://127.0.0.1:3999", "local": False}},
+        }
+    }
+    _patch_live_and_cli_config(monkeypatch, remote)
+    rc_peer = _run_cli(["tools-token", "create", "peer"])
+    assert rc_peer == 0
+    capsys.readouterr()
+    peer = _read_host_row(hermes_home, "peer")
+    peer_digest = peer["sha256"]
+    rc_peer_off = _run_cli(["tools-token", "update", "peer", "--no-allow-session-leases"])
+    assert rc_peer_off == 0
+    capsys.readouterr()
+    peer = _read_host_row(hermes_home, "peer")
+    assert peer["allow_session_leases"] is False
+    assert peer["sha256"] == peer_digest
+
+    before = _tools_store(hermes_home).read_bytes()
+    rc_refuse = _run_cli(["tools-token", "update", "peer", "--allow-session-leases"])
+    assert rc_refuse != 0
+    assert "session leases require a local host" in capsys.readouterr().err
+    assert _tools_store(hermes_home).read_bytes() == before
+
+
+def test_tools_token_list_prints_lease_fields_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    _patch_live_and_cli_config(monkeypatch, _local_primary_config())
+    rc = _run_cli(["tools-token", "create", "primary", "--allow-session-leases", "--session-tools", "todo_list"])
+    assert rc == 0
+    plaintext = capsys.readouterr().out.strip()
+
+    rc_text = _run_cli(["tools-token", "list"])
+    assert rc_text == 0
+    text = capsys.readouterr().out
+    for field in (
+        "primary",
+        "created=",
+        "revoked=",
+        "allowed_tools=",
+        "local=",
+        "allow_session_leases=",
+        "session_allowed_tools=",
+        "todo_list",
+    ):
+        assert field in text
+    assert "sha256" not in text
+    assert plaintext not in text
+
+    rc_json = _run_cli(["tools-token", "list", "--json"])
+    assert rc_json == 0
+    raw = capsys.readouterr().out
+    assert "sha256" not in raw
+    assert plaintext not in raw
+    entries = json.loads(raw)
+    assert entries[0]["host_id"] == "primary"
+    assert entries[0]["local"] is True
+    assert entries[0]["allow_session_leases"] is True
+    assert entries[0]["session_allowed_tools"] == ["todo_list"]
+    assert "token" not in entries[0]
+    assert "sha256" not in entries[0]
