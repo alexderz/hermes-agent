@@ -54,11 +54,11 @@ export function inboundMessageId(body: string): string | null {
   return header ? (MESSAGE_ID_RE.exec(header)?.[1] ?? null) : null
 }
 
-/** The sender asked for nothing back, so the next turn is for the human, not a reply to them. */
-export function inboundForbidsReply(body: string): boolean {
-  const header = headerLine(body)
+/** A turn sent a reply back only when it has a `[REPLY <id>]` block for that frame. */
+export function turnSentReply(parts: unknown, inboundBody: string): boolean {
+  const id = inboundMessageId(inboundBody)
 
-  return !!header && header.includes(NO_REPLY_LABEL)
+  return id !== null && replyBlock(textParts(parts).join('\n'), id) !== null
 }
 
 /** True when the reply row should show a gist instead of today's "Replied to" row. */

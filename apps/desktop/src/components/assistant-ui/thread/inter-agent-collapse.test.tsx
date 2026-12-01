@@ -146,19 +146,18 @@ describe('inter-agent collapse gate', () => {
     expect(screen.queryByText('show reply')).toBeNull()
   })
 
-  it('still collapses the reply to an unsolicited delivery (dispatch went to another teammate)', async () => {
+  it('keeps an unsolicited delivery with no reply block in the chat', async () => {
     render(
       <Harness messages={[dispatch('a0', 'scribe'), user('u2', DELIVERY), assistant('a1', 'build is green', false)]} />
     )
 
-    expect(await screen.findByText(/Replied to/)).toBeTruthy()
-    expect(screen.getByText('show reply')).toBeTruthy()
+    expect(await screen.findByText('build is green')).toBeTruthy()
+    expect(screen.queryByText(/Replied to/)).toBeNull()
   })
 
-  it('collapses the reply to a LATER unsolicited delivery from a teammate dispatched to earlier', async () => {
-    // One dispatch exempts only the answer that follows it. Turns later, the
-    // same teammate messages in on its own — that exchange had no dispatch,
-    // so the deliberate fold (#85884) must still apply.
+  it('keeps a later unsolicited note with no reply block in the chat', async () => {
+    // A later note from the same teammate, with no reply block, stays in the chat.
+    // The fold applies only to a turn that sent `[REPLY <id>]` back.
     render(
       <Harness
         messages={[
@@ -174,16 +173,17 @@ describe('inter-agent collapse gate', () => {
       />
     )
 
-    expect(await screen.findByText(/Replied to/)).toBeTruthy()
-    expect(screen.getAllByText(/Replied to/)).toHaveLength(1)
-    expect(screen.getByText('show reply')).toBeTruthy()
+    expect(await screen.findByText('on it, checking the build')).toBeTruthy()
+    expect(screen.queryByText(/Replied to/)).toBeNull()
+    expect(screen.queryByText('show reply')).toBeNull()
   })
 
-  it('collapses a settled reply to an inter-agent delivery', async () => {
+  it('keeps a delivery with no reply block in the chat', async () => {
     render(<Harness messages={[user('u1', DELIVERY), assistant('a1', 'build is green', false)]} />)
 
-    expect(await screen.findByText(/Replied to/)).toBeTruthy()
-    expect(screen.getByText('show reply')).toBeTruthy()
+    expect(await screen.findByText('build is green')).toBeTruthy()
+    expect(screen.queryByText(/Replied to/)).toBeNull()
+    expect(screen.queryByText('show reply')).toBeNull()
   })
 
   it('does NOT collapse while that reply is still streaming', async () => {
@@ -242,8 +242,8 @@ describe('inter-agent collapse gate', () => {
     expect(summaryText(container).some(text => text.includes('All green.'))).toBe(true)
   })
 
-  it("shows the last text part's first sentence when there is no matching block", async () => {
-    const { container } = render(
+  it('shows the whole turn when no reply block was sent', async () => {
+    render(
       <Harness
         messages={[
           user('u1', frame('reply requested')),
@@ -256,12 +256,10 @@ describe('inter-agent collapse gate', () => {
       />
     )
 
-    expect(await screen.findByText('The build is green.')).toBeTruthy()
-    const summaries = summaryText(container)
-
-    expect(summaries.some(text => text.includes('The build is green.'))).toBe(true)
-    expect(summaries.some(text => text.includes('I will look first'))).toBe(false)
-    expect(summaries.some(text => text.includes('Thinking about the old plan'))).toBe(false)
+    expect(await screen.findByText('The build is green. Extra follows.')).toBeTruthy()
+    expect(screen.getByText('I will look first. Not this.')).toBeTruthy()
+    expect(screen.queryByText(/Replied to/)).toBeNull()
+    expect(screen.queryByText('show reply')).toBeNull()
   })
 
   it('shows No reply for a silent block and for an empty reply', async () => {
@@ -280,8 +278,8 @@ describe('inter-agent collapse gate', () => {
 
     render(<Harness messages={[user('u1', frame('reply requested')), assistant('a1', '', false)]} />)
 
-    expect(await screen.findByText('No reply')).toBeTruthy()
-    expect(screen.queryByText('show reply')).toBeNull()
+    expect(screen.queryByText('No reply')).toBeNull()
+    expect(screen.queryByText(/Replied to/)).toBeNull()
   })
 
   it('shows the human report after a no-reply-needed delivery', async () => {
@@ -299,8 +297,8 @@ describe('inter-agent collapse gate', () => {
     expect(screen.queryByText('show reply')).toBeNull()
   })
 
-  it('leaves the row after an ask frame unchanged', async () => {
-    const { container } = render(
+  it('shows an ask that was not sent back as a reply block', async () => {
+    render(
       <Harness
         messages={[
           user(
@@ -312,9 +310,9 @@ describe('inter-agent collapse gate', () => {
       />
     )
 
-    expect(await screen.findByText(/Replied to/)).toBeTruthy()
-    expect(screen.getByText('show reply')).toBeTruthy()
-    expect(summaryText(container).some(text => text.includes('Yes, 22:00 still holds'))).toBe(false)
+    expect(await screen.findByText('Yes, 22:00 still holds. I checked the calendar.')).toBeTruthy()
+    expect(screen.queryByText(/Replied to/)).toBeNull()
+    expect(screen.queryByText('show reply')).toBeNull()
   })
 
   it("keeps today's reply row for a bot message whose body starts with a curly quote", async () => {
@@ -327,9 +325,9 @@ describe('inter-agent collapse gate', () => {
       />
     )
 
-    expect(await screen.findByText(/Replied to/)).toBeTruthy()
-    expect(screen.getByText('show reply')).toBeTruthy()
-    expect(screen.queryByText('▸')).toBeNull()
+    expect(await screen.findByText('The build is green. I checked.')).toBeTruthy()
+    expect(screen.queryByText(/Replied to/)).toBeNull()
+    expect(screen.queryByText('show reply')).toBeNull()
   })
 
   it('does not collapse a streaming reply to an intercom frame', async () => {

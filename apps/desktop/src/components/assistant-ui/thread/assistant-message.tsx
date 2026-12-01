@@ -24,7 +24,7 @@ import { useSessionView } from '@/app/chat/session-view'
 import { SETTINGS_ROUTE } from '@/app/routes'
 import { useBillingApi } from '@/app/settings/billing/api'
 import { dispatchedTo } from '@/components/assistant-ui/thread/agent-delivery'
-import { inboundForbidsReply, inboundMessageId, replyGist, showReplyGist } from '@/components/assistant-ui/thread/agent-gist'
+import { inboundMessageId, replyGist, showReplyGist, turnSentReply } from '@/components/assistant-ui/thread/agent-gist'
 import { ChangedFilesCard } from '@/components/assistant-ui/thread/changed-files-card'
 import {
   contentHasVisibleText,
@@ -133,17 +133,10 @@ interface AssistantMessageProps {
 }
 
 export const AssistantMessage: FC<AssistantMessageProps> = props => {
-  // A reply to an inter-agent delivery is part of that exchange, not part of
-  // the human conversation — collapse it under a compact notice ("Reply to
-  // <sender>", expandable), mirroring the sender-side notice the previous
-  // user message already renders as. Grok-bots parity: the transcript shows
-  // events; the texts are one click away. Detection: the immediately
-  // preceding user message matches AGENT_MESSAGE_RE — UNLESS that delivery
-  // answers a `message_agent` dispatch this bot itself sent to the sender
-  // earlier in the thread. Seen from the dispatching bot, the inbound row is
-  // the teammate's answer and the next assistant message is the report to
-  // the human (#114629); folding it hid the substance of the turn behind a
-  // "Replied to" row nothing was ever sent through.
+  // A reply to an inter-agent delivery collapses only when this turn sent a
+  // `[REPLY <id>]` block for that delivery. No block means nothing was sent
+  // back, so the turn stays in the chat. Guessing from the header ("no reply
+  // needed", "reply requested") hid reports that were for the reader.
   const interAgentSender = useAuiState(s => {
     const messages = s.thread.messages
 
@@ -160,14 +153,7 @@ export const AssistantMessage: FC<AssistantMessageProps> = props => {
         const text = messageContentText(prev.content as never).trim()
         const match = AGENT_MESSAGE_RE.exec(text)
 
-        if (!match) {
-          return null
-        }
-
-        // "no reply needed" means this turn is the report to the human. Folding
-        // it hid that report behind "Replied to <sender>" even though nothing
-        // went back.
-        if (inboundForbidsReply(text)) {
+        if (!match || !turnSentReply(s.message.content, text)) {
           return null
         }
 
