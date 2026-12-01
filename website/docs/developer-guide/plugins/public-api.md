@@ -245,6 +245,18 @@ with a name allows that one name only.
 | `agent.transports.hermes_tools_http` | `update_host_token` | authenticated hermes-tools Streamable HTTP token store (agent/transports/hermes_tools_http.py) |
 | `agent.transports.hermes_tools_http` | `revoke_host_token` | authenticated hermes-tools Streamable HTTP token store (agent/transports/hermes_tools_http.py) |
 | `agent.transports.hermes_tools_http` | `list_host_tokens` | authenticated hermes-tools Streamable HTTP token store (agent/transports/hermes_tools_http.py) |
+| `agent.transports.delegated_mcp_uds` | `acquire_listener` | delegated MCP Unix-socket bridge (agent/transports/delegated_mcp_uds.py) |
+| `agent.transports.delegated_mcp_uds` | `release_listener` | delegated MCP Unix-socket bridge (agent/transports/delegated_mcp_uds.py) |
+| `agent.transports.delegated_mcp_uds` | `register_child` | delegated MCP Unix-socket bridge (agent/transports/delegated_mcp_uds.py) |
+| `agent.transports.delegated_mcp_uds` | `unregister_child` | delegated MCP Unix-socket bridge (agent/transports/delegated_mcp_uds.py) |
+| `agent.transports.delegated_mcp_uds` | `bridge_path` | delegated MCP Unix-socket bridge (agent/transports/delegated_mcp_uds.py) |
+| `agent.delegated_mcp_scope` | `derive_caller_kind` | delegated MCP caller kind (agent/delegated_mcp_scope.py) |
+| `agent.transports.hermes_tools_mcp_server` | `HERMES_TOOLS_MCP_SERVER_NAME` | hermes-tools stdio MCP server name (agent/transports/hermes_tools_mcp_server.py) |
+| `tools.approval` | `is_approval_bypass_active` | tool approval bypass, request, and command guards (tools/approval.py) |
+| `tools.approval` | `request_tool_approval` | tool approval bypass, request, and command guards (tools/approval.py) |
+| `tools.approval` | `check_all_command_guards` | tool approval bypass, request, and command guards (tools/approval.py) |
+| `tools.thread_context` | `propagate_context_to_thread` | propagate turn context onto a worker thread (tools/thread_context.py) |
+| `gateway.session_finite` | `finite_turn_required` | gateway finite-turn flag (gateway/session_finite.py) |
 
 ## Attaching to the profile's owner
 

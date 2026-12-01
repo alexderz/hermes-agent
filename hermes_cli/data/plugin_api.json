@@ -363,6 +363,48 @@
         "agent.transports.hermes_tools_http:revoke_host_token",
         "agent.transports.hermes_tools_http:list_host_tokens"
       ]
+    },
+    {
+      "source": "delegated MCP Unix-socket bridge (agent/transports/delegated_mcp_uds.py)",
+      "entries": [
+        "agent.transports.delegated_mcp_uds:acquire_listener",
+        "agent.transports.delegated_mcp_uds:release_listener",
+        "agent.transports.delegated_mcp_uds:register_child",
+        "agent.transports.delegated_mcp_uds:unregister_child",
+        "agent.transports.delegated_mcp_uds:bridge_path"
+      ]
+    },
+    {
+      "source": "delegated MCP caller kind (agent/delegated_mcp_scope.py)",
+      "entries": [
+        "agent.delegated_mcp_scope:derive_caller_kind"
+      ]
+    },
+    {
+      "source": "hermes-tools stdio MCP server name (agent/transports/hermes_tools_mcp_server.py)",
+      "entries": [
+        "agent.transports.hermes_tools_mcp_server:HERMES_TOOLS_MCP_SERVER_NAME"
+      ]
+    },
+    {
+      "source": "tool approval bypass, request, and command guards (tools/approval.py)",
+      "entries": [
+        "tools.approval:is_approval_bypass_active",
+        "tools.approval:request_tool_approval",
+        "tools.approval:check_all_command_guards"
+      ]
+    },
+    {
+      "source": "propagate turn context onto a worker thread (tools/thread_context.py)",
+      "entries": [
+        "tools.thread_context:propagate_context_to_thread"
+      ]
+    },
+    {
+      "source": "gateway finite-turn flag (gateway/session_finite.py)",
+      "entries": [
+        "gateway.session_finite:finite_turn_required"
+      ]
     }
   ]
 }
