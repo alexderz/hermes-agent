@@ -287,6 +287,60 @@ describe('ordinary fresh send', () => {
     h.dispose()
   }, 30_000)
 
+  it('finalizes a leftover pending assistant above a prompt the page already stored', async () => {
+    // The stored prompt is already on screen. A pending bubble above it is not
+    // this send's reply, whether or not it is still the stream target.
+    for (const streamId of ['assistant-old', null] as const) {
+      $sessionStates.set({})
+      setMessages([])
+      clearInFlightTurnJournal(STORED)
+
+      const h = mount()
+
+      h.update(state => ({
+        ...state,
+        busy: false,
+        awaitingResponse: false,
+        streamId,
+        messages: [
+          {
+            id: 'assistant-old',
+            role: 'assistant',
+            pending: true,
+            parts: [text('older reply')],
+            timestamp: 1
+          },
+          { id: 'row-9', role: 'user', submissionId: 'sub-fresh', rowId: 9, parts: [text(PROMPT)], timestamp: 2 }
+        ]
+      }))
+
+      await h.submit()
+
+      const seeded = h.state().messages
+      const older = seeded.find(message => message.id === 'assistant-old')
+
+      expect(
+        seeded.filter(message => message.role === 'user' && chatMessageText(message).includes(PROMPT)),
+        dump(seeded)
+      ).toHaveLength(1)
+      expect(older?.pending, `${String(streamId)} ${dump(seeded)}`).toBe(false)
+      expect(h.state().streamId).toBeNull()
+
+      await h.send('message.start', { turn_id: 'turn-fresh' })
+      await h.send('reasoning.delta', { text: THINKING })
+      await h.send('tool.start', { name: 'terminal', tool_id: TOOL })
+      await h.send('message.delta', { text: NARRATION })
+      await flush()
+
+      const messages = h.state().messages
+
+      expectPromptAboveReply(messages, PROMPT)
+      expect(chatMessageText(messages.find(message => message.id === 'assistant-old')!)).not.toContain(NARRATION)
+      expect(messages.find(message => message.id === 'assistant-old')?.pending).toBe(false)
+      h.dispose()
+    }
+  }, 30_000)
+
   it('keeps the running turn above a queued follow-up that has not started', async () => {
     const h = mount()
 

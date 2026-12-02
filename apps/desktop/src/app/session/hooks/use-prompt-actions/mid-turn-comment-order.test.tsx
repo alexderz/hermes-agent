@@ -173,7 +173,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-it('interrupt accepted as queued leaves later text, tools, and thinking above the comment', async () => {
+it('interrupt accepted as queued paints later text, tools, and thinking below the comment', async () => {
   redirectStatus = 'queued'
   const h = mount()
 
@@ -189,7 +189,7 @@ it('interrupt accepted as queued leaves later text, tools, and thinking above th
   h.dispose()
 }, 30_000)
 
-it('steer accepted as redirected leaves later text, tools, and thinking above the comment', async () => {
+it('steer accepted as redirected paints later text, tools, and thinking below the comment', async () => {
   redirectStatus = 'redirected'
   const h = mount()
 

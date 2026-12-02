@@ -286,6 +286,50 @@ describe('a refresh that lands while the latest prompt is still local', () => {
       expect(commentAt, roles(merged)).toBeLessThan(replyAt)
       expect(commentAt, roles(merged)).toBeLessThan(thinkingAt)
     })
+
+    it('keeps an unstarted queued follow-up below the running turn when a later tool id is already stored', () => {
+      // The queued row has not started. A segment drawn under it still belongs
+      // to the running turn, so a refresh must not lift the follow-up above the
+      // stored assistant that carries that tool call.
+      const queuedId = 'user-queued-order-runtime'
+
+      const window: ChatMessage[] = [
+        ...toChatMessages(history),
+        optimistic('user-sub-live', PROMPT),
+        optimistic(queuedId, 'next question'),
+        {
+          id: 'assistant-stream-under-queue',
+          role: 'assistant',
+          pending: true,
+          parts: [
+            {
+              type: 'tool-call',
+              toolCallId: 'live-1',
+              toolName: 'terminal',
+              args: { command: 'echo' } as never,
+              argsText: '{"command":"echo"}',
+              result: 'ok'
+            }
+          ]
+        }
+      ]
+
+      const page = toChatMessages([narration(14, NARRATION, 'live-1', THINKING), tool(15, 'live-1')])
+
+      const merged = refresh(page, window)
+      const queuedAt = merged.findIndex(message => message.id === queuedId)
+
+      const replyAt = merged.findIndex(
+        message =>
+          message.role === 'assistant' &&
+          !message.id.startsWith('assistant-stream-') &&
+          message.parts.some(part => part.type === 'tool-call' && part.toolCallId === 'live-1')
+      )
+
+      expect(queuedAt, roles(merged)).toBeGreaterThanOrEqual(0)
+      expect(replyAt, roles(merged)).toBeGreaterThanOrEqual(0)
+      expect(queuedAt, roles(merged)).toBeGreaterThan(replyAt)
+    })
   })
 
   describe.each(Object.entries(compositions))('positive control through %s', (_label, refresh) => {

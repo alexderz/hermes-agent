@@ -619,6 +619,12 @@ function durableFoldCoversLiveResponse(folds: ChatMessage[], live: ChatMessage):
  *  rows that carry its tool calls. Those rows are the reply, so the prompt belongs
  *  immediately above the first of them, not after the page. */
 function anchorForUnmatchedPrompt(merged: ChatMessage[], previous: ChatMessage[], prompt: ChatMessage): number {
+  // An unstarted queued follow-up is the next turn. Tool rows drawn under it
+  // still belong to the running turn, so this prompt must not jump above them.
+  if (prompt.id.startsWith('user-queued-') && prompt.queuedTurnStarted !== true) {
+    return -1
+  }
+
   const promptAt = previous.indexOf(prompt)
 
   if (promptAt < 0) {

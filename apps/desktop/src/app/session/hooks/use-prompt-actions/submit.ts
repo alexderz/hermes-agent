@@ -634,6 +634,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             const liveStreamAt =
               state.streamId === null ? -1 : state.messages.findIndex(message => message.id === state.streamId)
 
+            // Only a reply already streaming under this prompt stays pending.
+            // A leftover bubble above the prompt (or a stream that already
+            // ended) must settle, or it keeps spinning until reload.
+            const keepLiveReply = listedPromptAt >= 0 && liveStreamAt > listedPromptAt
+
             return {
               ...state,
               // A fresh user message may never land after a still-pending
@@ -647,7 +652,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               // is typed hidden by the gateway, so resume stays bubble-free.
               messages:
                 listedPromptAt >= 0
-                  ? state.messages
+                  ? keepLiveReply
+                    ? state.messages
+                    : finalizeInterruptedMessages(state.messages, state.streamId)
                   : options?.displayKind === 'hidden'
                     ? finalizeInterruptedMessages(state.messages, state.streamId)
                     : [...finalizeInterruptedMessages(state.messages, state.streamId), buildUserMessage()],
@@ -657,7 +664,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               sawAssistantPayload: false,
               // Keep the stream only when it is already the reply under this
               // prompt. Any older bubble must not take the next delta.
-              streamId: listedPromptAt >= 0 && liveStreamAt > listedPromptAt ? state.streamId : null,
+              streamId: keepLiveReply ? state.streamId : null,
               // Fresh submit = new turn — clear any leftover interrupt flag, else
               // mutateStream/completeAssistantMessage drop every delta of this turn
               // (what made drained-after-interrupt sends go silent).

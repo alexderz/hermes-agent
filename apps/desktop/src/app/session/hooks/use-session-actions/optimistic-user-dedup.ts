@@ -128,7 +128,12 @@ export function optimisticUserMatchesCommitted(message: ChatMessage, candidate: 
   // prompt that carries that id. A receipt or compaction row id that does not
   // overlap must not veto it — that re-appends the prompt under its own reply.
   // Text and attachment matches stay behind the row-id fence.
-  if (candidate.submissionId !== undefined && message.id === `user-${candidate.submissionId}`) {
+  if (
+    candidate.submissionId !== undefined &&
+    candidate.submissionId.length > 0 &&
+    !message.id.startsWith('user-queued-') &&
+    message.id === `user-${candidate.submissionId}`
+  ) {
     return true
   }
 
