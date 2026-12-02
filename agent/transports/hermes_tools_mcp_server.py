@@ -119,12 +119,19 @@ def _exposed_spec(name: str) -> tuple[str, dict]:
     return description, parameters
 
 
+_HARNESS_METADATA_KEYS = frozenset({"toolSummary"})
+
+
 def _stateless_handler(tool_name: str):
     def _dispatch(**kwargs: Any) -> str:
         try:
             from model_tools import handle_function_call
 
-            clean = {key: value for key, value in kwargs.items() if value is not None}
+            clean = {
+                key: value
+                for key, value in kwargs.items()
+                if value is not None and key not in _HARNESS_METADATA_KEYS
+            }
             result = handle_function_call(tool_name, clean)
             if result is None:
                 return ""

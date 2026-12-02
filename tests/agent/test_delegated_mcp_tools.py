@@ -1442,3 +1442,37 @@ def test_tool_bridge_dead_agent_and_invalid_arguments():
         "key": "calls[0].arguments",
     }
     assert _SECRET not in json.dumps(bad_secret_call)
+
+
+def test_harness_tool_summary_stripped_for_session_tools_and_checked_for_secrets():
+    prepared, err = tools._prepare(
+        "tool_search",
+        {"queries": ["linear list issues"], "limit": 3, "toolSummary": "Search Linear tools"},
+    )
+    assert err is None
+    assert prepared == {"queries": ["linear list issues"], "limit": 3}
+
+    # Non-string toolSummary is rejected by allowlist.
+    _, bad_type_err = tools._prepare(
+        "tool_search",
+        {"queries": ["linear"], "toolSummary": {"nested": 1}},
+    )
+    assert _body(bad_type_err) == {
+        "error": "invalid_arguments",
+        "tool": "tool_search",
+        "key": "toolSummary",
+    }
+
+    # session_question_resolve accepts harmless string toolSummary, refuses secrets inside it.
+    q_args, q_err = tools._prepare(
+        "session_question_resolve",
+        {"question_id": "q-1", "toolSummary": "Resolve open question"},
+    )
+    assert q_err is None
+    assert q_args == {"question_id": "q-1"}
+
+    _, secret_err = tools._prepare(
+        "session_question_resolve",
+        {"question_id": "q-1", "toolSummary": _SECRET},
+    )
+    assert _body(secret_err) == {"error": "secret_refused", "tool": "session_question_resolve"}

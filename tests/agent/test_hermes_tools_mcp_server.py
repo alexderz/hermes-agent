@@ -395,3 +395,19 @@ def test_bridge_exposes_compact_tool_search_describe_call(monkeypatch, _hermetic
         for _ in range(4):
             uds.release_listener()
         uds.unregister_child(agent)
+
+
+def test_stateless_handler_strips_harness_tool_summary(monkeypatch):
+    import agent.transports.hermes_tools_mcp_server as server_mod
+
+    seen = []
+
+    def _fake_handle(name, args):
+        seen.append((name, dict(args)))
+        return json.dumps({"ok": True})
+
+    monkeypatch.setattr("model_tools.handle_function_call", _fake_handle)
+    handler = server_mod._stateless_handler("skill_view")
+    out = handler(name="grok", toolSummary="View grok skill")
+    assert json.loads(out) == {"ok": True}
+    assert seen == [("skill_view", {"name": "grok"})]
