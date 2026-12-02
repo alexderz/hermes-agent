@@ -105,10 +105,10 @@ def test_gateway_errors_do_not_assign(db):
 
 def test_discover_reports_gateway_down_without_creating(db):
     seed_starter_roles()
-    result = create_tagged_session("project-owner", "Owner chat")
+    result = create_tagged_session("owner", "Owner chat")
     assert result == {"ok": False, "error": GATEWAY_DOWN}
     assert assignment_map() == {}
-    assert db.sessions.get("project-owner") is None
+    assert db.sessions.get("owner") is None
 
 
 def test_tool_create_is_operator_gated_and_tags(db):

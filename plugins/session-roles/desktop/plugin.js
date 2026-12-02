@@ -16,31 +16,25 @@ export const COLOR_PALETTE = COLORS
 
 const CLOSED_PATH_RE = /[zZ]\s*$/
 
-const ORCH_FILLED_SHAFTS = ['M4.6 8h8.6', 'M4.3 7.1L12.5 3.4', 'M4.3 8.9L12.5 12.6']
-const ORCH_FILLED_HEADS = [
-  'M11.3 6.1L14.1 8l-2.8 1.9z',
-  'M10.5 2.2l3.1.8-1 2.9z',
-  'M10.5 13.8l3.1-.8-1-2.9z',
-]
-
 export const BUILTIN_ICONS = {
-  'project-owner': {
+  owner: {
     paths: ['M2.2 12.5h11.6l1-7.2-3.3 2.5L8 3.2 4.5 7.8 1.2 5.3l1 7.2z'],
     circles: [],
     color: 'teal',
     strokeWidth: '1.6',
   },
-  orchestrator: {
-    paths: [
-      'M4.6 8h9.2',
-      'M4.3 7.1L13 3.2',
-      'M4.3 8.9L13 12.8',
-      'M11.6 6.2L13.8 8l-2.2 1.8',
-      'M10.7 2.5l2.5.6-.8 2.4',
-      'M10.7 13.5l2.5-.6-.8-2.4',
-    ],
-    circles: [{ cx: 3, cy: 8, r: 1.6 }],
+  manager: {
+    paths: ['M8 1.8L9.9 6.1L14.2 8L9.9 9.9L8 14.2L6.1 9.9L1.8 8L6.1 6.1z'],
+    circles: [],
     color: 'amethyst',
+    strokeWidth: '1.55',
+  },
+  worker: {
+    paths: [
+      'M6.8 1.8h2.4l.4 1.6 1.3.7 1.5-.6 1.2 2.1-1.2 1.1v2.6l1.2 1.1-1.2 2.1-1.5-.6-1.3.7-.4 1.6H6.8l-.4-1.6-1.3-.7-1.5.6-1.2-2.1 1.2-1.1V6.7L2.4 5.6l1.2-2.1 1.5.6 1.3-.7z M10 8a2 2 0 1 0-4 0 2 2 0 1 0 4 0z',
+    ],
+    circles: [],
+    color: 'emerald',
     strokeWidth: '1.55',
   },
 }
@@ -195,7 +189,6 @@ export function resolveBadge(state, sessionId, options) {
       filled: false,
       hubHollow: false,
       paths: [],
-      filledPaths: [],
       circles: [],
       strokeWidth: '1.55',
     }
@@ -204,20 +197,6 @@ export function resolveBadge(state, sessionId, options) {
   const tone = resolveDotTone(opts.dotState, opts.projectColor)
   const baseTip = `Role: ${name}`
   const tip = statusLabel ? `${baseTip} · ${statusLabel}` : baseTip
-  let paths = chosen.spec.paths
-  let filledPaths = []
-  let circles = chosen.spec.circles || []
-  if (chosen.kind === 'orchestrator') {
-    if (tone.filled) {
-      paths = ORCH_FILLED_SHAFTS
-      filledPaths = ORCH_FILLED_HEADS
-      circles = [{ cx: 3, cy: 8, r: 1.85 }]
-    } else if (tone.hubHollow) {
-      circles = [{ cx: 3, cy: 8, r: 1.6 }]
-    } else {
-      circles = [{ cx: 3, cy: 8, r: 1.55 }]
-    }
-  }
   return {
     name,
     invalid: false,
@@ -228,9 +207,8 @@ export function resolveBadge(state, sessionId, options) {
     opacity: tone.opacity,
     filled: tone.filled,
     hubHollow: tone.hubHollow,
-    paths,
-    filledPaths,
-    circles,
+    paths: chosen.spec.paths,
+    circles: chosen.spec.circles || [],
     strokeWidth: tone.strokeWidth,
   }
 }
@@ -239,11 +217,10 @@ function iconElement(model) {
   const children = []
   model.paths.forEach((d, index) => {
     const fillClosed = model.filled && CLOSED_PATH_RE.test(d)
-    const props = fillClosed ? { d, fill: 'currentColor', fillOpacity: '0.88' } : { d }
+    const props = fillClosed
+      ? { d, fill: 'currentColor', fillOpacity: '0.88', fillRule: 'evenodd' }
+      : { d }
     children.push(jsx('path', props, `p${index}`))
-  })
-  ;(model.filledPaths || []).forEach((d, index) => {
-    children.push(jsx('path', { d, fill: 'currentColor', stroke: 'none' }, `fp${index}`))
   })
   model.circles.forEach((circle, index) => {
     const props = model.hubHollow

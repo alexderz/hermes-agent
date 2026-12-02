@@ -79,14 +79,16 @@ assert(
   'rpc envelope',
 )
 
-const crown = BUILTIN_ICONS['project-owner'].paths[0]
+const crown = BUILTIN_ICONS.owner.paths[0]
+const star = BUILTIN_ICONS.manager.paths[0]
+const gear = BUILTIN_ICONS.worker.paths[0]
 const state = {
   assignments: {
-    root: { role: 'project-owner', source: 'explicit', invalid_reason: null },
+    root: { role: 'owner', source: 'explicit', invalid_reason: null },
   },
   roles: [
     {
-      name: 'project-owner',
+      name: 'owner',
       icon: { source: 'builtin', paths: ['M0 0'], circles: [], color: 'rose' },
     },
   ],
@@ -113,28 +115,28 @@ const draftTone = resolveDotTone('draft', '#cf2d56')
 assert(draftTone.color === 'var(--ui-text-quaternary)' && !draftTone.filled && draftTone.hubHollow && !draftTone.isLiveStatus, 'draft tone')
 
 const owner = resolveBadge(state, 'root', { dotState: 'idle', projectColor: '#cf2d56' })
-assert(owner.name === 'project-owner', 'owner role name')
+assert(owner.name === 'owner', 'owner role name')
 assert(owner.label === undefined, 'icon only, no text label')
 assert(owner.paths[0] === crown, 'locked crown, not rpc geometry')
 assert(owner.iconColor === '#cf2d56', 'idle crown inherits project color')
 assert(owner.opacity === 0.78 && owner.strokeWidth === '1.4' && !owner.filled, 'quiet idle crown')
 assert(owner.ariaRole === 'img', 'idle aria role is img')
-assert(resolveBadge(state, 'tip').name === 'project-owner', 'owner via active segment')
+assert(resolveBadge(state, 'tip').name === 'owner', 'owner via active segment')
 assert(resolveBadge(state, 'missing') === null, 'untagged')
 
 const ownerWorking = resolveBadge(state, 'root', { dotState: 'working', projectColor: '#cf2d56', statusLabel: 'Running' })
 assert(ownerWorking.iconColor === 'var(--ui-accent)' && ownerWorking.filled && ownerWorking.opacity === 1, 'working crown active')
-assert(ownerWorking.tip === 'Role: project-owner · Running', 'combined role + status tooltip')
+assert(ownerWorking.tip === 'Role: owner · Running', 'combined role + status tooltip')
 assert(ownerWorking.ariaRole === 'status', 'active aria role is status')
 const drawnWorkingCrown = renderBadge(ownerWorking)
 assert(drawnWorkingCrown.props.children.props.role === 'status', 'rendered span role status')
 const workingPath = drawnWorkingCrown.props.children.props.children.props.children[0]
-assert(workingPath.props.fill === 'currentColor' && workingPath.props.fillOpacity === '0.88', 'closed crown fills when active')
+assert(workingPath.props.fill === 'currentColor' && workingPath.props.fillOpacity === '0.88' && workingPath.props.fillRule === 'evenodd', 'closed crown fills when active')
 assert(workingPath.key === 'p0' && workingPath.props.key === undefined, 'key passed as 3rd arg, not inside props')
 
 state.assignments.root.role = null
 assert(resolveBadge(state, 'root') === null, 'tombstone')
-state.assignments.root.role = 'project-owner'
+state.assignments.root.role = 'owner'
 
 state.roles[0].icon = {
   source: 'custom',
@@ -187,29 +189,37 @@ assert(svg.props.style.opacity === 0.78, 'idle opacity')
 assert(svg.props.dangerouslySetInnerHTML === undefined, 'no innerHTML')
 assert(svg.props.children.some((child) => child.type === 'path'), 'path node')
 
-const orch = {
-  assignments: { root: { role: 'orchestrator', source: 'explicit', invalid_reason: null } },
-  roles: [{ name: 'orchestrator', icon: { source: 'builtin', paths: ['M0 0'], color: 'teal' } }],
+const mgrState = {
+  assignments: {
+    root: { role: 'manager', source: 'explicit', invalid_reason: null },
+    work: { role: 'worker', source: 'explicit', invalid_reason: null },
+  },
+  roles: [
+    { name: 'manager', icon: { source: 'builtin', paths: ['M0 0'], color: 'teal' } },
+    { name: 'worker', icon: { source: 'builtin', paths: ['M0 0'], color: 'rose' } },
+  ],
   active_segment_to_root: {},
 }
-const fanIdle = resolveBadge(orch, 'root', { dotState: 'idle', projectColor: '#cf2d56' })
-assert(fanIdle.name === 'orchestrator', 'orch role name')
-assert(fanIdle.label === undefined, 'icon only for orch')
-assert(fanIdle.circles[0].r === 1.55, 'idle dispatch circle')
-assert(fanIdle.paths.length === 6 && fanIdle.filledPaths.length === 0, 'idle fan outline paths')
-assert(fanIdle.iconColor === '#cf2d56', 'idle orch inherits project color')
+const mgrIdle = resolveBadge(mgrState, 'root', { dotState: 'idle', projectColor: '#cf2d56' })
+assert(mgrIdle.name === 'manager', 'manager role name')
+assert(mgrIdle.label === undefined, 'icon only for manager')
+assert(mgrIdle.paths[0] === star && mgrIdle.circles.length === 0, 'locked 4-point compass star')
+assert(mgrIdle.iconColor === '#cf2d56', 'idle manager inherits project color')
 
-const fanActive = resolveBadge(orch, 'root', { dotState: 'needs-input', projectColor: '#cf2d56' })
-assert(fanActive.paths.length === 3 && fanActive.filledPaths.length === 3, 'active orch shafts + filled arrowheads')
-assert(fanActive.circles[0].r === 1.85, 'active orch bold hub')
-assert(fanActive.iconColor === 'var(--color-amber-500, #f59e0b)', 'needs-input amber')
-const fanActiveSvg = renderBadge(fanActive).props.children.props.children
-assert(fanActiveSvg.props.children.filter((c) => c.type === 'path' && c.props.fill === 'currentColor').length === 3, '3 filled arrowheads')
+const mgrActive = resolveBadge(mgrState, 'root', { dotState: 'needs-input', projectColor: '#cf2d56' })
+assert(mgrActive.filled && mgrActive.iconColor === 'var(--color-amber-500, #f59e0b)', 'needs-input amber star')
+const mgrActivePath = renderBadge(mgrActive).props.children.props.children.props.children[0]
+assert(mgrActivePath.props.fill === 'currentColor' && mgrActivePath.props.fillRule === 'evenodd', 'filled star')
 
-const fanStalled = resolveBadge(orch, 'root', { dotState: 'stalled', projectColor: '#cf2d56' })
-assert(fanStalled.hubHollow && fanStalled.opacity === 0.62 && fanStalled.circles[0].r === 1.6, 'stalled orch hollow hub')
-const fanStalledCircle = renderBadge(fanStalled).props.children.props.children.props.children.find((c) => c.type === 'circle')
-assert(fanStalledCircle.props.fill === 'none' && fanStalledCircle.props.stroke === 'currentColor', 'hollow hub circle')
+const mgrStalled = resolveBadge(mgrState, 'root', { dotState: 'stalled', projectColor: '#cf2d56' })
+assert(mgrStalled.hubHollow && !mgrStalled.filled && mgrStalled.opacity === 0.62, 'stalled manager')
+
+const workerActive = resolveBadge(mgrState, 'work', { dotState: 'working', projectColor: '#cf2d56' })
+assert(workerActive.name === 'worker', 'worker role name')
+assert(workerActive.paths[0] === gear && workerActive.circles.length === 0, 'locked 6-tooth gear')
+assert(workerActive.filled && workerActive.iconColor === 'var(--ui-accent)', 'working gear active')
+const workerPath = renderBadge(workerActive).props.children.props.children.props.children[0]
+assert(workerPath.props.fill === 'currentColor' && workerPath.props.fillRule === 'evenodd', 'gear evenodd transparent center')
 
 const fallbackDot = { type: 'span', props: { className: 'default-dot' } }
 globalThis.__QUERY = { isLoading: true }

@@ -25,63 +25,78 @@ def _run(argv):
 
 def test_seed_installs_measured_starters_without_clobber(capsys):
     first = seed_starter_roles()
-    assert first["written"] == ["orchestrator", "project-owner"]
-    owner = read_role("project-owner")
-    orch = read_role("orchestrator")
+    assert first["written"] == ["manager", "owner", "worker"]
+    owner = read_role("owner")
+    manager = read_role("manager")
+    worker = read_role("worker")
     assert (
         owner.body_chars,
         owner.header_chars,
         owner.rendered_chars,
         owner.max_body_chars,
     ) == (
-        3421,
-        31,
-        3452,
-        3969,
+        3511,
+        23,
+        3534,
+        3977,
     )
     assert (
-        orch.body_chars,
-        orch.header_chars,
-        orch.rendered_chars,
-        orch.max_body_chars,
+        manager.body_chars,
+        manager.header_chars,
+        manager.rendered_chars,
+        manager.max_body_chars,
     ) == (
-        2591,
-        30,
-        2621,
-        3970,
+        2581,
+        25,
+        2606,
+        3975,
+    )
+    assert (
+        worker.body_chars,
+        worker.header_chars,
+        worker.rendered_chars,
+        worker.max_body_chars,
+    ) == (
+        833,
+        24,
+        857,
+        3976,
     )
     assert owner.body.startswith("You are the persistent **Project Owner**")
-    assert orch.body.startswith("You are the **Workstream Orchestrator**")
+    assert manager.body.startswith("You are the **Workstream Manager**")
+    assert worker.body.startswith("You are a **Worker**")
     second = seed_starter_roles()
     assert second["written"] == []
-    assert second["skipped"] == ["orchestrator", "project-owner"]
+    assert second["skipped"] == ["manager", "owner", "worker"]
     assert run_cli(_run(["seed"])) == 0
     captured = capsys.readouterr()
     assert "Left existing" in f"{captured.out}{captured.err}"
     forced = seed_starter_roles(force=True)
-    assert forced["written"] == ["orchestrator", "project-owner"]
-    assert (roles_dir() / "project-owner.md").is_file()
+    assert forced["written"] == ["manager", "owner", "worker"]
+    assert (roles_dir() / "owner.md").is_file()
+    assert (roles_dir() / "manager.md").is_file()
+    assert (roles_dir() / "worker.md").is_file()
 
 
 def test_show_and_list_include_budget_and_active_marker(db, capsys):
     seed_starter_roles()
     session_id = create_session(db, "chat")
-    assert run_cli(_run(["set", session_id, "project-owner"])) == 0
+    assert run_cli(_run(["set", session_id, "owner"])) == 0
     assert "active on Turn 1" in capsys.readouterr().out
     shown = show_current(session_id)
-    assert "3,421 body + 31 header = 3,452 / 4,000 chars (max body: 3,969)" in shown
+    assert "3,511 body + 23 header = 3,534 / 4,000 chars (max body: 3,977)" in shown
     assert "Icon: builtin teal" in shown
     listing = format_list(session_id)
-    assert "project-owner" in listing and "← active" in listing
-    assert "headroom 548" in listing
+    assert "owner" in listing and "← active" in listing
+    assert "headroom 466" in listing
     assert "sessions 1" in listing
     assert run_cli(_run(["list"])) == 0
     table = capsys.readouterr().out
     assert table.splitlines()[0] == "ROLE  CHARS  SESSIONS  STATUS"
-    assert "project-owner  3,421  1  ok" in table
-    assert run_cli(_run(["show", "orchestrator", "--json"])) == 0
+    assert "owner  3,511  1  ok" in table
+    assert run_cli(_run(["show", "manager", "--json"])) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["rendered_chars"] == 2621
+    assert payload["rendered_chars"] == 2606
     assert payload["valid"] is True
 
 

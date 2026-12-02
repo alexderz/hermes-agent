@@ -14,9 +14,12 @@ from hermes_plugins.session_roles.commands import (
     setup_cli,
 )
 from hermes_plugins.session_roles.icons import (
+    BUILTIN_SPECS,
     COLOR_PALETTE,
     HEX_PATHS,
+    MANAGER_PATHS,
     OWNER_PATHS,
+    WORKER_PATHS,
     IconSpecError,
     clear_icon,
     generate_icon,
@@ -92,7 +95,11 @@ def test_validator_accepts_palette_geometry_and_rejects_markup():
         "rose",
     }
     assert OWNER_PATHS[0].startswith("M2.2 12.5")
+    assert MANAGER_PATHS[0].startswith("M8 1.8")
+    assert WORKER_PATHS[0].startswith("M6.8 1.8")
     assert HEX_PATHS[0].startswith("M8 2")
+    for spec in BUILTIN_SPECS.values():
+        validate_icon_spec({k: spec[k] for k in ("paths", "circles", "color")})
 
 
 def test_explicit_icon_is_rejected_before_the_markdown_write():
@@ -110,12 +117,14 @@ def test_generation_failure_keeps_the_role_and_the_hexagon():
     assert "default hexagon" in info["icon_warning"]
     assert public_icon("reviewer")["source"] == "fallback"
     assert (roles_dir() / "reviewer.md").is_file()
-    builtin = write_role_with_icon(
-        "project-owner", "Own it.", ctx=Ctx(llm), auto_icon=True
-    )
-    assert "icon_warning" not in builtin
-    assert llm.kwargs is None or builtin["role"] == "project-owner"
-    assert public_icon("project-owner")["source"] == "builtin"
+    for role_name in ("owner", "manager", "worker"):
+        llm.kwargs = None
+        builtin = write_role_with_icon(
+            role_name, "Do the job.", ctx=Ctx(llm), auto_icon=True
+        )
+        assert "icon_warning" not in builtin
+        assert llm.kwargs is None
+        assert public_icon(role_name)["source"] == "builtin"
 
 
 def test_successful_generation_records_purpose_and_sidecar(db):
@@ -177,9 +186,9 @@ def test_slash_icon_path_json_hint_and_reset(db):
 
 
 def test_builtin_generation_failure_names_the_builtin(db):
-    write_role_file("project-owner", "Own it.")
+    write_role_file("owner", "Own it.")
     install(Ctx(LLM(boom=True)))
-    text = handle_role_command("icon project-owner lantern")
+    text = handle_role_command("icon owner lantern")
     assert "built-in icon" in text
 
 

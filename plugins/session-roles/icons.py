@@ -21,30 +21,34 @@ COLOR_PALETTE: dict[str, dict[str, str]] = {
 }
 COLOR_NAMES = frozenset(COLOR_PALETTE)
 PATH_RE = re.compile(r"^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\s]+$")
-BUILTIN_ROLES = frozenset({"project-owner", "orchestrator"})
+BUILTIN_ROLES = frozenset({"owner", "manager", "worker"})
 
 OWNER_PATHS = ["M2.2 12.5h11.6l1-7.2-3.3 2.5L8 3.2 4.5 7.8 1.2 5.3l1 7.2z"]
-ORCH_PATHS = [
-    "M4.6 8h9.2",
-    "M4.3 7.1L13 3.2",
-    "M4.3 8.9L13 12.8",
-    "M11.6 6.2L13.8 8l-2.2 1.8",
-    "M10.7 2.5l2.5.6-.8 2.4",
-    "M10.7 13.5l2.5-.6-.8-2.4",
+MANAGER_PATHS = [
+    "M8 1.8L9.9 6.1L14.2 8L9.9 9.9L8 14.2L6.1 9.9L1.8 8L6.1 6.1z"
+]
+WORKER_PATHS = [
+    "M6.8 1.8h2.4l.4 1.6 1.3.7 1.5-.6 1.2 2.1-1.2 1.1v2.6l1.2 1.1-1.2 2.1-1.5-.6-1.3.7-.4 1.6H6.8l-.4-1.6-1.3-.7-1.5.6-1.2-2.1 1.2-1.1V6.7L2.4 5.6l1.2-2.1 1.5.6 1.3-.7z M10 8a2 2 0 1 0-4 0 2 2 0 1 0 4 0z"
 ]
 HEX_PATHS = ["M8 2l5.2 3v6L8 14l-5.2-3V5L8 2z"]
 
 BUILTIN_SPECS: dict[str, dict[str, Any]] = {
-    "project-owner": {
+    "owner": {
         "paths": OWNER_PATHS,
         "circles": [],
         "color": "teal",
         "stroke_width": "1.6",
     },
-    "orchestrator": {
-        "paths": ORCH_PATHS,
-        "circles": [{"cx": 3.0, "cy": 8.0, "r": 1.6}],
+    "manager": {
+        "paths": MANAGER_PATHS,
+        "circles": [],
         "color": "amethyst",
+        "stroke_width": "1.55",
+    },
+    "worker": {
+        "paths": WORKER_PATHS,
+        "circles": [],
+        "color": "emerald",
         "stroke_width": "1.55",
     },
 }
