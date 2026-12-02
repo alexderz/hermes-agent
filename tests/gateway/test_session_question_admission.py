@@ -634,6 +634,149 @@ async def test_a_delivered_steer_notifies_capacity_and_a_revert_does_not(tmp_pat
         registered()
 
 
+@pytest.mark.asyncio
+async def test_admit_owner_batch_steers_into_running_turn_and_settles_steered(tmp_path, monkeypatch):
+    db, authority, _persistence = _authority(tmp_path, monkeypatch)
+    monkeypatch.setattr(authority, "_schedule",
+                        lambda ref: SessionAuthority._schedule(authority, ref))
+    claimed, release = asyncio.Event(), asyncio.Event()
+    ran, steered_texts = [], []
+
+    class _Agent:
+        def __init__(self):
+            self.parts = []
+            self.consumed = set()
+
+        def steer(self, text, *, ticket=None):
+            self.parts.append((ticket, text))
+            return True
+
+        def drain_steers(self):
+            out = [text for _, text in self.parts]
+            for ticket, _ in self.parts:
+                self.consumed.add(ticket)
+            self.parts.clear()
+            return out
+
+        def withdraw_steer(self, ticket):
+            if ticket in self.consumed:
+                return False
+            before = len(self.parts)
+            self.parts = [part for part in self.parts if part[0] != ticket]
+            return len(self.parts) != before
+
+        def clear_interrupt(self, *args, **kwargs):
+            pass
+
+    agent = _Agent()
+
+    async def execute(_authority, ref, row):
+        ran.append(row["request_id"])
+        _authority.adopt_agent(ref.session_id, row["generation"], agent)
+        claimed.set()
+        await asyncio.wait_for(release.wait(), 10)
+        steered_texts.extend(agent.drain_steers())
+        return "done"
+
+    monkeypatch.setattr(session_finite, "execute_finite_admission", execute)
+    with db:
+        await _submit(authority, "running-turn")
+        await asyncio.wait_for(claimed.wait(), 10)
+
+        answer_text = "Session questions (1 answered):\n- q1 Which path?: short"
+        admitted = await seam.admit_owner_batch(SESSION, "press-steer", answer_text,
+                                                profile_home=str(tmp_path))
+        assert admitted["ok"] is True
+        assert (admitted["receipt"]["status"], admitted["receipt"]["outcome"]) == ("terminal", "steering")
+        assert len(agent.parts) == 1 and agent.parts[0][1] == answer_text
+
+        # Replaying the same request_id while steering does not deliver twice.
+        replay = await seam.admit_owner_batch(SESSION, "press-steer", answer_text,
+                                              profile_home=str(tmp_path))
+        assert replay["ok"] is True
+        assert (replay["receipt"]["status"], replay["receipt"]["outcome"]) == ("terminal", "steering")
+        assert len(agent.parts) == 1
+
+        release.set()
+        await asyncio.wait_for(authority.sessions[SESSION].task, 10)
+        assert ran == ["running-turn"], "steered answer must not also run as a queued turn"
+        assert steered_texts == [answer_text]
+        info = seam.admission_record(SESSION, "press-steer", profile_home=str(tmp_path))
+        assert info is not None
+        assert (info["status"], info["outcome"]) == ("terminal", "steered")
+
+
+@pytest.mark.asyncio
+async def test_admit_owner_batch_falls_back_to_queue_when_unconsumed_or_unsteerable(tmp_path, monkeypatch):
+    db, authority, _persistence = _authority(tmp_path, monkeypatch)
+    monkeypatch.setattr(authority, "_schedule",
+                        lambda ref: SessionAuthority._schedule(authority, ref))
+    claimed, release = asyncio.Event(), asyncio.Event()
+    ran = []
+
+    class _UnconsumingAgent:
+        def __init__(self):
+            self.parts = []
+
+        def steer(self, text, *, ticket=None):
+            self.parts.append((ticket, text))
+            return True
+
+        def withdraw_steer(self, ticket):
+            before = len(self.parts)
+            self.parts = [part for part in self.parts if part[0] != ticket]
+            return len(self.parts) != before
+
+        def clear_interrupt(self, *args, **kwargs):
+            pass
+
+    agent = _UnconsumingAgent()
+
+    async def execute(_authority, ref, row):
+        ran.append(row["request_id"])
+        if row["request_id"] == "running-turn":
+            _authority.adopt_agent(ref.session_id, row["generation"], agent)
+            claimed.set()
+            await asyncio.wait_for(release.wait(), 10)
+        return "done"
+
+    monkeypatch.setattr(session_finite, "execute_finite_admission", execute)
+    with db:
+        await _submit(authority, "running-turn")
+        await asyncio.wait_for(claimed.wait(), 10)
+
+        admitted = await seam.admit_owner_batch(SESSION, "press-requeue", "Session questions (1 answered):\n- q1 a",
+                                                profile_home=str(tmp_path))
+        assert admitted["ok"] is True
+        assert (admitted["receipt"]["status"], admitted["receipt"]["outcome"]) == ("terminal", "steering")
+
+        # Running turn finishes without draining the steer: settlement requeues it and drain runs it.
+        release.set()
+        await asyncio.wait_for(authority.sessions[SESSION].task, 10)
+        assert ran == ["running-turn", "press-requeue"]
+        info = seam.admission_record(SESSION, "press-requeue", profile_home=str(tmp_path))
+        assert info is not None
+        assert (info["status"], info["outcome"]) == ("terminal", "completed")
+
+
+@pytest.mark.asyncio
+async def test_admit_owner_batch_stays_queued_when_no_agent_adopted_yet(tmp_path, monkeypatch):
+    db, authority, persistence = _authority(tmp_path, monkeypatch)
+    with db:
+        persistence.admissions.admit(epoch=authority.epoch, principal_id=SOLVER,
+                                     session_id=SESSION, request_id="running-no-agent",
+                                     payload={"text": "running"})
+        running = persistence.admissions.claim(epoch=authority.epoch, session_id=SESSION)
+        authority.executing[SESSION] = running.generation
+        # No adopted agent yet: must leave the batch queued instead of failing.
+        admitted = await seam.admit_owner_batch(SESSION, "press-queued", "Session questions (1 answered):\n- q1 a",
+                                                profile_home=str(tmp_path))
+        assert admitted["ok"] is True
+        assert admitted["receipt"]["status"] == "queued"
+        row = _row(persistence, "press-queued")
+        assert row is not None and row["status"] == "queued"
+
+
 def test_gateway_runner_never_imports_the_gateway_module(monkeypatch):
     """A plugin load runs on the discovery worker while the launching thread may still be inside
     ``gateway.run``'s import, which reaches the plugin manager. Importing that module from the

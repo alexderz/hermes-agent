@@ -344,7 +344,7 @@ def _apply_native(store: SessionQuestionStore, batch: Mapping[str, Any],
             # batch stays in flight (never Sent, never stopped) and a later outcome still applies.
             state = "accepted"
         else:
-            state = "delivered" if outcome == "completed" else "stopped"
+            state = "delivered" if outcome in ("completed", "steered") else "stopped"
         fields = {"state": state, "native_status": "terminal", "native_outcome": outcome}
         if info.get("admission_id"):
             fields["admission_id"] = str(info["admission_id"])

@@ -125,6 +125,16 @@ def _receipt_dict(receipt: Any) -> dict[str, Any]:
     }
 
 
+def _row_receipt_dict(row: dict[str, Any], default_epoch: int) -> dict[str, Any]:
+    return {
+        "admission_id": row["admission_id"],
+        "status": row["status"],
+        "outcome": row["outcome"],
+        "authority_epoch": row.get("owner_epoch") or default_epoch,
+        "execution_generation": row.get("generation"),
+    }
+
+
 def _refusal(reason: str, detail: Any = None) -> dict[str, Any]:
     result = {"ok": False, "reason": reason}
     if detail is not None:
@@ -134,7 +144,7 @@ def _refusal(reason: str, detail: Any = None) -> dict[str, Any]:
 
 async def admit_owner_batch(session_id: str, request_id: str, text: str, *,
                             profile_home: str | None = None) -> dict[str, Any]:
-    """Admit one hidden, queued owner input on *session_id*, or refuse with its reason."""
+    """Admit one hidden owner input on *session_id*, steering into a running turn when possible."""
     if not isinstance(session_id, str) or not session_id.strip():
         return _refusal("invalid_params", "session_id must be a non-empty string")
     if not isinstance(request_id, str) or not request_id.strip():
@@ -151,6 +161,16 @@ async def admit_owner_batch(session_id: str, request_id: str, text: str, *,
         receipt = await authority.submit(_actor(authority, frozenset({SUBMIT_CAPABILITY})), request)
     except AuthorityRefusal as exc:
         return _refusal(exc.reason, exc.detail)
+    if receipt.status == "queued":
+        from gateway.session_queued_controls import transfer_queued_to_running
+        steered = await transfer_queued_to_running(authority, ref, receipt.admission_id, text)
+        if steered is not None:
+            return {"ok": True, "receipt": _row_receipt_dict(steered, authority.epoch)}
+    elif receipt.status == "started":
+        from persistence.authority.vocabulary import STEERING
+        raw = admission_record(session_id, request_id, profile_home=profile_home)
+        if raw is not None and raw.get("outcome") == STEERING:
+            return {"ok": True, "receipt": _row_receipt_dict(raw, authority.epoch)}
     return {"ok": True, "receipt": _receipt_dict(receipt)}
 
 

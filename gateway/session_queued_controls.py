@@ -194,6 +194,70 @@ async def steer_queued(connection, ref, params):
     return asdict(authority._receipt(admission_row(committed)))
 
 
+async def transfer_queued_to_running(authority, ref, admission_id, text):
+    """Best-effort transfer of a still-queued admission into the session's running claim.
+
+    Returns the committed ledger row (``status='terminal', outcome='steering'``) when handed to
+    the running turn's adopted agent, or ``None`` when the session is idle, has no adopted agent
+    with ``steer``, or the running claim ended before delivery (leaving the admission queued in
+    its original FIFO place).
+    """
+    live = authority.sessions.get(ref.session_id)
+    if live is None or ref.session_id in getattr(authority, '_managed_workers', {}):
+        return None
+    handle = authority._handle(ref)
+    if handle.execution_state != 'running':
+        return None
+    generation, session_id = handle.execution_generation, ref.session_id
+    with live.event_stream.lock:
+        agent = _receiving_agent(authority, session_id, generation)
+        if agent is None:
+            return None
+        _register(authority, session_id, generation, admission_id)
+    from gateway.session_authority import admission_row
+    from gateway.session_runtime_workers import tracked_write
+    from persistence.core.errors import STORE_FAILURES
+    admissions = authority_persistence(authority).admissions
+    try:
+        committed, fresh = await tracked_write(authority, partial(
+            admissions.steer, epoch=authority.epoch, admission_id=admission_id, generation=generation))
+    except AuthorityRefusal:
+        with live.event_stream.lock:
+            _unregister(authority, session_id, generation, admission_id)
+        return None
+    except (OSError, *STORE_FAILURES):
+        return None
+    row = admission_row(committed)
+    if row is None:
+        return None
+    if fresh:
+        with live.event_stream.lock:
+            delivered = _deliver(authority, session_id, generation, agent, admission_id, text)
+        if not delivered:
+            await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,
+                                                   admission_id=admission_id, generation=generation))
+            with live.event_stream.lock:
+                _unregister(authority, session_id, generation, admission_id)
+            authority._publish_pending(ref)
+            authority._schedule(ref)
+            return None
+        from gateway.run_plugin_injection import wake_background_wait
+        from gateway.session_busy_controls import person_input_joined
+        person_input_joined(authority, ref)
+        wake_background_wait(authority, ref, person_input=True)
+        authority._publish_pending(ref)
+        authority._notify_capacity(ref.session_id)
+    else:
+        with live.event_stream.lock:
+            if row['outcome'] != STEERING or row['generation'] != generation:
+                _unregister(authority, session_id, generation, admission_id)
+            if row['outcome'] == STEERING:
+                target = _receiving_agent(authority, session_id, row['generation'])
+                if target is not None:
+                    _deliver(authority, session_id, row['generation'], target, admission_id, text)
+    return row
+
+
 def publish_transfers(authority, ref, generation):
     """After the claim's settlement: each admission it carried publishes the outcome it settled to
     (``steered``, or ``cancelled`` for an interrupted transfer, as a turn's completion reports it)."""

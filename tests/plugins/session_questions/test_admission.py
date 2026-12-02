@@ -221,7 +221,7 @@ async def test_walk_retries_queue_full_under_the_same_batch_id_once(plugin, stor
     ("terminal", "interrupted", "stopped", ("terminal", "interrupted")),
     ("terminal", "rejected", "stopped", ("terminal", "rejected")),
     ("terminal", "failed", "stopped", ("terminal", "failed")),
-    ("terminal", "steered", "stopped", ("terminal", "steered")),
+    ("terminal", "steered", "delivered", ("terminal", "steered")),
     ("unknown", None, "unknown", ("unknown", "")),
 ])
 async def test_native_status_outcome_table(plugin, store, status, outcome, state, native):
@@ -340,10 +340,10 @@ async def test_terminal_steering_stays_accepted_and_keeps_reading_the_ledger(plu
     [walked] = await admission.run_delivery_walk(ctx, store, session_id="s1")
     assert (walked["state"], walked["native_status"]) == ("accepted", "queued")
 
-    # The claim settles it: only then the batch leaves the in-flight set.
+    # The claim settles it: only then the batch leaves the in-flight set as delivered.
     ctx.status = {"status": "terminal", "outcome": "steered", "owner_epoch": 1, "current_epoch": 1}
     [walked] = await admission.run_delivery_walk(ctx, store, session_id="s1")
-    assert (walked["state"], walked["native_outcome"]) == ("stopped", "steered")
+    assert (walked["state"], walked["native_outcome"]) == ("delivered", "steered")
 
 
 @pytest.mark.asyncio

@@ -1160,8 +1160,10 @@ This plugin API does not expose a public HTTP endpoint or CLI command for extern
 
 A plugin that collects answers out of turn can hand one committed subset back to the session as a
 single owner input with `ctx.admit_owner_batch()`. The door admits through the live session
-authority as the host owner (`session:submit` only): one queued turn on the session's own model,
-behind any running turn, with the batch id as its native `request_id`. It is not
+authority as the host owner (`session:submit` only) on the session's own model with the batch id as
+its native `request_id`. When a turn is already running with a live steerable agent, it steers the
+committed admission directly into that turn (falling back to a queued turn automatically if the
+session is idle, cannot steer, or finishes before consuming the steer). It is not
 `ctx.inject_message`: no caller-chosen principal, `title_preview`, model override, clarify batch,
 or attachments, and no separate input path.
 
@@ -1177,8 +1179,8 @@ if not receipt["ok"]:
 
 - `ctx.owner_batch_status(session_id, request_id)` returns the native
   `{"status", "outcome", "owner_epoch", "generation", ...}` pair as the ledger stores it, or `None`
-  before the first admission. Read it instead of remembering the last status: `Sent` is only
-  `started` or terminal `completed`, and `terminal` + `cancelled` is the one pair that reopens the
+  before the first admission. Read it instead of remembering the last status: `Sent` is
+  `started`, terminal `completed`, or terminal `steered`, and `terminal` + `cancelled` is the one pair that reopens the
   batch. The pair is the raw ledger row, not the projected public receipt: an admission transferred
   to the running turn reads `("terminal", "steering")` here while a public receipt projects it to
   `started`.
