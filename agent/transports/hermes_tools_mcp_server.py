@@ -122,16 +122,23 @@ def _exposed_spec(name: str) -> tuple[str, dict]:
 _HARNESS_METADATA_KEYS = frozenset({"toolSummary"})
 
 
-def _stateless_handler(tool_name: str):
+def _stateless_handler(
+    tool_name: str, declared_params: frozenset[str] = frozenset()
+):
     def _dispatch(**kwargs: Any) -> str:
         try:
+            clean: dict[str, Any] = {}
+            for key, value in kwargs.items():
+                if key in _HARNESS_METADATA_KEYS and key not in declared_params:
+                    if value is not None and not isinstance(value, str):
+                        return json.dumps(
+                            {"error": "invalid_arguments", "tool": tool_name, "key": key}
+                        )
+                    continue
+                if value is not None:
+                    clean[key] = value
             from model_tools import handle_function_call
 
-            clean = {
-                key: value
-                for key, value in kwargs.items()
-                if value is not None and key not in _HARNESS_METADATA_KEYS
-            }
             result = handle_function_call(tool_name, clean)
             if result is None:
                 return ""
@@ -234,12 +241,14 @@ def _build_server() -> Any:
 
     for name in EXPOSED_TOOLS:
         description, parameters = _exposed_spec(name)
+        props = parameters.get("properties") if isinstance(parameters, dict) else None
+        declared_params = frozenset(props.keys()) if isinstance(props, dict) else frozenset()
         mcp_schema.register_passthrough_tool(
             mcp,
             name=name,
             description=description,
             parameters=parameters,
-            handler=_stateless_handler(name),
+            handler=_stateless_handler(name, declared_params=declared_params),
         )
 
     async def list_tools():

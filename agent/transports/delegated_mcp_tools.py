@@ -281,8 +281,12 @@ def _secret_flagged(value: str) -> bool:
 _HARNESS_METADATA = frozenset({"toolSummary"})
 
 
-def _strip_harness_metadata(args: dict[str, Any]) -> None:
+def _strip_harness_metadata(
+    args: dict[str, Any], *, allowed: frozenset[str] = frozenset()
+) -> None:
     for key in _HARNESS_METADATA:
+        if key in allowed:
+            continue
         if key in args and (isinstance(args[key], str) or args[key] is None):
             args.pop(key, None)
 
@@ -298,7 +302,7 @@ def _prepare(name: str, arguments: Any) -> tuple[dict[str, Any] | None, str | No
     if name in {"session_question_resolve", "session_question_withdraw"}:
         if any(_secret_flagged(text) for text in _walk_strings(args)):
             return None, tool_error(name, "secret_refused")
-        _strip_harness_metadata(args)
+        _strip_harness_metadata(args, allowed=frozenset({"question_id", "source"}))
         if "source" in args and args.get("source") is not None and args.get("source") not in _SETTLE_SOURCES:
             return None, tool_error(name, "invalid_arguments", key="source")
         for key, value in args.items():
@@ -306,8 +310,11 @@ def _prepare(name: str, arguments: Any) -> tuple[dict[str, Any] | None, str | No
                 return None, tool_error(name, "secret_refused")
         args = {key: value for key, value in args.items() if key in {"question_id", "source"}}
         return args, None
-    _strip_harness_metadata(args)
+    if name == "session_question_register":
+        if any(_secret_flagged(text) for text in _walk_strings(args)):
+            return None, tool_error(name, "secret_refused")
     allowed = _ALLOWLISTS[name]
+    _strip_harness_metadata(args, allowed=allowed)
     for key in args:
         if key not in allowed:
             return None, tool_error(name, "invalid_arguments", key=key)

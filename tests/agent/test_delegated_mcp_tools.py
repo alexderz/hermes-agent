@@ -1452,27 +1452,59 @@ def test_harness_tool_summary_stripped_for_session_tools_and_checked_for_secrets
     assert err is None
     assert prepared == {"queries": ["linear list issues"], "limit": 3}
 
-    # Non-string toolSummary is rejected by allowlist.
-    _, bad_type_err = tools._prepare(
+    # Explicit None toolSummary is also stripped while preserving legitimate args.
+    prepared_none, err_none = tools._prepare(
         "tool_search",
-        {"queries": ["linear"], "toolSummary": {"nested": 1}},
+        {"queries": ["linear"], "toolSummary": None},
     )
-    assert _body(bad_type_err) == {
+    assert err_none is None
+    assert prepared_none == {"queries": ["linear"]}
+
+    # Unrelated unknown arguments remain rejected after metadata removal.
+    _, unknown_err = tools._prepare(
+        "tool_search",
+        {"queries": ["linear"], "toolSummary": "Search", "extra_bad": 1},
+    )
+    assert _body(unknown_err) == {
         "error": "invalid_arguments",
         "tool": "tool_search",
-        "key": "toolSummary",
+        "key": "extra_bad",
     }
 
-    # session_question_resolve accepts harmless string toolSummary, refuses secrets inside it.
-    q_args, q_err = tools._prepare(
-        "session_question_resolve",
-        {"question_id": "q-1", "toolSummary": "Resolve open question"},
-    )
-    assert q_err is None
-    assert q_args == {"question_id": "q-1"}
+    # Non-string toolSummary is rejected by allowlist.
+    for bad_val in ({"nested": 1}, ["x"], 42, True):
+        _, bad_type_err = tools._prepare(
+            "tool_search",
+            {"queries": ["linear"], "toolSummary": bad_val},
+        )
+        assert _body(bad_type_err) == {
+            "error": "invalid_arguments",
+            "tool": "tool_search",
+            "key": "toolSummary",
+        }
 
-    _, secret_err = tools._prepare(
-        "session_question_resolve",
-        {"question_id": "q-1", "toolSummary": _SECRET},
-    )
-    assert _body(secret_err) == {"error": "secret_refused", "tool": "session_question_resolve"}
+    # All session_question_* tools accept harmless str/None toolSummary and refuse secrets inside it.
+    for tool_name, base_args in (
+        ("session_question_register", {"questions": [{"question": "Continue?"}]}),
+        ("session_question_resolve", {"question_id": "q-1"}),
+        ("session_question_withdraw", {"question_id": "q-1"}),
+    ):
+        ok_args, ok_err = tools._prepare(
+            tool_name,
+            {**base_args, "toolSummary": "Handle session question"},
+        )
+        assert ok_err is None
+        assert ok_args == base_args
+
+        ok_none, ok_none_err = tools._prepare(
+            tool_name,
+            {**base_args, "toolSummary": None},
+        )
+        assert ok_none_err is None
+        assert ok_none == base_args
+
+        _, secret_err = tools._prepare(
+            tool_name,
+            {**base_args, "toolSummary": _SECRET},
+        )
+        assert _body(secret_err) == {"error": "secret_refused", "tool": tool_name}

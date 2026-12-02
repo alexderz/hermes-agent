@@ -320,6 +320,7 @@ def test_discovery_only_runs_when_exposed_tool_missing_and_guards_stdout(monkeyp
 
 
 def test_cold_subprocess_exposed_tools_have_real_schemas():
+    import select
     import subprocess
 
     env = dict(os.environ)
@@ -330,7 +331,6 @@ def test_cold_subprocess_exposed_tools_have_real_schemas():
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         env=env,
     )
     requests = [
@@ -347,8 +347,49 @@ def test_cold_subprocess_exposed_tools_have_real_schemas():
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     ]
-    payload = "".join(json.dumps(req) + "\n" for req in requests)
-    out, err = proc.communicate(payload, timeout=30)
+    stdin_pipe = proc.stdin
+    stdout_pipe = proc.stdout
+    assert stdin_pipe is not None and stdout_pipe is not None
+    stdout_fd = stdout_pipe.fileno()
+    deadline = time.monotonic() + 30.0
+    buf = bytearray()
+
+    def _read_line_bounded() -> bytes:
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return line
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "timed out waiting for MCP server stdout response"
+            ready, _, _ = select.select([stdout_fd], [], [], remaining)
+            assert ready, "timed out waiting for MCP server stdout response"
+            chunk = os.read(stdout_fd, 4096)
+            if not chunk:
+                line = bytes(buf)
+                buf.clear()
+                return line
+            buf.extend(chunk)
+
+    try:
+        stdin_pipe.write((json.dumps(requests[0]) + "\n").encode("utf-8"))
+        stdin_pipe.flush()
+        init_line = _read_line_bounded()
+        stdin_pipe.write(
+            (json.dumps(requests[1]) + "\n" + json.dumps(requests[2]) + "\n").encode("utf-8")
+        )
+        stdin_pipe.flush()
+        list_line = _read_line_bounded()
+        stdin_pipe.close()
+        proc.stdin = None
+        rest_out, err_bytes = proc.communicate(timeout=max(1.0, deadline - time.monotonic()))
+        out = (init_line + list_line + bytes(buf) + rest_out).decode("utf-8")
+        err = err_bytes.decode("utf-8", errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
     assert proc.returncode == 0, f"subprocess failed (rc={proc.returncode}): {err}"
     lines = [line for line in out.splitlines() if line.strip()]
     assert len(lines) >= 2, f"expected JSON-RPC responses on stdout, got: {out!r}"
@@ -397,7 +438,7 @@ def test_bridge_exposes_compact_tool_search_describe_call(monkeypatch, _hermetic
         uds.unregister_child(agent)
 
 
-def test_stateless_handler_strips_harness_tool_summary(monkeypatch):
+def test_stateless_handler_strips_harness_tool_summary_and_rejects_non_string(monkeypatch):
     import agent.transports.hermes_tools_mcp_server as server_mod
 
     seen = []
@@ -408,6 +449,88 @@ def test_stateless_handler_strips_harness_tool_summary(monkeypatch):
 
     monkeypatch.setattr("model_tools.handle_function_call", _fake_handle)
     handler = server_mod._stateless_handler("skill_view")
-    out = handler(name="grok", toolSummary="View grok skill")
-    assert json.loads(out) == {"ok": True}
-    assert seen == [("skill_view", {"name": "grok"})]
+
+    # String and None harness toolSummary are stripped cleanly.
+    assert json.loads(handler(name="grok", toolSummary="View grok skill")) == {"ok": True}
+    assert json.loads(handler(name="grok", toolSummary=None)) == {"ok": True}
+    assert seen == [("skill_view", {"name": "grok"}), ("skill_view", {"name": "grok"})]
+
+    # Non-string harness toolSummary is rejected before calling handle_function_call.
+    seen.clear()
+    for bad_val in ({"nested": 1}, ["x"], 123, True):
+        out = json.loads(handler(name="grok", toolSummary=bad_val))
+        assert out == {"error": "invalid_arguments", "tool": "skill_view", "key": "toolSummary"}
+    assert seen == []
+
+    # If a tool's own schema declares toolSummary, preserve it.
+    declared_handler = server_mod._stateless_handler(
+        "custom_tool", declared_params=frozenset({"toolSummary", "name"})
+    )
+    assert json.loads(declared_handler(name="x", toolSummary="keep me")) == {"ok": True}
+    assert seen == [("custom_tool", {"name": "x", "toolSummary": "keep me"})]
+
+
+def test_bridge_session_tool_call_strips_harness_tool_summary_over_uds(
+    monkeypatch, _hermetic_environment
+):
+    from agent.delegated_mcp_scope import issue_lease
+    import agent.transports.delegated_mcp_uds as uds
+    import agent.transports.hermes_tools_mcp_server as server_mod
+
+    class _Agent:
+        session_id = "bridge-tool-summary-agent"
+        _current_turn_id: object = None
+        _delegated_mcp_lease: object = None
+        platform = None
+        _delegate_depth = 0
+        _persist_disabled = False
+        _cached_system_prompt = ""
+
+    agent = _Agent()
+    try:
+        assert uds.acquire_listener() is True
+        secret = uds.register_child(agent)
+        monkeypatch.setenv("HERMES_DELEGATED_MCP_SOCKET", str(uds.bridge_path()))
+        monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", secret)
+        server = server_mod._build_server()
+        asyncio.run(server.list_tools())
+        lease = issue_lease(agent, turn_id="turn-1", host_id="stdio")
+        agent._delegated_mcp_lease = lease
+        agent._current_turn_id = lease.turn_id
+        uds._notify_stdio_lease_set(agent, lease)
+        client = server_mod._BRIDGE_CLIENT
+        assert client is not None
+        deadline = time.monotonic() + 2.0
+        while client.lease_token != lease.token and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client.lease_token == lease.token
+
+        res = asyncio.run(
+            server.call_tool(
+                "tool_search",
+                {"queries": ["*"], "toolSummary": "List available MCP sources"},
+            )
+        )
+        body = json.loads(_text(res))
+        assert "error" not in body
+        assert "available_sources" in body
+
+        bad_res = asyncio.run(
+            server.call_tool(
+                "tool_search",
+                {"queries": ["*"], "toolSummary": {"bad": 1}},
+            )
+        )
+        assert json.loads(_text(bad_res)) == {
+            "error": "invalid_arguments",
+            "tool": "tool_search",
+            "key": "toolSummary",
+        }
+    finally:
+        client = getattr(server_mod, "_BRIDGE_CLIENT", None)
+        if client is not None:
+            client.close()
+        server_mod._BRIDGE_CLIENT = None
+        for _ in range(4):
+            uds.release_listener()
+        uds.unregister_child(agent)
