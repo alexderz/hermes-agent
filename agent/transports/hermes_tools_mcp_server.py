@@ -16,6 +16,7 @@ if __name__ == "__main__":
     except ModuleNotFoundError:
         pass  # a partial ``hermes update`` can leave the bootstrap unregistered
 
+import contextlib
 import inspect
 import json
 import logging
@@ -75,6 +76,23 @@ _STATELESS_INSTRUCTIONS = (
 _BRIDGE_CLIENT = None
 
 
+def _ensure_exposed_tools_discovered() -> None:
+    """Populate the built-in tool registry when any EXPOSED_TOOLS entry is absent.
+
+    Redirects stdout to stderr while importing tool modules so stray print output
+    cannot corrupt the stdio MCP JSON-RPC stream.
+    """
+    try:
+        from tools.registry import discover_builtin_tools, registry
+
+        if not any(registry.get_entry(name) is None for name in EXPOSED_TOOLS):
+            return
+        with contextlib.redirect_stdout(sys.stderr):
+            discover_builtin_tools()
+    except Exception:
+        logger.debug("built-in tool discovery unavailable", exc_info=True)
+
+
 def _exposed_spec(name: str) -> tuple[str, dict]:
     """Schema for one stateless tool. Availability probes do not drop the name."""
     description = f"Hermes {name} tool"
@@ -89,7 +107,7 @@ def _exposed_spec(name: str) -> tuple[str, dict]:
             schema = function.get("parameters")
             if isinstance(schema, dict):
                 parameters = schema
-            return description, parameters
+                return description, parameters
         raw = registry.get_schema(name)
         if isinstance(raw, dict):
             description = raw.get("description") or description
@@ -149,7 +167,7 @@ def _session_handler(tool_name: str):
 
 
 def _attach_session_tools(server: Any) -> None:
-    """Register the eleven session tools after a hello to the parent socket."""
+    """Register the session tools after a hello to the parent socket."""
     global _BRIDGE_CLIENT
     if getattr(server, "_session_tools_attached", False):
         return
@@ -159,7 +177,7 @@ def _attach_session_tools(server: Any) -> None:
         return
     import agent.transports.delegated_mcp_tools as delegated
     import agent.transports.delegated_mcp_uds as uds
-    import agent.transports.mcp_schema as mcp_schema
+    from agent.transports import mcp_schema
 
     client = _BRIDGE_CLIENT
     if client is None or getattr(client, "_sock", None) is None:
@@ -200,11 +218,12 @@ def _build_server() -> Any:
     except ImportError as exc:  # pragma: no cover - install hint
         raise ImportError(f"hermes-tools MCP server requires the 'mcp' package: {exc}") from exc
 
-    import agent.transports.mcp_schema as mcp_schema
+    from agent.transports import mcp_schema
     from agent.transports.delegated_mcp_tools import SESSION_TOOL_NAMES
 
     mcp = MCPServer(HERMES_TOOLS_MCP_SERVER_NAME, instructions=_STATELESS_INSTRUCTIONS)
     session_names = set(SESSION_TOOL_NAMES)
+    _ensure_exposed_tools_discovered()
 
     for name in EXPOSED_TOOLS:
         description, parameters = _exposed_spec(name)
@@ -244,7 +263,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     os.environ.setdefault("HERMES_REDACT_SECRETS", "true")
 
     try:
-        server = _build_server()
+        with contextlib.redirect_stdout(sys.stderr):
+            server = _build_server()
     except ImportError as exc:
         sys.stderr.write(f"hermes-tools MCP server cannot start: {exc}\n")
         return 2

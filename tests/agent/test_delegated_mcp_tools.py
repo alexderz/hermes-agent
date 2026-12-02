@@ -41,6 +41,8 @@ class _Agent:
         self.platform = None
         self._oneshot_session = None
         self._todo_store = SimpleNamespace(label=session_id)
+        self.enabled_toolsets: list[str] | None = None
+        self.disabled_toolsets: list[str] | None = None
         self.dispatched = None
 
     def _dispatch_delegate_task(self, function_args):
@@ -125,6 +127,9 @@ def test_docstring_and_public_codes():
         "session_role",
         "cronjob_manage",
         "todo_list",
+        "tool_search",
+        "tool_describe",
+        "tool_call",
     )
     assert "_delegated_mcp_dispatch_lock" not in (tools.__file__ and open(tools.__file__, encoding="utf-8").read())
 
@@ -522,7 +527,6 @@ def test_role_list_allows_oneshot_and_mutations_do_not(monkeypatch):
 
     def _require(session_id):
         calls["operator"] += 1
-        return None
 
     def _handle(args, session_id=None, **kwargs):
         calls["handle"] += 1
@@ -579,7 +583,6 @@ def test_non_operator_kinds_forbid_role_writes_and_cron(monkeypatch, kind_name):
 
     def _require(session_id):
         calls["operator"] += 1
-        return None
 
     monkeypatch.setattr(tools, "_require_operator", _require)
     monkeypatch.setattr(
@@ -609,7 +612,6 @@ def test_operator_role_and_cron_call_require_operator_then_the_body(monkeypatch)
 
     def _require(session_id):
         order.append(("require", session_id, _PROBE.get()))
-        return None
 
     def _role(args, session_id=None, **kwargs):
         order.append(("role", session_id, args.get("session_id"), args.get("cwd"), _PROBE.get()))
@@ -654,9 +656,9 @@ def test_operator_role_and_cron_call_require_operator_then_the_body(monkeypatch)
 
 def test_intercom_ask_passes_ctx_to_route_send_and_reports_failure(monkeypatch):
     """Ask goes through route.send's real signature. Pending is only after accept."""
-    import plugins.intercom as intercom
-    import plugins.intercom.replies as replies
-    import plugins.intercom.route as route
+    from plugins import intercom
+    from plugins.intercom import replies
+    from plugins.intercom import route
 
     sentinel = SimpleNamespace(name="plugin-ctx")
     previous_ctx = intercom._runtime.get("ctx")
@@ -935,3 +937,508 @@ def test_operator_backstop_refusal_skips_the_body(monkeypatch):
     assert _body(invoke_session_tool("cronjob_manage", {"action": "list"}, lease))["error"] == "caller_forbidden"
     assert _body(invoke_session_tool("session_role", {"action": "clear", "session_id": "target"}, lease))["error"] == "caller_forbidden"
     assert calls["body"] == 0
+
+
+@pytest.fixture()
+def _mcp_bridge_tools():
+    """Register synthetic MCP tools in the global registry and clean up afterward."""
+    from tools.registry import registry
+
+    specs = [
+        (
+            "mcp__tracker__list_issues",
+            "mcp-tracker",
+            {
+                "name": "mcp__tracker__list_issues",
+                "description": "List issues from the issue tracker.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "state": {"type": "string"},
+                        "limit": {"type": "integer"},
+                    },
+                    "required": [],
+                },
+            },
+        ),
+        (
+            "mcp__tracker__create_issue",
+            "mcp-tracker",
+            {
+                "name": "mcp__tracker__create_issue",
+                "description": "Create a new issue in the issue tracker.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "priority": {"type": "integer"},
+                    },
+                    "required": ["title"],
+                },
+            },
+        ),
+        (
+            "mcp__mail__search_messages",
+            "mcp-mail",
+            {
+                "name": "mcp__mail__search_messages",
+                "description": "Search email messages by query.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                    },
+                    "required": ["query"],
+                },
+            },
+        ),
+    ]
+    for name, toolset, schema in specs:
+        registry.register(
+            name=name,
+            toolset=toolset,
+            schema=schema,
+            handler=lambda args, _n=name, **kw: json.dumps({"tool": _n, "args": args}),
+        )
+    try:
+        yield [name for name, _, _ in specs]
+    finally:
+        for name, _, _ in specs:
+            registry.deregister(name)
+
+
+def _tool_def(name: str, description: str, parameters: dict | None = None) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": parameters or {"type": "object", "properties": {}, "required": []},
+        },
+    }
+
+
+def _synthetic_session_defs(enabled_toolsets=None, disabled_toolsets=None, *, include_connectors=False):
+    """Mimic model_tools.get_tool_definitions with MCP, core, and optional connectors."""
+    from tools.registry import registry
+
+    disabled = set(disabled_toolsets or [])
+    enabled = set(enabled_toolsets) if enabled_toolsets is not None else None
+    defs = []
+    for name, toolset in (
+        ("mcp__tracker__list_issues", "mcp-tracker"),
+        ("mcp__tracker__create_issue", "mcp-tracker"),
+        ("mcp__mail__search_messages", "mcp-mail"),
+    ):
+        if toolset in disabled:
+            continue
+        if enabled is not None and toolset not in enabled:
+            continue
+        defn = registry.definition_for(name)
+        if defn is not None:
+            defs.append(defn)
+    # Core / harness-owned tools that must NEVER leak through the delegated bridge.
+    for core_name in (
+        "terminal",
+        "read_file",
+        "write_file",
+        "patch",
+        "search_files",
+        "process_manage",
+        "execute_code",
+        "browser_exec",
+        "computer_use",
+    ):
+        defs.append(_tool_def(core_name, f"Core {core_name} tool"))
+    if include_connectors:
+        defs.append(_tool_def("manage_connections", "Manage hosted app connections."))
+    return defs
+
+
+def test_bridge_tool_specs_are_compact():
+    specs = {name: (desc, params) for name, desc, params in tools._tool_specs()}
+    for name in ("tool_search", "tool_describe", "tool_call"):
+        assert name in specs
+        desc, params = specs[name]
+        encoded = json.dumps({"description": desc, "parameters": params}, ensure_ascii=False)
+        assert len(encoded.encode("utf-8")) < 1200, f"{name} spec exceeded 1.2 KB: {len(encoded)}"
+    assert specs["tool_search"][1]["required"] == ["queries"]
+    assert specs["tool_describe"][1]["required"] == ["names"]
+    assert specs["tool_call"][1]["required"] == ["calls"]
+
+
+def test_tool_search_mcp_happy_path_wildcards_and_context(monkeypatch, _mcp_bridge_tools):
+    seen = {}
+
+    def _fake_defs(enabled_toolsets=None, disabled_toolsets=None, **kwargs):
+        seen["probe"] = _PROBE.get()
+        seen["kwargs"] = dict(kwargs)
+        return _synthetic_session_defs(enabled_toolsets, disabled_toolsets)
+
+    monkeypatch.setattr("model_tools.get_tool_definitions", _fake_defs)
+    agent = _Agent("sess-mcp")
+
+    def _turn():
+        _PROBE.set("turn-search")
+        return issue_lease(agent, turn_id="turn-1", host_id="stdio", project="proj", cwd="/work")
+
+    lease = contextvars.copy_context().run(_turn)
+
+    # Keyword search returns MCP matches + available_sources, never core tools.
+    body = _body(invoke_session_tool("tool_search", {"queries": ["tracker issues"]}, lease))
+    assert seen["probe"] == "turn-search"
+    assert _PROBE.get() == "driver"
+    assert seen["kwargs"]["quiet_mode"] is True
+    assert seen["kwargs"]["skip_tool_search_assembly"] is True
+    assert body["available_sources"] == [
+        {"name": "mail", "tool_count": 1},
+        {"name": "tracker", "tool_count": 2},
+    ]
+    assert body["total_available"] == 3
+    matches = body["results"][0]["matches"]
+    assert "mcp__tracker__list_issues" in matches
+    assert all(name.startswith("mcp__") for name in body["tools"])
+
+    # Searching for core/harness tools returns zero matches and never exposes them.
+    core_search = _body(invoke_session_tool("tool_search", {"queries": ["terminal", "browser_exec"]}, lease))
+    assert core_search["tools"] == {}
+    assert core_search["available_sources"] == [
+        {"name": "mail", "tool_count": 1},
+        {"name": "tracker", "tool_count": 2},
+    ]
+
+    # Wildcard / list queries return available_sources cleanly.
+    for wildcard in ("*", "list"):
+        listed = _body(invoke_session_tool("tool_search", {"queries": [wildcard]}, lease))
+        assert listed["available_sources"] == [
+            {"name": "mail", "tool_count": 1},
+            {"name": "tracker", "tool_count": 2},
+        ]
+        assert listed["total_available"] == 3
+        assert listed["tools"] == {}
+        assert listed["results"][0]["available_sources"] == listed["available_sources"]
+
+
+def test_tool_describe_mcp_and_refuses_non_mcp(monkeypatch, _mcp_bridge_tools):
+    monkeypatch.setattr(
+        "model_tools.get_tool_definitions",
+        lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
+            enabled_toolsets, disabled_toolsets, include_connectors=True,
+        ),
+    )
+    _agent, lease = _lease()
+    body = _body(invoke_session_tool(
+        "tool_describe",
+        {
+            "names": [
+                "mcp__tracker__create_issue",
+                "terminal",
+                "read_file",
+                "browser_exec",
+                "computer_use",
+                "execute_code",
+                "manage_connections",
+            ]
+        },
+        lease,
+    ))
+    assert list(body["tools"].keys()) == ["mcp__tracker__create_issue"]
+    assert body["tools"]["mcp__tracker__create_issue"]["parameters"]["required"] == ["title"]
+    for forbidden in ("terminal", "read_file", "browser_exec", "computer_use", "execute_code", "manage_connections"):
+        assert forbidden not in body["tools"]
+        assert forbidden in body["errors"]
+
+
+def test_tool_call_mcp_happy_path_and_batch(monkeypatch, _mcp_bridge_tools):
+    monkeypatch.setattr(
+        "model_tools.get_tool_definitions",
+        lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
+            enabled_toolsets, disabled_toolsets,
+        ),
+    )
+    dispatched = []
+
+    def _fake_handle(name, arguments, **kwargs):
+        dispatched.append({
+            "name": name,
+            "arguments": dict(arguments),
+            "kwargs": dict(kwargs),
+            "probe": _PROBE.get(),
+        })
+        return json.dumps({"dispatched": name, "args": arguments})
+
+    monkeypatch.setattr("model_tools.handle_function_call", _fake_handle)
+    agent = _Agent("sess-call")
+    agent.enabled_toolsets = ["mcp-tracker", "mcp-mail"]
+    agent.disabled_toolsets = []
+
+    def _turn():
+        _PROBE.set("turn-call")
+        return issue_lease(agent, turn_id="turn-42", host_id="stdio", project="proj", cwd="/work")
+
+    lease = contextvars.copy_context().run(_turn)
+    body = _body(invoke_session_tool(
+        "tool_call",
+        {
+            "calls": [
+                {"name": "mcp__tracker__list_issues", "arguments": {"state": "open", "limit": 5}},
+                {"name": "mcp__mail__search_messages", "arguments": {"query": "invoice"}},
+            ]
+        },
+        lease,
+    ))
+    assert body["ok"] is True
+    assert len(body["results"]) == 2
+    assert body["results"][0] == {
+        "index": 0,
+        "name": "mcp__tracker__list_issues",
+        "ok": True,
+        "result": {"dispatched": "mcp__tracker__list_issues", "args": {"state": "open", "limit": 5}},
+    }
+    assert body["results"][1]["ok"] is True
+    assert body["results"][1]["name"] == "mcp__mail__search_messages"
+    assert len(dispatched) == 2
+    assert dispatched[0]["probe"] == "turn-call"
+    assert dispatched[0]["kwargs"]["session_id"] == "sess-call"
+    assert dispatched[0]["kwargs"]["turn_id"] == "turn-42"
+    assert dispatched[0]["kwargs"]["enabled_toolsets"] == ["mcp-tracker", "mcp-mail"]
+    assert dispatched[0]["kwargs"]["disabled_toolsets"] == []
+
+
+def test_tool_call_validates_schema_before_dispatch(monkeypatch, _mcp_bridge_tools):
+    monkeypatch.setattr(
+        "model_tools.get_tool_definitions",
+        lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
+            enabled_toolsets, disabled_toolsets,
+        ),
+    )
+    dispatched = []
+    monkeypatch.setattr(
+        "model_tools.handle_function_call",
+        lambda name, arguments, **kw: dispatched.append((name, arguments)) or "{}",
+    )
+    _agent, lease = _lease()
+
+    # Missing required field `title` -> rejected before dispatch.
+    missing = _body(invoke_session_tool(
+        "tool_call",
+        {"calls": [{"name": "mcp__tracker__create_issue", "arguments": {"priority": 1}}]},
+        lease,
+    ))
+    assert missing["ok"] is False
+    assert dispatched == []
+    entry = missing["results"][0]
+    assert entry["ok"] is False
+    assert entry["constraint"] == "required"
+    assert "title" in entry["error"]
+    assert "parameters" in entry
+
+    # Wrong type for `priority` -> rejected before dispatch.
+    bad_type = _body(invoke_session_tool(
+        "tool_call",
+        {"calls": [{"name": "mcp__tracker__create_issue", "arguments": {"title": "Bug", "priority": "high"}}]},
+        lease,
+    ))
+    assert bad_type["ok"] is False
+    assert dispatched == []
+    assert bad_type["results"][0]["ok"] is False
+    assert bad_type["results"][0]["constraint"] == "type"
+
+
+def test_tool_call_refuses_core_browser_and_non_mcp_tools(monkeypatch, _mcp_bridge_tools):
+    monkeypatch.setattr(
+        "model_tools.get_tool_definitions",
+        lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
+            enabled_toolsets, disabled_toolsets, include_connectors=True,
+        ),
+    )
+    dispatched = []
+    monkeypatch.setattr(
+        "model_tools.handle_function_call",
+        lambda name, arguments, **kw: dispatched.append(name) or json.dumps({"ok": True}),
+    )
+    _agent, lease = _lease()
+
+    forbidden = [
+        "terminal",
+        "read_file",
+        "write_file",
+        "patch",
+        "search_files",
+        "process_manage",
+        "execute_code",
+        "browser_exec",
+        "computer_use",
+        "manage_connections",
+    ]
+    body = _body(invoke_session_tool(
+        "tool_call",
+        {"calls": [{"name": name, "arguments": {}} for name in forbidden]},
+        lease,
+    ))
+    assert body["ok"] is False
+    assert dispatched == []
+    assert all(entry["ok"] is False for entry in body["results"])
+    assert all("not an MCP or hosted connector tool" in entry["error"] for entry in body["results"])
+
+    # Mixed batch: valid MCP succeeds while forbidden core tool is refused.
+    mixed = _body(invoke_session_tool(
+        "tool_call",
+        {
+            "calls": [
+                {"name": "mcp__tracker__list_issues", "arguments": {}},
+                {"name": "terminal", "arguments": {"command": "id"}},
+            ]
+        },
+        lease,
+    ))
+    assert mixed["ok"] is False
+    assert dispatched == ["mcp__tracker__list_issues"]
+    assert mixed["results"][0]["ok"] is True
+    assert mixed["results"][1]["ok"] is False
+
+
+def test_tool_bridge_respects_disabled_toolsets(monkeypatch, _mcp_bridge_tools):
+    monkeypatch.setattr(
+        "model_tools.get_tool_definitions",
+        lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
+            enabled_toolsets, disabled_toolsets,
+        ),
+    )
+    dispatched = []
+    monkeypatch.setattr(
+        "model_tools.handle_function_call",
+        lambda name, arguments, **kw: dispatched.append(name) or "{}",
+    )
+    agent = _Agent("sess-disabled")
+    agent.disabled_toolsets = ["mcp-mail"]
+    _agent, lease = _lease(agent=agent)
+
+    searched = _body(invoke_session_tool("tool_search", {"queries": ["mail messages"]}, lease))
+    assert searched["available_sources"] == [{"name": "tracker", "tool_count": 2}]
+    assert "mcp__mail__search_messages" not in searched["tools"]
+
+    described = _body(invoke_session_tool("tool_describe", {"names": ["mcp__mail__search_messages"]}, lease))
+    assert described["tools"] == {}
+    assert "mcp__mail__search_messages" in described.get("not_found", [])
+
+    called = _body(invoke_session_tool(
+        "tool_call",
+        {"calls": [{"name": "mcp__mail__search_messages", "arguments": {"query": "hi"}}]},
+        lease,
+    ))
+    assert called["ok"] is False
+    assert dispatched == []
+    assert "not available in this session" in called["results"][0]["error"]
+
+
+def test_tool_call_connectors_single_batch_and_out_of_scope(monkeypatch, _mcp_bridge_tools):
+    dispatched = []
+    monkeypatch.setattr(
+        "model_tools.handle_function_call",
+        lambda name, arguments, **kw: dispatched.append((name, arguments)) or json.dumps({"response": {"ok": name}}),
+    )
+
+    # Connectors disabled -> refused without dispatch.
+    monkeypatch.setattr(
+        "model_tools.get_tool_definitions",
+        lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
+            enabled_toolsets, disabled_toolsets, include_connectors=False,
+        ),
+    )
+    _agent, lease = _lease()
+    denied = _body(invoke_session_tool(
+        "tool_call",
+        {"calls": [{"name": "connectors__mail__list", "arguments": {}}]},
+        lease,
+    ))
+    assert denied["ok"] is False
+    assert dispatched == []
+    assert "not available" in denied["results"][0]["error"]
+
+    # Connectors enabled -> single and batch connector calls dispatch cleanly.
+    monkeypatch.setattr(
+        "model_tools.get_tool_definitions",
+        lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
+            enabled_toolsets, disabled_toolsets, include_connectors=True,
+        ),
+    )
+    batch = _body(invoke_session_tool(
+        "tool_call",
+        {
+            "calls": [
+                {"name": "connectors__mail__list", "arguments": {"limit": 2}},
+                {"name": "connectors__calendar__events", "arguments": {"days": 3}},
+            ]
+        },
+        lease,
+    ))
+    assert batch["ok"] is True
+    assert len(dispatched) == 2
+    assert dispatched[0] == ("connectors__mail__list", {"limit": 2})
+    assert dispatched[1] == ("connectors__calendar__events", {"days": 3})
+
+    # Malformed connector name is refused without dispatch.
+    bad = _body(invoke_session_tool(
+        "tool_call",
+        {"calls": [{"name": "connectors__malformed", "arguments": {}}]},
+        lease,
+    ))
+    assert bad["ok"] is False
+    assert len(dispatched) == 2
+
+
+def test_tool_bridge_dead_agent_and_invalid_arguments():
+    import gc
+
+    agent = _Agent("sess-dead")
+    _a, lease = _lease(agent=agent)
+    del agent, _a
+    gc.collect()
+    assert lease.agent_ref() is None
+
+    assert _body(invoke_session_tool("tool_search", {"queries": ["*"]}, lease)) == {
+        "error": "lease_rejected",
+        "tool": "tool_search",
+    }
+    assert _body(invoke_session_tool("tool_describe", {"names": ["mcp__x__y"]}, lease)) == {
+        "error": "lease_rejected",
+        "tool": "tool_describe",
+    }
+    assert _body(invoke_session_tool("tool_call", {"calls": [{"name": "mcp__x__y", "arguments": {}}]}, lease)) == {
+        "error": "lease_rejected",
+        "tool": "tool_call",
+    }
+
+    _live, live_lease = _lease()
+    assert _body(invoke_session_tool("tool_search", {"queries": []}, live_lease)) == {
+        "error": "invalid_arguments",
+        "tool": "tool_search",
+        "key": "queries",
+    }
+    assert _body(invoke_session_tool("tool_search", {"queries": ["x"], "limit": True}, live_lease)) == {
+        "error": "invalid_arguments",
+        "tool": "tool_search",
+        "key": "limit",
+    }
+    assert _body(invoke_session_tool("tool_describe", {"names": []}, live_lease)) == {
+        "error": "invalid_arguments",
+        "tool": "tool_describe",
+        "key": "names",
+    }
+    assert _body(invoke_session_tool("tool_call", {"calls": []}, live_lease)) == {
+        "error": "invalid_arguments",
+        "tool": "tool_call",
+        "key": "calls",
+    }
+    bad_secret_call = _body(invoke_session_tool(
+        "tool_call",
+        {"calls": [{"name": "mcp__x__y", "arguments": _SECRET}]},
+        live_lease,
+    ))
+    assert bad_secret_call == {
+        "error": "invalid_arguments",
+        "tool": "tool_call",
+        "key": "calls[0].arguments",
+    }
+    assert _SECRET not in json.dumps(bad_secret_call)

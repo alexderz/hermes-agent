@@ -246,8 +246,8 @@ def test_redact_secrets_setdefault(monkeypatch):
 
 
 def test_does_not_import_poc():
-    import agent.transports.delegated_mcp_uds  # noqa: F401
-    import agent.transports.hermes_tools_mcp_server  # noqa: F401
+    import agent.transports.delegated_mcp_uds
+    import agent.transports.hermes_tools_mcp_server
 
     for module in sys.modules.values():
         path = getattr(module, "__file__", None) or ""
@@ -279,6 +279,115 @@ def test_hello_failure_omits_session_tools(monkeypatch, _hermetic_environment):
         text = server.instructions or ""
         assert "memory" not in text
         assert "delegat" not in text
+    finally:
+        client = getattr(server_mod, "_BRIDGE_CLIENT", None)
+        if client is not None:
+            client.close()
+        for _ in range(4):
+            uds.release_listener()
+        uds.unregister_child(agent)
+
+
+def test_discovery_only_runs_when_exposed_tool_missing_and_guards_stdout(monkeypatch, capsys):
+    import agent.transports.hermes_tools_mcp_server as server_mod
+    import tools.registry as reg_mod
+
+    calls = []
+
+    def _fake_discover():
+        calls.append("discover")
+        print("stray discovery banner that must not hit stdout")
+        return []
+
+    monkeypatch.setattr(reg_mod, "discover_builtin_tools", _fake_discover)
+
+    # All exposed tools already registered -> discovery is skipped.
+    monkeypatch.setattr(reg_mod.registry, "get_entry", lambda name: object())
+    server_mod._ensure_exposed_tools_discovered()
+    assert calls == []
+
+    # Missing one exposed tool -> discovery runs with stdout redirected to stderr.
+    monkeypatch.setattr(
+        reg_mod.registry,
+        "get_entry",
+        lambda name: None if name == "web_search" else object(),
+    )
+    server_mod._ensure_exposed_tools_discovered()
+    assert calls == ["discover"]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "stray discovery banner" in captured.err
+
+
+def test_cold_subprocess_exposed_tools_have_real_schemas():
+    import subprocess
+
+    env = dict(os.environ)
+    env.pop("HERMES_DELEGATED_MCP_SOCKET", None)
+    env.pop("HERMES_DELEGATED_MCP_BOOTSTRAP", None)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "agent.transports.hermes_tools_mcp_server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest", "version": "1.0"},
+            },
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    ]
+    payload = "".join(json.dumps(req) + "\n" for req in requests)
+    out, err = proc.communicate(payload, timeout=30)
+    assert proc.returncode == 0, f"subprocess failed (rc={proc.returncode}): {err}"
+    lines = [line for line in out.splitlines() if line.strip()]
+    assert len(lines) >= 2, f"expected JSON-RPC responses on stdout, got: {out!r}"
+    parsed = [json.loads(line) for line in lines]  # fails if any non-MCP bytes leaked
+    list_resp = next(msg for msg in parsed if msg.get("id") == 2)
+    tools = list_resp["result"]["tools"]
+    assert [tool["name"] for tool in tools] == list(EXPOSED_TOOLS)
+    for tool in tools:
+        name = tool["name"]
+        props = (tool.get("inputSchema") or {}).get("properties") or {}
+        desc = tool.get("description") or ""
+        assert props, f"{name} returned empty inputSchema.properties"
+        assert desc and desc != f"Hermes {name} tool", f"{name} returned placeholder description: {desc!r}"
+
+
+def test_bridge_exposes_compact_tool_search_describe_call(monkeypatch, _hermetic_environment):
+    import agent.transports.delegated_mcp_uds as uds
+    import agent.transports.hermes_tools_mcp_server as server_mod
+
+    class _Agent:
+        session_id = "bridge-tools-agent"
+
+    agent = _Agent()
+    try:
+        assert uds.acquire_listener() is True
+        secret = uds.register_child(agent)
+        monkeypatch.setenv("HERMES_DELEGATED_MCP_SOCKET", str(uds.bridge_path()))
+        monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", secret)
+        server = server_mod._build_server()
+        listed = asyncio.run(server.list_tools())
+        by_name = {tool.name: tool for tool in listed}
+        for name in ("tool_search", "tool_describe", "tool_call"):
+            assert name in by_name
+            tool = by_name[name]
+            encoded = json.dumps(
+                {"description": tool.description, "parameters": tool.input_schema},
+                ensure_ascii=False,
+            )
+            assert len(encoded.encode("utf-8")) < 1200
     finally:
         client = getattr(server_mod, "_BRIDGE_CLIENT", None)
         if client is not None:
