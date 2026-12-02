@@ -3,7 +3,7 @@ import { type BillingBlock, mergeUsage } from '@hermes/shared'
 import { noteTurnSettled } from '@/app/session/hooks/use-session-actions/settled-turns'
 import { burstVibeHearts } from '@/components/chat/vibe-hearts'
 import { translateNow } from '@/i18n'
-import { type GatewayEventPayload, markQueuedPromptStarted } from '@/lib/chat-messages'
+import { freshTurnBoundaryAfter, type GatewayEventPayload, markQueuedPromptStarted } from '@/lib/chat-messages'
 import { coerceGatewayText, coerceThinkingText } from '@/lib/chat-runtime'
 import { playCompletionSound } from '@/lib/completion-sound'
 import { parseErrorSurface } from '@/lib/error-surface'
@@ -214,6 +214,12 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
     // prompt from here on, even while its row is still on screen. A stopped
     // reply with nothing visible after it is the reply this turn goes on with.
     const messages = continueStoppedReply(markQueuedPromptStarted(state.messages), payload)
+    const streamIndex = state.streamId === null ? -1 : messages.findIndex(message => message.id === state.streamId)
+
+    // The previous bubble is still the stream target. This start belongs to
+    // the prompt already below it, so later text, tools, and thinking must
+    // seed under that prompt instead of painting into the older bubble.
+    const freshTurnBelowStream = freshTurnBoundaryAfter(messages, streamIndex)
 
     return {
       ...state,
@@ -224,6 +230,7 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
       busy: true,
       awaitingResponse: true,
       sawAssistantPayload: false,
+      streamId: freshTurnBelowStream ? null : state.streamId,
       interrupted: false,
       interimBoundaryPending: false,
       // Backend accepted the turn — the no-payload settle gate below may

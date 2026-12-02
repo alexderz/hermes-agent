@@ -623,40 +623,55 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
         updateSessionState(
           sid,
-          state => ({
-            ...state,
-            // A fresh user message may never land after a still-pending
-            // assistant bubble — settle any leftover (drop it when empty)
-            // before appending, or a stale spinner gets stranded
-            // mid-transcript above this message forever.
-            //
-            // Off-screen sends (displayKind 'hidden', widget intents) settle
-            // leftovers but append NO bubble: an absent row can't become a
-            // dead branch sibling in the runtime repository. The durable row
-            // is typed hidden by the gateway, so resume stays bubble-free.
-            messages: state.messages.some(m => m.id === optimisticId)
-              ? state.messages
-              : options?.displayKind === 'hidden'
-                ? finalizeInterruptedMessages(state.messages, state.streamId)
-                : [...finalizeInterruptedMessages(state.messages, state.streamId), buildUserMessage()],
-            busy: true,
-            awaitingResponse: true,
-            pendingBranchGroup: null,
-            sawAssistantPayload: false,
-            streamId: null,
-            // Fresh submit = new turn — clear any leftover interrupt flag, else
-            // mutateStream/completeAssistantMessage drop every delta of this turn
-            // (what made drained-after-interrupt sends go silent).
-            interrupted: false,
-            // Arm the turn clock at send, not at the backend's message.start —
-            // the round trip (submit RPC → gateway accept → WS event) can take
-            // seconds under load, and the honest latency clock starts when the
-            // user hit Enter. message.start keeps this seed (?? Date.now()),
-            // and the settle paths clear it as before. `??` on our side too:
-            // a queued send that loses the settle race against a still-live
-            // turn must not restart that turn's clock.
-            turnStartedAt: state.turnStartedAt ?? Date.now()
-          }),
+          state => {
+            // The stored prompt (or this optimistic id) is already on screen.
+            // Appending another copy would land below a reply the page already
+            // has for this send.
+            const listedPromptAt = state.messages.findIndex(
+              message => message.id === optimisticId || (message.role === 'user' && message.submissionId === submissionId)
+            )
+
+            const liveStreamAt =
+              state.streamId === null ? -1 : state.messages.findIndex(message => message.id === state.streamId)
+
+            return {
+              ...state,
+              // A fresh user message may never land after a still-pending
+              // assistant bubble — settle any leftover (drop it when empty)
+              // before appending, or a stale spinner gets stranded
+              // mid-transcript above this message forever.
+              //
+              // Off-screen sends (displayKind 'hidden', widget intents) settle
+              // leftovers but append NO bubble: an absent row can't become a
+              // dead branch sibling in the runtime repository. The durable row
+              // is typed hidden by the gateway, so resume stays bubble-free.
+              messages:
+                listedPromptAt >= 0
+                  ? state.messages
+                  : options?.displayKind === 'hidden'
+                    ? finalizeInterruptedMessages(state.messages, state.streamId)
+                    : [...finalizeInterruptedMessages(state.messages, state.streamId), buildUserMessage()],
+              busy: true,
+              awaitingResponse: true,
+              pendingBranchGroup: null,
+              sawAssistantPayload: false,
+              // Keep the stream only when it is already the reply under this
+              // prompt. Any older bubble must not take the next delta.
+              streamId: listedPromptAt >= 0 && liveStreamAt > listedPromptAt ? state.streamId : null,
+              // Fresh submit = new turn — clear any leftover interrupt flag, else
+              // mutateStream/completeAssistantMessage drop every delta of this turn
+              // (what made drained-after-interrupt sends go silent).
+              interrupted: false,
+              // Arm the turn clock at send, not at the backend's message.start —
+              // the round trip (submit RPC → gateway accept → WS event) can take
+              // seconds under load, and the honest latency clock starts when the
+              // user hit Enter. message.start keeps this seed (?? Date.now()),
+              // and the settle paths clear it as before. `??` on our side too:
+              // a queued send that loses the settle race against a still-live
+              // turn must not restart that turn's clock.
+              turnStartedAt: state.turnStartedAt ?? Date.now()
+            }
+          },
           targetStoredSessionId
         )
       }

@@ -124,10 +124,17 @@ export function optimisticUserAlreadyRepresented(
  * is not; matching `submissionId` pairs the same send even when stored text differs.
  */
 export function optimisticUserMatchesCommitted(message: ChatMessage, candidate: ChatMessage): boolean {
+  // The live bubble id `user-<submissionId>` is the same send as the stored
+  // prompt that carries that id. A receipt or compaction row id that does not
+  // overlap must not veto it — that re-appends the prompt under its own reply.
+  // Text and attachment matches stay behind the row-id fence.
+  if (candidate.submissionId !== undefined && message.id === `user-${candidate.submissionId}`) {
+    return true
+  }
+
   return (
     !conflictingTranscriptIdentity(message, candidate) &&
-    ((candidate.submissionId !== undefined && message.id === `user-${candidate.submissionId}`) ||
-      textWithoutReferenceLines(chatMessageText(candidate)) === textWithoutReferenceLines(chatMessageText(message)) ||
+    (textWithoutReferenceLines(chatMessageText(candidate)) === textWithoutReferenceLines(chatMessageText(message)) ||
       sameAttachmentTurn(candidate, message))
   )
 }

@@ -615,6 +615,35 @@ function durableFoldCoversLiveResponse(folds: ChatMessage[], live: ChatMessage):
   )
 }
 
+/** A live prompt whose stored row fell off the newest page still owns the assistant
+ *  rows that carry its tool calls. Those rows are the reply, so the prompt belongs
+ *  immediately above the first of them, not after the page. */
+function anchorForUnmatchedPrompt(merged: ChatMessage[], previous: ChatMessage[], prompt: ChatMessage): number {
+  const promptAt = previous.indexOf(prompt)
+
+  if (promptAt < 0) {
+    return -1
+  }
+
+  const nextUser = previous.findIndex((message, index) => index > promptAt && isPrompt(message))
+
+  const toolIds = new Set(
+    previous
+      .slice(promptAt + 1, nextUser < 0 ? undefined : nextUser)
+      .flatMap(toolCallIdsOf)
+      .filter(Boolean)
+  )
+
+  if (!toolIds.size) {
+    return -1
+  }
+
+  return merged.findIndex(
+    message =>
+      message.role === 'assistant' && !isLiveTailRow(message) && toolCallIdsOf(message).some(id => toolIds.has(id))
+  )
+}
+
 export function preserveLocalPendingTurnMessages(
   nextMessages: ChatMessage[],
   previousMessages: ChatMessage[]
@@ -899,10 +928,31 @@ export function preserveLocalPendingTurnMessages(
   const withReplacements =
     replacements.size > 0 ? nextMessages.map(message => replacements.get(message.id) ?? message) : nextMessages
 
+  // A prompt the page no longer holds still belongs above the stored tool rows
+  // of its own turn. A queued follow-up has no reply tool ids after it, so it
+  // keeps the trailing splice below.
+  let merged = withReplacements
+  const trailing: ChatMessage[] = []
+
+  for (const message of preserved) {
+    const anchor =
+      message.role === 'user' && message.id.startsWith('user-') && message.rowId === undefined
+        ? anchorForUnmatchedPrompt(merged, previousMessages, message)
+        : -1
+
+    if (anchor >= 0 && merged[anchor - 1]?.role !== 'user') {
+      merged = [...merged.slice(0, anchor), message, ...merged.slice(anchor)]
+
+      continue
+    }
+
+    trailing.push(message)
+  }
+
   // #120978: a kept run whose rowIds predate the whole hydrated page belongs
   // earlier — splice it in front of the first newer row instead of appending it
   // below the newest turn (non-qualifying runs keep the trailing behavior).
-  return preserved.length ? spliceOlderPreservedRows(withReplacements, preserved) : withReplacements
+  return trailing.length ? spliceOlderPreservedRows(merged, trailing) : merged
 }
 
 /**
@@ -1459,6 +1509,23 @@ export function overlayConcurrentMessageChanges(
 
   const committedNewRow = (message: ChatMessage) => !baselineById.has(message.id) && !isLiveTailRow(message)
 
+  // The page already stored this send under its own row id. The optimistic
+  // id is `user-<submissionId>` and must not be appended again below the reply.
+  // Identity is the submission id only: a repeated prompt with the same words
+  // is a different send and stays.
+  const sameStoredSubmission = (current: ChatMessage): boolean =>
+    current.role === 'user' &&
+    current.id.startsWith('user-') &&
+    !current.id.startsWith('user-queued-') &&
+    overlaid.some(
+      message =>
+        message.role === 'user' &&
+        message.id !== current.id &&
+        message.submissionId !== undefined &&
+        message.submissionId.length > 0 &&
+        current.id === `user-${message.submissionId}`
+    )
+
   const representedOnPage = (current: ChatMessage): boolean =>
     // The page can still carry the row's older streaming copy by id when it
     // was composed from the baseline; the committed row replaces both.
@@ -1471,7 +1538,7 @@ export function overlayConcurrentMessageChanges(
     // while REST was in flight, so it differs from the pre-bind baseline only
     // by that row id. The page already carries the stored row under its own
     // id: the prompt is represented, not a new concurrent row.
-    (current.role === 'user' && representedByStoredRow(current))
+    (current.role === 'user' && (representedByStoredRow(current) || sameStoredSubmission(current)))
 
   for (const current of currentMessages) {
     const baseline = baselineById.get(current.id)

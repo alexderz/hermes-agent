@@ -456,15 +456,6 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           messages: state.messages.filter(message => message.id !== messageId)
         }))
 
-      const moveOptimisticMessageToEnd = () =>
-        mutate(state => {
-          const message = state.messages.find(candidate => candidate.id === messageId)
-
-          return message
-            ? { ...state, messages: [...state.messages.filter(candidate => candidate.id !== messageId), message] }
-            : state
-        })
-
       try {
         const { result } = await withSessionNotFoundResume(
           sessionId,
@@ -480,26 +471,17 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           }
         )
 
-        if (result?.status === 'redirected') {
-          if (mode === 'interrupt') {
-            flushStreamDeltas(sessionId)
-            mutate(state => sealAcceptedCorrection(state, messageId))
-          }
+        const status = result?.status
 
-          triggerHaptic('submit')
-
-          return true
-        }
-
-        if (result?.status === 'queued') {
-          // A redirect queued in the build window is the next turn; an
-          // accepted steer joins this one after its running tool.
-          if (mode === 'steer') {
-            flushStreamDeltas(sessionId)
-            mutate(state => sealAcceptedCorrection(state, messageId, { keepRunningTools: true }))
-          } else {
-            moveOptimisticMessageToEnd()
-          }
+        // Same boundary as redirectPrompt: once the correction is accepted,
+        // later text, tools, and thinking belong below the comment.
+        if (status === 'redirected' || status === 'queued') {
+          flushStreamDeltas(sessionId)
+          mutate(state =>
+            sealAcceptedCorrection(state, messageId, {
+              keepRunningTools: status === 'queued' || mode === 'steer'
+            })
+          )
 
           triggerHaptic('submit')
 

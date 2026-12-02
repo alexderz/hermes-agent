@@ -11,6 +11,7 @@ import {
   type ChatMessagePart,
   chatMessageText,
   completeOpenTimelineParts,
+  freshTurnBoundaryAfter,
   type GatewayEventPayload,
   hasUnresolvedToolCall,
   isRedeliveredToolEvent,
@@ -210,7 +211,6 @@ export function useMessageStream({
             }
 
             const reconciledId = opts.eventTarget?.(state) ?? null
-            const streamId = reconciledId ?? state.streamId ?? nextStreamMessageId('assistant-stream')
             // The event landed on a bubble that is NOT the live stream (sealed
             // by interim commentary, a mid-turn user message, or turn settle).
             // It is a patch to history: the bubble keeps its own pending bit
@@ -218,10 +218,25 @@ export function useMessageStream({
             const patchesSealedBubble = reconciledId !== null && reconciledId !== state.streamId
             const groupId = state.pendingBranchGroup ?? undefined
             const prev = state.messages
+            const anchoredId = reconciledId ?? state.streamId
+            const anchoredIndex = anchoredId === null ? -1 : streamMessageIndex(prev, anchoredId)
+
+            // message.start of a new prompt clears the payload flag and, when
+            // that prompt is already below this bubble, the stream id. A plain
+            // text, reasoning, or new tool.start must not keep painting into
+            // the bubble above the prompt. A call-targeted tool event still
+            // patches the bubble that owns the call.
+            const freshTurnBelowAnchor =
+              reconciledId === null && !state.sawAssistantPayload && freshTurnBoundaryAfter(prev, anchoredIndex)
+
+            const streamId = freshTurnBelowAnchor
+              ? nextStreamMessageId('assistant-stream')
+              : (anchoredId ?? nextStreamMessageId('assistant-stream'))
+
             let nextMessages: ChatMessage[]
 
             // Copy the transcript once and patch only the owning row.
-            const streamIndex = streamMessageIndex(prev, streamId)
+            const streamIndex = freshTurnBelowAnchor ? -1 : streamMessageIndex(prev, streamId)
 
             if (streamIndex === -1) {
               nextMessages = [

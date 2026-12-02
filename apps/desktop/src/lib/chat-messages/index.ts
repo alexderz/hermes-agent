@@ -29,6 +29,7 @@ export {
 } from './reconciliation'
 export {
   concatPartsByToolCall,
+  freshTurnBoundaryAfter,
   hasUnresolvedToolCall,
   isRedeliveredToolEvent,
   markQueuedPromptStarted,

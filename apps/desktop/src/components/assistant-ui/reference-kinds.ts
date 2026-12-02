@@ -166,6 +166,8 @@ const REFERENCE_LINE_RE = new RegExp(`^(?:${REFERENCE_PATTERN.source})$`)
 
 export function textWithoutReferenceLines(text: string): string {
   return text
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
     .split('\n')
     .filter(line => !REFERENCE_LINE_RE.test(line.trimEnd()))
     .join('\n')

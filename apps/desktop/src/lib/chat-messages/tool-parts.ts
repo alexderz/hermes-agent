@@ -580,6 +580,18 @@ export function markQueuedPromptStarted(messages: ChatMessage[]): ChatMessage[] 
   return messages.map((message, index) => (index === queuedIndex ? { ...message, queuedTurnStarted: true } : message))
 }
 
+/** A user row that opens the turn now starting. A projected queued prompt still
+ *  waiting for its own start stays the next turn, so the running reply remains
+ *  above it. */
+function isFreshTurnBoundary(message: ChatMessage): boolean {
+  return message.role === 'user' && !(isQueuedPromptRow(message) && !message.queuedTurnStarted)
+}
+
+/** True when a prompt for the turn now starting sits below `index`. */
+export function freshTurnBoundaryAfter(messages: readonly ChatMessage[], index: number): boolean {
+  return index >= 0 && messages.slice(index + 1).some(isFreshTurnBoundary)
+}
+
 /**
  * True when a tool event is another copy of a call this turn already finished.
  *

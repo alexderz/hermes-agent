@@ -901,15 +901,6 @@ export function usePromptActions({
             messages: state.messages.filter(message => message.id !== messageId)
           }))
 
-        const moveOptimisticMessageToEnd = () =>
-          updateSessionState(id, state => {
-            const message = state.messages.find(candidate => candidate.id === messageId)
-
-            return message
-              ? { ...state, messages: [...state.messages.filter(candidate => candidate.id !== messageId), message] }
-              : state
-          })
-
         try {
           const result = await target.requestGateway<SessionRedirectResponse>(
             mode === 'steer' ? 'session.steer' : 'session.redirect',
@@ -924,26 +915,21 @@ export function usePromptActions({
             return true
           }
 
-          if (result?.status === 'redirected') {
-            if (mode === 'interrupt') {
-              flushStreamDeltas(id)
-              updateSessionState(id, state => sealAcceptedCorrection(state, messageId))
-            }
+          const status = result?.status
 
-            triggerHaptic('submit')
-
-            return true
-          }
-
-          if (result?.status === 'queued') {
-            // A redirect queued in the build window is the next turn; an
-            // accepted steer joins this one after its running tool.
-            if (mode === 'steer') {
-              flushStreamDeltas(id)
-              updateSessionState(id, state => sealAcceptedCorrection(state, messageId, { keepRunningTools: true }))
-            } else {
-              moveOptimisticMessageToEnd()
-            }
+          // Accepted either way. A redirected turn is corrected in place. A queued
+          // correction (steer at a tool boundary, or a redirect latched before the
+          // agent is ready) is still this comment's arrival boundary: seal the
+          // live bubble so later text, tools, and thinking stream below it.
+          // keepRunningTools leaves an in-flight tool on that sealed bubble when
+          // the turn itself was not interrupted.
+          if (status === 'redirected' || status === 'queued') {
+            flushStreamDeltas(id)
+            updateSessionState(id, state =>
+              sealAcceptedCorrection(state, messageId, {
+                keepRunningTools: status === 'queued' || mode === 'steer'
+              })
+            )
 
             triggerHaptic('submit')
 

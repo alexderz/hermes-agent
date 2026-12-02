@@ -163,6 +163,29 @@ function codexMessageItemText(message: SessionMessage): { commentary: string[]; 
   return { commentary, reply: replies.join('') }
 }
 
+const STEER_OPEN = '[OUT-OF-BAND USER MESSAGE'
+const STEER_CLOSE = '[/OUT-OF-BAND USER MESSAGE]'
+
+/** Inner text of a steer row stored without `display_content`. A row that only quotes the marker stays intact. */
+function unwrapStoredSteer(text: string): string {
+  const trimmed = text.trim()
+
+  if (!trimmed.startsWith(STEER_OPEN) || !trimmed.endsWith(STEER_CLOSE)) {
+    return text
+  }
+
+  const lineEnd = trimmed.indexOf('\n')
+  const closeAt = trimmed.lastIndexOf(STEER_CLOSE)
+
+  if (lineEnd === -1 || closeAt <= lineEnd) {
+    return text
+  }
+
+  const inner = trimmed.slice(lineEnd + 1, closeAt).trim()
+
+  return inner || text
+}
+
 function displayContentForMessage(role: SessionMessage['role'], content: unknown): string {
   const rawText = role === 'user' ? nativeUserContentText(content) : textFromUnknown(content)
 
@@ -170,7 +193,7 @@ function displayContentForMessage(role: SessionMessage['role'], content: unknown
     return rawText
   }
 
-  const textContent = rawText.replace(DISCORD_TRIGGERING_NOTE_RE, '$1')
+  const textContent = unwrapStoredSteer(rawText).replace(DISCORD_TRIGGERING_NOTE_RE, '$1')
 
   // A `/skill` turn is stored expanded (the whole skill body). Current
   // gateways project it to the invocation before it ever reaches us; this is
