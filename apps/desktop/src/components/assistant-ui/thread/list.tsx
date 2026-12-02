@@ -19,8 +19,10 @@ import { type GetTargetScrollTop, useStickToBottom } from 'use-stick-to-bottom'
 
 import { useComposerSurfaceId } from '@/app/chat/composer/scope'
 import { usePaneLifecycle, usePaneVisible } from '@/components/pane-shell/pane-visibility'
+import { $narrowViewport } from '@/components/pane-shell/tree/narrow-reveal'
 import { useI18n } from '@/i18n'
 import { messagePaintWeight } from '@/lib/render-weight'
+import { $touchPointer } from '@/lib/touch-interaction'
 import { cn } from '@/lib/utils'
 import {
   COMPOSER_CLEARANCE_SLOT,
@@ -48,12 +50,22 @@ import { isSecondaryWindow } from '@/store/windows'
 import { MessageRenderBoundary } from '../message-render-boundary'
 import { PendingApprovalStack } from '../tool/approval'
 
+import { readPromptOuterTop } from './prompt-jump-geometry'
+import { PromptJumpPill } from './prompt-jump-pill'
 import { responseMessageRole, ResponseMessages } from './response-group'
 import { holdSessionSwitching } from './session-switching'
 import { resolveShowEarlierAction, shouldAutoShowEarlier, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
+import {
+  applyPromptJumpLanding,
+  type PromptJumpHumanRef,
+  type PromptJumpLandingIntent,
+  resolvePromptJumpLanding,
+  usePromptJump
+} from './use-prompt-jump'
 import { useStickyPromptClip } from './use-sticky-prompt-clip'
 import { useTimelineReveal } from './use-timeline-reveal'
+import { StickyHumanPinnedProvider } from './user-message'
 
 type ThreadMessageComponents = ComponentProps<typeof ThreadPrimitive.MessageByIndex>['components']
 
@@ -787,6 +799,25 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
   const surfaceId = useComposerSurfaceId()
   const scrollSessionId = sessionId ?? surfaceId
+  const narrowViewport = useStore($narrowViewport)
+  const touchPointer = useStore($touchPointer)
+  const topPillMode = narrowViewport || touchPointer
+  const shellRef = useRef<HTMLDivElement>(null)
+  const [hudShell, setHudShell] = useState(false)
+  const [jumpHeld, setJumpHeld] = useState(false)
+  const landingIntentRef = useRef<PromptJumpLandingIntent | null>(null)
+  const landingBaselineRef = useRef<string | null>(null)
+  const landingBlockedRef = useRef(false)
+  const promptHumansRef = useRef<PromptJumpHumanRef[]>([])
+  const messageFingerprintRef = useRef('')
+  const landingResultRef = useRef<(messageId: string | null) => void>(() => {})
+  const landingPageRef = useRef({ groups, hiddenCount, weightedGroups })
+  landingPageRef.current = { groups, hiddenCount, weightedGroups }
+
+  useLayoutEffect(() => {
+    const next = Boolean(shellRef.current?.closest('[data-hud-shell]'))
+    setHudShell(current => (current === next ? current : next))
+  }, [])
   useEffect(() => {
     const atBottom = isAtBottom && !isHistorical
     const publisher = { paneVisible, sessionId: scrollSessionId }
@@ -974,6 +1005,14 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       !el.hasAttribute('data-editing') &&
       !hasTranscriptTextSelection(el)
 
+    // Composer mount also shrinks the scroller. Only a soft keyboard should
+    // keep the jump pill from taking over scrollTop.
+    const keyboardOccludesViewport = () => {
+      const visual = window.visualViewport
+
+      return Boolean(visual && window.innerHeight - visual.height > 80)
+    }
+
     const syncViewportResize = (fromResizeObserver: boolean) => {
       const nextResizeMetrics = resizeMetrics()
       const nextScrollState = threadScrollStateFromMetrics(el)
@@ -992,6 +1031,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           threadScrollStateFromMetrics({ ...previousResizeMetrics, scrollTop: el.scrollTop }).kind === 'bottom'
 
         const shouldPinShrink = shouldPinThreadViewportShrink(previousResizeMetrics, nextResizeMetrics, el.scrollTop)
+
+        if (shouldPinShrink && keyboardOccludesViewport()) {
+          el.setAttribute('data-keyboard-pin', 'true')
+        } else if (!keyboardOccludesViewport() || nextResizeMetrics.clientHeight > previousResizeMetrics.clientHeight) {
+          el.removeAttribute('data-keyboard-pin')
+        }
 
         if (shouldPinStreamGrowth || shouldPinShrink) {
           pendingGrowShield = 0
@@ -1598,11 +1643,126 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     }
   }, [hiddenCount, isAtBottom, olderAvailable, scrollRef, showEarlier])
 
+  const revealHiddenPrompt = useCallback(
+    (messageId: string) => {
+      const viewport = scrollRef.current
+
+      if (!viewport) {
+        return false
+      }
+
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId
+
+      if (viewport.querySelector(`[data-message-id="${escaped}"]`)) {
+        return false
+      }
+
+      const index = groups.findIndex(group => group.id === messageId)
+
+      if (index < 0 || index >= hiddenCount) {
+        return false
+      }
+
+      const needed = weightedGroups.slice(index).reduce((sum, group) => sum + group.weight, 0)
+      setRenderBudget(budget => Math.max(budget, needed))
+
+      return true
+    },
+    [groups, hiddenCount, scrollRef, weightedGroups]
+  )
+
+  usePromptJump({
+    armLanding: () => {
+      landingBlockedRef.current = false
+    },
+    clearLanding: () => {
+      landingBlockedRef.current = true
+      landingIntentRef.current = null
+      landingBaselineRef.current = null
+    },
+    hud: hudShell,
+    humansRef: promptHumansRef,
+    messageFingerprintRef,
+    onHoldChange: setJumpHeld,
+    onLandingResultRef: landingResultRef,
+    paneVisible,
+    requestLanding: intent => {
+      if (!landingBlockedRef.current) {
+        landingIntentRef.current = intent
+        landingBaselineRef.current = messageFingerprintRef.current
+      }
+    },
+    revealHidden: revealHiddenPrompt,
+    scrollRef,
+    sessionId: scrollSessionId,
+    sessionKey: sessionKey ?? scrollSessionId,
+    topPillMode
+  })
+
   useLayoutEffect(() => {
     const el = scrollRef.current
+    const intent = landingIntentRef.current
+    let landed = false
+    let holdRestore = false
+
+    if (landingBlockedRef.current) {
+      landingIntentRef.current = null
+      landingBaselineRef.current = null
+    } else if (el && intent) {
+      const sawCommit = landingBaselineRef.current != null && messageFingerprintRef.current !== landingBaselineRef.current
+      const resolved = resolvePromptJumpLanding(promptHumansRef.current, intent, sawCommit)
+
+      if (resolved.status === 'waiting') {
+        holdRestore = true
+      } else if (resolved.status === 'absent') {
+        landingIntentRef.current = null
+        landingBaselineRef.current = null
+        landingResultRef.current(null)
+      } else {
+        const messageId = resolved.messageId
+        const page = landingPageRef.current
+        const index = page.groups.findIndex(group => group.id === messageId)
+        const hidden = index >= 0 && index < page.hiddenCount
+        // Turns above this prompt are still virtualized. Mount them before
+        // landing, or this prompt is the first mounted human and Show earlier
+        // lengthens its band.
+        const predecessorsHidden = index > 0 && page.hiddenCount > 0 && page.hiddenCount <= index
+        const measurable = readPromptOuterTop(el, messageId) != null
+
+        if (hidden || predecessorsHidden || !measurable) {
+          holdRestore = true
+
+          if (hidden || predecessorsHidden) {
+            const from = predecessorsHidden ? 0 : index
+            const needed = page.weightedGroups.slice(from).reduce((sum, group) => sum + group.weight, 0)
+            setRenderBudget(budget => Math.max(budget, needed))
+          }
+        } else if (applyPromptJumpLanding(el, messageId)) {
+          landingIntentRef.current = null
+          landingBaselineRef.current = null
+          restoreFromBottomRef.current = null
+          loadSettledRef.current = true
+          landed = true
+          landingResultRef.current(messageId)
+        } else {
+          holdRestore = true
+        }
+      }
+    }
+
+    if (holdRestore) {
+      return
+    }
+
     const restoreFromBottom = restoreFromBottomRef.current
 
     if (windowCommitRef.current === structuralSignature) {
+      return
+    }
+
+    if (landed) {
+      windowCommitRef.current = null
+
       return
     }
 
@@ -1701,11 +1861,13 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   }, [visibleGroups, components, rowKeySignature, structuralSignature, tailStart])
 
   useMessagesBelow({ contentRef, scrollRef, isAtBottom, paneVisible, rows, sessionKey, sessionId: scrollSessionId })
-  useStickyPromptClip({ contentRef, scrollRef, paneVisible, rows })
+  useStickyPromptClip({ contentRef, scrollRef, paneVisible, rows, enabled: !topPillMode })
 
   return (
+    <StickyHumanPinnedProvider pinned={!topPillMode}>
     <div
       className="relative min-h-0 max-w-full overflow-hidden contain-[layout_paint]"
+      ref={shellRef}
       style={
         {
           height: clampToComposer ? 'var(--thread-viewport-height)' : '100%',
@@ -1729,6 +1891,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         data-following={isAtBottom ? 'true' : 'false'}
         data-slot="aui_thread-viewport"
         ref={scrollRef as React.RefCallback<HTMLDivElement>}
+        tabIndex={-1}
       >
         <div
           className={cn(
@@ -1767,7 +1930,15 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           )}
         </div>
       </div>
+      <PromptJumpPill
+        held={jumpHeld}
+        hud={hudShell}
+        paneVisible={paneVisible}
+        sessionId={scrollSessionId}
+        topPillMode={topPillMode}
+      />
     </div>
+    </StickyHumanPinnedProvider>
   )
 }
 

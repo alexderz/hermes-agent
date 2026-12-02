@@ -4075,6 +4075,10 @@ export interface Translations extends NoticeTranslations {
       editMessage: string
       expandMessage: string
       scrollToBottom: string
+      jumpToPrompt: (preview: string) => string
+      attachmentPrompt: string
+      earlierPrompt: string
+      loadingEarlierPrompt: string
       stop: string
       restorePrevious: string
       restoreCheckpoint: string

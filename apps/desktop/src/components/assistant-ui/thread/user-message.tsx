@@ -1,6 +1,6 @@
 import { ActionBarPrimitive, BranchPickerPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
-import { type FC, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { createContext, type FC, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from 'react'
 
 import { DirectiveContent } from '@/components/assistant-ui/directive-text'
 import { isAttachmentRef } from '@/components/assistant-ui/reference-kinds'
@@ -39,14 +39,22 @@ export function hasTextSelection(): boolean {
   return Boolean(selection && !selection.isCollapsed && selection.toString().length > 0)
 }
 
+const StickyHumanPinnedContext = createContext(true)
+
+export function StickyHumanPinnedProvider({ children, pinned }: { children: ReactNode; pinned: boolean }) {
+  return <StickyHumanPinnedContext.Provider value={pinned}>{children}</StickyHumanPinnedContext.Provider>
+}
+
 export function StickyHumanMessageContainer({
   attachments,
   children,
-  messageId
+  messageId,
+  pinned = true
 }: {
   attachments?: ReactNode
   children: ReactNode
   messageId?: string
+  pinned?: boolean
 }) {
   return (
     // Fragment, not a wrapper: a wrapping element becomes the sticky's
@@ -55,7 +63,10 @@ export function StickyHumanMessageContainer({
     // while attachments below it scroll away.
     <>
       <div
-        className="group/user-message sticky z-40 -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible px-4 pb-(--conversation-turn-gap) pt-1"
+        className={cn(
+          'group/user-message -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible px-4 pb-(--conversation-turn-gap) pt-1',
+          pinned && 'sticky z-40'
+        )}
         data-message-id={messageId}
         data-role="user"
         data-slot="aui_user-message-root"
@@ -281,7 +292,7 @@ const ProcessNotificationNote: FC<{ text: string }> = ({ text }) => {
   return <BackgroundResult process report={detail} text={headline} />
 }
 
-function isChipOnlyTurn(hasBody: boolean, attachmentRefs: readonly string[]): boolean {
+export function isChipOnlyTurn(hasBody: boolean, attachmentRefs: readonly string[]): boolean {
   return !hasBody && attachmentRefs.length > 0 && attachmentRefs.every(isAttachmentRef)
 }
 
@@ -513,6 +524,7 @@ export const UserMessage: FC<{
 }> = ({ onCancel, onRequestRestoreConfirm }) => {
   const { t } = useI18n()
   const copy = t.assistant.thread
+  const pinned = useContext(StickyHumanPinnedContext)
   const touch = useStore($touchPointer)
   const messageId = useAuiState(s => s.message.id)
   const content = useAuiState(s => s.message.content)
@@ -640,6 +652,7 @@ export const UserMessage: FC<{
           ) : null
         }
         messageId={messageId}
+        pinned={pinned}
       >
         <ActionBarPrimitive.Root className="relative w-full max-w-full" data-slot="aui_user-bubble-actions">
           <div className="human-message-with-todos-wrapper flex w-full flex-col gap-0">

@@ -2799,6 +2799,57 @@ button[data-slot='aui_msg-reactions'] svg {
   }
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .thread-jump-button[data-edge='top'][data-state='in'] {
+    animation: thread-jump-in-top 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .thread-jump-button[data-edge='top'][data-state='out'] {
+    animation: thread-jump-out-top 180ms ease-in forwards;
+  }
+
+  @keyframes thread-jump-in-top {
+    from {
+      opacity: 0;
+      transform: translateX(-50%) translateY(-0.3rem) scale(1.1);
+    }
+
+    to {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1);
+    }
+  }
+
+  @keyframes thread-jump-out-top {
+    from {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1);
+    }
+
+    to {
+      opacity: 0;
+      transform: translateX(-50%) translateY(-0.3rem) scale(0.9);
+    }
+  }
+}
+
+@media (max-width: 839.98px) {
+  .thread-jump-button[data-edge="top"][data-rail="on"] {
+    max-width: 14.5rem;
+  }
+
+  .thread-jump-button[data-edge="top"][data-rail="off"] {
+    max-width: 18rem;
+  }
+}
+
+@media (min-width: 840px) {
+  .thread-jump-button[data-edge="top"][data-rail="on"],
+  .thread-jump-button[data-edge="top"][data-rail="off"] {
+    max-width: 28rem;
+  }
+}
+
 @keyframes code-card-stream-glow {
   from {
     box-shadow:

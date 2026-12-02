@@ -2553,6 +2553,11 @@ export const jaOverrides = {
     todos: (done, total) => `タスク ${done}/${total}`,
     previousTodos: (done, total) => `以前のタスク ${done}/${total}`,
     running: '実行中',
+    waitingFor: name => `${name} を待機中`,
+    resultReady: '結果の準備完了',
+    failed: '失敗',
+    lost: '失われた',
+    unknown: '不明',
     stop: '停止',
     dismiss: '閉じる',
     exit: code => `終了コード ${code}`,
@@ -3351,6 +3356,10 @@ export const jaOverrides = {
     thread: {
       loadingSession: 'セッションを読み込み中',
       showEarlier: '以前のメッセージを表示',
+      jumpToPrompt: preview => `上のプロンプトへ移動: ${preview}`,
+      attachmentPrompt: '添付ファイル',
+      earlierPrompt: '以前のプロンプト',
+      loadingEarlierPrompt: '以前のプロンプトを読み込み中',
       loadingResponse: 'Hermes が応答を読み込み中',
       resumeWhenBackgroundDone: count =>
         count === 1

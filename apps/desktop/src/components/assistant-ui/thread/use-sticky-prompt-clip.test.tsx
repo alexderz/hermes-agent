@@ -145,3 +145,49 @@ it('clips only visible covered siblings, follows resize, and releases styles and
   expect(visible.reply.style.getPropertyValue('--sticky-prompt-clip')).toBe('')
   expect(disconnect).toHaveBeenCalledTimes(2)
 })
+
+it('attaches no observer and writes no clip variable when enabled is false', () => {
+  const viewport = window.document.createElement('div')
+  const content = window.document.createElement('div')
+  viewport.append(content)
+  const group = window.document.createElement('div')
+  group.dataset.slot = 'aui_message-group'
+  const prompt = window.document.createElement('div')
+  prompt.dataset.slot = 'aui_user-message-root'
+  group.append(prompt)
+  content.append(group)
+
+  const observe = vi.fn()
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      observe = observe
+      unobserve() {}
+      disconnect() {}
+    }
+  )
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  )
+
+  renderHook(() =>
+    useStickyPromptClip({
+      scrollRef: { current: viewport },
+      contentRef: { current: content },
+      paneVisible: true,
+      rows: 'hidden-pin',
+      enabled: false
+    })
+  )
+
+  expect(observe).not.toHaveBeenCalled()
+  expect(content.style.getPropertyValue('--sticky-prompt-clip')).toBe('')
+  expect(prompt.style.getPropertyValue('--sticky-prompt-clip')).toBe('')
+  expect(group.hasAttribute('data-sticky-prompt-clip')).toBe(false)
+  expect(prompt.hasAttribute('data-sticky-prompt-clip')).toBe(false)
+})

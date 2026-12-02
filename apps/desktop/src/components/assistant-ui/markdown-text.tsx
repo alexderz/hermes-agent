@@ -7,6 +7,7 @@ import {
   type SyntaxHighlighterProps,
   tailBoundedRemend
 } from '@assistant-ui/react-streamdown'
+import { externalUrlTarget } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import type { code as streamdownCode } from '@streamdown/code'
 import {
@@ -22,7 +23,6 @@ import {
   useMemo,
   useState
 } from 'react'
-import { externalUrlTarget } from '@hermes/shared'
 import { defaultRehypePlugins, defaultRemarkPlugins } from 'streamdown'
 
 import { useSessionView } from '@/app/chat/session-view'
@@ -32,10 +32,10 @@ import { chunkByLines, SyntaxHighlighter } from '@/components/chat/shiki-highlig
 import { TranscriptVideo } from '@/components/chat/transcript-video'
 import { ZoomableImage } from '@/components/chat/zoomable-image'
 import { ErrorBoundary } from '@/components/error-boundary'
-import { appLinkSanitizeSchema, remarkAppLinks } from '@/lib/app-links'
 import { useContributions } from '@/contrib'
 import { useMediaImage } from '@/hooks/use-media-image'
 import { useMediaPlaybackSrc } from '@/hooks/use-media-playback-src'
+import { appLinkSanitizeSchema, remarkAppLinks } from '@/lib/app-links'
 import { detectArtifact } from '@/lib/artifact-detect'
 import { renderMediaTags } from '@/lib/chat-messages/parts'
 import { ExternalLink, normalizeExternalUrl, openExternalLink, PrettyLink } from '@/lib/external-link'

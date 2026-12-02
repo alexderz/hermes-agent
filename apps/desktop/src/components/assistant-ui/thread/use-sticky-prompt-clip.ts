@@ -10,13 +10,20 @@ const CLIP = '--sticky-prompt-clip'
 
 interface StickyPromptClipOptions {
   contentRef: RefObject<HTMLElement | null>
+  enabled?: boolean
   scrollRef: RefObject<HTMLElement | null>
   paneVisible: boolean
   rows: ReactNode
 }
 
 /** Clip covered content instead of painting a solid rectangle over the glass. */
-export function useStickyPromptClip({ contentRef, scrollRef, paneVisible, rows }: StickyPromptClipOptions) {
+export function useStickyPromptClip({
+  contentRef,
+  scrollRef,
+  paneVisible,
+  rows,
+  enabled = true
+}: StickyPromptClipOptions) {
   const controller = useRef<ReturnType<typeof observeStickyPromptClip> | null>(null)
 
   useLayoutEffect(() => {
@@ -24,18 +31,18 @@ export function useStickyPromptClip({ contentRef, scrollRef, paneVisible, rows }
     const content = contentRef.current
     const previous = controller.current
 
-    if (!paneVisible || previous?.viewport !== viewport || previous?.content !== content) {
+    if (!enabled || !paneVisible || previous?.viewport !== viewport || previous?.content !== content) {
       previous?.dispose()
       controller.current = null
     }
 
-    if (paneVisible && viewport && content) {
+    if (enabled && paneVisible && viewport && content) {
       controller.current ??= observeStickyPromptClip(viewport, content)
       // Reconcile before paint without tearing down surviving clips when a
       // stream appends a message or the history window changes its rows.
       controller.current.reconcile()
     }
-  }, [contentRef, scrollRef, paneVisible, rows])
+  }, [contentRef, enabled, scrollRef, paneVisible, rows])
 
   useLayoutEffect(
     () => () => {
