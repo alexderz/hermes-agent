@@ -32,9 +32,32 @@ import {
   sessionVaultSaveLoginRequest,
   sessionVaultUnlockRequest
 } from '@/store/prompts'
-import { respondToServerRequest } from '@/store/server-requests'
+import { forgetServerRequest, hasOpenServerRequest, respondToServerRequest } from '@/store/server-requests'
 
 // Modal password and vault prompts. Secret entry is rendered in the transcript.
+
+/** Answer a card's server request with `value`. False when it already closed (expired / answered
+ *  elsewhere). A real answer that could not be sent (its socket dropped) throws `offline`, so the
+ *  card's catch keeps it up to answer again instead of closing as if the reply had gone. A cancel
+ *  (empty value) needs no answer: it abandons the request so the card closes and the backend times
+ *  it out as a refusal; throwing there would trap the user behind a modal until the socket returns. */
+function sendCardAnswer(requestId: string, value: string, offline: string): boolean {
+  if (respondToServerRequest(requestId, { value })) {
+    return true
+  }
+
+  if (!hasOpenServerRequest(requestId)) {
+    return false
+  }
+
+  if (value) {
+    throw new Error(offline)
+  }
+
+  forgetServerRequest(requestId)
+
+  return false
+}
 
 function SudoDialog({ sessionId }: { sessionId: string | null }) {
   const { t } = useI18n()
@@ -65,7 +88,14 @@ function SudoDialog({ sessionId }: { sessionId: string | null }) {
       setSubmitting(true)
 
       try {
-        respondToServerRequest(request.requestId, { value })
+        const delivered = sendCardAnswer(request.requestId, value, copy.gatewayDisconnected)
+
+        // The request already expired or was answered elsewhere: a typed password went nowhere,
+        // so say so instead of closing as if it had been sent. A cancel needs no answer.
+        if (!delivered && value) {
+          notifyError(new Error(copy.sudoRequestClosed), copy.sudoSendFailed)
+        }
+
         triggerHaptic('submit')
         clearSudoRequest(request.sessionId, request.requestId)
       } catch (error) {
@@ -79,7 +109,7 @@ function SudoDialog({ sessionId }: { sessionId: string | null }) {
         setSubmitting(false)
       }
     },
-    [copy.gatewayDisconnected, copy.sudoSendFailed, gateway, request]
+    [copy.gatewayDisconnected, copy.sudoRequestClosed, copy.sudoSendFailed, gateway, request]
   )
 
   // Cancel → empty password. The backend treats an empty sudo response as a
@@ -187,7 +217,7 @@ function VaultUnlockDialog({ sessionId }: { sessionId: string | null }) {
       try {
         // The response frame goes back over the socket the request arrived on — the
         // backend that raised the prompt, never whatever gateway is foreground.
-        respondToServerRequest(request.requestId, { value: password })
+        sendCardAnswer(request.requestId, password, copy.gatewayDisconnected)
         triggerHaptic('submit')
         clearVaultUnlockRequest(request.sessionId, request.requestId)
       } catch (error) {
@@ -282,7 +312,7 @@ function VaultSaveLoginDialog({ sessionId }: { sessionId: string | null }) {
       setSubmitting(true)
 
       try {
-        respondToServerRequest(request.requestId, { value: login })
+        sendCardAnswer(request.requestId, login, copy.gatewayDisconnected)
         triggerHaptic('submit')
         clearVaultSaveLoginRequest(request.sessionId, request.requestId)
       } catch (error) {
@@ -394,7 +424,7 @@ function VaultCodeDialog({ sessionId }: { sessionId: string | null }) {
       setSubmitting(true)
 
       try {
-        respondToServerRequest(request.requestId, { value })
+        sendCardAnswer(request.requestId, value, copy.gatewayDisconnected)
         triggerHaptic('submit')
         clearVaultCodeRequest(request.sessionId, request.requestId)
       } catch (error) {
@@ -466,8 +496,20 @@ function VaultCodeDialog({ sessionId }: { sessionId: string | null }) {
 
 /** Mid-turn prompt surfaces for ONE session. Mounted by both the primary chat
  *  and each tile with its own session id, so a background/tiled session's
- *  blocking prompt renders instead of silently stalling. */
+ *  blocking prompt renders instead of silently stalling. A chat with no session
+ *  yet renders nothing: the sessionless prompts are `AppPromptOverlays`'. */
 export function PromptOverlays({ sessionId }: { sessionId: string | null }) {
+  return sessionId ? <PromptDialogs sessionId={sessionId} /> : null
+}
+
+/** The window's sessionless prompts (a Bot Screen install's sudo card is raised by the
+ *  connection, not by a turn). Each window shell mounts it once, outside any chat, so the
+ *  Bots view can answer it. */
+export function AppPromptOverlays() {
+  return <PromptDialogs sessionId={null} />
+}
+
+function PromptDialogs({ sessionId }: { sessionId: string | null }) {
   return (
     <>
       <SudoDialog sessionId={sessionId} />

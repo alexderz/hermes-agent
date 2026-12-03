@@ -23,7 +23,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from tools import env_passthrough
+from terminal_backends import env_passthrough
 
 from .store import (
     IN_FLIGHT_BATCH_STATES,

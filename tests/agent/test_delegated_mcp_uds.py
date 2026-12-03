@@ -14,6 +14,7 @@ import os
 import socket
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -81,19 +82,24 @@ def _shutdown(uds) -> None:
 
 
 @pytest.fixture
-def bridge(_hermetic_environment):
+def bridge(_hermetic_environment, monkeypatch):
     import agent.transports.delegated_mcp_uds as uds
 
-    for key in (
-        "HERMES_DELEGATED_MCP_SOCKET",
-        "HERMES_DELEGATED_MCP_BOOTSTRAP",
-        "HERMES_DELEGATED_MCP_LEASE",
-        "HERMES_TOOLS_TOKEN",
-        "HERMES_KANBAN_TASK",
-    ):
-        os.environ.pop(key, None)
-    yield uds
-    _shutdown(uds)
+    # AF_UNIX paths must fit sun_path even when pytest's parent temp root is long.
+    with tempfile.TemporaryDirectory(prefix="uds-") as home:
+        monkeypatch.setenv("HERMES_HOME", home)
+        for key in (
+            "HERMES_DELEGATED_MCP_SOCKET",
+            "HERMES_DELEGATED_MCP_BOOTSTRAP",
+            "HERMES_DELEGATED_MCP_LEASE",
+            "HERMES_TOOLS_TOKEN",
+            "HERMES_KANBAN_TASK",
+        ):
+            os.environ.pop(key, None)
+        try:
+            yield uds
+        finally:
+            _shutdown(uds)
 
 
 def _connect(uds, timeout: float = 2.0) -> socket.socket:
@@ -117,7 +123,7 @@ def _read_frame(sock: socket.socket, buf: bytearray, timeout: float = 2.0):
     while b"\n" not in buf:
         try:
             chunk = sock.recv(65536)
-        except socket.timeout:
+        except TimeoutError:
             return None
         if not chunk:
             return None
@@ -1127,7 +1133,7 @@ class _ShortWriteSocket:
             self.first = bytes(data)
         if not data:
             return 0
-        return 1 if len(data) > 1 else len(data)
+        return min(len(data), 1)
 
 
 def _retained_write(conn) -> bytes:

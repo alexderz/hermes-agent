@@ -22,7 +22,7 @@ async def test_a_desktop_that_reconnects_mid_prompt_answers_the_sudo_card_it_is_
     from gateway.session_sudo_prompt import sudo_prompt_scope
     from tests.gateway.test_onboarding_on_the_authority import _desktop, _request
     from tests.gateway.test_server_request_resume_replay import _reload
-    from tools.terminal_tool_sudo import _prompt_for_sudo_password
+    from terminal_backends.sudo import _prompt_for_sudo_password
     desktop = await _desktop(tmp_path, monkeypatch, [])
     try:
         stored = (await _request(desktop, 1, "onboarding.start", {"rerun": True}))["result"]["stored_session_id"]

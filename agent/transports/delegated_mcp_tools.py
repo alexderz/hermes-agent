@@ -397,13 +397,13 @@ def _intercom(lease: Any, args: dict[str, Any]) -> str:
 
 
 def _stage_memory(subsystem: str, payload: dict[str, Any], *, summary: str, origin: str) -> dict[str, Any]:
-    from tools.write_approval import stage_write
+    from approval.write_approval import stage_write
 
     return stage_write(subsystem, payload, summary=summary, origin=origin)
 
 
 def _memory(lease: Any, args: dict[str, Any]) -> str:
-    from tools.write_approval import MEMORY
+    from approval.write_approval import MEMORY
 
     payload = {
         key: args[key]
@@ -735,7 +735,7 @@ def _get_session_tool_defs(
     enabled_toolsets: list[str] | None,
     disabled_toolsets: list[str] | None,
 ) -> list[dict[str, Any]]:
-    from model_tools import get_tool_definitions
+    from tools.schemas import get_tool_definitions
 
     return (
         get_tool_definitions(
@@ -749,7 +749,7 @@ def _get_session_tool_defs(
 
 
 def _handle_function_call(function_name: str, function_args: dict[str, Any], **kwargs: Any) -> str:
-    from model_tools import handle_function_call
+    from tools.calls import handle_function_call
 
     return handle_function_call(function_name, function_args, **kwargs)
 
@@ -848,7 +848,7 @@ def _tool_search(lease: Any, args: dict[str, Any]) -> str:
 
     def _body() -> str:
         from tools.connectors import is_connector_name
-        from tools.tool_search import _deferrable_in, build_catalog, dispatch_tool_search
+        from tools.deferral import _deferrable_in, build_catalog, dispatch_tool_search
 
         raw_defs = _get_session_tool_defs(enabled_toolsets, disabled_toolsets)
         mcp_only_defs, dispatch_defs, _has_connectors = _scope_bridge_defs(raw_defs)
@@ -938,7 +938,7 @@ def _tool_describe(lease: Any, args: dict[str, Any]) -> str:
     enabled_toolsets, disabled_toolsets = _agent_toolsets(agent)
 
     def _body() -> str:
-        from tools.tool_search import dispatch_tool_describe
+        from tools.deferral import dispatch_tool_describe
 
         allowed = [name for name in names if _is_delegated_bridge_tool(name)]
         refused = [name for name in names if not _is_delegated_bridge_tool(name)]
@@ -1022,9 +1022,9 @@ def _tool_call(lease: Any, args: dict[str, Any]) -> str:
         from agent.redact import redact_sensitive_text
         from tools.connectors import is_connector_name
         from tools.connectors.gateway.names import parse_connector_name
-        from tools.interrupt import is_interrupted
-        from tools.tool_search import scoped_deferrable_names
-        from tools.tool_search_validation import validate_deferred_call_args
+        from tools.context import is_interrupted
+        from tools.deferral import scoped_deferrable_names
+        from tools.deferral import validate_deferred_call_args
 
         raw_defs = _get_session_tool_defs(enabled_toolsets, disabled_toolsets)
         mcp_only_defs, _dispatch_defs, has_connectors = _scope_bridge_defs(raw_defs)
@@ -1194,7 +1194,7 @@ def _cron_parameters() -> dict[str, Any]:
 def _tool_specs() -> list[tuple[str, str, dict[str, Any]]]:
     intercom_schema = _intercom_plugin()._schema
     from tools.cronjob_tools import CRONJOB_SCHEMA
-    from tools.delegate_tool import DELEGATE_TASK_SCHEMA
+    from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
     from tools.memory_tool import MEMORY_SCHEMA
     from tools.session_search_tool import SESSION_SEARCH_SCHEMA
     from tools.todo_tool import TODO_SCHEMA

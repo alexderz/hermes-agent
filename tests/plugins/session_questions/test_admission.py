@@ -276,7 +276,7 @@ async def test_foreign_epoch_started_row_becomes_unknown_and_is_not_re_admitted(
 
 @pytest.mark.asyncio
 async def test_load_walk_re_registers_env_names_only_from_staged_receipts(plugin, store, monkeypatch):
-    from tools import env_passthrough
+    from terminal_backends import env_passthrough
 
     admission = _admission(plugin)
     env_ids = _registered(store, "s1", [_secret()])

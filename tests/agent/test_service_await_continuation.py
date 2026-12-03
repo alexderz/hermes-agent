@@ -56,7 +56,7 @@ def _own(request, unit: str) -> None:
 
 
 def _bus_env() -> dict:
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
     return systemd_user_bus_env()
 
 
@@ -70,7 +70,7 @@ def _pin(monkeypatch, hex_id: str) -> str:
     class _Fixed:
         hex = hex_id + "ffff"
 
-    monkeypatch.setattr("tools.process_registry.uuid.uuid4", lambda: _Fixed())
+    monkeypatch.setattr("terminal_backends.process_registry.uuid.uuid4", lambda: _Fixed())
     return f"hermes-bg-proc_{hex_id}.service"
 
 
@@ -108,7 +108,7 @@ def _forget_services() -> None:
     not a resume of the previous tool call id.
     """
     from hermes_constants import get_hermes_home
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     ids = []
     for table in (process_registry._running, process_registry._finished):
@@ -248,7 +248,7 @@ _HELPER = textwrap.dedent("""\
     class _Fixed:
         hex = hex_id + "ffff"
 
-    import tools.process_registry as registry_mod
+    import terminal_backends.process_registry as registry_mod
     registry_mod.uuid.uuid4 = lambda: _Fixed()
     import tools.process_registry_service as service_mod
     launches = {"n": 0}
@@ -259,9 +259,9 @@ _HELPER = textwrap.dedent("""\
         return real_launch(session)
 
     service_mod._launch_unit = _count
-    from tools.approval_context import set_current_observability_context
+    from approval.context import set_current_observability_context
     set_current_observability_context(tool_call_id=tool_call_id)
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import run_terminal_service
 
     command = (
@@ -323,7 +323,7 @@ def _drive_released_unit(
     avoids blocking the asyncio loop that later admits the receipt. The caller
     owns ``unit`` before this runs so a failure still stops that name.
     """
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     from tools.process_registry_service import pending_service_events, refresh_service_session
     import tools.process_registry_service as service_mod
 
@@ -390,7 +390,7 @@ def _drive_released_unit(
         assert state["unit"] == unit, state
         assert parent_launches["n"] == 0
         if disarm_checkpoint:
-            from tools.process_registry import _checkpoint_path
+            from terminal_backends.process_registry import _checkpoint_path
             checkpoint = _checkpoint_path()
             entries = json.loads(checkpoint.read_text(encoding="utf-8-sig"))
             for item in entries:
@@ -466,8 +466,8 @@ async def test_released_wait_recovers_once_and_admits_the_real_exit(request, mon
     """Private authority and a killed helper. Not a live chat, host crash, or reboot."""
     from gateway.session_authority import SessionAuthority
     from tests.gateway.test_automation_notification_category import _native_owner
-    from tools.process_registry import ProcessRegistry
-    from tools.process_registry_notifications import format_process_notification
+    from terminal_backends.process_registry import ProcessRegistry
+    from agent.completion_notices.rendering import format_process_notification
     from tools.process_registry_service import pending_service_events
 
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, "human-1")
@@ -556,7 +556,7 @@ async def _observe_release(runner, row, flag, payload) -> None:
     """
     import asyncio
 
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     process_registry._running[row.id] = row
     flag.write_text("go", encoding="utf-8")
@@ -576,7 +576,7 @@ async def _admit_watched_completion(runner, row) -> str:
     stopped boundary: the published completion has no ``parent_session_id``,
     so ``_owner`` raises ``admission_conflict``.
     """
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     def owned():
         return [
@@ -603,7 +603,7 @@ async def _admit_watched_completion(runner, row) -> str:
 
 async def _recover_running(request, monkeypatch, tmp_path, *, exit_code: int, marker: str):
     """Crash the helper while the unit is still waiting, then arm the existing watcher."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import _UNRESOLVED_NOTE, service_outcome_content
     from tests.gateway.test_automation_notification_category import _native_owner
 
@@ -627,7 +627,7 @@ async def _recover_running(request, monkeypatch, tmp_path, *, exit_code: int, ma
         assert row.notify_on_complete is True, row.notify_on_complete
         payloads = [item for item in registry.pending_watchers if item.get("session_id") == row.id]
         assert len(payloads) == 1 and payloads[0]["notify_on_complete"] is True, payloads
-        from tools.process_registry import _checkpoint_path
+        from terminal_backends.process_registry import _checkpoint_path
         from tools.process_registry_service import recover_service_entry
         entries = json.loads(_checkpoint_path().read_text(encoding="utf-8-sig"))
         entry = next(item for item in entries if item.get("session_id") == row.id)

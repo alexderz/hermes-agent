@@ -82,7 +82,7 @@ def env_secret_receipt(name: str, stored, *, session_id: str = "", question_id: 
     """
     if not (isinstance(stored, dict) and stored.get("success") and not stored.get("skipped")):
         raise SecretCaptureRefusal(f"{name} was not stored.")
-    from tools.env_passthrough import register_env_passthrough
+    from terminal_backends.env_passthrough import register_env_passthrough
     register_env_passthrough([name])
     if not session_id or profile_home is None:
         bound_session, bound_home = _capture_origin()
@@ -168,7 +168,7 @@ def ask_secret(questions, name: str, interactive: bool) -> str:
         reason = str((stored or {}).get("reason") or "cancelled") if isinstance(stored, dict) else "cancelled"
         return _not_entered(question, name, reason, "stored_as")
     env_secret_receipt(name, stored)  # joins the passthrough allowlist and records native provenance
-    from tools.env_passthrough import is_env_passthrough
+    from terminal_backends.env_passthrough import is_env_passthrough
     usable = is_env_passthrough(name)
     notice = (f"Stored in this profile's secrets as {name}; you never see the value. Use it only as "
               f"${name} inside terminal commands or os.environ[{name!r}] in execute_code, and never print "
@@ -199,7 +199,7 @@ def _session_base_dir(task_id) -> str | None:
     this process's own cwd: one gateway serves many sessions and profiles, so its launch folder is
     nobody's workspace. A sandboxed or remote terminal's cwd is not a host folder, so only absolute
     paths work there."""
-    from tools.file_tools_paths import _configured_terminal_cwd, _sentinel_free_abs_cwd, _terminal_env_type_for_task
+    from terminal_backends.workspace_paths import _configured_terminal_cwd, _sentinel_free_abs_cwd, _terminal_env_type_for_task
     from tools.terminal_tool import get_session_cwd, resolve_task_overrides
     key = task_id or "default"
     if _terminal_env_type_for_task(key) != "local":

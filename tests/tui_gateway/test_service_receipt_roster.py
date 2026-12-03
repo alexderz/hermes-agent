@@ -55,7 +55,7 @@ def cold_roster(tmp_path, monkeypatch):
     )
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_seed import seed_session
-    from tools import delegate_tool_registry as reg
+    from agent.subagents import registry as reg
     from tui_gateway import launch_profile_policy, server
 
     launch = tmp_path / "launch-home"
@@ -198,7 +198,7 @@ def _snapshot(profile_dir, session_id, route):
         sessions={session_id: SimpleNamespace(route=route, source=None)},
         persistence=SimpleNamespace(scope=SimpleNamespace(profile_dir=profile_dir)),
     )
-    return process_snapshot(authority, SimpleNamespace(session_id=session_id), None, [])
+    return process_snapshot(authority, SimpleNamespace(session_id=session_id), None, [], frozenset())
 
 
 def _processes(session_key, profile_home):
@@ -221,7 +221,7 @@ def _settle_through_canonical_admissions(
 
     from gateway.session_ancillary import process_snapshot
     from persistence_assembly import open_persistence, profile_scope
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
     from tools.process_registry_service import attention_for
 
     launch_parent = case["launch_parent"]
@@ -301,7 +301,7 @@ def _settle_through_canonical_admissions(
             sessions={launch_parent: SimpleNamespace(route=launch_route, source=None)},
             persistence=case["launch_db"],
         )
-        process_snapshot(real_authority, SimpleNamespace(session_id=launch_parent), None, [])
+        process_snapshot(real_authority, SimpleNamespace(session_id=launch_parent), None, [], frozenset())
         for sid, code, reason in (
             (launch_sid, 0, "exited"), (failed_sid, 1, "exited"), (lost_sid, None, "lost"),
         ):
@@ -368,8 +368,9 @@ def test_disk_only_pending_receipt_stays_in_the_roster_without_an_owner(cold_ros
     clears the same rows and does not schedule another model turn.
     """
     from hermes_cli.cli_process_dock import process_rows, process_status
-    from tools.process_registry import _handle_process, _list_processes, process_registry
-    from tools.process_registry_results import load_completed_results
+    from tools.process_manage_tool import _handle_process, _list_processes
+    from terminal_backends.process_registry import process_registry
+    from terminal_backends.process_registry_results import load_completed_results
     from tui_gateway import server
     from tui_gateway.methods_subagents import _live_work_owners
 

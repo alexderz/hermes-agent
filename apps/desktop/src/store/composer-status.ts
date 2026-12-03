@@ -350,9 +350,9 @@ const writeBackground = (sid: string, items: ComposerStatusItem[], snapshotAt: n
   $backgroundStatusBySession.set(next)
 }
 
-// `process.list` entry. `attention` and `service_mode` are optional until the
-// shared generated contract publishes them. Rows that omit both keep the
-// historic running / exit-code mapping.
+// `process.list` entry (terminal_backends/process_registry.list_sessions + output_tail).
+// `attention` and `service_mode` are optional until the shared generated contract
+// publishes them. Rows that omit both keep the historic running / exit-code mapping.
 interface GatewayProcessEntry {
   attention?: string
   command?: string

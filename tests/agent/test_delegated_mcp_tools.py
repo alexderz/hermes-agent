@@ -1019,7 +1019,7 @@ def _tool_def(name: str, description: str, parameters: dict | None = None) -> di
 
 
 def _synthetic_session_defs(enabled_toolsets=None, disabled_toolsets=None, *, include_connectors=False):
-    """Mimic model_tools.get_tool_definitions with MCP, core, and optional connectors."""
+    """Mimic tools.schemas.get_tool_definitions with MCP, core, and optional connectors."""
     from tools.registry import registry
 
     disabled = set(disabled_toolsets or [])
@@ -1075,7 +1075,7 @@ def test_tool_search_mcp_happy_path_wildcards_and_context(monkeypatch, _mcp_brid
         seen["kwargs"] = dict(kwargs)
         return _synthetic_session_defs(enabled_toolsets, disabled_toolsets)
 
-    monkeypatch.setattr("model_tools.get_tool_definitions", _fake_defs)
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", _fake_defs)
     agent = _Agent("sess-mcp")
 
     def _turn():
@@ -1121,7 +1121,7 @@ def test_tool_search_mcp_happy_path_wildcards_and_context(monkeypatch, _mcp_brid
 
 def test_tool_describe_mcp_and_refuses_non_mcp(monkeypatch, _mcp_bridge_tools):
     monkeypatch.setattr(
-        "model_tools.get_tool_definitions",
+        "tools.schemas.get_tool_definitions",
         lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
             enabled_toolsets, disabled_toolsets, include_connectors=True,
         ),
@@ -1151,7 +1151,7 @@ def test_tool_describe_mcp_and_refuses_non_mcp(monkeypatch, _mcp_bridge_tools):
 
 def test_tool_call_mcp_happy_path_and_batch(monkeypatch, _mcp_bridge_tools):
     monkeypatch.setattr(
-        "model_tools.get_tool_definitions",
+        "tools.schemas.get_tool_definitions",
         lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
             enabled_toolsets, disabled_toolsets,
         ),
@@ -1167,7 +1167,7 @@ def test_tool_call_mcp_happy_path_and_batch(monkeypatch, _mcp_bridge_tools):
         })
         return json.dumps({"dispatched": name, "args": arguments})
 
-    monkeypatch.setattr("model_tools.handle_function_call", _fake_handle)
+    monkeypatch.setattr("tools.calls.handle_function_call", _fake_handle)
     agent = _Agent("sess-call")
     agent.enabled_toolsets = ["mcp-tracker", "mcp-mail"]
     agent.disabled_toolsets = []
@@ -1207,14 +1207,14 @@ def test_tool_call_mcp_happy_path_and_batch(monkeypatch, _mcp_bridge_tools):
 
 def test_tool_call_validates_schema_before_dispatch(monkeypatch, _mcp_bridge_tools):
     monkeypatch.setattr(
-        "model_tools.get_tool_definitions",
+        "tools.schemas.get_tool_definitions",
         lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
             enabled_toolsets, disabled_toolsets,
         ),
     )
     dispatched = []
     monkeypatch.setattr(
-        "model_tools.handle_function_call",
+        "tools.calls.handle_function_call",
         lambda name, arguments, **kw: dispatched.append((name, arguments)) or "{}",
     )
     _agent, lease = _lease()
@@ -1247,14 +1247,14 @@ def test_tool_call_validates_schema_before_dispatch(monkeypatch, _mcp_bridge_too
 
 def test_tool_call_refuses_core_browser_and_non_mcp_tools(monkeypatch, _mcp_bridge_tools):
     monkeypatch.setattr(
-        "model_tools.get_tool_definitions",
+        "tools.schemas.get_tool_definitions",
         lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
             enabled_toolsets, disabled_toolsets, include_connectors=True,
         ),
     )
     dispatched = []
     monkeypatch.setattr(
-        "model_tools.handle_function_call",
+        "tools.calls.handle_function_call",
         lambda name, arguments, **kw: dispatched.append(name) or json.dumps({"ok": True}),
     )
     _agent, lease = _lease()
@@ -1300,14 +1300,14 @@ def test_tool_call_refuses_core_browser_and_non_mcp_tools(monkeypatch, _mcp_brid
 
 def test_tool_bridge_respects_disabled_toolsets(monkeypatch, _mcp_bridge_tools):
     monkeypatch.setattr(
-        "model_tools.get_tool_definitions",
+        "tools.schemas.get_tool_definitions",
         lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
             enabled_toolsets, disabled_toolsets,
         ),
     )
     dispatched = []
     monkeypatch.setattr(
-        "model_tools.handle_function_call",
+        "tools.calls.handle_function_call",
         lambda name, arguments, **kw: dispatched.append(name) or "{}",
     )
     agent = _Agent("sess-disabled")
@@ -1335,13 +1335,13 @@ def test_tool_bridge_respects_disabled_toolsets(monkeypatch, _mcp_bridge_tools):
 def test_tool_call_connectors_single_batch_and_out_of_scope(monkeypatch, _mcp_bridge_tools):
     dispatched = []
     monkeypatch.setattr(
-        "model_tools.handle_function_call",
+        "tools.calls.handle_function_call",
         lambda name, arguments, **kw: dispatched.append((name, arguments)) or json.dumps({"response": {"ok": name}}),
     )
 
     # Connectors disabled -> refused without dispatch.
     monkeypatch.setattr(
-        "model_tools.get_tool_definitions",
+        "tools.schemas.get_tool_definitions",
         lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
             enabled_toolsets, disabled_toolsets, include_connectors=False,
         ),
@@ -1358,7 +1358,7 @@ def test_tool_call_connectors_single_batch_and_out_of_scope(monkeypatch, _mcp_br
 
     # Connectors enabled -> single and batch connector calls dispatch cleanly.
     monkeypatch.setattr(
-        "model_tools.get_tool_definitions",
+        "tools.schemas.get_tool_definitions",
         lambda enabled_toolsets=None, disabled_toolsets=None, **kw: _synthetic_session_defs(
             enabled_toolsets, disabled_toolsets, include_connectors=True,
         ),

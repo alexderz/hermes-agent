@@ -5,7 +5,7 @@ import json
 from agent.redact import redact_sensitive_text
 from hermes_cli.config import load_env, save_env_value_secure
 from tools.clarify_tool import clarify_tool
-from tools.env_passthrough import is_env_passthrough
+from terminal_backends.env_passthrough import is_env_passthrough
 from tools.skills_tool import bind_turn_secret_capture
 
 SECRET = "wx-live-" + "7f3c9d2e1b8a4f60c5d7e9a1"  # built by concatenation: a fake value

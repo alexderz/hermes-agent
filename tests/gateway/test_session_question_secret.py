@@ -49,7 +49,7 @@ def _call(home, session, question, value=SENTINEL):
 @pytest.mark.asyncio
 async def test_env_capture_saves_natively_and_returns_only_the_safe_receipt(tmp_path, monkeypatch, caplog):
     from hermes_cli.config import load_env
-    from tools.env_passthrough import is_env_passthrough
+    from terminal_backends.env_passthrough import is_env_passthrough
 
     caplog.set_level(logging.DEBUG)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -84,7 +84,7 @@ async def test_env_capture_saves_natively_and_returns_only_the_safe_receipt(tmp_
 async def test_file_capture_returns_plan_facts_and_never_joins_the_env_allowlist(tmp_path, monkeypatch):
     import grp
     import pwd
-    from tools.env_passthrough import is_env_passthrough
+    from terminal_backends.env_passthrough import is_env_passthrough
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     work = tmp_path / "work"
@@ -194,7 +194,7 @@ async def test_non_ascii_env_capture_is_refused_without_writing_or_leaking(
         tmp_path, monkeypatch, capsys, value):
     from hermes_cli.config import load_env
     from persistence.core.errors import AuthorityRefusal
-    from tools.env_passthrough import is_env_passthrough
+    from terminal_backends.env_passthrough import is_env_passthrough
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 

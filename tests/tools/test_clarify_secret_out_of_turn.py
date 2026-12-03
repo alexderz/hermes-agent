@@ -50,7 +50,7 @@ class _FileCard:
 
 
 def test_capture_env_secret_returns_the_safe_receipt_and_joins_the_allowlist(tmp_path, monkeypatch):
-    from tools.env_passthrough import is_env_passthrough
+    from terminal_backends.env_passthrough import is_env_passthrough
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     receipt = clarify_secret.capture_env_secret(
@@ -68,7 +68,7 @@ def test_capture_env_secret_returns_the_safe_receipt_and_joins_the_allowlist(tmp
 @pytest.mark.parametrize("value", ["pässwörd-sentinel", "пароль-секрет", "秘密鍵"])
 def test_capture_env_secret_refuses_non_ascii_without_writing_or_leaking(
         tmp_path, monkeypatch, capsys, value):
-    from tools.env_passthrough import is_env_passthrough
+    from terminal_backends.env_passthrough import is_env_passthrough
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     capsys.readouterr()

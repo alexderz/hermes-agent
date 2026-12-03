@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.interrupt import set_interrupt
+from tools.context import set_interrupt
 
 # ``_pin`` replaces uuid.uuid4 on the shared uuid module. Test ids must keep the original.
 _real_uuid4 = uuid.uuid4
@@ -61,7 +61,7 @@ def _own(request, unit: str) -> None:
 
 def _bus_env() -> dict:
     """Pytest isolation drops the login bus. The product derives it; checks must too."""
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
     return systemd_user_bus_env()
 
 
@@ -81,7 +81,7 @@ def _pin(monkeypatch, hex_id: str) -> str:
     class _Fixed:
         hex = hex_id + "ffff"
 
-    monkeypatch.setattr("tools.process_registry.uuid.uuid4", lambda: _Fixed())
+    monkeypatch.setattr("terminal_backends.process_registry.uuid.uuid4", lambda: _Fixed())
     return f"hermes-bg-proc_{hex_id}.service"
 
 
@@ -114,7 +114,7 @@ def _loads(raw):
 
 def _dispatch(args: dict, tool_call_id: str, task_id: str):
     import tools.terminal_tool  # registers the terminal tool
-    from tools.approval_context import (
+    from approval.context import (
         reset_current_observability_context,
         set_current_observability_context,
     )
@@ -140,7 +140,7 @@ def _show(unit: str) -> dict:
 
 
 def _take_events(session_id: str) -> list:
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     mine, keep = [], []
     while True:
@@ -158,7 +158,7 @@ def _take_events(session_id: str) -> list:
 
 
 def _release(unit: str) -> None:
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     found = []
     for table in (process_registry._running, process_registry._finished):
@@ -196,13 +196,13 @@ def _unit(request, monkeypatch):
 
 
 def _session(session_id: str):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     return process_registry.get(session_id)
 
 
 def _list_entry(session_id: str):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     for entry in process_registry.list_sessions(include_service_receipts=True):
         if entry["session_id"] == session_id:
@@ -211,7 +211,7 @@ def _list_entry(session_id: str):
 
 
 def _until_exited(session_id: str, timeout: float = 15):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import refresh_service_session
 
     deadline = time.monotonic() + timeout
@@ -238,7 +238,7 @@ def test_terminal_service_await_returns_the_worker_exit(request, monkeypatch):
     """A real ``terminal(service=await)`` call returns the worker's exit from the
     retained unit, not a foreground child and not the systemd-run client."""
     from hermes_cli.cli_process_dock import process_status
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     with _unit(request, monkeypatch) as case:
         result = _dispatch(
@@ -270,7 +270,7 @@ def test_terminal_service_await_returns_the_worker_exit(request, monkeypatch):
 
 
 def test_exit_code_comes_from_the_terminal_show(request, monkeypatch):
-    import tools.process_registry_results as results
+    import terminal_backends.process_registry_results as results
     import tools.process_registry_service as service_mod
 
     seen = {}
@@ -347,8 +347,8 @@ def test_execmain_stop_and_continue_are_not_terminal():
 
 def test_timeout_steer_and_interrupt_leave_the_same_invocation(request, monkeypatch):
     from hermes_cli.cli_process_dock import process_rows, process_status
-    from tools.interrupt import request_yield
-    from tools.process_registry import process_registry
+    from tools.context import request_yield
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import _UNRESOLVED_NOTE
     from tools.process_registry_wait_policy import apply_wait_poll_policy
 
@@ -402,7 +402,7 @@ def test_timeout_steer_and_interrupt_leave_the_same_invocation(request, monkeypa
 
 
 def test_orderly_stop_records_sigterm_not_success(request, monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     with _unit(request, monkeypatch) as case:
         started = _dispatch(
@@ -418,7 +418,7 @@ def test_orderly_stop_records_sigterm_not_success(request, monkeypatch):
 
 
 def test_failed_stop_intent_write_does_not_signal(request, monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     with _unit(request, monkeypatch) as case:
         started = _dispatch(
@@ -443,7 +443,7 @@ def test_failed_stop_intent_write_does_not_signal(request, monkeypatch):
 
 def test_empty_live_invocation_is_not_a_stop(request, monkeypatch):
     import tools.process_registry_service as service_mod
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     with _unit(request, monkeypatch) as case:
         started = _dispatch(
@@ -470,7 +470,7 @@ def test_empty_live_invocation_is_not_a_stop(request, monkeypatch):
 
 
 def test_post_invocation_write_failure_does_not_launch_again(request, monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     with _unit(request, monkeypatch) as case:
         real = process_registry._write_checkpoint
@@ -512,7 +512,7 @@ def test_post_invocation_write_failure_does_not_launch_again(request, monkeypatc
 
 
 def test_signal_kill_records_the_unit_signal(request, monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import refresh_service_session
 
     with _unit(request, monkeypatch) as case:
@@ -541,7 +541,7 @@ def test_signal_kill_records_the_unit_signal(request, monkeypatch):
 
 
 def test_recover_reattaches_the_same_invocation_without_a_second_launch(request, monkeypatch):
-    from tools.process_registry import ProcessRegistry, _checkpoint_path
+    from terminal_backends.process_registry import ProcessRegistry, _checkpoint_path
 
     with _unit(request, monkeypatch) as case:
         started = _dispatch(
@@ -571,7 +571,7 @@ def test_recover_reattaches_the_same_invocation_without_a_second_launch(request,
 
 
 def test_invocation_or_boot_mismatch_does_not_signal(request, monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import refresh_service_session
 
     with _unit(request, monkeypatch) as case:
@@ -606,7 +606,7 @@ def test_invocation_or_boot_mismatch_does_not_signal(request, monkeypatch):
 
 
 def test_pre_launch_checkpoint_failure_starts_nothing(request, monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     with _unit(request, monkeypatch) as case:
         real = process_registry._write_checkpoint
@@ -628,7 +628,7 @@ def test_pre_launch_checkpoint_failure_starts_nothing(request, monkeypatch):
 
 
 def test_result_write_failure_keeps_the_unit_and_the_same_launch(request, monkeypatch):
-    import tools.process_registry_results as results
+    import terminal_backends.process_registry_results as results
 
     flag = {"fail": True}
     real = results.write_frozen_result
@@ -679,7 +679,7 @@ def test_empty_tool_call_id_and_pty_start_nothing(request, monkeypatch):
 
 def test_worker_environment_is_the_spawn_map_and_not_on_the_unit(request, monkeypatch):
     from hermes_constants import get_hermes_home
-    from tools.process_registry import ProcessRegistry, process_registry
+    from terminal_backends.process_registry import ProcessRegistry, process_registry
 
     monkeypatch.setenv("HERMES_WAIT_TEST_PROFILE", "1")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "0")
@@ -746,7 +746,7 @@ def test_worker_environment_is_the_spawn_map_and_not_on_the_unit(request, monkey
 
 def test_lifecycle_sweeps_skip_a_session_owned_service(request, monkeypatch):
     from agent.client_lifecycle import ClientLifecycleMixin
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import service_survives_stop
 
     assert service_survives_stop(SimpleNamespace(service_unit=""), "gateway_shutdown") is False
@@ -782,7 +782,7 @@ def test_notify_exit_is_admitted_once_and_hidden_when_the_owner_is_empty(request
     import asyncio
 
     from hermes_cli.cli_process_dock import process_status
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import attention_for
 
     parent = f"parent-{_real_uuid4().hex[:8]}"
@@ -815,7 +815,7 @@ def test_notify_exit_is_admitted_once_and_hidden_when_the_owner_is_empty(request
         monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
         hidden = _list_entry(session.id)
         from hermes_constants import get_hermes_home
-        from tools.process_registry_results import load_completed_results
+        from terminal_backends.process_registry_results import load_completed_results
 
         receipt = get_hermes_home() / "logs" / "process-results" / f"{session.id}.json"
         # The internal list still shows the pending row. Ordinary ownerless reads do not.
@@ -870,7 +870,7 @@ def test_notify_exit_is_admitted_once_and_hidden_when_the_owner_is_empty(request
 
 def test_two_registries_keep_a_pidless_service_and_drop_an_ordinary_one():
     """Two registry instances share one checkpoint file. This is not two OS profiles."""
-    from tools.process_registry import ProcessRegistry, ProcessSession, _checkpoint_path
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession, _checkpoint_path
 
     path = _checkpoint_path()
     original = path.read_bytes() if path.exists() else None
@@ -903,7 +903,7 @@ def test_two_registries_keep_a_pidless_service_and_drop_an_ordinary_one():
 
 def test_pending_service_receipts_are_extra_beyond_the_settled_cap():
     from hermes_constants import get_hermes_home
-    from tools.process_registry_results import RESULT_RETENTION_SECONDS, _result_paths
+    from terminal_backends.process_registry_results import RESULT_RETENTION_SECONDS, _result_paths
 
     directory = get_hermes_home() / "logs" / "process-results"
     directory.mkdir(parents=True, exist_ok=True)
@@ -1004,7 +1004,7 @@ def _count_stops(monkeypatch, unit: str) -> list:
 
 def test_recovered_running_await_arms_one_watcher_and_same_process_does_not(request, monkeypatch):
     """A newly attached running await arms the existing watcher once. A live row does not."""
-    from tools.process_registry import ProcessRegistry, _checkpoint_path, process_registry
+    from terminal_backends.process_registry import ProcessRegistry, _checkpoint_path, process_registry
     from tools.process_registry_service import _UNRESOLVED_NOTE, recover_service_entry, service_outcome_content
 
     with _unit(request, monkeypatch) as case:
@@ -1055,7 +1055,7 @@ def test_recovered_running_await_arms_one_watcher_and_same_process_does_not(requ
 
 
 def test_empty_invocation_recovery_does_not_arm_notify(request, monkeypatch):
-    from tools.process_registry import ProcessRegistry, _checkpoint_path, process_registry
+    from terminal_backends.process_registry import ProcessRegistry, _checkpoint_path, process_registry
 
     with _unit(request, monkeypatch) as case:
         started = _dispatch(
@@ -1100,7 +1100,7 @@ def test_empty_invocation_recovery_does_not_arm_notify(request, monkeypatch):
 
 
 def test_already_exited_recovery_splices_once_and_admits_nothing(request, monkeypatch):
-    from tools.process_registry import ProcessRegistry, _checkpoint_path, process_registry
+    from terminal_backends.process_registry import ProcessRegistry, _checkpoint_path, process_registry
     from tools.process_registry_service import pending_service_events, service_outcome_content
     import tools.process_registry_service as service_mod
 
@@ -1134,7 +1134,7 @@ def test_already_exited_recovery_splices_once_and_admits_nothing(request, monkey
             assert row is not None and row.exited is True and row.exit_code == 0, row.exit_code
             assert row.admission_pending is False and row.notify_on_complete is False
             assert [item for item in pending_service_events() if item.get("session_id") == row.id] == []
-            import tools.process_registry as registry_mod
+            import terminal_backends.process_registry as registry_mod
             previous = registry_mod.process_registry
             registry_mod.process_registry = fresh
             try:
@@ -1156,7 +1156,7 @@ def test_failed_stop_checkpoint_does_not_signal_or_persist_killed(request, monke
     """Finish must not persist killed from the transient bit when the checkpoint fails."""
     import threading
 
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import _finish_exit
 
     with _unit(request, monkeypatch) as case:
@@ -1226,7 +1226,7 @@ def test_failed_stop_checkpoint_does_not_signal_or_persist_killed(request, monke
 
 
 def test_completion_before_stop_is_not_signalled(request, monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import _finish_exit
     import tools.process_registry_service as service_mod
 
@@ -1262,7 +1262,7 @@ def test_completion_before_stop_is_not_signalled(request, monkeypatch):
 def test_durable_stop_wins_over_a_racing_success(request, monkeypatch):
     import threading
 
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.process_registry_service import _finish_exit, pending_service_events
     import tools.process_registry_service as service_mod
 
@@ -1323,7 +1323,7 @@ def test_durable_stop_wins_over_a_racing_success(request, monkeypatch):
 
 
 def _write_service_checkpoint(session_id: str, **extra):
-    from tools.process_registry import _checkpoint_path
+    from terminal_backends.process_registry import _checkpoint_path
     from tools.process_registry_service import read_boot_id
 
     entry = {
@@ -1365,7 +1365,7 @@ def _write_exit_receipt(session_id: str, **extra) -> Path:
 
 def test_stale_success_with_durable_stop_is_not_admitted_when_show_fails(monkeypatch):
     """Cold process: exit 0 receipt plus a not-exited stop row, and show is unavailable."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     from tools.process_registry_service import pending_service_events, refresh_service_session
     import tools.process_registry_service as service_mod
 
@@ -1432,7 +1432,7 @@ def test_committed_success_without_a_checkpoint_row_is_still_admitted(monkeypatc
 
 def test_lagging_checkpoint_without_stop_intent_does_not_drop_the_receipt(monkeypatch):
     """Best-effort checkpoint cleanup can lag a committed exit. That alone is not a contradiction."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     from tools.process_registry_service import pending_service_events
     import tools.process_registry_service as service_mod
 
@@ -1468,9 +1468,9 @@ def test_stale_exit0_writer_cannot_regress_a_committed_stop(monkeypatch):
     return killed, and the joined receipt must still be killed after the
     stale exit-0 write. Either arm, memory and the receipt match.
     """
-    import tools.process_registry_results as results
+    import terminal_backends.process_registry_results as results
     import tools.process_registry_service as service_mod
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
     from tools.process_registry_service import _finish_exit, pending_service_events, read_boot_id
 
     session_id = "proc_staleexit0w"
@@ -1611,7 +1611,7 @@ def test_two_registries_adopt_the_shared_stop_outcome(monkeypatch):
     """
     import tools.process_registry_service as service_mod
     from hermes_constants import get_hermes_home
-    from tools.process_registry import ProcessRegistry, ProcessSession, _checkpoint_path
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession, _checkpoint_path
     from tools.process_registry_service import (
         _checkpoint_rows, pending_service_events, read_boot_id, refresh_service_session,
     )
@@ -1767,7 +1767,7 @@ def test_blank_invocation_checkpoint_keeps_a_later_identity(monkeypatch, boundar
     """
     import tools.process_registry_service as service_mod
     from hermes_constants import get_hermes_home
-    from tools.process_registry import ProcessRegistry, ProcessSession, _checkpoint_path
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession, _checkpoint_path
     from tools.process_registry_service import (
         _checkpoint_rows, read_boot_id, refresh_service_session,
     )

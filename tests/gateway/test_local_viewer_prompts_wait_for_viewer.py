@@ -89,7 +89,7 @@ class _Call:
 def _sudo(events, agent=None, finite=None):
     from gateway.session_finite import finite_turn_scope
     from gateway.session_sudo_prompt import sudo_prompt_scope
-    from tools.terminal_tool_sudo import _prompt_for_sudo_password
+    from terminal_backends.sudo import _prompt_for_sudo_password
 
     def run():
         with finite_turn_scope(finite), sudo_prompt_scope(_turn(events), agent or SimpleNamespace()):
@@ -101,7 +101,7 @@ def _secret(events, monkeypatch, agent=None, finite=None):
     from gateway.session_finite import finite_turn_scope
     from gateway.session_secret_prompt import secret_prompt_scope
     from tools.skills_tool_setup import _capture_required_environment_variables
-    from tools.thread_context import propagate_context_to_thread
+    from tools.context import propagate_context_to_thread
     monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
     monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
     monkeypatch.setenv("HAB_WAIT_KEY", "")
@@ -125,7 +125,10 @@ def _vault_unlock(events, agent=None, finite=None):
 
     def run():
         with finite_turn_scope(finite), vault_prompt_scope(_turn(events), agent or SimpleNamespace()):
-            return unlock.get_unlock_prompt_callback()("bitwarden", "Bitwarden")
+            try:
+                return unlock.get_unlock_prompt_callback()("bitwarden", "Bitwarden")
+            except unlock.VaultPromptUnavailable:
+                return None
     return _Call(run)
 
 
@@ -202,7 +205,7 @@ def test_vault_unlock_with_nobody_attaching_ends_at_its_timeout(monkeypatch):
     monkeypatch.setattr(session_vault_prompt, "UNLOCK_TIMEOUT_S", 0.5)
     events, published = _detached()
     call = _vault_unlock(events)
-    assert call.result() == ""
+    assert call.result() is None
     assert call.elapsed >= 0.5
     assert [(c["method"], c["reason"]) for c in _cancels(published)] == [("vault.unlock_prompt", "timeout")]
 
@@ -212,7 +215,7 @@ def test_vault_unlock_with_nobody_attaching_ends_at_its_timeout(monkeypatch):
 @pytest.mark.parametrize(("start", "method", "ended"), [
     (lambda events, agent, mp: _sudo(events, agent), "sudo", lambda out: out == ""),
     (lambda events, agent, mp: _secret(events, mp, agent), "secret", lambda out: out["setup_skipped"] is True),
-    (lambda events, agent, mp: _vault_unlock(events, agent), "vault.unlock_prompt", lambda out: out == ""),
+    (lambda events, agent, mp: _vault_unlock(events, agent), "vault.unlock_prompt", lambda out: out is None),
 ], ids=["sudo", "secret", "vault"])
 def test_an_interrupt_ends_the_wait_at_once(monkeypatch, start, method, ended):
     events, published = _detached()
@@ -246,7 +249,7 @@ def test_a_finite_turn_with_no_viewer_still_answers_at_once(monkeypatch, start):
     events, published = _detached()
     call = start(events, monkeypatch)
     out = call.result(timeout=5)
-    assert out == "" or out["setup_skipped"] is True
+    assert out is None or out == "" or out["setup_skipped"] is True
     assert call.elapsed < 2
     assert published == []
 

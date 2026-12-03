@@ -1,4 +1,4 @@
-"""Owner E2E of the integrated intercom plugin (DER-728, G14; LLD § Verify: the E2E parts of G-2 and G-6).
+"""Owner E2E of the integrated intercom plugin (G14; LLD § Verify: the E2E parts of G-2 and G-6).
 
 One temporary ``HERMES_HOME``, every surface real (``_owner_world``): a ``hermes gateway run`` owner
 with the bundled ntfy adapter on a fake ntfy server, a scripted fake model, a classic CLI under a pty,
@@ -19,7 +19,7 @@ when given, else the vendored ``plugins/intercom``).
   real ntfy adapter (N3); a shared chat receives only the answer (N4); a steer followed by the
   final answer is echoed once before it, and a steer that lands during the final request is echoed
   by the later turn (GW-4).
-- G16 (DER-767, ``passive.md`` § 5 Tests): passive notes to a running and an idle session, keyed
+- G16 (``passive.md`` § 5 Tests): passive notes to a running and an idle session, keyed
   replacement, ``reply requested`` answered by its block or not at all, a vetoed turn, keyed queue
   to a running and an idle session, ``to: all`` once per version and not to the sender, the
   subscription monitor's CLI call; the other profile both ways with a reply back and its Bot Chat
@@ -597,7 +597,9 @@ def test_two_keyed_queued_sends_to_a_running_turn_make_one_turn_with_the_newer(w
     world.quiet()
     (woken,) = world.turns(target, since)
     (req,) = world.model.find(lambda r: toks[1] in r.prompt and "CALL=" not in r.prompt)
-    assert toks[0] not in req.prompt, req.prompt
+    # The notice retains the original preview; only the held body is replaced (keyed-queue contract).
+    body = "\n".join(line for line in req.prompt.splitlines() if not line.startswith("Message from 📡"))
+    assert toks[0] not in body and toks[1] in body, req.prompt
     assert req.t > max(r.t for r in world.model.tagged(long_tag)), "the wake ran before the turn ended"
     assert world.status(receipts[0]["message_id"]) == f"replaced by {receipts[1]['message_id']}"
     assert world.status(receipts[1]["message_id"]).endswith(f"(turn {woken['turn']})")

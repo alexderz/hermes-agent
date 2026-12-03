@@ -365,7 +365,7 @@ def test_cold_start_install_waits_for_the_authority_then_attaches_the_load_walk(
     admission = cold_start.admission
     record = _prepare_batch(cold_start.store_module, cold_start.home, "s", "press-cold",
                             secret_env="DEPLOY_KEY")
-    from tools import env_passthrough
+    from terminal_backends import env_passthrough
     calls = []
     monkeypatch.setattr(env_passthrough, "register_env_passthrough",
                         lambda names: (calls.append(list(names)), [])[1])

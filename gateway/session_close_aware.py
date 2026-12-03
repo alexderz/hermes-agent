@@ -66,7 +66,7 @@ def memory_close_refusal(authority, logical_owner: str):
     and a dispatch the owner already refused, refuses the new admit.
     """
     from gateway.session_viewer_close import ORPHAN_REASONS
-    from tools.async_delegation import refused_for_session
+    from agent.subagents.background import refused_for_session
 
     pending = authority.pending_closes.get(logical_owner)
     refused = refused_for_session((authority.profile_id, logical_owner))

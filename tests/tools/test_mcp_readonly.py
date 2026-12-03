@@ -75,7 +75,7 @@ def _run_loop(coro_or_factory, timeout=30):
     try:
 
         async def _go():
-            from tools import mcp_tool
+            from tools.mcp import client as mcp_tool
 
             for srv in list(mcp_tool._servers.values()):
                 if getattr(srv, "_rpc_lock", None) is None:
@@ -92,20 +92,20 @@ def mcp_session():
     session = MagicMock()
     session.call_tool = AsyncMock(return_value=_Result('{"ok": true}'))
     server = SimpleNamespace(session=session, _rpc_lock=None)
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     with (
         patch.dict(mcp_tool._servers, {"linear": server}, clear=False),
         patch.dict(mcp_tool._server_trust_levels, {}, clear=True),
         patch.dict(mcp_tool._tool_read_only_hints, {}, clear=True),
-        patch("tools.mcp_tool_loop._run_on_mcp_loop", side_effect=_run_loop),
+        patch("tools.mcp.loop._run_on_mcp_loop", side_effect=_run_loop),
         patch.object(mcp_tool, "_mcp_registry_scope", lambda: None),
     ):
         yield session
 
 
 def _allow(server_name, verb):
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     mcp_tool._server_trust_levels[server_name] = "full"
     mcp_tool._tool_read_only_hints[server_name] = {verb: True}
@@ -147,7 +147,7 @@ class _Flip:
 
     async def __aenter__(self):
         await self._inner.acquire()
-        from tools import mcp_tool
+        from tools.mcp import client as mcp_tool
 
         hints = mcp_tool._tool_read_only_hints[self._server_name]
         hints[self._verb] = False
@@ -159,7 +159,7 @@ class _Flip:
 
 
 def _hints(*verbs):
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     mcp_tool._server_trust_levels["linear"] = "full"
     mcp_tool._tool_read_only_hints["linear"] = {verb: True for verb in verbs}
@@ -204,7 +204,7 @@ def test_hint_recheck_inside_the_lock_refuses_full_trust(
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
     _hints("get_issue")
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     mcp_tool._servers["linear"]._rpc_lock = _Flip("linear", "get_issue")
     result = mcp_readonly.call_mcp_tool_readonly("linear", "get_issue", {"id": _ROOT})
@@ -215,7 +215,7 @@ def test_hint_recheck_inside_the_lock_refuses_full_trust(
 def test_false_hint_on_full_trust_is_hint_refused(tmp_path, monkeypatch, mcp_session):
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     mcp_tool._server_trust_levels["linear"] = "full"
     mcp_tool._tool_read_only_hints["linear"] = {"get_issue": False}
@@ -229,7 +229,7 @@ def test_untrusted_exact_true_hint_reaches_call_tool(
 ):
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     mcp_tool._server_trust_levels["linear"] = "untrusted"
     mcp_tool._tool_read_only_hints["linear"] = {"get_issue": True}
@@ -243,12 +243,12 @@ def test_untrusted_false_hint_is_trust_refused_without_rpc(
 ):
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     mcp_tool._server_trust_levels["linear"] = "untrusted"
     mcp_tool._tool_read_only_hints["linear"] = {"get_issue": False}
     with patch(
-        "tools.approval_prompt.request_elicitation_consent", return_value="decline"
+        "approval.prompt.request_elicitation_consent", return_value="decline"
     ):
         result = mcp_readonly.call_mcp_tool_readonly(
             "linear", "get_issue", {"id": _ROOT}
@@ -260,7 +260,7 @@ def test_untrusted_false_hint_is_trust_refused_without_rpc(
 def test_missing_trust_consults_configured_default(tmp_path, monkeypatch, mcp_session):
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
-    from tools import mcp_tool
+    from tools.mcp import client as mcp_tool
 
     seen = []
 
@@ -268,7 +268,7 @@ def test_missing_trust_consults_configured_default(tmp_path, monkeypatch, mcp_se
         seen.append(server_name)
         return "full"
 
-    monkeypatch.setattr("tools.mcp_tool_handlers._configured_trust", _configured)
+    monkeypatch.setattr("tools.mcp.handlers._configured_trust", _configured)
     mcp_tool._tool_read_only_hints["linear"] = {"get_issue": True}
     result = mcp_readonly.call_mcp_tool_readonly("linear", "get_issue", {"id": _ROOT})
     assert result != "trust_refused"

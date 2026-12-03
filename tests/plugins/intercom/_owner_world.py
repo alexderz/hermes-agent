@@ -747,7 +747,8 @@ class World:
         self.model.processes.pop("cli", None)
         if proc is None or proc.poll() is not None:
             return
-        proc.send_signal(signal.SIGTERM)
+        # A SIGTERM only drops the viewer; /quit submits the explicit conversation close.
+        self.cli_type("/quit")
         try:
             proc.wait(timeout=30)
         except subprocess.TimeoutExpired:

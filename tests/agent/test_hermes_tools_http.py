@@ -2362,7 +2362,7 @@ class TestDmt4HttpSessionLease:
             seen.append((subsystem, payload, summary, origin))
             return receipt
 
-        monkeypatch.setattr("tools.write_approval.stage_write", _stage)
+        monkeypatch.setattr("approval.write_approval.stage_write", _stage)
         async with _open_asgi_client(app) as client:
             response = await client.post(
                 "/mcp",
@@ -2543,7 +2543,6 @@ class TestDmt4HttpSessionLease:
 
         def _require(session_id: str | None) -> None:
             order.append(("require", str(session_id)))
-            return None
 
         installed.tool.require_operator = _require
 

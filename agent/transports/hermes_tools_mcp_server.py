@@ -22,7 +22,7 @@ import json
 import logging
 import os
 import sys
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,9 @@ _JSON_TO_PY = {"string": str, "integer": int, "number": float, "boolean": bool, 
 
 def _signature_from_schema(schema: dict | None) -> tuple[inspect.Signature, dict[str, type]]:
     """KEYWORD_ONLY signature + annotations from a JSON schema (optional params default to None)."""
+    # Here, not at module top: the CLI imports this module for a constant and must not load pydantic.
+    from pydantic import Field
+
     props = (schema or {}).get("properties") or {}
     required = set((schema or {}).get("required") or [])
     params, annots = [], {}
@@ -46,12 +49,17 @@ def _signature_from_schema(schema: dict | None) -> tuple[inspect.Signature, dict
             continue
         py = _JSON_TO_PY.get((pspec or {}).get("type"), Any)
         ann, default = (py, inspect.Parameter.empty) if pname in required else (Optional[py], None)
+        # The SDK lists only what the annotation carries. Description, default, enum, limits and
+        # item shape ride as schema text, never as a check: the Hermes handler applies its limits.
+        advertised = {key: value for key, value in (pspec or {}).items() if key != "type"}
+        if advertised:
+            ann = Annotated[ann, Field(json_schema_extra=advertised)]
         annots[pname] = ann
         params.append(inspect.Parameter(pname, inspect.Parameter.KEYWORD_ONLY, annotation=ann, default=default))
     return inspect.Signature(params, return_annotation=str), annots
 
 
-# Each name MUST match a registered Hermes tool ``model_tools.handle_function_call()`` can dispatch.
+# Each name MUST match a registered Hermes tool ``tools.calls.handle_function_call()`` can dispatch.
 # NOT exposed: terminal/file/search/process/clarify (codex built-ins + its own approval UI);
 # delegate_task/memory/session_search/todo (need the running AIAgent context); browser_exec (runs
 # model-written Python on the Hermes host, outside codex's sandbox and approval UI).
@@ -137,7 +145,7 @@ def _stateless_handler(
                     continue
                 if value is not None:
                     clean[key] = value
-            from model_tools import handle_function_call
+            from tools.calls import handle_function_call
 
             result = handle_function_call(tool_name, clean)
             if result is None:

@@ -1,4 +1,4 @@
-"""Owner end-to-end of a remote peer through the proxy (DER-792, G17e; peers.md § Verify).
+"""Owner end-to-end of a remote peer through the proxy (G17e; peers.md § Verify).
 
 One temporary home (``_owner_world``): a ``hermes gateway run`` owner, the webhook platform on
 loopback, the ``intercom_peer`` platform, a throwaway CA and pins, the peer proxy rendered by
@@ -485,11 +485,11 @@ def test_pinned_post_lands_in_bot_chat(rig: Rig) -> None:
     assert not _turns_with(rig, f"TAG={tag}", rig.profile_session)
 
 
-def test_bad_hmac_is_401(rig: Rig) -> None:
+def test_bad_hmac_cannot_enumerate_the_route(rig: Rig) -> None:
     tag = _tag()
     wrong = "0" * 64 if rig.secret != "0" * 64 else "1" * 64
     posted = rig.post({"text": f"TAG={tag} STEPS=0 nope"}, secret=wrong)
-    assert posted.http_code == 401 and posted.payload.get("error") == "Invalid signature", posted
+    assert posted.http_code == 404 and posted.payload.get("error") == f"Unknown route: peer-{PEER}", posted
     assert not _turns_with(rig, f"TAG={tag}")
 
 

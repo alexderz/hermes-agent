@@ -22,7 +22,7 @@ import pytest
 from agent.interrupt_control import InterruptControlMixin
 from gateway.session_context import clear_session_vars, set_session_vars
 from tests.waiting import wait_until
-from tools.process_registry import ProcessRegistry, _checkpoint_path, process_registry
+from terminal_backends.process_registry import ProcessRegistry, _checkpoint_path, process_registry
 from tools.terminal_tool import terminal_tool
 
 pytestmark = pytest.mark.platforms("posix")

@@ -189,7 +189,7 @@ async def test_non_ascii_capture_leaves_the_question_open_and_writes_nothing(
         plugin, hermes_home, store, events, capsys, value):
     from hermes_cli.config import load_env
     from persistence.core.errors import AuthorityRefusal
-    from tools.env_passthrough import is_env_passthrough
+    from terminal_backends.env_passthrough import is_env_passthrough
 
     context = _context(plugin, hermes_home)
     question_id = _register(context)["questions"][0]["id"]

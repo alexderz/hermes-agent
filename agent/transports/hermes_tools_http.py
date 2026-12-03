@@ -1170,7 +1170,7 @@ def _validate_skill_view_args(cleaned: dict[str, Any]) -> dict[str, Any]:
         return cleaned
     if not isinstance(file_path, str) or "\x00" in file_path:
         raise ValueError("Invalid skill_view file_path")
-    from tools.path_security import has_traversal_component
+    from utils.path_safety import has_traversal_component
 
     if (
         file_path.startswith(("/", "\\", "~"))
@@ -1280,7 +1280,7 @@ def build_http_mcp_server(
         try:
             stored = agent.__dict__.setdefault("_delegated_mcp_dispatch_lock", created)
         except Exception:
-            setattr(agent, "_delegated_mcp_dispatch_lock", created)
+            agent._delegated_mcp_dispatch_lock = created
             return created
         if type(stored) is threading.Lock:
             return stored
@@ -2237,6 +2237,7 @@ __all__ = [
     "HTTP_TOOL_ALLOWED_PARAMS",
     "MAX_AUDIT_METHOD_LEN",
     "MAX_AUDIT_TOOL_NAME_LEN",
+    "SESSION_TOOL_ORDER",
     "HermesToolsHTTPASGI",
     "HostTokenExistsError",
     "HostTokenRecord",
@@ -2247,10 +2248,9 @@ __all__ = [
     "create_hermes_tools_http_app",
     "create_host_token",
     "list_host_tokens",
+    "live_is_local_t3_target",
     "main",
     "resolve_source_ip",
-    "SESSION_TOOL_ORDER",
-    "live_is_local_t3_target",
     "revoke_host_token",
     "session_leases_enabled",
     "update_host_token",

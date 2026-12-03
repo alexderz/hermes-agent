@@ -65,12 +65,12 @@ def read_boot_id() -> str:
 
 
 def user_bus_ready() -> bool:
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
     return bool(systemd_user_bus_env().get("DBUS_SESSION_BUS_ADDRESS"))
 
 
 def current_tool_call_id() -> str:
-    from tools.approval_context import _approval_tool_call_id
+    from approval.context import _approval_tool_call_id
     return str(_approval_tool_call_id.get() or "")
 
 
@@ -124,7 +124,7 @@ def await_unresolved_result(registry, session) -> dict:
     The unit keeps its invocation. The note is not the auto-notify "do more work" text,
     and the status is not ``timeout`` so that policy does not rewrite it.
     """
-    from tools.process_registry import _output_tail
+    from terminal_backends.process_registry_results import output_tail as _output_tail
 
     on_await_released(registry, session)
     return {
@@ -164,7 +164,7 @@ def prepare_listed_sessions(registry, include_retained: bool, include_service_re
     sessions: dict = {}
     if not (include_retained or include_service_receipts):
         return sessions
-    from tools.process_registry_results import load_completed_results
+    from terminal_backends.process_registry_results import load_completed_results
 
     loaded = load_completed_results()
     if include_retained:
@@ -247,12 +247,12 @@ def service_projection(session) -> dict:
 
 
 def _command_timeout() -> float:
-    from tools.process_registry_wait import max_wait_timeout
+    from terminal_backends.process_registry_wait import max_wait_timeout
     return float(max_wait_timeout())
 
 
 def _bus_env() -> dict:
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
     return systemd_user_bus_env()
 
 
@@ -304,7 +304,7 @@ def classify_show(session, show: Optional[dict[str, str]]) -> tuple:
     Returns ``("running",)``, ``("unresolved",)``, ``("lost",)``, ``("adopt", invocation)``,
     or ``("exit", code, reason, source)``.
     """
-    from tools.process_registry_output_log import recorded_exit_code
+    from terminal_backends.process_registry_output_log import recorded_exit_code
 
     stored = str(getattr(session, "service_invocation_id", "") or "")
     if show is None:
@@ -417,7 +417,7 @@ def _release_await(registry, session) -> None:
 
 
 def _watcher_payload(session) -> dict:
-    from tools.process_registry import _WATCHER_ROUTE_KEYS
+    from terminal_backends.process_registry import _WATCHER_ROUTE_KEYS
     return {
         "session_id": session.id,
         "check_interval": session.watcher_interval,
@@ -568,7 +568,7 @@ def _read_receipt(session_id: str, home=None) -> Optional[dict]:
 def _profile_file_lock():
     """The existing processes.json lock. A second open of it deadlocks flock."""
     from hermes_cli.active_sessions import _FileLock
-    from tools.process_registry import _checkpoint_path
+    from terminal_backends.process_registry import _checkpoint_path
 
     path = _checkpoint_path()
     return path, _FileLock(path.with_name(path.name + ".lock"))
@@ -619,7 +619,7 @@ def commit_service_receipt(session, record: dict) -> Optional[dict]:
     registry lock, or systemctl, and it does not call ``_write_checkpoint``
     (that opens this same lock again). None means nothing was committed.
     """
-    from tools.process_registry_results import write_frozen_result
+    from terminal_backends.process_registry_results import write_frozen_result
     from utils import atomic_json_write
 
     if service_identity(record) is None:
@@ -768,7 +768,7 @@ def preserve_service_checkpoint_rows(entries: list) -> list:
     """
     if not any(isinstance(item, dict) and item.get("service_unit") for item in entries):
         return list(entries)
-    from tools.process_registry import _checkpoint_path
+    from terminal_backends.process_registry import _checkpoint_path
 
     on_disk = _read_json_list(_checkpoint_path())
     disk_by_id = {
@@ -785,7 +785,7 @@ def preserve_service_checkpoint_rows(entries: list) -> list:
 
 
 def _finish_exit(registry, session, code: int, reason: str, source: str, *, publish: bool = True) -> bool:
-    from tools.process_registry_results import frozen_result_record, save_completed_result
+    from terminal_backends.process_registry_results import frozen_result_record, save_completed_result
 
     # The show can flip to exited during the systemctl call that follows an empty tail.
     # Read the log again now, before the receipt snapshot, so the tool result has those bytes.
@@ -867,8 +867,8 @@ def refresh_service_sessions(registry) -> None:
 
 def recover_service_entry(registry, entry: dict) -> bool:
     """Reattach one checkpointed service before the pid gate. Does not start a unit or a log reader."""
-    from tools.process_registry import ProcessSession, _CHECKPOINT_DEFAULTS, _CHECKPOINT_FIELDS
-    from tools.process_registry_output_log import adoptable_log
+    from terminal_backends.process_registry import ProcessSession, _CHECKPOINT_DEFAULTS, _CHECKPOINT_FIELDS
+    from terminal_backends.process_registry_output_log import adoptable_log
 
     session_id = entry.get("session_id")
     if not session_id or not entry.get("service_unit"):
@@ -983,7 +983,7 @@ def stop_owned_service(registry, session, *, source: str, consume_output: bool) 
     if session.exited:
         if consume_output:
             registry._completion_consumed.add(session.id)
-        from tools.process_registry import ProcessRegistry
+        from terminal_backends.process_registry import ProcessRegistry
         return {"status": "killed", "session_id": session.id, **ProcessRegistry._exit_snapshot(session, "killed")}
     return _unresolved_stop(session, "service stop did not record a durable outcome")
 
@@ -992,7 +992,7 @@ def _committed_stop(registry, session, *, consume_output: bool) -> dict:
     """The exit was already recorded. Do not signal and do not rewrite the receipt."""
     if consume_output:
         registry._completion_consumed.add(session.id)
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     status = "killed" if session.completion_reason == "killed" else "already_exited"
     return {"status": status, "session_id": session.id, **ProcessRegistry._exit_snapshot(session, status)}
 
@@ -1041,8 +1041,8 @@ def prepare_worker_files(session, env: dict[str, str], command: str) -> bool:
     """Write the mode-0600 env file and loader. False means do not call systemd-run."""
     from hermes_constants import get_hermes_home
     from hermes_dir_acl import make_user_dir
-    from tools.environments.base_session_env import _SHELL_ENV_NAME_RE
-    from tools.process_registry_output_log import output_dir, record_exit_command
+    from terminal_backends.environment_session_env import _SHELL_ENV_NAME_RE
+    from terminal_backends.process_registry_output_log import output_dir, record_exit_command
 
     if any(not isinstance(key, str) or not _SHELL_ENV_NAME_RE.fullmatch(key) for key in env):
         return False
@@ -1057,7 +1057,7 @@ def prepare_worker_files(session, env: dict[str, str], command: str) -> bool:
     script_path = directory / f"{session.id}.sh"
     body = "".join(f"{key}={shlex.quote(env[key])}\n" for key in sorted(env))
     _write_private(env_path, body)
-    wrapped = record_exit_command(log_path, _worker_command(command))
+    wrapped = record_exit_command(log_path, _worker_command(command, env))
     script = (
         _SCRIPT.replace("@@ENV@@", shlex.quote(str(env_path)))
         .replace("@@CMD@@", shlex.quote(wrapped))
@@ -1074,7 +1074,7 @@ def _has_shell_syntax(command: str) -> bool:
     """True when ``command`` needs a shell. Quoted text is not syntax.
 
     ``$`` and escapes inside double quotes still expand, so they stay on the shell path.
-    A simple command is spawned with ``env -u PWD -u SHLVL`` so it does not inherit bash's additions.
+    A simple command restores the spawn map instead of inheriting bash's additions.
     The shell stays the main process so the exit trap still records the command status.
     """
     quote = ""
@@ -1099,8 +1099,8 @@ def _has_shell_syntax(command: str) -> bool:
     return bool(quote)
 
 
-def _worker_command(command: str) -> str:
-    """Run a simple command under ``env -u`` so bash does not export ``PWD`` or ``SHLVL``.
+def _worker_command(command: str, env: dict[str, str]) -> str:
+    """Restore the spawn map's ``PWD`` and ``SHLVL`` after the wrapper shell alters them.
 
     Compound shell syntax stays a shell command: pipes, loops, and builtins are the shell's.
     ``/bin/sh -c`` of that text is still the unit's main process.
@@ -1114,11 +1114,12 @@ def _worker_command(command: str) -> str:
     if not argv:
         return command
     quoted = " ".join(shlex.quote(arg) for arg in argv)
-    return f"/usr/bin/env -u PWD -u SHLVL -- {quoted}"
+    restored = " ".join(shlex.quote(f"{key}={env[key]}") for key in ("PWD", "SHLVL") if key in env)
+    return f"/usr/bin/env -u PWD -u SHLVL -- {restored + ' ' if restored else ''}{quoted}"
 
 
 def _launch_unit(session) -> subprocess.CompletedProcess:
-    from tools.process_registry import _SYSTEMD_RUN_NO_EXPAND, _worker_memory_max_bytes
+    from gateway.systemd_scope import _SYSTEMD_RUN_NO_EXPAND, _worker_memory_max_bytes
     binary = shutil.which("systemd-run")
     if not binary:
         raise OSError("systemd-run is not installed")
@@ -1181,7 +1182,7 @@ def find_service(registry, tool_call_id: str):
     for session in sessions:
         if session.tool_call_id == tool_call_id and session.service_unit:
             return session
-    from tools.process_registry import _checkpoint_path
+    from terminal_backends.process_registry import _checkpoint_path
     path = _checkpoint_path()
     try:
         entries = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -1219,8 +1220,8 @@ def _receipt_by_tool_call(tool_call_id: str) -> Optional[dict]:
 
 
 def _session_from_receipt(record: dict):
-    from tools.process_registry import ProcessSession
-    from tools.process_registry_results import _OPTIONAL_RESULT_FIELDS, _RESULT_FIELDS
+    from terminal_backends.process_registry import ProcessSession
+    from terminal_backends.process_registry_results import _OPTIONAL_RESULT_FIELDS, _RESULT_FIELDS
     fields = {key: record[key] for key in _RESULT_FIELDS}
     fields.update({key: record.get(key, default) for key, default in _OPTIONAL_RESULT_FIELDS.items()})
     session = ProcessSession(**fields, exited=True, output_buffer=record.get("output") or "")
@@ -1230,12 +1231,12 @@ def _session_from_receipt(record: dict):
 
 def service_outcome_content(tool_call_id: str) -> Optional[str]:
     """JSON the tool would have returned for this id. Does not start a unit."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     session = find_service(process_registry, tool_call_id)
     if session is None:
         record = _receipt_by_tool_call(tool_call_id)
         if record is None:
-            from tools.process_registry import _checkpoint_path
+            from terminal_backends.process_registry import _checkpoint_path
             try:
                 entries = json.loads(_checkpoint_path().read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
@@ -1299,7 +1300,7 @@ def clear_service_admission(session_id: str, profile_home=None) -> bool:
         return False
     from hermes_cli.active_sessions import _FileLock
     from hermes_constants import get_hermes_home
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from utils import atomic_json_write
     session = process_registry.get(session_id)
     if session is not None:
@@ -1345,7 +1346,7 @@ def reconcile_service_admissions(authority, profile_home=None) -> None:
     """
     if authority is None:
         return
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     if hosted_scope() is not None:
         return
     store = getattr(authority, "persistence", None)
@@ -1353,7 +1354,7 @@ def reconcile_service_admissions(authority, profile_home=None) -> None:
     if not callable(list_admissions):
         return
     from session_rules.automation import automation_descriptor
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     home = _authority_profile_dir(authority, profile_home)
     with process_registry._lock:
@@ -1411,7 +1412,7 @@ def reconcile_service_admissions(authority, profile_home=None) -> None:
 
 def _reconcile_profile_home(profile_home) -> None:
     """Reconcile one profile's receipts against that profile's admission store."""
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     if profile_home is None or hosted_scope() is not None:
         return
     from persistence_assembly import open_persistence_reader, profile_scope
@@ -1460,7 +1461,7 @@ def load_pending_service_receipts(profile_home) -> list[dict]:
     No owner check: the caller fences them. A hosted scope sees none. Other
     homes are not scanned, and this read does not admit or enqueue anything.
     """
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
 
     if profile_home is None or hosted_scope() is not None:
         return []
@@ -1593,7 +1594,7 @@ def _listed_receipt_entry(record: dict) -> dict:
 
 
 def _checkpoint_rows() -> dict:
-    from tools.process_registry import _checkpoint_path
+    from terminal_backends.process_registry import _checkpoint_path
     try:
         entries = json.loads(_checkpoint_path().read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -1669,8 +1670,8 @@ def run_terminal_service(
     *, command: str, mode: str, cwd: str, task_id: str, session_key: str,
     timeout: Optional[int], env_vars: Optional[dict], pty: bool, env_type: str,
 ) -> str:
-    from tools.environments.sandbox_scope import hosted_scope
-    from tools.process_registry import ProcessRegistry, _IS_LINUX, process_registry
+    from terminal_backends.hosted_scope import hosted_scope
+    from terminal_backends.process_registry import ProcessRegistry, _IS_LINUX, process_registry
 
     if mode not in {"await", "notify"}:
         return _error("service must be 'await' or 'notify'.")

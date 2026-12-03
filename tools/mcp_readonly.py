@@ -451,11 +451,11 @@ def _canonical(scope: _Scope, raw: str):
 
 
 def _invoke(scope: _Scope, verb: str, outgoing: dict, timeout: float):
-    from tools import mcp_tool
-    from tools.mcp_tool_discovery import _get_connected_server_for_call
-    from tools.mcp_tool_handlers import _render_call_tool_result, _trust_gate_check
-    from tools.mcp_tool_loop import _run_on_mcp_loop
-    from tools.mcp_tool_scope import _resolve_server_key
+    from tools.mcp import client as mcp_tool
+    from tools.mcp.discovery import _get_connected_server_for_call
+    from tools.mcp.handlers import _render_call_tool_result, _trust_gate_check
+    from tools.mcp.loop import _run_on_mcp_loop
+    from tools.mcp.scope import _resolve_server_key
 
     error = _trust_gate_check(scope.server, verb, [], outgoing)
     if error is not None:

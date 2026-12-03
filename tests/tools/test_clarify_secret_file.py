@@ -15,7 +15,7 @@ import pytest
 from agent.secret_file_writer import destination_of, secret_file_answer
 from hermes_cli.config import load_env
 from tools.clarify_tool import clarify_tool
-from tools.env_passthrough import is_env_passthrough
+from terminal_backends.env_passthrough import is_env_passthrough
 from tools.skills_tool import bind_turn_secret_capture
 
 pytestmark = pytest.mark.platforms("posix")

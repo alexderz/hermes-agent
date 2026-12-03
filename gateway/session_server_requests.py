@@ -5,7 +5,7 @@ The owner sends a request frame (``tui_gateway/contracts/server_requests.py``: `
 agent thread until one answers, the turn is interrupted, or it times out: the canonical side of main's
 sidecar ``tui_gateway/server_requests.py``. A viewer answers with a JSON-RPC response frame
 (:func:`resolve`) or, for a batch clarify, per question with ``clarify.lock`` (:func:`lock_answer`); both go
-through :func:`may_settle`, and a batch's terminal result comes from ``tools.clarify_batch.settle_batch``,
+through :func:`may_settle`, and a batch's terminal result comes from ``approval.clarify_batch.settle_batch``,
 the rule the sidecar uses too. Values are never published, journaled or logged: they travel only in the
 viewer's response frame.
 """
@@ -16,7 +16,7 @@ import logging
 import threading
 import uuid
 
-from tools.clarify_batch import settle_batch
+from approval.clarify_batch import settle_batch
 
 logger = logging.getLogger(__name__)
 
@@ -122,12 +122,13 @@ def ask_viewer(events, session_id, method, params, *, cancelled=lambda: False, t
 
 
 def ask_viewer_result(events, session_id, method, params, *, cancelled=lambda: False, timeout=REQUEST_TIMEOUT_S,
-                      qids=None):
+                      qids=None, wait_for_viewer=False):
     """The same round trip for a structured answer (``clarify``: ``ClarifyResult``): the viewer's
     ``result`` dict, or None on interrupt, timeout, an error response or no attached viewer.
     ``qids`` makes it a batch, which always ends with ``{answers: <locked so far>, outcome}`` once
     asked: ``lock_answer`` (the ``clarify.lock`` verb) answers it per question."""
-    pending = _ask(events, session_id, method, params, cancelled=cancelled, timeout=timeout, qids=qids)
+    pending = _ask(events, session_id, method, params, cancelled=cancelled, timeout=timeout, qids=qids,
+                   wait_for_viewer=wait_for_viewer)
     return pending.result if pending is not None else None
 
 
