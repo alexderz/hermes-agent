@@ -452,7 +452,7 @@ def _framed(message_id, who, body, *, ctx, reply_mode, scopes, interrupt=False, 
     """Step 5's frame, sanitised once. *scopes* is (sender scope, target, target scope, title)."""
     sender_scope, target, target_scope, title = scopes
     target_facts = _facts(target)
-    user_name = ctx.get_config("user_name", default=None) or DEFAULT_USER_NAME
+    user_name = (ctx.get_config("user_name", default=None) if ctx is not None else None) or DEFAULT_USER_NAME
     text, _echo = frame.build(
         message_id, who.frame_sender(), body, reply_mode=reply_mode,
         requested_interrupt=interrupt, kind=kind, reply_to=reply_to, user_name=user_name,

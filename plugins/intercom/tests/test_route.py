@@ -371,6 +371,23 @@ class FramingTests(RouteTestBase):
         self.assertIn("interrupt asked", self.submitted().splitlines()[1])
         self.assertEqual(self.owner.calls[0]["delivery"], "interrupt")
 
+    def test_framed_tolerates_none_ctx(self):
+        who = route._Who.session("local-sender")
+        text = route._framed(
+            "msg-none-ctx",
+            who,
+            "hello without ctx",
+            ctx=None,
+            reply_mode="none",
+            scopes=(None, "local-target", None, "Reviewer"),
+        )
+        self.assertIn(f"{MARK} Not {route.DEFAULT_USER_NAME}", text)
+        self.assertIn("hello without ctx", text)
+
+        receipt = self.send(ctx=None)
+        self.assertTrue(receipt["ok"])
+        self.assertIn(f"{MARK} Not {route.DEFAULT_USER_NAME}", self.submitted())
+
 
 class OperatorPowerTests(RouteTestBase):
     """Operator power: a stored chat is delivered whatever its allowlist says now."""

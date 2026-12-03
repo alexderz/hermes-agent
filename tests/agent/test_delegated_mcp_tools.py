@@ -1508,3 +1508,119 @@ def test_harness_tool_summary_stripped_for_session_tools_and_checked_for_secrets
             {**base_args, "toolSummary": _SECRET},
         )
         assert _body(secret_err) == {"error": "secret_refused", "tool": tool_name}
+
+
+def test_intercom_helpers_prefer_live_hermes_plugins_module_and_fall_back(monkeypatch):
+    """Intercom helpers resolve live hermes_plugins.intercom over uninitialized plugins.intercom."""
+    import sys
+    import types
+
+    from plugins import intercom as fallback_mod
+    from plugins.intercom import route as fallback_route
+
+    live_ctx = SimpleNamespace(name="live-plugin-ctx")
+    fallback_ctx = SimpleNamespace(name="fallback-plugin-ctx")
+    calls: list[tuple[str, Any]] = []
+
+    live_mod = types.ModuleType("hermes_plugins.intercom")
+    live_mod._runtime = {"ctx": live_ctx}
+    live_mod.handle = lambda args, session_id=None: (
+        calls.append(("live_handle", (dict(args), session_id))) or json.dumps({"ok": True, "via": "live"})
+    )
+    live_mod._schema = fallback_mod._schema
+
+    live_route = types.ModuleType("hermes_plugins.intercom.route")
+    live_route.send = lambda sender, to, message, **kwargs: (
+        calls.append(("live_send", (sender, to, message, kwargs.get("ctx"))))
+        or {"ok": True, "message_id": "live-1"}
+    )
+
+    monkeypatch.setitem(fallback_mod._runtime, "ctx", None)
+    monkeypatch.setattr(
+        fallback_mod,
+        "handle",
+        lambda args, session_id=None: (
+            calls.append(("fallback_handle", (dict(args), session_id)))
+            or json.dumps({"ok": True, "via": "fallback"})
+        ),
+    )
+    monkeypatch.setattr(
+        fallback_route,
+        "send",
+        lambda sender, to, message, **kwargs: (
+            calls.append(("fallback_send", (sender, to, message, kwargs.get("ctx"))))
+            or {"ok": True, "message_id": "fallback-1"}
+        ),
+    )
+
+    # With hermes_plugins.intercom live in sys.modules, it wins over plugins.intercom.
+    monkeypatch.setitem(sys.modules, "hermes_plugins.intercom", live_mod)
+    monkeypatch.setitem(sys.modules, "hermes_plugins.intercom.route", live_route)
+
+    assert tools._intercom_plugin() is live_mod
+    assert tools._intercom_ctx() is live_ctx
+    assert json.loads(tools._intercom_handle({"action": "list"}, session_id="s-live")) == {
+        "ok": True,
+        "via": "live",
+    }
+    assert tools._intercom_send("s-live", "bob", "hi", ctx=tools._intercom_ctx()) == {
+        "ok": True,
+        "message_id": "live-1",
+    }
+    assert calls == [
+        ("live_handle", ({"action": "list"}, "s-live")),
+        ("live_send", ("s-live", "bob", "hi", live_ctx)),
+    ]
+
+    # When hermes_plugins.intercom is absent, helpers fall back to plugins.intercom.
+    calls.clear()
+    monkeypatch.delitem(sys.modules, "hermes_plugins.intercom", raising=False)
+    monkeypatch.delitem(sys.modules, "hermes_plugins.intercom.route", raising=False)
+    monkeypatch.setitem(fallback_mod._runtime, "ctx", fallback_ctx)
+
+    assert tools._intercom_plugin() is fallback_mod
+    assert tools._intercom_ctx() is fallback_ctx
+    assert json.loads(tools._intercom_handle({"action": "list"}, session_id="s-fb")) == {
+        "ok": True,
+        "via": "fallback",
+    }
+    assert tools._intercom_send("s-fb", "bob", "hi", ctx=tools._intercom_ctx()) == {
+        "ok": True,
+        "message_id": "fallback-1",
+    }
+    assert calls == [
+        ("fallback_handle", ({"action": "list"}, "s-fb")),
+        ("fallback_send", ("s-fb", "bob", "hi", fallback_ctx)),
+    ]
+
+
+def test_plugin_picks_up_hot_reloaded_module_from_sys_modules(monkeypatch):
+    """_plugin() replaces a stale _PLUGINS cache entry when sys.modules holds a reloaded module."""
+    import sys
+    import types
+
+    slug = "hot-reload-test"
+    mod_name = "hermes_plugins.hot_reload_test"
+
+    stale = types.ModuleType(mod_name)
+    stale.__file__ = "/fake/plugins/hot-reload-test/__init__.py"
+    stale.generation = 1
+
+    fresh = types.ModuleType(mod_name)
+    fresh.__file__ = "/fake/plugins/hot-reload-test/__init__.py"
+    fresh.generation = 2
+
+    monkeypatch.setitem(sys.modules, mod_name, stale)
+    try:
+        assert tools._plugin(slug) is stale
+        assert tools._PLUGINS[slug] is stale
+
+        # Simulate PluginManager.discover_and_load(force=True) replacing sys.modules[mod_name].
+        monkeypatch.setitem(sys.modules, mod_name, fresh)
+
+        resolved = tools._plugin(slug)
+        assert resolved is fresh
+        assert resolved.generation == 2
+        assert tools._PLUGINS[slug] is fresh
+    finally:
+        tools._PLUGINS.pop(slug, None)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import Counter
 import contextvars
+import importlib
 import importlib.util
 import json
 import logging
@@ -207,15 +208,15 @@ def tool_error(tool: str, code: str, *, key: str | None = None) -> str:
 
 
 def _plugin(slug: str) -> Any:
-    cached = _PLUGINS.get(slug)
-    if cached is not None:
-        return cached
     package = "hermes_plugins"
     module_name = package + "." + slug.replace("-", "_")
     loaded = sys.modules.get(module_name)
     if loaded is not None and getattr(loaded, "__file__", None):
         _PLUGINS[slug] = loaded
         return loaded
+    cached = _PLUGINS.get(slug)
+    if cached is not None:
+        return cached
     root = Path(__file__).resolve().parents[2] / "plugins"
     if package not in sys.modules:
         shell = types.ModuleType(package)
@@ -321,23 +322,33 @@ def _prepare(name: str, arguments: Any) -> tuple[dict[str, Any] | None, str | No
     return args, None
 
 
-def _intercom_handle(args: dict[str, Any], session_id: str | None = None, **kwargs: Any) -> str:
-    from plugins.intercom import handle
+def _intercom_plugin() -> Any:
+    """Resolve the live PluginManager-loaded intercom module when available."""
+    loaded = sys.modules.get("hermes_plugins.intercom")
+    if loaded is not None and callable(getattr(loaded, "handle", None)):
+        runtime = getattr(loaded, "_runtime", None)
+        if isinstance(runtime, dict) and runtime.get("ctx") is not None:
+            return loaded
+        if "plugins.intercom" not in sys.modules:
+            return loaded
+    return importlib.import_module("plugins.intercom")
 
-    return handle(args, session_id=session_id)
+
+def _intercom_handle(args: dict[str, Any], session_id: str | None = None, **kwargs: Any) -> str:
+    return _intercom_plugin().handle(args, session_id=session_id)
 
 
 def _intercom_send(sender: Any, to: Any, message: Any, **kwargs: Any) -> Any:
-    from plugins.intercom.route import send
-
-    return send(sender, to, message, **kwargs)
+    mod = _intercom_plugin()
+    route_name = f"{mod.__name__}.route"
+    route = sys.modules.get(route_name) or importlib.import_module(route_name)
+    return route.send(sender, to, message, **kwargs)
 
 
 def _intercom_ctx() -> Any:
     """The plugin context ``handle`` already uses for scope and settings."""
-    from plugins.intercom import _runtime
-
-    return _runtime.get("ctx")
+    runtime = getattr(_intercom_plugin(), "_runtime", None)
+    return runtime.get("ctx") if isinstance(runtime, dict) else None
 
 
 def _ask_refused() -> str:
@@ -1181,7 +1192,7 @@ def _cron_parameters() -> dict[str, Any]:
 
 
 def _tool_specs() -> list[tuple[str, str, dict[str, Any]]]:
-    from plugins.intercom import _schema as intercom_schema
+    intercom_schema = _intercom_plugin()._schema
     from tools.cronjob_tools import CRONJOB_SCHEMA
     from tools.delegate_tool import DELEGATE_TASK_SCHEMA
     from tools.memory_tool import MEMORY_SCHEMA
