@@ -21,6 +21,7 @@ import {
 } from '@/store/session'
 
 const threadRenderCount = vi.hoisted(() => ({ current: 0 }))
+const headerMenuProps = vi.hoisted(() => vi.fn())
 
 vi.mock('@/components/assistant-ui/thread', async () => {
   const React = await import('react')
@@ -57,8 +58,11 @@ vi.mock('./sidebar/session-actions-menu', async () => {
   const React = await import('react')
 
   return {
-    SessionActionsMenu: ({ children }: { children: React.ReactNode }) =>
-      React.createElement('div', { 'data-testid': 'session-actions-menu' }, children)
+    SessionActionsMenu: (props: { children: React.ReactNode; renameable?: boolean; title?: string }) => {
+      headerMenuProps(props)
+
+      return React.createElement('div', { 'data-testid': 'session-actions-menu' }, props.children)
+    }
   }
 })
 
@@ -161,5 +165,47 @@ describe('ChatView render isolation', () => {
     // memo(ChatView) with stable props must absorb the parent's idle tick —
     // the transcript (Thread) must not re-render. This is PR #38470's contract.
     expect(threadRenderCount.current).toBe(1)
+  })
+
+  it('passes renameable=false to ChatHeader SessionActionsMenu for canonical Bot Chat sessions', () => {
+    headerMenuProps.mockClear()
+    $sessions.set([{ id: 'stored-1', message_count: 1, title: 'Bot Chat' } as never])
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/stored-1']}>
+          <ChatView
+            gateway={null}
+            maxVoiceRecordingSeconds={120}
+            onAddContextRef={vi.fn()}
+            onAddUrl={vi.fn()}
+            onAttachDroppedItems={vi.fn()}
+            onAttachImageBlob={vi.fn()}
+            onBranchInNewChat={vi.fn()}
+            onCancel={vi.fn()}
+            onDeleteSelectedSession={vi.fn()}
+            onEdit={vi.fn()}
+            onPasteClipboardImage={vi.fn()}
+            onPickFiles={vi.fn()}
+            onPickFolders={vi.fn()}
+            onPickImages={vi.fn()}
+            onReload={vi.fn()}
+            onRemoveAttachment={vi.fn()}
+            onRetryResume={vi.fn()}
+            onSteer={vi.fn()}
+            onSubmit={vi.fn()}
+            onThreadMessagesChange={vi.fn()}
+            onToggleSelectedPin={vi.fn()}
+            onTranscribeAudio={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+
+    expect(headerMenuProps).toHaveBeenCalledWith(expect.objectContaining({ renameable: false, title: 'Bot Chat' }))
   })
 })

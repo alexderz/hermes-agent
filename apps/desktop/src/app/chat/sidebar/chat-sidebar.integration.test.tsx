@@ -141,6 +141,50 @@ describe('ChatSidebar navigation activity', () => {
     dispose()
   })
 
+  it('leaves no Bots header or spacer when hermes-bots is absent and renders unhidden Bot Chat rows across profiles', () => {
+    $profiles.set([
+      { is_default: true, name: 'default' },
+      { is_default: false, name: 'scout' }
+    ] as typeof $profiles.value)
+    setShowAllProfiles(true)
+    $sessions.set([
+      makeSessionInfo({ id: 'normal-default', last_active: 30, profile: 'default', started_at: 30, title: 'Tile one' }),
+      makeSessionInfo({
+        hidden: false,
+        id: 'bot-default',
+        last_active: 20,
+        profile: 'default',
+        started_at: 20,
+        title: 'Bot Chat'
+      }),
+      makeSessionInfo({
+        hidden: false,
+        id: 'bot-scout',
+        last_active: 10,
+        profile: 'scout',
+        started_at: 10,
+        title: 'Bot Chat'
+      })
+    ])
+
+    try {
+      const { container } = renderSidebar('/chat', 'chat')
+
+      expect(screen.queryByText('Bots')).toBeNull()
+      expect(container.querySelectorAll('[data-slot="bot-chat-badge"]')).toHaveLength(2)
+      expect(screen.getByRole('img', { name: 'Profile: default' })).toBeTruthy()
+      expect(screen.getByRole('img', { name: 'Profile: scout' })).toBeTruthy()
+
+      const normalRow = screen.getByText('Tile one').closest('.group.row-hover') as HTMLElement
+
+      expect(normalRow.querySelector('[data-slot="bot-chat-badge"]')).toBeNull()
+      expect(within(normalRow).queryByRole('img', { name: /^Profile:/ })).toBeNull()
+    } finally {
+      setShowAllProfiles(false)
+      $profiles.set([])
+    }
+  })
+
   it('keeps navigation and session activity coherent with the focused pane', () => {
     renderSidebar('/kanban', 'extension')
     expectOnlyCurrent('Kanban')

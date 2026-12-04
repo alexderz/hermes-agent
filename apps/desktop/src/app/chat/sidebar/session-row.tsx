@@ -15,6 +15,7 @@ import { RowButton } from '@/components/ui/row-button'
 import { OverflowTip, Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
+import { CANONICAL_BOT_CHAT_TITLE, isBotChatSession } from '@/lib/bot-chat'
 import { sessionTitle } from '@/lib/chat-runtime'
 import { pathLeaf } from '@/lib/display-path'
 import { triggerHaptic } from '@/lib/haptics'
@@ -171,10 +172,15 @@ function SidebarSessionRowImpl({
   // Pinned metadata occupies the actions slot and swaps out for the kebab on
   // hover, so the row reserves the same width either way and never reflows.
   const pinnedAge = rowMeta.includes('updated')
+  const isBotChat = isBotChatSession(session)
   // The default profile has no mark worth spending a row slot on — a chip on
-  // every row that says "the normal one" is noise. Named profiles only.
+  // every row that says "the normal one" is noise. Named profiles only, except
+  // canonical Bot Chat rows which always carry both a Bot badge and their
+  // owning profile chip (including default's home glyph) so each profile's Bot
+  // Chat stays distinguishable at a glance when Bot Mode is off.
   const hasProfileTag = normalizeProfileKey(session.profile) !== 'default'
   const pinnedProfile = hasProfileTag && rowMeta.includes('profile')
+  const showProfileTag = isBotChat || ((showProfile || pinnedProfile) && hasProfileTag)
   // The branch's PR, if the row was asked to show one. A selector, not a plain
   // useStore: a repo's PRs land as a single map write, and only the rows on
   // those branches should repaint.
@@ -205,7 +211,25 @@ function SidebarSessionRowImpl({
   // to the left of the kebab's own column: never flush right, never swapping.
   const trailing: { key: string; node: React.ReactNode }[] = []
 
-  if ((showProfile || pinnedProfile) && hasProfileTag) {
+  if (isBotChat) {
+    trailing.push({
+      key: 'bot-chat',
+      node: (
+        <Tip label={CANONICAL_BOT_CHAT_TITLE}>
+          <span
+            aria-label={CANONICAL_BOT_CHAT_TITLE}
+            className="grid size-4 shrink-0 place-items-center rounded-[3px] bg-(--ui-control-hover-background) text-(--ui-text-tertiary)"
+            data-slot="bot-chat-badge"
+            role="img"
+          >
+            <Codicon name="agent" size="0.72rem" />
+          </span>
+        </Tip>
+      )
+    })
+  }
+
+  if (showProfileTag) {
     trailing.push({ key: 'profile', node: <ProfileTag profile={session.profile} /> })
   }
 
@@ -317,9 +341,10 @@ function SidebarSessionRowImpl({
     >
       {trailing.map(({ key, node }, index) => (
         <span
-          className={
-            chipEndsSlot && index === trailing.length - 1 ? cn('inline-flex justify-end', TAIL_HIDES) : undefined
-          }
+          className={cn(
+            'inline-flex items-center',
+            chipEndsSlot && index === trailing.length - 1 && ['justify-end', TAIL_HIDES]
+          )}
           key={key}
         >
           {node}
@@ -334,6 +359,7 @@ function SidebarSessionRowImpl({
         onToggleUnread={onToggleUnread}
         pinned={isPinned}
         profile={session.profile}
+        renameable={!isBotChat}
         sessionId={session.id}
         title={title}
         unread={unread}
@@ -365,6 +391,7 @@ function SidebarSessionRowImpl({
       onToggleUnread={onToggleUnread}
       pinned={isPinned}
       profile={session.profile}
+      renameable={!isBotChat}
       sessionId={session.id}
       title={title}
       unread={unread}

@@ -147,3 +147,14 @@ it('hands focus back to the picker when a tab menu closes without a dialog', asy
 
   await waitFor(() => expect(globalThis.document.activeElement).toBe(screen.getByRole('button', { name: /^3 tabs/ })))
 })
+
+it('omits Rename on a canonical Bot Chat tab even in ordinary sessions mode', async () => {
+  $sessions.set([row('s1', 'Main chat'), row('s2', 'Bot Chat'), row('s3', 'Old draft')])
+
+  render(<Host />)
+
+  openTabMenu('Bot Chat')
+  await screen.findByRole('menu')
+  expect(screen.queryByRole('menuitem', { name: /rename/i })).toBeNull()
+  expect(screen.getByRole('menuitem', { name: 'Archive' })).toBeTruthy()
+})

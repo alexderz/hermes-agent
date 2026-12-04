@@ -39,6 +39,7 @@ import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { type ResolvedOwner, transcribeAudio } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { isBotChatSession, isBotChatTitle } from '@/lib/bot-chat'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
 import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
@@ -878,7 +879,11 @@ function useTileMenuRow(storedSessionId: string): {
     const pinId = stored ? sessionPinId(stored) : storedSessionId
     const title = tileTitle(storedSessionId)
     const profile = stored?.profile
-    const renameable = workspaceSessionRenameable(tileWorkspaceScope(storedSessionId))
+    const scope = tileWorkspaceScope(storedSessionId)
+
+    const renameable =
+      workspaceSessionRenameable(scope) && !isBotChatSession(stored) && !isBotChatTitle(scope?.workspaceTabTitle)
+
     const key = `${pinId}\u0000${title}\u0000${profile ?? ''}\u0000${renameable}`
 
     if (cache.current?.key !== key) {

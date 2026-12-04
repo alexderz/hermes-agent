@@ -20,6 +20,7 @@ import { PromptOverlays } from '@/components/prompt-overlays'
 import { TitleMenuTrigger } from '@/components/ui/title-menu-trigger'
 import { type HermesGateway, type ResolvedOwner } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { isBotChatSession } from '@/lib/bot-chat'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
@@ -194,6 +195,7 @@ function ChatHeader({
           onPin={selectedSessionId ? onToggleSelectedPin : undefined}
           pinned={selectedIsPinned}
           profile={activeStoredSession?.profile}
+          renameable={!isBotChatSession(activeStoredSession)}
           sessionId={selectedSessionId || activeSessionId || ''}
           sideOffset={8}
           title={title}
