@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import socket
 import sys
+import threading
 
 import pytest
 
@@ -28,7 +29,9 @@ def test_stdio_client_frame_history_is_bounded():
     limit = uds.CLIENT_FRAME_HISTORY_MAX
     for index in range(limit * 3):
         client._on_frame({"type": "note", "n": index})
+    assert isinstance(client.frames, list)
     assert len(client.frames) == limit
+    assert client.frames[0] == {"type": "note", "n": limit * 2}
     assert client.frames[-1] == {"type": "note", "n": limit * 3 - 1}
 
 
@@ -77,6 +80,155 @@ def test_stdio_client_retires_waiter_after_timeout():
         client._on_frame(
             {"type": "tool_result", "id": sent[0]["id"], "ok": True, "text": "late"}
         )
+        assert client._waiters == {}
+        assert client.frames[-1]["text"] == "late"
+    finally:
+        client.close()
+        peer.close()
+
+
+@_LINUX_ONLY
+def test_stdio_client_close_wakes_inflight_call():
+    """Closing the client wakes an in-flight call with unavailable and clears state."""
+    import agent.transports.delegated_mcp_uds as uds
+
+    client = uds.StdioBridgeClient()
+    wrote = threading.Event()
+    box: dict[str, str] = {}
+
+    sock, peer = socket.socketpair()
+    client._sock = sock
+    client._write = lambda _payload: wrote.set()
+
+    def _run() -> None:
+        box["result"] = client.tool_call("todo_list", {"merge": False}, timeout=5)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    try:
+        worker.start()
+        assert wrote.wait(timeout=2)
+        client.close()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert json.loads(box["result"]) == {
+            "error": "session_tool_unavailable",
+            "tool": "todo_list",
+        }
+        assert client._waiters == {}
+        after = json.loads(client.tool_call("todo_list", {"merge": False}, timeout=1))
+        assert after == {"error": "session_tool_unavailable", "tool": "todo_list"}
+        assert client._waiters == {}
+    finally:
+        client.close()
+        worker.join(timeout=2)
+        peer.close()
+
+
+@_LINUX_ONLY
+def test_stdio_client_retires_waiter_on_write_oserror():
+    """An OSError during send returns unavailable and leaves no leaked waiter."""
+    import agent.transports.delegated_mcp_uds as uds
+
+    client = uds.StdioBridgeClient()
+
+    def _fail(_payload):
+        raise OSError("broken pipe")
+
+    sock, peer = socket.socketpair()
+    client._sock = sock
+    client._write = _fail
+    try:
+        result = json.loads(
+            client.tool_call("todo_list", {"merge": False}, timeout=1)
+        )
+        assert result == {"error": "session_tool_unavailable", "tool": "todo_list"}
+        assert client._waiters == {}
+    finally:
+        client.close()
+        peer.close()
+
+
+@_LINUX_ONLY
+def test_stdio_client_retires_waiter_on_write_typeerror():
+    """Non-OSError write failures (e.g. unserializable args) still retire the waiter."""
+    import agent.transports.delegated_mcp_uds as uds
+
+    client = uds.StdioBridgeClient()
+    sock, peer = socket.socketpair()
+    client._sock = sock
+    try:
+        with pytest.raises(TypeError):
+            client.tool_call("todo_list", {"bad": object()}, timeout=1)
+        assert client._waiters == {}
+    finally:
+        client.close()
+        peer.close()
+
+
+@_LINUX_ONLY
+def test_stdio_client_ignores_unhashable_frame_id():
+    """A malformed frame with an unhashable id must not raise and kill the reader."""
+    import agent.transports.delegated_mcp_uds as uds
+
+    client = uds.StdioBridgeClient()
+    bad_list = {"type": "tool_result", "id": ["bad"], "ok": True, "text": "nope"}
+    bad_dict = {"type": "error", "id": {"nested": 1}, "code": "boom"}
+    client._on_frame(bad_list)
+    client._on_frame(bad_dict)
+    assert client.frames[-2:] == [bad_list, bad_dict]
+    assert client._waiters == {}
+
+
+@_LINUX_ONLY
+def test_stdio_client_duplicate_frame_does_not_overwrite_delivered_result():
+    """A duplicate frame for the same call id cannot overwrite a delivered answer."""
+    import agent.transports.delegated_mcp_uds as uds
+
+    client = uds.StdioBridgeClient()
+
+    def _write(payload):
+        client._on_frame(
+            {"type": "tool_result", "id": payload["id"], "ok": True, "text": "first"}
+        )
+        client._on_frame(
+            {"type": "tool_result", "id": payload["id"], "ok": True, "text": "second"}
+        )
+
+    sock, peer = socket.socketpair()
+    client._sock = sock
+    client._write = _write
+    try:
+        assert client.tool_call("todo_list", {"merge": False}, timeout=1) == "first"
+        assert client._waiters == {}
+        assert client.frames[-1]["text"] == "second"
+    finally:
+        client.close()
+        peer.close()
+
+
+@_LINUX_ONLY
+def test_stdio_client_close_after_delivery_preserves_response():
+    """Closing after _on_frame delivered a response must not discard that response."""
+    import agent.transports.delegated_mcp_uds as uds
+
+    client = uds.StdioBridgeClient()
+
+    def _write(payload):
+        client._on_frame(
+            {
+                "type": "tool_result",
+                "id": payload["id"],
+                "ok": True,
+                "text": "delivered",
+            }
+        )
+        client.close()
+
+    sock, peer = socket.socketpair()
+    client._sock = sock
+    client._write = _write
+    try:
+        assert client.tool_call("todo_list", {"merge": False}, timeout=1) == "delivered"
         assert client._waiters == {}
     finally:
         client.close()

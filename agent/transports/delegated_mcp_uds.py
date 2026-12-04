@@ -855,7 +855,7 @@ class StdioBridgeClient:
         self._reader: threading.Thread | None = None
         self._send_lock = threading.Lock()
         self._wait_lock = threading.Lock()
-        self._waiters: dict[Any, dict] = {}
+        self._waiters: dict[str, dict[str, Any]] = {}
         self._seq = 0
 
     def connect(self, timeout: float) -> bool:
@@ -871,8 +871,9 @@ class StdioBridgeClient:
         except OSError:
             sock.close()
             return False
-        self._sock = sock
-        self._stop.clear()
+        with self._wait_lock:
+            self._sock = sock
+            self._stop.clear()
         try:
             self._write({"type": "hello", "bootstrap": secret, "pid": os.getpid()})
             frame = self._read_one()
@@ -893,29 +894,33 @@ class StdioBridgeClient:
         return True
 
     def tool_call(self, name: str, arguments: dict, *, timeout: float) -> str:
-        if self._sock is None:
-            return json.dumps({"error": "session_tool_unavailable", "tool": name})
+        event = threading.Event()
+        waiter: dict[str, Any] = {"event": event, "frame": None}
         with self._wait_lock:
+            if self._sock is None or self._stop.is_set():
+                return json.dumps({"error": "session_tool_unavailable", "tool": name})
             self._seq += 1
             call_id = str(self._seq)
-            event = threading.Event()
-            self._waiters[call_id] = {"event": event, "frame": None}
+            self._waiters[call_id] = waiter
         try:
-            self._write({
-                "type": "tool_call",
-                "id": call_id,
-                "name": name,
-                "arguments": arguments if isinstance(arguments, dict) else {},
-                "lease": self.lease_token,
-            })
-        except OSError:
+            try:
+                self._write({
+                    "type": "tool_call",
+                    "id": call_id,
+                    "name": name,
+                    "arguments": arguments if isinstance(arguments, dict) else {},
+                    "lease": self.lease_token,
+                })
+            except OSError:
+                return json.dumps({"error": "session_tool_unavailable", "tool": name})
+            answered = event.wait(timeout)
+            with self._wait_lock:
+                self._waiters.pop(call_id, None)
+                frame = waiter["frame"]
+        finally:
+            # Always retire the waiter: a write error, timeout, or late frame
+            # must not keep per-call state alive for the rest of the session.
             self._drop_waiter(call_id)
-            return json.dumps({"error": "session_tool_unavailable", "tool": name})
-        answered = event.wait(timeout)
-        # Always retire the waiter: a late frame that arrives after we gave up
-        # must not keep the per-call state alive for the rest of the session.
-        waiter = self._drop_waiter(call_id)
-        frame = (waiter or {}).get("frame") or {}
         if not frame:
             if not answered:
                 return json.dumps({"error": "tool_timeout", "tool": name})
@@ -931,21 +936,22 @@ class StdioBridgeClient:
         return json.dumps({"error": code, "tool": name})
 
     def close(self) -> None:
-        self._stop.set()
-        sock = self._sock
-        self._sock = None
+        with self._wait_lock:
+            self._stop.set()
+            sock = self._sock
+            self._sock = None
+            waiters = list(self._waiters.values())
+            self._waiters.clear()
         if sock is not None:
             try:
                 sock.close()
             except OSError:
                 pass
+        for waiter in waiters:
+            waiter["event"].set()
         reader = self._reader
         if reader is not None and reader is not threading.current_thread() and reader.is_alive():
             reader.join(timeout=1)
-        with self._wait_lock:
-            for waiter in self._waiters.values():
-                waiter["event"].set()
-            self._waiters.clear()
 
     def _write(self, payload: dict) -> None:
         data = (json.dumps(payload) + "\n").encode()
@@ -973,34 +979,43 @@ class StdioBridgeClient:
     def _note_lease(self, frame: dict) -> None:
         kind = frame.get("type")
         token = frame.get("lease")
-        if kind in {"hello_ok", "lease_set"} and isinstance(token, str):
+        if not isinstance(kind, str) or not isinstance(token, str):
+            return
+        if kind in {"hello_ok", "lease_set"}:
             self.lease_token = token
             return
-        if kind == "lease_clear" and isinstance(token, str):
+        if kind == "lease_clear":
             current = self.lease_token
             if isinstance(current, str) and hmac.compare_digest(current, token):
                 self.lease_token = None
 
-    def _drop_waiter(self, call_id: str) -> dict | None:
+    def _drop_waiter(self, call_id: str) -> dict[str, Any] | None:
         with self._wait_lock:
             return self._waiters.pop(call_id, None)
 
     def _remember_frame(self, frame: dict) -> None:
-        frames = self.frames
-        frames.append(frame)
-        excess = len(frames) - CLIENT_FRAME_HISTORY_MAX
-        if excess > 0:
-            del frames[:excess]
+        with self._wait_lock:
+            updated = [*self.frames, frame]
+            self.frames = (
+                updated[-CLIENT_FRAME_HISTORY_MAX:]
+                if CLIENT_FRAME_HISTORY_MAX > 0
+                else []
+            )
 
     def _on_frame(self, frame: dict) -> None:
         self._remember_frame(frame)
         self._note_lease(frame)
-        if frame.get("type") not in {"tool_result", "error"}:
+        kind = frame.get("type")
+        if not isinstance(kind, str) or kind not in {"tool_result", "error"}:
+            return
+        call_id = frame.get("id")
+        if not isinstance(call_id, str):
             return
         with self._wait_lock:
-            waiter = self._waiters.get(frame.get("id"))
+            waiter = self._waiters.pop(call_id, None)
+            if waiter is not None:
+                waiter["frame"] = frame
         if waiter is not None:
-            waiter["frame"] = frame
             waiter["event"].set()
 
     def _read_loop(self) -> None:
