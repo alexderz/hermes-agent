@@ -8,6 +8,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { useViewedInterval } from '@/hooks/use-viewed-interval'
 import { useI18n } from '@/i18n'
+import { displayModelName } from '@/lib/model-status-label'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import { $subagentsBySession, type SubagentProgress } from '@/store/subagents'
 
@@ -34,34 +35,49 @@ export function SubagentSection({ sessionId }: SubagentSectionProps) {
     return null
   }
 
-  const row = (item: SubagentProgress) => (
-    <StatusRow
-      expanded={selected === item.id}
-      key={item.id}
-      leading={
-        <GlyphSpinner
-          ariaLabel={item.status === 'queued' ? t.agents.queued : t.agents.running}
-          className="text-(--ui-purple)"
-          spinner="braille"
-        />
-      }
-      onActivate={() => setSelected(selected === item.id ? null : item.id)}
-      trailing={
-        <ActivityTimerText
-          className="shrink-0 text-[0.65rem]"
-          seconds={Math.max(0, Math.floor((nowMs - item.startedAt) / 1000))}
-        />
-      }
-      trailingVisible
-    >
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-xs text-(--ui-text-primary)">{item.goal}</span>
-        <span className="block truncate text-[0.68rem] text-(--ui-text-tertiary)">
-          {item.stream.at(-1)?.text || (item.status === 'queued' ? t.agents.queued : t.agents.waitingActivity)}
+  const row = (item: SubagentProgress) => {
+    const rawModel = item.model?.trim() ?? ''
+    const modelLabel = rawModel ? displayModelName(rawModel) : ''
+
+    const activity =
+      item.stream.at(-1)?.text ||
+      (item.status === 'queued' ? t.agents.queued : modelLabel ? '' : t.agents.waitingActivity)
+
+    return (
+      <StatusRow
+        expanded={selected === item.id}
+        key={item.id}
+        leading={
+          <GlyphSpinner
+            ariaLabel={item.status === 'queued' ? t.agents.queued : t.agents.running}
+            className="text-(--ui-purple)"
+            spinner="braille"
+          />
+        }
+        onActivate={() => setSelected(selected === item.id ? null : item.id)}
+        trailing={
+          <ActivityTimerText
+            className="shrink-0 text-[0.65rem]"
+            seconds={Math.max(0, Math.floor((nowMs - item.startedAt) / 1000))}
+          />
+        }
+        trailingVisible
+      >
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-xs text-(--ui-text-primary)">{item.goal}</span>
+          <span className="block truncate text-[0.68rem] text-(--ui-text-tertiary)">
+            {modelLabel ? (
+              <span className="font-medium text-(--ui-text-secondary)" data-slot="subagent-model" title={rawModel}>
+                {modelLabel}
+              </span>
+            ) : null}
+            {modelLabel && activity ? ' · ' : null}
+            {activity}
+          </span>
         </span>
-      </span>
-    </StatusRow>
-  )
+      </StatusRow>
+    )
+  }
 
   const detail = live.find(item => item.id === selected)
 

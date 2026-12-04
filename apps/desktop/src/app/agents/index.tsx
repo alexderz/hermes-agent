@@ -10,6 +10,7 @@ import { FadeText } from '@/components/ui/fade-text'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { type Translations, useI18n } from '@/i18n'
 import { AlertCircle, CheckCircle2 } from '@/lib/icons'
+import { displayModelName } from '@/lib/model-status-label'
 import { useEnterAnimation } from '@/lib/use-enter-animation'
 import { cn } from '@/lib/utils'
 import { $activeSessionId } from '@/store/session'
@@ -359,8 +360,10 @@ export function SubagentRow({ node, depth = 0, nowMs }: { node: SubagentNode; de
   const visibleRows = open ? node.stream.slice(-10) : node.stream.slice(-2)
   const fileLines = [...node.filesWritten.map(p => `+ ${p}`), ...node.filesRead.map(p => `· ${p}`)]
 
-  const subtitle = [
-    node.model,
+  const rawModel = node.model?.trim() ?? ''
+  const modelLabel = rawModel ? displayModelName(rawModel) : ''
+
+  const subtitleMeta = [
     fmtDuration(durationSeconds, t.agents),
     node.toolCount ? t.agents.toolsCount(node.toolCount) : '',
     fmtTokens((node.inputTokens ?? 0) + (node.outputTokens ?? 0), t.agents),
@@ -377,19 +380,33 @@ export function SubagentRow({ node, depth = 0, nowMs }: { node: SubagentNode; de
       >
         <span className="mt-0.5 flex h-[1.1rem] shrink-0 items-center">{statusGlyph(node.status, t.agents)}</span>
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          {modelLabel || subtitleMeta.length > 0 ? (
+            <FadeText
+              className="text-[0.66rem] leading-[1.05rem] text-muted-foreground/65"
+              data-slot="subagent-subtitle"
+              title={rawModel || undefined}
+            >
+              {modelLabel ? (
+                <>
+                  <span className="font-medium text-foreground/75" data-slot="subagent-model" title={rawModel}>
+                    {modelLabel}
+                  </span>
+                  {subtitleMeta.length > 0 ? ` · ${subtitleMeta.join(' · ')}` : null}
+                </>
+              ) : (
+                subtitleMeta.join(' · ')
+              )}
+            </FadeText>
+          ) : null}
           <span
             className={cn(
               'wrap-anywhere text-[0.82rem] font-medium leading-[1.1rem] text-foreground/90 transition-colors group-hover:text-foreground',
               running && 'shimmer text-foreground/65'
             )}
+            data-slot="subagent-goal"
           >
             {node.goal}
           </span>
-          {subtitle.length > 0 ? (
-            <FadeText className="text-[0.66rem] leading-[1.05rem] text-muted-foreground/65">
-              {subtitle.join(' · ')}
-            </FadeText>
-          ) : null}
         </span>
         {running ? <ActivityTimerText className="mt-1 shrink-0 text-[0.6rem]" seconds={durationSeconds} /> : null}
       </button>
