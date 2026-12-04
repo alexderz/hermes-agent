@@ -23,8 +23,6 @@ import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from terminal_backends import env_passthrough
-
 from .store import (
     IN_FLIGHT_BATCH_STATES,
     SessionQuestionStore,
@@ -300,7 +298,8 @@ def _staged_env_names(store: SessionQuestionStore) -> list[str]:
 
 def register_staged_env_names(store: SessionQuestionStore) -> list[str]:
     """Re-register env NAMEs from staged receipts; never a file secret and never a value."""
-    return env_passthrough.register_env_passthrough(_staged_env_names(store))
+    from terminal_backends.env_passthrough import register_env_passthrough
+    return register_env_passthrough(_staged_env_names(store))
 
 
 def _broadcast_counts_changed(session_id: str) -> None:

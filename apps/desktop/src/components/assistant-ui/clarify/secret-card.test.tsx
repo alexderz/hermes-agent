@@ -16,7 +16,7 @@ import {
   type SecretRequest,
   setSecretRequest
 } from '@/store/prompts'
-import { rememberServerRequest, resetServerRequestsForTests } from '@/store/server-requests'
+import { hasOpenServerRequest, rememberServerRequest, resetServerRequestsForTests } from '@/store/server-requests'
 import { $activeSessionId, $connection } from '@/store/session'
 
 import { SecretCard } from './secret-card'
@@ -143,6 +143,84 @@ describe('inline secret entry', () => {
     expect(JSON.stringify($notifications.get())).not.toContain('dummy-stale')
     fireEvent.click(screen.getByRole('button', { name: action }))
     expect($notifications.get()).toHaveLength(1)
+  })
+
+  it('keeps card and draft open on offline Save with reconnect toast, then succeeds after reconnect', () => {
+    $activeSessionId.set('s1')
+    $connection.set({ connectionId: 'conn-a', mode: 'ssh' } as never)
+    setSecretRequest(request)
+    const respond = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+    rememberServerRequest({ id: 'r1', method: 'secret', params: {}, respond, fail: vi.fn() })
+    $gateway.set({ request: vi.fn() } as never)
+    render(<I18nProvider configClient={null}><ActiveSecret /></I18nProvider>)
+
+    const input = screen.getByLabelText('TEST_KEY') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'dummy-offline' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(respond).toHaveBeenCalledExactlyOnceWith({ value: 'dummy-offline' })
+    expect($secretRequest.get()?.requestId).toBe('r1')
+    expect(input.value).toBe('dummy-offline')
+    expect(readSecretDraft(request)).toBe('dummy-offline')
+    expect(hasOpenServerRequest('r1')).toBe(true)
+    expect($notifications.get()).toMatchObject([
+      {
+        kind: 'error',
+        title: 'Could not send secret',
+        message: 'Hermes is offline right now. Reconnect, then send it again.',
+        action: { label: 'Reconnect' }
+      }
+    ])
+    expect($notifications.get()[0]?.action?.onClick).toEqual(expect.any(Function))
+    expect(JSON.stringify($notifications.get())).not.toContain('dummy-offline')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(respond).toHaveBeenCalledTimes(2)
+    expect(respond).toHaveBeenNthCalledWith(2, { value: 'dummy-offline' })
+    expect($secretRequest.get()).toBeNull()
+    expect(screen.queryByLabelText('TEST_KEY')).toBeNull()
+    expect(readSecretDraft(request)).toBe('')
+    expect(hasOpenServerRequest('r1')).toBe(false)
+  })
+
+  it('forgets the open server request and clears card on offline Cancel', () => {
+    $activeSessionId.set('s1')
+    $connection.set({ connectionId: 'conn-a', mode: 'ssh' } as never)
+    setSecretRequest(request)
+    const respond = vi.fn().mockReturnValue(false)
+    rememberServerRequest({ id: 'r1', method: 'secret', params: {}, respond, fail: vi.fn() })
+    $gateway.set({ request: vi.fn() } as never)
+    render(<I18nProvider configClient={null}><ActiveSecret /></I18nProvider>)
+
+    fireEvent.change(screen.getByLabelText('TEST_KEY'), { target: { value: 'dummy-offline-cancel' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    expect(respond).toHaveBeenCalledExactlyOnceWith({ value: '' })
+    expect(hasOpenServerRequest('r1')).toBe(false)
+    expect($secretRequest.get()).toBeNull()
+    expect(screen.queryByLabelText('TEST_KEY')).toBeNull()
+    expect(readSecretDraft(request)).toBe('')
+    expect($notifications.get()).toEqual([])
+  })
+
+  it('clears the card and shows neutral feedback on Save when the request is already closed', () => {
+    $activeSessionId.set('s1')
+    $connection.set({ connectionId: 'conn-a', mode: 'ssh' } as never)
+    setSecretRequest(request)
+    $gateway.set({ request: vi.fn() } as never)
+    render(<I18nProvider configClient={null}><ActiveSecret /></I18nProvider>)
+
+    fireEvent.change(screen.getByLabelText('TEST_KEY'), { target: { value: 'dummy-closed' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(hasOpenServerRequest('r1')).toBe(false)
+    expect($secretRequest.get()).toBeNull()
+    expect(screen.queryByLabelText('TEST_KEY')).toBeNull()
+    expect(readSecretDraft(request)).toBe('')
+    expect($notifications.get()).toMatchObject([{ kind: 'info', message: 'This request is no longer open.' }])
+    expect(JSON.stringify($notifications.get())).not.toContain('dummy-closed')
   })
 
   it('projects one request-bound clarify row and retains its binding through runtime normalization', () => {

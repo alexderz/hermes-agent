@@ -8,7 +8,7 @@ import { $gateway } from '@/store/gateway'
 import { reconnectAction } from '@/store/gateway-reconnect'
 import { notify, notifyError } from '@/store/notifications'
 import { clearSecretRequest, readSecretDraft, type SecretRequest, writeSecretDraft } from '@/store/prompts'
-import { respondToServerRequest } from '@/store/server-requests'
+import { forgetServerRequest, hasOpenServerRequest, respondToServerRequest } from '@/store/server-requests'
 
 /** The draft never enters the transcript or a persistent store. */
 export function SecretCard({ request }: { request: SecretRequest }) {
@@ -33,6 +33,24 @@ export function SecretCard({ request }: { request: SecretRequest }) {
 
     try {
       const sent = respondToServerRequest(request.requestId, { value: answer })
+
+      if (!sent && hasOpenServerRequest(request.requestId)) {
+        if (answer) {
+          notifyError(new Error(t.prompts.gatewayDisconnected), t.prompts.secretSendFailed, {
+            action: reconnectAction()
+          })
+          setSubmitting(false)
+
+          return
+        }
+
+        forgetServerRequest(request.requestId)
+        setValue('')
+        clearSecretRequest(request.sessionId, request.requestId, request)
+
+        return
+      }
+
       setValue('')
       clearSecretRequest(request.sessionId, request.requestId, request)
 
