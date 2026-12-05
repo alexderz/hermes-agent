@@ -6,7 +6,7 @@ export function isBotChatTitle(title: null | string | undefined): boolean {
   return typeof title === 'string' && title.trim() === CANONICAL_BOT_CHAT_TITLE
 }
 
-/** Whether a session row is a canonical Bot Chat session. */
-export function isBotChatSession(session: { title?: null | string } | null | undefined): boolean {
+/** Whether a session row carries the canonical Bot Chat title. */
+export function hasBotChatTitle(session: { title?: null | string } | null | undefined): boolean {
   return isBotChatTitle(session?.title)
 }

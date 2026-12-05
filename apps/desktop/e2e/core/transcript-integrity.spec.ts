@@ -25,6 +25,7 @@ import {
   coreAppEnv,
   createCoreSandbox,
   currentSessionId,
+  enableBotsPlugin,
   launchCoreApp,
   recordWebSockets,
   routePrimaryWebSocket,
@@ -88,6 +89,7 @@ test('transcript oracle holds across every transition', async () => {
 
   try {
     await waitForInteractive(app, page)
+    await enableBotsPlugin(app, page)
     await installDuplicateSampler(page)
 
     await test.step('stream: multi-chunk reply', async () => {

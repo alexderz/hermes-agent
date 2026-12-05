@@ -16,11 +16,12 @@ import { $introHoldsThread } from '@/components/onboarding/first-run/intro'
 import { IntroCopy } from '@/components/onboarding/first-run/intro-copy'
 import { usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { $hoveredTreeGroup, $sessionTileDragging, $sessionTileEdgeHover } from '@/components/pane-shell/tree/store'
+import { workspaceSessionRenameable } from '@/components/pane-shell/workspace-scope'
 import { PromptOverlays } from '@/components/prompt-overlays'
 import { TitleMenuTrigger } from '@/components/ui/title-menu-trigger'
 import { type HermesGateway, type ResolvedOwner } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { isBotChatSession } from '@/lib/bot-chat'
+import { hasBotChatTitle, isBotChatTitle } from '@/lib/bot-chat'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
@@ -36,6 +37,7 @@ import { $petActive } from '@/store/pet'
 import { $petOverlayActive } from '@/store/pet-overlay'
 import { $activeGatewayProfile, $gatewaySwapTarget, $hydrationSyncProfile, $profiles } from '@/store/profile'
 import { $profileSwitchFailure } from '@/store/profile-switch-state'
+import { $projectTree } from '@/store/project-tree'
 import { sessionSecretRequest } from '@/store/prompts'
 import {
   $connection,
@@ -54,7 +56,7 @@ import {
   shouldMigrateComposerScope
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
-import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
+import { $botChatScopes, $sessionStates, $sessionTiles, sessionTileDelegate } from '@/store/session-states'
 import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcript-tail'
 import { isAuxiliaryWindow, isMainWindow } from '@/store/windows'
 
@@ -148,13 +150,37 @@ function ChatHeader({
   selectedSessionId
 }: ChatHeaderProps) {
   const sessions = useStore($sessions)
+  const projectTree = useStore($projectTree)
+  const sessionTiles = useStore($sessionTiles)
+  const botChatScopes = useStore($botChatScopes)
   const pinnedSessionIds = useStore($pinnedSessionIds)
   const profiles = useStore($profiles)
 
+  const sessionKey = selectedSessionId || activeSessionId || ''
+
   const activeStoredSession =
-    ((selectedSessionId || activeSessionId) &&
-      sessions.find(session => sessionMatchesStoredId(session, selectedSessionId || activeSessionId || ''))) ||
+    (sessionKey &&
+      (sessions.find(session => sessionMatchesStoredId(session, sessionKey)) ??
+        projectTree
+          .flatMap(project => [
+            ...project.repos.flatMap(repo => repo.groups.flatMap(group => group.sessions)),
+            ...(project.previewSessions ?? [])
+          ])
+          .find(session => sessionMatchesStoredId(session, sessionKey)))) ||
     null
+
+  const tile = sessionKey ? sessionTiles.find(candidate => candidate.storedSessionId === sessionKey) : undefined
+
+  const scope = tile
+    ? { workspaceMode: tile.workspaceMode, workspaceTabTitle: tile.workspaceTabTitle }
+    : sessionKey
+      ? (botChatScopes[sessionKey] ?? {})
+      : {}
+
+  const renameable =
+    workspaceSessionRenameable(scope) &&
+    !hasBotChatTitle(activeStoredSession) &&
+    !isBotChatTitle(scope.workspaceTabTitle)
 
   const title = activeStoredSession ? sessionTitle(activeStoredSession) : NEW_SESSION_TITLE
 
@@ -195,8 +221,8 @@ function ChatHeader({
           onPin={selectedSessionId ? onToggleSelectedPin : undefined}
           pinned={selectedIsPinned}
           profile={activeStoredSession?.profile}
-          renameable={!isBotChatSession(activeStoredSession)}
-          sessionId={selectedSessionId || activeSessionId || ''}
+          renameable={renameable}
+          sessionId={sessionKey}
           sideOffset={8}
           title={title}
         >
@@ -350,7 +376,11 @@ export function ChatRuntimeBoundary({
   }, [messages, windowPages])
 
   const secretStore = useMemo(
-    () => sessionSecretRequest(runtimeId, { connectionId: ownerConnection || connectionId, profile: ownerProfile || activeProfile }),
+    () =>
+      sessionSecretRequest(runtimeId, {
+        connectionId: ownerConnection || connectionId,
+        profile: ownerProfile || activeProfile
+      }),
     [runtimeId, ownerConnection, connectionId, ownerProfile, activeProfile]
   )
 

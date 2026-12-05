@@ -6,6 +6,7 @@ import { expect, test } from '@playwright/test'
 import {
   coreAppEnv,
   createCoreSandbox,
+  enableBotsPlugin,
   launchCoreApp,
   recordWebSockets,
   waitForInteractive,
@@ -38,6 +39,7 @@ test('group approvals stay per profile and never offer the ambient profile mode 
 
   try {
     await waitForInteractive(app, page)
+    await enableBotsPlugin(app, page)
     const statusbar = page.locator('[data-slot="statusbar"]')
     await expect(statusbar.getByRole('button', { name: 'Off', exact: true })).toBeVisible()
     await page

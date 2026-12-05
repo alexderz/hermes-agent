@@ -15,7 +15,7 @@ import { RowButton } from '@/components/ui/row-button'
 import { OverflowTip, Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
-import { CANONICAL_BOT_CHAT_TITLE, isBotChatSession } from '@/lib/bot-chat'
+import { CANONICAL_BOT_CHAT_TITLE, hasBotChatTitle } from '@/lib/bot-chat'
 import { sessionTitle } from '@/lib/chat-runtime'
 import { pathLeaf } from '@/lib/display-path'
 import { triggerHaptic } from '@/lib/haptics'
@@ -172,7 +172,7 @@ function SidebarSessionRowImpl({
   // Pinned metadata occupies the actions slot and swaps out for the kebab on
   // hover, so the row reserves the same width either way and never reflows.
   const pinnedAge = rowMeta.includes('updated')
-  const isBotChat = isBotChatSession(session)
+  const isBotChat = hasBotChatTitle(session)
   // The default profile has no mark worth spending a row slot on — a chip on
   // every row that says "the normal one" is noise. Named profiles only, except
   // canonical Bot Chat rows which always carry both a Bot badge and their

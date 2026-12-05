@@ -8,7 +8,7 @@ import { TreeGroup } from '@/components/pane-shell/tree/renderer/tree-group'
 import { $layoutTree, $narrowViewport } from '@/components/pane-shell/tree/store'
 import { registry } from '@/contrib/registry'
 import { $selectedStoredSessionId, $sessions } from '@/store/session'
-import { $sessionTiles, type SessionTileDelegate, setSessionTileDelegate } from '@/store/session-states'
+import { $botChatScopes, $sessionTiles, type SessionTileDelegate, setSessionTileDelegate } from '@/store/session-states'
 import { stubMenuDomApis, stubResizeObserver } from '@/test/jsdom'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -90,6 +90,7 @@ afterEach(() => {
   $layoutTree.set(null)
   $narrowViewport.set(false)
   $selectedStoredSessionId.set(null)
+  $botChatScopes.set({})
   delete globalThis.document.documentElement.dataset.hermesDesktopHost
   vi.clearAllMocks()
   vi.unstubAllGlobals()
@@ -143,7 +144,9 @@ it('hands focus back to the picker when a tab menu closes without a dialog', asy
   render(<Host />)
 
   openTabMenu('Trip plan')
-  fireEvent.keyDown((await screen.findByRole('menuitem', { name: 'Archive' })).closest('[role=menu]')!, { key: 'Escape' })
+  fireEvent.keyDown((await screen.findByRole('menuitem', { name: 'Archive' })).closest('[role=menu]')!, {
+    key: 'Escape'
+  })
 
   await waitFor(() => expect(globalThis.document.activeElement).toBe(screen.getByRole('button', { name: /^3 tabs/ })))
 })
@@ -154,6 +157,28 @@ it('omits Rename on a canonical Bot Chat tab even in ordinary sessions mode', as
   render(<Host />)
 
   openTabMenu('Bot Chat')
+  await screen.findByRole('menu')
+  expect(screen.queryByRole('menuitem', { name: /rename/i })).toBeNull()
+  expect(screen.getByRole('menuitem', { name: 'Archive' })).toBeTruthy()
+})
+
+it('reactively omits Rename on the main tab when $botChatScopes populates after mount', async () => {
+  $sessions.set([row('s2', 'Trip plan'), row('s3', 'Old draft')])
+  $selectedStoredSessionId.set('s1')
+
+  render(<Host />)
+
+  openTabMenu('Main chat')
+  expect(await screen.findByRole('menuitem', { name: 'Rename…' })).toBeTruthy()
+  fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+
+  act(() =>
+    $botChatScopes.set({
+      s1: { workspaceMode: 'bots', workspaceOwnerKey: 'local::scout', workspaceTabTitle: 'Bot Chat' }
+    })
+  )
+
+  openTabMenu('Main chat')
   await screen.findByRole('menu')
   expect(screen.queryByRole('menuitem', { name: /rename/i })).toBeNull()
   expect(screen.getByRole('menuitem', { name: 'Archive' })).toBeTruthy()

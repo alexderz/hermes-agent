@@ -25,6 +25,7 @@ import {
   composer,
   coreAppEnv,
   createCoreSandbox,
+  enableBotsPlugin,
   launchCoreApp,
   recordWebSockets,
   storedSessionForMarker,
@@ -182,6 +183,7 @@ test('bot on a remote secondary connection: a client-only image reaches it as by
 
   try {
     await waitForInteractive(app, page)
+    await enableBotsPlugin(app, page)
 
     await test.step('the window runs on the LOCAL primary backend', async () => {
       await expect

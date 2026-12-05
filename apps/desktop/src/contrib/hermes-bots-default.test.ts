@@ -7,13 +7,15 @@ import { discoverBundledPlugins } from './plugins'
 import { $pluginDecisions, $pluginRecords, setPluginEnabled } from './plugins-store'
 import { registry } from './registry'
 
-const { startHideSweepScheduler } = vi.hoisted(() => ({
-  startHideSweepScheduler: vi.fn()
+const { startBotRelay, startHideSweepScheduler, stopBotRelay } = vi.hoisted(() => ({
+  startBotRelay: vi.fn(),
+  startHideSweepScheduler: vi.fn(),
+  stopBotRelay: vi.fn()
 }))
 
 vi.mock('./runtime-loader', () => ({ watchRuntimePlugins: vi.fn() }))
 vi.mock('../plugins/hermes-bots/avatar', () => ({ startFaceClock: vi.fn(), stopFaceClock: vi.fn() }))
-vi.mock('../plugins/hermes-bots/relay', () => ({ startBotRelay: vi.fn(), stopBotRelay: vi.fn() }))
+vi.mock('../plugins/hermes-bots/relay', () => ({ startBotRelay, stopBotRelay }))
 vi.mock('../plugins/hermes-bots/screen-autoraise', () => ({ startScreenAutoRaise: () => () => {} }))
 vi.mock('../plugins/hermes-bots/session-sweep', () => ({ startHideSweepScheduler }))
 
@@ -42,15 +44,21 @@ describe('bundled hermes-bots default enablement', () => {
       false
     )
     expect(startHideSweepScheduler).not.toHaveBeenCalled()
+    expect(startBotRelay).not.toHaveBeenCalled()
+    expect(stopBotRelay).not.toHaveBeenCalled()
 
-    // Explicit opt-in still activates Bot Mode and its sweep cleanly, and disabling tears it back down.
+    // Explicit opt-in still activates Bot Mode, its relay, and its sweep cleanly,
+    // and disabling tears them back down.
     await setPluginEnabled('hermes-bots', true)
     expect($pluginRecords.get()['hermes-bots']).toMatchObject({ status: 'loaded' })
     expect(registry.getArea(SIDEBAR_SECTIONS_AREA).some(item => item.source === 'plugin:hermes-bots')).toBe(true)
     expect(startHideSweepScheduler).toHaveBeenCalledTimes(1)
+    expect(startBotRelay).toHaveBeenCalledTimes(1)
+    expect(stopBotRelay).not.toHaveBeenCalled()
 
     await setPluginEnabled('hermes-bots', false)
     expect($pluginRecords.get()['hermes-bots']).toMatchObject({ status: 'disabled' })
     expect(registry.getArea(SIDEBAR_SECTIONS_AREA).some(item => item.source === 'plugin:hermes-bots')).toBe(false)
+    expect(stopBotRelay).toHaveBeenCalledTimes(1)
   })
 })

@@ -17,6 +17,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { _electron, type Browser, chromium, type ElectronApplication, expect, type Page, test } from '@playwright/test'
 
+import { seedBotsPluginDecision } from '../bots-plugin'
 import { resolveElectronBinary } from '../electron-binary'
 import { stopSandboxGatewayDaemons } from '../run-tmp-reaper'
 
@@ -641,6 +642,18 @@ export async function waitForInteractive(app: ElectronApplication, page: Page, t
       { timeout, intervals: [250] }
     )
     .toBe(true)
+}
+
+/**
+ * Opt the bundled `hermes-bots` plugin in for specs that exercise Bot Mode
+ * (`defaultEnabled: false`). Preserves existing plugin decisions and reloads
+ * once when the decision was not already enabled.
+ */
+export async function enableBotsPlugin(app: ElectronApplication, page: Page, timeout = 180_000): Promise<void> {
+  if (await seedBotsPluginDecision(page)) {
+    await page.reload()
+    await waitForInteractive(app, page, timeout)
+  }
 }
 
 /**

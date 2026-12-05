@@ -30,6 +30,7 @@ import { waitForChatReady } from '../../../tests-js/scripts/desktop-chat-smoke'
 import { writeEnvFile, writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
 import { type MockServerOptions, startMockServer } from '../../../tests-js/scripts/mock-server'
 
+import { seedBotsPluginDecision } from './bots-plugin'
 import { resolveElectronBinary } from './electron-binary'
 import { stopSandboxGatewayDaemons } from './run-tmp-reaper'
 import { installErrorBannerGuard } from './test'
@@ -567,6 +568,21 @@ export async function waitForAppReady(fixture: MockBackendFixture | NoProviderFi
       if (visible) {break}
       await page.waitForTimeout(500)
     }
+  }
+}
+
+/**
+ * Opt the bundled `hermes-bots` plugin in for specs that exercise Bot Mode
+ * (`defaultEnabled: false`). Preserves existing plugin decisions and reloads
+ * once when the decision was not already enabled.
+ */
+export async function enableBotsPlugin(
+  fixture: Pick<MockBackendFixture, 'app' | 'page'>,
+  timeoutMs = 120_000
+): Promise<void> {
+  if (await seedBotsPluginDecision(fixture.page)) {
+    await fixture.page.reload()
+    await waitForAppReady(fixture as MockBackendFixture, timeoutMs)
   }
 }
 

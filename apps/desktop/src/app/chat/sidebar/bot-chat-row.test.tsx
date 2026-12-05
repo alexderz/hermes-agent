@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type * as HermesModule from '@/hermes'
 import type { SessionInfo } from '@/hermes'
-import { isBotChatSession, isBotChatTitle } from '@/lib/bot-chat'
+import { hasBotChatTitle, isBotChatTitle } from '@/lib/bot-chat'
 import { $sidebarRowMeta } from '@/store/layout'
 import { $profileColors } from '@/store/profile'
 import type * as SessionStore from '@/store/session'
@@ -196,9 +196,9 @@ describe('canonical Bot Chat predicate', () => {
     expect(isBotChatTitle(null)).toBe(false)
     expect(isBotChatTitle(undefined)).toBe(false)
 
-    expect(isBotChatSession({ title: 'Bot Chat' })).toBe(true)
-    expect(isBotChatSession({ title: null })).toBe(false)
-    expect(isBotChatSession(null)).toBe(false)
+    expect(hasBotChatTitle({ title: 'Bot Chat' })).toBe(true)
+    expect(hasBotChatTitle({ title: null })).toBe(false)
+    expect(hasBotChatTitle(null)).toBe(false)
   })
 })
 

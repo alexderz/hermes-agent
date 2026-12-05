@@ -23,7 +23,15 @@ import * as path from 'node:path'
 import { writeEnvFile, writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
 import { startMockServer } from '../../../tests-js/scripts/mock-server'
 
-import { buildAppEnv, createSandbox, launchDesktop, type MockBackendFixture, type Sandbox, waitForAppReady } from './fixtures'
+import {
+  buildAppEnv,
+  createSandbox,
+  enableBotsPlugin,
+  launchDesktop,
+  type MockBackendFixture,
+  type Sandbox,
+  waitForAppReady
+} from './fixtures'
 import { type ElectronApplication, expect, type Page, test } from './test'
 
 const DESKTOP_ROOT = path.resolve(import.meta.dirname, '..')
@@ -275,6 +283,7 @@ test.describe('cross-gateway group chat without a lender', () => {
     writeConnectionsRegistry(sandbox, remote.url)
     ;({ app, page } = await launchDesktop(buildAppEnv(sandbox)))
     await waitForAppReady({ app, page } as MockBackendFixture, 120_000)
+    await enableBotsPlugin({ app, page }, 120_000)
     await expect(page.locator('[data-slot="statusbar"]').getByText('ready', { exact: true })).toBeVisible({ timeout: 120_000 })
     await page.waitForTimeout(2_000)
   })
@@ -336,7 +345,10 @@ test.describe('every new group chat runs on a gateway (real model turns)', () =>
     await waitForAppReady(launched as MockBackendFixture, 120_000)
 
     // A reopen restores Bot Mode, which has no chat statusbar.
-    if (first) {await expect(page.locator('[data-slot="statusbar"]').getByText('ready', { exact: true })).toBeVisible({ timeout: 120_000 })}
+    if (first) {
+      await enableBotsPlugin(launched, 120_000)
+      await expect(page.locator('[data-slot="statusbar"]').getByText('ready', { exact: true })).toBeVisible({ timeout: 120_000 })
+    }
 
     await page.waitForTimeout(2_000)
   }
@@ -708,6 +720,7 @@ test('mock: gateway peers finish a held turn after Electron quits and reopen onc
     app = launched.app
     let page = launched.page
     await waitForAppReady(launched as MockBackendFixture, 120_000)
+    await enableBotsPlugin(launched, 120_000)
     await openBots(page)
     await expect(page.getByText(REMOTE_LABEL).first()).toBeVisible({ timeout: 90_000 })
     await page.getByRole('button', { name: 'New bot or group chat' }).click()
