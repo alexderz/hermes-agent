@@ -1,4 +1,9 @@
-"""Sidebar state merges sibling profiles only when multiplex is explicitly on."""
+"""Sidebar state merges sibling profiles only when the host gateway multiplexes.
+
+The reader is ``default_gateway_multiplexes`` on the active home's host root:
+a live ``served_profiles`` record, else an explicit flag. An unset flag stays
+off. A retired explicit false is on, matching that reader.
+"""
 
 from __future__ import annotations
 
@@ -44,9 +49,16 @@ def _seed_chief(color: str, session_id: str, *, tip: str | None = None) -> None:
     put_assignment(session_id, explicit_entry("chief"))
 
 
+def _mark_live(home) -> None:
+    marker = home / "config.yaml"
+    if not marker.exists():
+        marker.write_text("{}\n", encoding="utf-8")
+
+
 def _seed_peer(home, session_id: str, *, tip: str, color: str = "teal") -> None:
     peer = home / "profiles" / "peer"
     peer.mkdir(parents=True)
+    _mark_live(peer)
     token = set_hermes_home_override(str(peer))
     try:
         _seed_chief(color, session_id, tip=tip)
@@ -56,6 +68,21 @@ def _seed_peer(home, session_id: str, *, tip: str, color: str = "teal") -> None:
         reset_hermes_home_override(token)
 
 
+def _seed_named(root, name: str, session_id: str, *, tip: str, color: str) -> None:
+    home = root / "profiles" / name
+    home.mkdir(parents=True)
+    _mark_live(home)
+    token = set_hermes_home_override(str(home))
+    try:
+        _seed_chief(color, session_id, tip=tip)
+    finally:
+        reset_hermes_home_override(token)
+
+
+def _activate(home):
+    return set_hermes_home_override(str(home))
+
+
 def test_multiplex_merges_sibling_icon_and_segments(hermes_home):
     _enable(hermes_home)
     _seed_chief("amethyst", "launch-chat")
@@ -63,6 +90,13 @@ def test_multiplex_merges_sibling_icon_and_segments(hermes_home):
     empty = hermes_home / "profiles" / "empty"
     empty.mkdir()
     (empty / "notes.txt").write_text("no assignments\n", encoding="utf-8")
+    ghost = hermes_home / "profiles" / "ghost"
+    ghost_marker = ghost / "plugin-data" / "session-roles"
+    ghost_marker.mkdir(parents=True)
+    (ghost_marker / "assignments.json").write_text(
+        '{"schema_version": 1, "assignments": {"ghost-chat": {"role": "chief", "source": "explicit"}}}\n',
+        encoding="utf-8",
+    )
 
     state = service.build_state()
 
@@ -80,13 +114,13 @@ def test_multiplex_merges_sibling_icon_and_segments(hermes_home):
     assert set(roles) == {"chief"}
     assert roles["chief"]["icon"]["color"] == "amethyst"
     assert "scout" not in state["assignments"]
+    assert "ghost-chat" not in state["assignments"]
 
 
 @pytest.mark.parametrize(
     "body",
     [
         None,
-        "gateway:\n  multiplex_profiles: false\n",
         "gateway:\n  other: 1\n",
         "gateway: [\n",
         "not-a-mapping\n",
@@ -153,6 +187,7 @@ def test_broken_sibling_does_not_hide_a_healthy_one(hermes_home, monkeypatch):
     broken = hermes_home / "profiles" / "broken"
     marker = broken / "plugin-data" / "session-roles"
     marker.mkdir(parents=True)
+    (broken / "config.yaml").write_text("{}\n", encoding="utf-8")
     (marker / "assignments.json").write_text(
         '{"schema_version": 1, "assignments": {}}\n',
         encoding="utf-8",
@@ -172,3 +207,117 @@ def test_broken_sibling_does_not_hide_a_healthy_one(hermes_home, monkeypatch):
     assert state["assignments"]["peer-root"]["profile"] == "peer"
     assert "profile" not in state["assignments"]["launch-chat"]
     assert {item["name"] for item in state["roles"]} == {"chief"}
+
+
+def test_named_profile_merges_default_root_and_live_sibling(hermes_home, monkeypatch, tmp_path):
+    _enable(hermes_home)
+    _seed_chief("amethyst", "root-chat", tip="root-tip")
+    _seed_peer(hermes_home, "peer-chat", tip="peer-tip", color="teal")
+    _seed_named(hermes_home, "other", "other-chat", tip="other-tip", color="rose")
+    # Process env names an unrelated home. Sibling discovery must follow the
+    # active home, not that env and not the account default.
+    decoy = tmp_path / "unrelated-home"
+    decoy.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(decoy))
+    token = _activate(hermes_home / "profiles" / "peer")
+    try:
+        state = service.build_state()
+    finally:
+        reset_hermes_home_override(token)
+
+    default = state["assignments"]["root-chat"]
+    assert default["role"] == "chief"
+    assert default["profile"] == "default"
+    assert default["icon"]["color"] == "amethyst"
+    assert default["icon"]["source"] == "custom"
+    other = state["assignments"]["other-chat"]
+    assert other["profile"] == "other"
+    assert other["icon"]["color"] == "rose"
+    assert "profile" not in state["assignments"]["peer-chat"]
+    assert "icon" not in state["assignments"]["peer-chat"]
+    assert state["active_segment_to_root"]["root-tip"] == "root-chat"
+    assert state["active_segment_to_root"]["other-tip"] == "other-chat"
+    assert state["active_segment_to_root"]["peer-tip"] == "peer-chat"
+    roles = {item["name"]: item for item in state["roles"]}
+    assert set(roles) == {"chief", "scout"}
+    assert roles["chief"]["icon"]["color"] == "teal"
+
+
+def test_named_profile_stays_local_when_multiplex_is_off(hermes_home):
+    _seed_chief("amethyst", "root-chat", tip="root-tip")
+    _seed_peer(hermes_home, "peer-chat", tip="peer-tip")
+    _seed_named(hermes_home, "other", "other-chat", tip="other-tip", color="rose")
+    token = _activate(hermes_home / "profiles" / "peer")
+    try:
+        state = service.build_state()
+    finally:
+        reset_hermes_home_override(token)
+
+    assert set(state["assignments"]) == {"peer-chat"}
+    assert "root-tip" not in state["active_segment_to_root"]
+    assert "other-chat" not in state["assignments"]
+    assert {item["name"] for item in state["roles"]} == {"chief", "scout"}
+
+
+def test_retired_explicit_false_still_merges(hermes_home):
+    _write_config(hermes_home, "gateway:\n  multiplex_profiles: false\n")
+    _seed_chief("amethyst", "launch-chat")
+    _seed_peer(hermes_home, "peer-root", tip="peer-tip")
+
+    state = service.build_state()
+
+    assert state["assignments"]["peer-root"]["profile"] == "peer"
+    assert state["assignments"]["peer-root"]["icon"]["color"] == "teal"
+    assert {item["name"] for item in state["roles"]} == {"chief"}
+
+
+def test_dot_prefixed_staging_dir_cannot_beat_the_live_profile(hermes_home):
+    _enable(hermes_home)
+    _seed_chief("amethyst", "launch-chat")
+    _seed_peer(hermes_home, "peer-root", tip="peer-tip", color="teal")
+    staging = hermes_home / "profiles" / ".peer.staging-999"
+    staging.mkdir()
+    _mark_live(staging)
+    token = _activate(staging)
+    try:
+        _seed_chief("rose", "peer-root", tip="staging-tip")
+        handle = open_profile_persistence()
+        try:
+            create_session(handle, "staging-only")
+        finally:
+            handle.close()
+        put_assignment("staging-only", explicit_entry("chief"))
+    finally:
+        reset_hermes_home_override(token)
+
+    state = service.build_state()
+
+    peer = state["assignments"]["peer-root"]
+    assert peer["profile"] == "peer"
+    assert peer["icon"]["color"] == "teal"
+    assert "staging-only" not in state["assignments"]
+    assert "staging-tip" not in state["active_segment_to_root"]
+    assert {item["name"] for item in state["roles"]} == {"chief"}
+
+
+def test_named_active_home_wins_a_colliding_sibling_assignment(hermes_home):
+    _enable(hermes_home)
+    _seed_chief("amethyst", "shared-chat", tip="root-tip")
+    _seed_peer(hermes_home, "shared-chat", tip="peer-tip", color="teal")
+    token = _activate(hermes_home / "profiles" / "peer")
+    try:
+        before = service._build_single_home_state()
+        state = service.build_state()
+    finally:
+        reset_hermes_home_override(token)
+
+    shared = state["assignments"]["shared-chat"]
+    assert shared == before["assignments"]["shared-chat"]
+    assert "profile" not in shared
+    assert "icon" not in shared
+    assert state["active_segment_to_root"]["shared-chat"] == before["active_segment_to_root"]["shared-chat"]
+    assert state["active_segment_to_root"]["root-tip"] == "shared-chat"
+    roles = {item["name"]: item for item in state["roles"]}
+    assert roles["chief"]["icon"]["color"] == "teal"
+    assert "scout" in roles
+    assert set(roles) == {"chief", "scout"}

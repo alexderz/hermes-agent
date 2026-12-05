@@ -46,6 +46,9 @@ def hermes_home(tmp_path, monkeypatch):
     home = tmp_path / "hermes-home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # The multiplex reader honors this process-wide override. A host value must
+    # not turn sibling merge on for an isolated home.
+    monkeypatch.delenv("GATEWAY_MULTIPLEX_PROFILES", raising=False)
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     from hermes_plugins.session_roles.tool import install
