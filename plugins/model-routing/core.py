@@ -9,7 +9,9 @@ import json
 import math
 import os
 import re
+import sqlite3
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -36,13 +38,16 @@ DISPLAY_ONLY = frozenset({"agy"})
 DISPLAY_NAMES = {"agy": "Antigravity"}
 
 
-def data_dir() -> Path:
+def _hermes_home() -> Path:
     try:
         from hermes_constants import get_hermes_home
-        home = Path(get_hermes_home())
+        return Path(get_hermes_home())
     except Exception:
-        home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
-    d = home / "plugin-data" / "model-routing"
+        return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+
+
+def data_dir() -> Path:
+    d = _hermes_home() / "plugin-data" / "model-routing"
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     return d
 
@@ -406,3 +411,136 @@ def render_text(state: dict[str, Any], now: Optional[datetime] = None) -> str:
         lines.append("Warning: usage data unavailable for " + ", ".join(state["warning"]["subscriptions"]) + ".")
     lines.append(f"Read at {_fmt_reset(state.get('written_at'))} Central. Advisory only: routing does not move work yet.")
     return "\n".join(lines)
+
+
+def _usage_provider_key(provider: str, base_url: str) -> str:
+    """Classify a session_model_usage route into the meter's icon key."""
+    prov = (provider or "").strip().lower()
+    url = (base_url or "").strip().lower()
+    if "cheaperinference" in url or prov == "cheaperinference":
+        return "cheaperinference"
+    if prov == "openrouter" or "openrouter.ai" in url:
+        return "openrouter"
+    if "xai" in prov or "grok" in prov or "api.x.ai" in url:
+        return "supergrok"
+    if "codex" in prov or "openai" in prov or "chatgpt.com" in url:
+        return "codex"
+    if "agy" in prov or "antigravity" in prov or url.startswith("agy://"):
+        return "agy"
+    if "claude" in prov or "anthropic" in prov:
+        return "claude"
+    return "other"
+
+
+def _nonneg_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value)) if math.isfinite(value) else 0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(0, int(parsed)) if math.isfinite(parsed) else 0
+
+
+def model_usage_24h(
+    db_path: Optional[Path] = None,
+    *,
+    now: Optional[float] = None,
+    limit: int = 6,
+) -> dict[str, Any]:
+    """Read-only 24-hour model usage from Hermes's existing state.db (no extra storage).
+
+    Reads sessions started in the last 24 hours from ``session_model_usage`` (same
+    window as ``/api/analytics/models?days=1``). Never raises: returns an empty result
+    on any missing, locked, or incompatible database.
+    """
+    empty: dict[str, Any] = {
+        "window_hours": 24,
+        "scope": "new_sessions",
+        "models": [],
+        "totals": None,
+    }
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        path = Path(db_path) if db_path is not None else _hermes_home() / "state.db"
+        if not path.is_file():
+            return empty
+        cutoff = (time.time() if now is None else float(now)) - 86400.0
+        uri = path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 1000")
+        rows = conn.execute(
+            """
+            SELECT u.model,
+                   COALESCE(u.billing_provider, ''),
+                   COALESCE(u.billing_base_url, ''),
+                   SUM(COALESCE(u.api_call_count, 0)),
+                   SUM(COALESCE(u.input_tokens, 0)),
+                   SUM(COALESCE(u.output_tokens, 0)),
+                   SUM(COALESCE(u.cache_read_tokens, 0))
+            FROM session_model_usage u
+            JOIN sessions s ON s.id = u.session_id
+            WHERE s.started_at >= ?
+              AND u.model IS NOT NULL AND u.model != ''
+            GROUP BY u.model, u.billing_provider, u.billing_base_url
+            """,
+            (cutoff,),
+        ).fetchall()
+
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for model, provider, base_url, calls, inp, outp, cache_read in rows:
+            name = str(model).strip()
+            if not name:
+                continue
+            pkey = _usage_provider_key(str(provider), str(base_url))
+            key = (name, pkey)
+            entry = merged.get(key)
+            if entry is None:
+                entry = {
+                    "model": name,
+                    "provider": pkey,
+                    "api_calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                }
+                merged[key] = entry
+            entry["api_calls"] += _nonneg_int(calls)
+            entry["input_tokens"] += _nonneg_int(inp)
+            entry["output_tokens"] += _nonneg_int(outp)
+            entry["cache_read_tokens"] += _nonneg_int(cache_read)
+
+        items = [
+            item for item in merged.values()
+            if item["api_calls"] or item["input_tokens"] or item["output_tokens"] or item["cache_read_tokens"]
+        ]
+        items.sort(
+            key=lambda r: (r["input_tokens"] + r["output_tokens"], r["api_calls"], r["cache_read_tokens"]),
+            reverse=True,
+        )
+        totals = {
+            "api_calls": sum(r["api_calls"] for r in items),
+            "input_tokens": sum(r["input_tokens"] for r in items),
+            "output_tokens": sum(r["output_tokens"] for r in items),
+            "cache_read_tokens": sum(r["cache_read_tokens"] for r in items),
+            "models": len(items),
+        } if items else None
+        return {
+            "window_hours": 24,
+            "scope": "new_sessions",
+            "models": items[: max(1, int(limit))],
+            "totals": totals,
+        }
+    except Exception:
+        return empty
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass

@@ -1,17 +1,23 @@
-// model-routing usage meter for the Hermes desktop app: a status-bar chip with one reading per
-// subscription (weekly remaining %, dot coloured by pace) and a popover with the detail. Data comes from
-// this plugin's backend (/api/plugins/model-routing/state), refreshed every minute; the collector
-// reads the providers every 15 minutes, and "Refresh now" reads them on demand (read-only, no tokens).
+// model-routing usage meter for the Hermes desktop app: compact status-bar chips (provider icon
+// tinted by status + signed pace headroom; today/week pay-per-use spend) and a popover with full
+// subscription detail, pay-per-use spend/rates, and read-only last-24h model usage from state.db.
 import {
-  Button, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, StatusDot, Tip, queryClient, useQuery
+  Button, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, Tip, queryClient, useQuery
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'model-routing'
 const KEY = [ID, 'state']
+const MODELS_24H_KEY = [ID, 'models-24h']
 const SHORT = { claude: 'Claude', codex: 'GPT', supergrok: 'Grok' }
-const METER_SHORT = { claude: 'Cl', codex: 'GPT', supergrok: 'Gr' }
+
+const TONE_COLOR = {
+  good: 'var(--ui-accent, #3b82f6)',
+  warn: '#f59e0b',
+  bad: 'var(--ui-danger, #ef4444)',
+  muted: 'var(--ui-text-tertiary, #717d94)'
+}
 
 function tone(c) {
   if (!c.fresh) return ['muted', 'no data']
@@ -21,11 +27,102 @@ function tone(c) {
 }
 
 const pct = v => (!Number.isFinite(v) ? '–' : v > 0 && v < 1 ? '<1%' : `${Math.round(v)}%`)
-const signed = v => (v == null ? '' : `${v > 0 ? '+' : ''}${Math.round(v)}pp`)
+const signed = v => {
+  if (!Number.isFinite(v)) return ''
+  const n = Math.round(v) || 0
+  return `${n > 0 ? '+' : ''}${n}pp`
+}
+const paceChip = v => {
+  if (!Number.isFinite(v)) return null
+  const n = Math.round(v) || 0
+  return n > 0 ? `+${n}` : `${n}`
+}
 const money = v => Number.isFinite(v) ? `$${v.toFixed(2)}` : '–'
-const compactMoney = v => money(v).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1')
+const barDollar = v => {
+  if (!Number.isFinite(v)) return '–'
+  if (v === 0) return '$0'
+  const sign = v < 0 ? '-' : ''
+  const abs = Math.abs(v)
+  if (abs < 1) return `${sign}${money(abs).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1')}`
+  return `${sign}$${Math.round(abs)}`
+}
 const remaining = v => Number.isFinite(v) ? Math.max(0, Math.min(100, 100 - v)) : null
 const isAgy = c => c.id === 'agy' || c.display_only
+
+function compactCount(v) {
+  if (!Number.isFinite(v) || v < 0) return '–'
+  const fmt = (n, suffix) => `${n.toFixed(n >= 10 ? 0 : 1).replace(/\.0$/, '')}${suffix}`
+  if (v >= 999_500_000) return fmt(v / 1e9, 'B')
+  if (v >= 999_500) return fmt(v / 1e6, 'M')
+  if (v >= 999.5) return fmt(v / 1e3, 'k')
+  return String(Math.round(v))
+}
+
+function shortModelLabel(model) {
+  const s = String(model || '')
+  const slash = s.lastIndexOf('/')
+  return slash >= 0 && slash < s.length - 1 ? s.slice(slash + 1) : s
+}
+
+function valueStyle(t) {
+  if (t === 'bad') return { color: TONE_COLOR.bad, fontWeight: 700 }
+  if (t === 'warn') return { color: TONE_COLOR.warn, fontWeight: 600 }
+  return undefined
+}
+
+function ProviderIcon({ id, tone: t = 'muted', size = 12 }) {
+  const color = TONE_COLOR[t] || TONE_COLOR.muted
+  let glyph
+  if (id === 'supergrok') {
+    glyph = jsx('path', {
+      fill: 'none', stroke: 'currentColor', strokeWidth: '1.7', strokeLinecap: 'round',
+      d: 'M11.8 4.4A5.2 5.2 0 1 0 12.9 9.6M4.2 12.2 12.4 2.6'
+    })
+  } else if (id === 'codex') {
+    glyph = [
+      jsx('circle', { cx: '8', cy: '8', r: '2.1', fill: 'none', stroke: 'currentColor', strokeWidth: '1.35' }, 'c'),
+      jsx('path', {
+        fill: 'none', stroke: 'currentColor', strokeWidth: '1.35', strokeLinecap: 'round',
+        d: 'M8 2.2a2.6 2.6 0 0 1 2.4 3.6M13 5.1a2.6 2.6 0 0 1-1.9 3.9M13 10.9a2.6 2.6 0 0 1-4.3.3M8 13.8a2.6 2.6 0 0 1-2.4-3.6M3 10.9a2.6 2.6 0 0 1 1.9-3.9M3 5.1a2.6 2.6 0 0 1 4.3-.3'
+      }, 'p')
+    ]
+  } else if (id === 'agy') {
+    glyph = jsx('path', {
+      fill: 'currentColor',
+      d: 'M8 1.2c.6 3.5 3.3 6.2 6.8 6.8-3.5.6-6.2 3.3-6.8 6.8-.6-3.5-3.3-6.2-6.8-6.8 3.5-.6 6.2-3.3 6.8-6.8Z'
+    })
+  } else if (id === 'claude') {
+    glyph = jsx('path', {
+      fill: 'none', stroke: 'currentColor', strokeWidth: '1.6', strokeLinecap: 'round',
+      d: 'M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4'
+    })
+  } else if (id === 'cheaperinference') {
+    glyph = [
+      jsx('path', {
+        fill: 'none', stroke: 'currentColor', strokeWidth: '1.45', strokeLinejoin: 'round',
+        d: 'M2.5 8.5V3.5a1 1 0 0 1 1-1h5l5.3 5.3a1.1 1.1 0 0 1 0 1.6l-3.9 3.9a1.1 1.1 0 0 1-1.6 0L2.5 8.5Z'
+      }, 't'),
+      jsx('circle', { cx: '5.5', cy: '5.5', r: '1', fill: 'currentColor' }, 'h')
+    ]
+  } else if (id === 'openrouter') {
+    glyph = jsx('path', {
+      fill: 'none', stroke: 'currentColor', strokeWidth: '1.5', strokeLinecap: 'round', strokeLinejoin: 'round',
+      d: 'M2 8h3.5c1.5 0 2.2-3.5 4.2-3.5H14M11.6 2.3 14 4.5l-2.4 2.2M5.5 8c1.5 0 2.2 3.5 4.2 3.5H14M11.6 9.3 14 11.5l-2.4 2.2'
+    })
+  } else {
+    glyph = jsx('circle', { cx: '8', cy: '8', r: '3.5', fill: 'none', stroke: 'currentColor', strokeWidth: '1.5' })
+  }
+  return jsx('svg', {
+    'aria-hidden': 'true',
+    'data-provider-icon': id,
+    'data-tone': t,
+    width: size,
+    height: size,
+    viewBox: '0 0 16 16',
+    style: { color, flexShrink: 0, display: 'inline-block' },
+    children: glyph
+  })
+}
 
 function windowWord(windowKind) {
   if (windowKind === 'weekly') return 'weekly'
@@ -56,16 +153,7 @@ function agyAccess(c) {
   return `Antigravity ${summary.group_name} ${windowKind} ${pct(summary.remaining_percent)} remaining.${paceText} Other model groups are separate.`
 }
 
-function agyChipText(c, compact) {
-  const provider = compact ? 'Ag' : 'AGY'
-  const summary = agySummary(c)
-  if (!summary) return `${provider} ${pct(null)}`
-  const pace = agyPace(c)
-  const paceText = !compact && pace != null ? ` P${signed(pace)}` : ''
-  return `${provider} ${summary.tag} ${pct(summary.remaining_percent)}${paceText}`
-}
-
-// Pace is the meter's contract: the dot follows the Gemini pool's pace when it has one, and
+// Pace is the meter's contract: the icon follows the Gemini pool's pace when it has one, and
 // falls back to remaining-quota thresholds when the reset is too far out to pace.
 const AGY_WARN_REMAINING = 20
 const AGY_BAD_REMAINING = 10
@@ -73,18 +161,29 @@ const AGY_BAD_REMAINING = 10
 function agyTone(c) {
   const summary = agySummary(c)
   if (!summary || !Number.isFinite(summary.remaining_percent)) return 'muted'
-  if (Number.isFinite(summary.pace_delta)) return summary.pace_delta < 0 ? 'warn' : 'good'
   const left = summary.remaining_percent
+  if (left <= 0) return 'bad'
+  if (Number.isFinite(summary.pace_delta)) return summary.pace_delta < 0 ? 'warn' : 'good'
   if (left <= AGY_BAD_REMAINING) return 'bad'
   if (left <= AGY_WARN_REMAINING) return 'warn'
   return 'good'
 }
 
-// A single status-bar row, not another mobile toolbar. Reserve enough of the
-// right cluster for the compact meter; the other status items can still clip.
+function orTone(o) {
+  if (Number.isFinite(o.today) && o.today >= 30) return 'bad'
+  if ((Number.isFinite(o.today) && o.today >= 20) || (Number.isFinite(o.balance) && o.balance < 15)) return 'warn'
+  return 'muted'
+}
+
+function ciTone(spend) {
+  if (spend && Number.isFinite(spend.balance) && spend.balance < 15) return 'warn'
+  return 'muted'
+}
+
+// Keep a single compact status-bar row; tighten slightly on very narrow phone screens.
 const METER_CSS = `
   [data-usage-compact] { display: none; }
-  [data-usage-full], [data-usage-compact] { max-width: 100%; min-width: 0; }
+  [data-usage-full], [data-usage-compact] { max-width: 100%; min-width: 0; font-variant-numeric: tabular-nums; }
   [data-slot="statusbar"] > :last-child:has([data-subscription-meter]) {
     flex-shrink: 0;
     min-width: 0;
@@ -96,34 +195,39 @@ const METER_CSS = `
   }
   @media (max-width: 400px) {
     [data-usage-compact] {
-      gap: 2px !important;
-      font-size: 10px !important;
-      letter-spacing: -0.03em;
+      gap: 5px !important;
+      font-size: 10.5px !important;
+      letter-spacing: -0.02em;
     }
-    [data-usage-compact] > span { gap: 1px !important; }
-    [data-usage-compact] span[aria-hidden="true"] {
-      width: 4px !important;
-      height: 4px !important;
+    [data-usage-compact] > span { gap: 2px !important; }
+    [data-usage-compact] svg[data-provider-icon] {
+      width: 11px !important;
+      height: 11px !important;
     }
   }
 `
 
 function Row({ c }) {
   const [t, word] = tone(c)
+  const paceStr = paceChip(c.pace_delta)
   return jsxs('div', {
-    style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '2px 12px', padding: '6px 0',
+    style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '2px 12px', padding: '5px 0',
       borderBottom: '1px solid var(--ui-stroke-secondary)', minWidth: 0 },
     children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' }, children: [
-        jsx(StatusDot, { tone: t }), `${c.name} ${c.plan || ''}`,
-        c.picked ? jsx('span', { style: { fontSize: 10, color: 'var(--ui-accent)' }, children: '· current pick' }) : null
+        jsx(ProviderIcon, { id: c.id, tone: t }), `${c.name}${c.plan ? ` ${c.plan}` : ''}`,
+        c.picked ? jsx('span', { style: { fontSize: 10, color: 'var(--ui-accent)' }, children: '· pick' }) : null
       ] }),
-      jsx('div', { style: { fontWeight: 700, fontSize: 15 }, children: `${pct(remaining(c.used_percent))}  P: ${signed(c.pace_delta)}` }),
-      jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: 11 }, children:
-        `${word} · week resets ${c.reset_label || '?'}` +
+      jsxs('div', { style: { fontWeight: 700, fontSize: 14, fontVariantNumeric: 'tabular-nums', textAlign: 'right' }, children: [
+        pct(remaining(c.used_percent)),
+        paceStr != null ? ' ' : null,
+        paceStr != null ? jsx('span', { style: { fontWeight: 600, fontSize: 12.5, marginLeft: 4, ...(valueStyle(t) || { color: 'var(--ui-text-secondary)' }) }, children: paceStr }) : null
+      ] }),
+      jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: 10.5 }, children:
+        `${word} · resets ${c.reset_label || '?'}` +
         (c.short_used_percent != null ? ` · 5-hour ${pct(remaining(c.short_used_percent))}` : '') }),
-      jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: 11, textAlign: 'right' }, children:
-        c.pace_used_percent != null ? `pace target ${pct(remaining(c.pace_used_percent))}` : '' })
+      jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: 10.5, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children:
+        c.pace_used_percent != null ? `target ${pct(remaining(c.pace_used_percent))}` : '' })
     ]
   })
 }
@@ -137,9 +241,10 @@ function groupMetric(group) {
 
 const rate = v => !Number.isFinite(v) ? '–' : v === 0 ? 'free' : String(Number(v.toPrecision(3)))
 
-function Section({ label, children }) {
+function Section({ label, title, children }) {
   return jsxs('div', { style: { marginTop: 6, minWidth: 0 }, children: [
     jsx('div', {
+      title,
       style: { fontSize: 9.5, fontWeight: 700, letterSpacing: '.07em', textTransform: 'uppercase',
         color: 'var(--ui-text-quaternary)', borderBottom: '1px solid var(--ui-stroke-secondary)',
         paddingBottom: 2, marginBottom: 1 },
@@ -152,19 +257,22 @@ function Section({ label, children }) {
 function AgyDetails({ c }) {
   const groups = c.fresh ? (c.groups || []) : []
   const summary = agySummary(c)
+  const t = agyTone(c)
+  const paceStr = summary ? paceChip(summary.pace_delta) : null
   return jsxs('div', {
     'data-agy-details': '',
     style: { padding: '5px 0', borderBottom: '1px solid var(--ui-stroke-secondary)', minWidth: 0 },
     children: [
       jsxs('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '2px 12px', alignItems: 'center' }, children: [
         jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0 }, children: [
-          jsx(StatusDot, { tone: agyTone(c) }), 'Antigravity'
+          jsx(ProviderIcon, { id: 'agy', tone: t }), 'Antigravity'
         ] }),
-        summary ? jsxs('div', { 'data-agy-summary': '', style: { textAlign: 'right' }, children: [
-          jsx('div', { style: { fontWeight: 700, fontSize: 14, fontVariantNumeric: 'tabular-nums' }, children: pct(summary.remaining_percent) }),
-          Number.isFinite(summary.pace_delta)
-            ? jsx('div', { 'data-agy-pace': '', style: { fontSize: 10, color: 'var(--ui-text-tertiary)', fontVariantNumeric: 'tabular-nums' },
-                children: `P: ${signed(summary.pace_delta)}` })
+        summary ? jsxs('div', { 'data-agy-summary': '', style: { textAlign: 'right', fontWeight: 700, fontSize: 14, fontVariantNumeric: 'tabular-nums' }, children: [
+          pct(summary.remaining_percent),
+          paceStr != null ? ' ' : null,
+          paceStr != null
+            ? jsx('span', { 'data-agy-pace': '', style: { fontSize: 12.5, fontWeight: 600, marginLeft: 4, ...(valueStyle(t) || { color: 'var(--ui-text-secondary)' }) },
+                children: paceStr })
             : null
         ] }) : null
       ] }),
@@ -207,8 +315,10 @@ function PaygSection({ data }) {
       style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '1px 10px', padding: '3px 0',
         borderBottom: '1px dotted var(--ui-stroke-secondary)', minWidth: 0 },
       children: [
-        jsx('div', { style: { fontWeight: 600, minWidth: 0 }, children: 'OpenRouter' }),
-        jsx('div', { style: { fontWeight: 700, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `W ${money(o.week)}  D ${money(o.today)}` }),
+        jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0 }, children: [
+          jsx(ProviderIcon, { id: 'openrouter', tone: orTone(o) }), 'OpenRouter'
+        ] }),
+        jsx('div', { style: { fontWeight: 700, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `D ${money(o.today)}  W ${money(o.week)}` }),
         jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: 10.5 }, children: 'UTC spend' }),
         jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: 10.5, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `M ${money(o.month)} · bal ${money(o.balance)}` })
       ]
@@ -218,9 +328,11 @@ function PaygSection({ data }) {
       style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '1px 10px', padding: '3px 0',
         borderBottom: '1px dotted var(--ui-stroke-secondary)', minWidth: 0 },
       children: [
-        jsx('div', { style: { fontWeight: 600, minWidth: 0 }, children: 'Cheaper Inference' }),
+        jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0 }, children: [
+          jsx(ProviderIcon, { id: 'cheaperinference', tone: ciTone(spend) }), 'Cheaper Inference'
+        ] }),
         jsx('div', { style: { fontWeight: 700, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children:
-          spend ? `W ${money(spend.week)}  D ${money(spend.today)}` : '–' }),
+          spend ? `D ${money(spend.today)}  W ${money(spend.week)}` : '–' }),
         jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: 10.5 }, children: 'UTC spend' }),
         jsx('div', {
           title: Number.isFinite(spend?.balance) ? 'Available wallet balance, after holds for unsettled requests' : undefined,
@@ -250,13 +362,75 @@ function PaygSection({ data }) {
   ] })
 }
 
+function Models24hSection({ stats }) {
+  const rows = Array.isArray(stats?.models) ? stats.models : []
+  if (!rows.length) return null
+  const totals = stats?.totals || null
+  const totalFresh = totals ? (Number(totals.input_tokens || 0) + Number(totals.output_tokens || 0)) : null
+  return jsx(Section, {
+    label: 'Last 24h · models',
+    title: 'Sessions started in the last 24 hours from Hermes state.db (read-only, no extra storage).',
+    children: [
+      jsxs('div', {
+        'data-models-24h': '',
+        style: { paddingTop: 1, minWidth: 0 },
+        children: [
+          jsxs('div', {
+            style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 36px 44px 42px', gap: '0 6px',
+              fontSize: 9.5, color: 'var(--ui-text-quaternary)', paddingBottom: 1 },
+            children: [
+              jsx('span', { children: 'Model' }),
+              jsx('span', { style: { textAlign: 'right' }, children: 'Calls' }),
+              jsx('span', { style: { textAlign: 'right' }, children: 'In/Out' }),
+              jsx('span', { style: { textAlign: 'right' }, children: 'Cache' })
+            ]
+          }),
+          ...rows.map(row => {
+            const fresh = Number(row.input_tokens || 0) + Number(row.output_tokens || 0)
+            const tip = `${row.model} (${row.provider || 'other'}): ${row.api_calls || 0} calls, ` +
+              `${compactCount(row.input_tokens || 0)} in, ${compactCount(row.output_tokens || 0)} out, ` +
+              `${compactCount(row.cache_read_tokens || 0)} cached`
+            return jsxs('div', {
+              'data-model-24h-row': `${row.provider || 'other'}:${row.model}`,
+              title: tip,
+              style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 36px 44px 42px', gap: '0 6px',
+                alignItems: 'center', fontSize: 10.5, fontVariantNumeric: 'tabular-nums', padding: '1.5px 0', minWidth: 0 },
+              children: [
+                jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, overflow: 'hidden' }, children: [
+                  jsx(ProviderIcon, { id: row.provider || 'other', tone: 'muted', size: 11 }),
+                  jsx('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: shortModelLabel(row.model) })
+                ] }),
+                jsx('span', { style: { textAlign: 'right' }, children: compactCount(row.api_calls || 0) }),
+                jsx('span', { style: { textAlign: 'right' }, children: compactCount(fresh) }),
+                jsx('span', { style: { textAlign: 'right', color: 'var(--ui-text-tertiary)' }, children: compactCount(row.cache_read_tokens || 0) })
+              ]
+            }, `${row.provider || 'other'}:${row.model}`)
+          }),
+          totals ? jsx('div', {
+            'data-models-24h-totals': '',
+            style: { color: 'var(--ui-text-quaternary)', fontSize: 10, paddingTop: 2, fontVariantNumeric: 'tabular-nums' },
+            children: `Total: ${compactCount(totals.api_calls || 0)} calls · ${compactCount(totalFresh)} in/out · ${compactCount(totals.cache_read_tokens || 0)} cached`
+          }) : null
+        ]
+      })
+    ]
+  })
+}
+
 function Panel({ data, ctx }) {
   const [busy, setBusy] = useState(false)
+  const { data: models24h } = useQuery({
+    queryKey: MODELS_24H_KEY,
+    queryFn: () => ctx.rest('/models-24h'),
+    staleTime: 60000,
+    retry: false
+  })
   const refresh = async () => {
     setBusy(true)
     try {
       const fresh = await ctx.rest('/refresh', { method: 'POST', timeoutMs: 90000 })
       queryClient.setQueryData(KEY, fresh)
+      queryClient.invalidateQueries({ queryKey: MODELS_24H_KEY })
     } catch (e) {
       queryClient.invalidateQueries({ queryKey: KEY })
     } finally {
@@ -264,27 +438,30 @@ function Panel({ data, ctx }) {
     }
   }
   const pick = data.pick
-  const blank = (data.cards || []).filter(c => !isAgy(c) && !Number.isFinite(remaining(c.used_percent)))
+  const subs = (data.cards || []).filter(c => !isAgy(c))
+  const readable = subs.filter(c => Number.isFinite(remaining(c.used_percent)))
+  const blank = subs.filter(c => !Number.isFinite(remaining(c.used_percent)))
   return jsxs('div', {
     'data-subscription-panel': '',
-    style: { fontSize: 12, padding: 4, minWidth: 0, maxWidth: '100%', maxHeight: 'min(78dvh, calc(100dvh - 40px))', overflow: 'auto', overflowWrap: 'anywhere' },
+    style: { fontSize: 12, padding: 4, minWidth: 0, maxWidth: '100%', maxHeight: 'min(84dvh, calc(100dvh - 40px))', overflow: 'auto', overflowWrap: 'anywhere' },
     children: [
-    jsx('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, fontWeight: 600 }, children: [
+    jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, fontWeight: 600 }, children: [
       jsx('span', { children: 'Usage' }),
       jsx('span', { style: { color: 'var(--ui-text-quaternary)', fontSize: 10, fontWeight: 400 },
         children: data.written_at ? `read ${new Date(data.written_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'not read yet' })
     ] }),
     jsx(Section, { label: 'Subscriptions', children: [
-      ...(data.cards || []).filter(c => !isAgy(c)).map(c => jsx(Row, { c }, c.id)),
+      ...readable.map(c => jsx(Row, { c }, c.id)),
       (data.cards || []).some(isAgy) ? jsx(AgyDetails, { c: (data.cards || []).find(isAgy) }, 'agy') : null,
       blank.length ? jsx('div', { style: { color: 'var(--ui-text-quaternary)', fontSize: 10, paddingTop: 2 },
         children: `No reading: ${blank.map(c => c.name).join(', ')}` }) : null
     ] }),
     jsx(PaygSection, { data }),
+    jsx(Models24hSection, { stats: models24h }),
     jsx('div', { style: { color: 'var(--ui-text-quaternary)', fontSize: 10, margin: '6px 0 6px' }, children:
       (data.on_demand && data.on_demand.active ? 'Routing: on-demand OpenRouter. '
         : pick ? `Routing: ${SHORT[pick.subscription] || pick.subscription}${pick.model ? ` (${pick.model})` : ''}. ` : 'No routing pick. ') +
-      'Quota percentages are remaining; P is pace headroom in percentage points.' }),
+      'Quota percentages are remaining; +/- is pace headroom in percentage points.' }),
     jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' }, children: [
       jsx('span', { style: { color: 'var(--ui-text-quaternary)', fontSize: 10 },
         children: 'Antigravity groups are separate; Gemini pace uses its own week.' }),
@@ -309,45 +486,72 @@ function Meter({ ctx }) {
   const o = data.openrouter || {}
   const ci = data.cheaperinference || {}
   const ciSpend = ci.status === 'ok' ? (ci.spend || null) : null
-  const chips = (compact) => (data.cards || []).flatMap(c => {
+  const subChips = (data.cards || []).flatMap(c => {
     if (isAgy(c)) {
-      if (!agySummary(c)) return []
+      const summary = agySummary(c)
+      if (!summary) return []
       const label = agyAccess(c)
+      const t = agyTone(c)
+      const value = summary.remaining_percent <= 0 ? '0%' : (paceChip(summary.pace_delta) ?? pct(summary.remaining_percent))
       return [jsxs('span', {
-        key: c.id, 'data-agy-chip': '', 'aria-label': label, title: label,
-        style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
-        children: [jsx(StatusDot, { tone: agyTone(c) }), agyChipText(c, compact)]
-      })]
+        'data-agy-chip': '', 'aria-label': label, title: label,
+        style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
+        children: [
+          jsx(ProviderIcon, { id: 'agy', tone: t }),
+          jsx('span', { style: valueStyle(t), children: value })
+        ]
+      }, c.id)]
     }
     const left = remaining(c.used_percent)
     if (!Number.isFinite(left)) return []
     const [t, word] = tone(c)
-    return [jsxs('span', { key: c.id, 'aria-label': `${c.name} ${pct(left)} remaining, ${word}`,
-      style: { display: 'inline-flex', alignItems: 'center', gap: 4 }, children: [
-        jsx(StatusDot, { tone: t }),
-        `${METER_SHORT[c.id] || c.name} ${pct(left)}${!compact && c.pace_delta != null ? ` P${signed(c.pace_delta)}` : ''}`
-      ] })]
+    const paceLabel = Number.isFinite(c.pace_delta) ? `, pace headroom ${signed(c.pace_delta)}` : ''
+    const label = `${c.name} ${pct(left)} remaining${paceLabel}, ${word}`
+    const value = left <= 0 ? '0%' : (paceChip(c.pace_delta) ?? pct(left))
+    return [jsxs('span', {
+      'data-sub-chip': c.id, 'aria-label': label, title: label,
+      style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
+      children: [
+        jsx(ProviderIcon, { id: c.id, tone: t }),
+        jsx('span', { style: valueStyle(t), children: value })
+      ]
+    }, c.id)]
   })
+  const ciT = ciTone(ciSpend)
   const ciDetail = ciSpend
-    ? `Cheaper Inference spending: this week (UTC) ${money(ciSpend.week)}, today (UTC) ${money(ciSpend.today)}` +
+    ? `Cheaper Inference spending: today (UTC) ${money(ciSpend.today)}, this week (UTC) ${money(ciSpend.week)}` +
       `, this month (UTC) ${money(ciSpend.month)}`
     : 'Cheaper Inference spend unavailable'
   const ciChip = ciSpend
-    ? jsx('span', { 'data-ci-chip': '', 'aria-label': ciDetail, title: ciDetail,
-        style: { display: 'inline-flex', alignItems: 'center', gap: 4 }, children: [
-          jsx(StatusDot, { tone: 'muted' }), `CI W${compactMoney(ciSpend.week)} D${compactMoney(ciSpend.today)}`
+    ? jsxs('span', { 'data-ci-chip': '', 'aria-label': ciDetail, title: ciDetail,
+        style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: [
+          jsx(ProviderIcon, { id: 'cheaperinference', tone: ciT }),
+          jsx('span', { style: valueStyle(ciT), children: `${barDollar(ciSpend.today)}/${barDollar(ciSpend.week)}` })
         ] }, 'ci')
     : null
-  const costDetail = `OpenRouter spending: this week (UTC) ${money(o.week)}, today (UTC) ${money(o.today)}`
-  const cost = jsx('span', { 'aria-label': costDetail, title: costDetail, children: `OR W${compactMoney(o.week)} D${compactMoney(o.today)}` }, 'or')
+  const orT = orTone(o)
+  const costDetail = `OpenRouter spending: today (UTC) ${money(o.today)}, this week (UTC) ${money(o.week)}`
+  const cost = jsxs('span', {
+    'data-or-chip': '', 'aria-label': costDetail, title: costDetail,
+    style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
+    children: [
+      jsx(ProviderIcon, { id: 'openrouter', tone: orT }),
+      jsx('span', { style: valueStyle(orT), children: `${barDollar(o.today)}/${barDollar(o.week)}` })
+    ]
+  }, 'or')
+  const paygChips = [ciChip, cost].filter(Boolean)
+  const sep = subChips.length && paygChips.length
+    ? jsx('span', { 'aria-hidden': 'true', style: { width: 1, height: 10, background: 'var(--ui-stroke-secondary)', flexShrink: 0 } }, 'sep')
+    : null
+  const barItems = [...subChips, sep, ...paygChips]
   return jsxs(Popover, { open, onOpenChange: setOpen, children: [
     jsx('style', { children: METER_CSS }),
-    jsx(PopoverTrigger, { asChild: true, children: jsx(Button, {
+    jsx(PopoverTrigger, { asChild: true, children: jsxs(Button, {
       variant: 'ghost', size: 'micro', 'aria-label': 'Subscription usage',
       'data-subscription-meter': '',
       children: [
-        jsxs('span', { key: 'full', 'data-usage-full': '', style: { display: 'inline-flex', flexWrap: 'nowrap', whiteSpace: 'nowrap', gap: 10, fontSize: 11, color: 'var(--ui-text-secondary)' }, children: [...chips(false), ciChip, cost] }),
-        jsxs('span', { key: 'compact', 'data-usage-compact': '', style: { alignItems: 'center', flexWrap: 'nowrap', whiteSpace: 'nowrap', gap: 6, fontSize: 11, color: 'var(--ui-text-secondary)' }, children: [...chips(true), ciChip, cost] })
+        jsxs('span', { 'data-usage-full': '', style: { display: 'inline-flex', alignItems: 'center', flexWrap: 'nowrap', whiteSpace: 'nowrap', gap: 9, fontSize: 11, color: 'var(--ui-text-secondary)' }, children: barItems }, 'full'),
+        jsxs('span', { 'data-usage-compact': '', style: { alignItems: 'center', flexWrap: 'nowrap', whiteSpace: 'nowrap', gap: 7, fontSize: 11, color: 'var(--ui-text-secondary)' }, children: barItems }, 'compact')
       ]
     }) }),
     jsx(PopoverContent, {

@@ -66,3 +66,10 @@ def _collect_once():
 async def refresh():
     """Read every provider now (read-only quota GETs, no tokens); at most once a minute."""
     return await asyncio.to_thread(_collect_once)
+
+
+@router.get("/models-24h")
+async def models_24h():
+    """Read-only 24-hour model usage from Hermes's existing state.db."""
+    core = _core()
+    return await asyncio.to_thread(core.model_usage_24h)
