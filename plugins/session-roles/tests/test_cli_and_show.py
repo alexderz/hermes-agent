@@ -25,7 +25,7 @@ def _run(argv):
 
 def test_seed_installs_measured_starters_without_clobber(capsys):
     first = seed_starter_roles()
-    assert first["written"] == ["manager", "owner", "worker"]
+    assert first["written"] == ["chief", "manager", "owner", "worker"]
     owner = read_role("owner")
     manager = read_role("manager")
     worker = read_role("worker")
@@ -65,17 +65,32 @@ def test_seed_installs_measured_starters_without_clobber(capsys):
     assert owner.body.startswith("You are the persistent **Project Owner**")
     assert manager.body.startswith("You are the **Workstream Manager**")
     assert worker.body.startswith("You are a **Worker**")
+    chief = read_role("chief")
+    assert (
+        chief.body_chars,
+        chief.header_chars,
+        chief.rendered_chars,
+        chief.max_body_chars,
+    ) == (
+        2923,
+        23,
+        2946,
+        3977,
+    )
+    assert chief.body.startswith("You are the persistent, agent-wide **Chief of Staff**")
+    assert "your personal diary vault" in chief.body
     second = seed_starter_roles()
     assert second["written"] == []
-    assert second["skipped"] == ["manager", "owner", "worker"]
+    assert second["skipped"] == ["chief", "manager", "owner", "worker"]
     assert run_cli(_run(["seed"])) == 0
     captured = capsys.readouterr()
     assert "Left existing" in f"{captured.out}{captured.err}"
     forced = seed_starter_roles(force=True)
-    assert forced["written"] == ["manager", "owner", "worker"]
+    assert forced["written"] == ["chief", "manager", "owner", "worker"]
     assert (roles_dir() / "owner.md").is_file()
     assert (roles_dir() / "manager.md").is_file()
     assert (roles_dir() / "worker.md").is_file()
+    assert (roles_dir() / "chief.md").is_file()
 
 
 def test_show_and_list_include_budget_and_active_marker(db, capsys):

@@ -37,6 +37,16 @@ export const BUILTIN_ICONS = {
     color: 'emerald',
     strokeWidth: '1.55',
   },
+  chief: {
+    paths: [
+      'M1.8 4.4H14.2V13.8H1.8z M2.5 6H7.3V10.6H2.5z M8.7 6H13.5V10.6H8.7z',
+      'M8 4.4V2.8 M7.1 1.1H8.9V2.8H7.1z',
+      'M5.5 12H10.5',
+    ],
+    circles: [],
+    color: 'amber',
+    strokeWidth: '1.55',
+  },
 }
 
 export const HEXAGON = {
@@ -72,11 +82,16 @@ const INVALID_STYLE = {
   textAlign: 'center',
 }
 
-/** Option C (Quiet Idle + Crisp Active): map SessionStatusDot state and project
- *  colour onto icon colour, fill, stroke weight, opacity, and hub style. */
-export function resolveDotTone(dotState, projectColor) {
+/** Option C (Quiet Idle + Crisp Active): map SessionStatusDot state, project
+ *  colour, and role colour onto icon colour, fill, stroke weight, opacity, and
+ *  hub style. A set project colour still wins for idle project sessions.
+ *  Standalone chats (no project colour) idle in the role colour, including a
+ *  profile override from role-meta, before quaternary. Live states keep
+ *  DOT_STATE_COLOR. */
+export function resolveDotTone(dotState, projectColor, roleColor) {
   const state = typeof dotState === 'string' && dotState ? dotState : 'idle'
-  const color = state === 'idle' ? projectColor || 'var(--ui-text-quaternary)' : DOT_STATE_COLOR[state] || projectColor || 'var(--ui-text-quaternary)'
+  const roleFallback = typeof roleColor === 'string' && roleColor ? roleColor : 'var(--ui-text-quaternary)'
+  const color = state === 'idle' ? projectColor || roleFallback : DOT_STATE_COLOR[state] || projectColor || roleFallback
   if (state === 'needs-input' || state === 'working' || state === 'unread') {
     return { color, filled: true, strokeWidth: '1.65', opacity: 1, hubHollow: false, isLiveStatus: true }
   }
@@ -194,7 +209,9 @@ export function resolveBadge(state, sessionId, options) {
     }
   }
   const chosen = chooseIcon(name, icon)
-  const tone = resolveDotTone(opts.dotState, opts.projectColor)
+  const palette = COLORS[chosen.spec.color]
+  const roleColor = palette ? palette.icon : ''
+  const tone = resolveDotTone(opts.dotState, opts.projectColor, roleColor)
   const baseTip = `Role: ${name}`
   const tip = statusLabel ? `${baseTip} · ${statusLabel}` : baseTip
   return {

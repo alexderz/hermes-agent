@@ -21,7 +21,7 @@ COLOR_PALETTE: dict[str, dict[str, str]] = {
 }
 COLOR_NAMES = frozenset(COLOR_PALETTE)
 PATH_RE = re.compile(r"^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\s]+$")
-BUILTIN_ROLES = frozenset({"owner", "manager", "worker"})
+BUILTIN_ROLES = frozenset({"owner", "manager", "worker", "chief"})
 
 OWNER_PATHS = ["M2.2 12.5h11.6l1-7.2-3.3 2.5L8 3.2 4.5 7.8 1.2 5.3l1 7.2z"]
 MANAGER_PATHS = [
@@ -29,6 +29,13 @@ MANAGER_PATHS = [
 ]
 WORKER_PATHS = [
     "M6.8 1.8h2.4l.4 1.6 1.3.7 1.5-.6 1.2 2.1-1.2 1.1v2.6l1.2 1.1-1.2 2.1-1.5-.6-1.3.7-.4 1.6H6.8l-.4-1.6-1.3-.7-1.5.6-1.2-2.1 1.2-1.1V6.7L2.4 5.6l1.2-2.1 1.5.6 1.3-.7z M10 8a2 2 0 1 0-4 0 2 2 0 1 0 4 0z"
+]
+# Head rectangle and both eye cutouts are one compound path so evenodd fill
+# keeps the eyes open. Antenna is a separate closed tip; mouth stays a stroke.
+CHIEF_PATHS = [
+    "M1.8 4.4H14.2V13.8H1.8z M2.5 6H7.3V10.6H2.5z M8.7 6H13.5V10.6H8.7z",
+    "M8 4.4V2.8 M7.1 1.1H8.9V2.8H7.1z",
+    "M5.5 12H10.5",
 ]
 HEX_PATHS = ["M8 2l5.2 3v6L8 14l-5.2-3V5L8 2z"]
 
@@ -49,6 +56,12 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
         "paths": WORKER_PATHS,
         "circles": [],
         "color": "emerald",
+        "stroke_width": "1.55",
+    },
+    "chief": {
+        "paths": CHIEF_PATHS,
+        "circles": [],
+        "color": "amber",
         "stroke_width": "1.55",
     },
 }

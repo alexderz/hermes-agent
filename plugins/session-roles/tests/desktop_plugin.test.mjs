@@ -101,6 +101,14 @@ const idleProj = resolveDotTone('idle', '#cf2d56')
 assert(idleProj.color === '#cf2d56' && !idleProj.filled && idleProj.opacity === 0.78 && idleProj.strokeWidth === '1.4', 'idle project tone')
 const idleNone = resolveDotTone('idle', null)
 assert(idleNone.color === 'var(--ui-text-quaternary)' && !idleNone.filled && idleNone.opacity === 0.78, 'idle ungrouped tone')
+const idleRole = resolveDotTone('idle', null, '#f59e0b')
+assert(idleRole.color === '#f59e0b' && !idleRole.filled && idleRole.opacity === 0.78, 'idle role color when no project')
+const idleProjectWins = resolveDotTone('idle', '#cf2d56', '#f59e0b')
+assert(idleProjectWins.color === '#cf2d56', 'project color still wins over role color')
+const workingIgnoresRole = resolveDotTone('working', null, '#f59e0b')
+assert(workingIgnoresRole.color === 'var(--ui-accent)' && workingIgnoresRole.filled, 'working ignores role color')
+const needsInputIgnoresRole = resolveDotTone('needs-input', null, '#2dd4bf')
+assert(needsInputIgnoresRole.color === 'var(--color-amber-500, #f59e0b)' && needsInputIgnoresRole.filled, 'needs-input ignores role color')
 const workingTone = resolveDotTone('working', '#cf2d56')
 assert(workingTone.color === 'var(--ui-accent)' && workingTone.filled && workingTone.opacity === 1 && workingTone.strokeWidth === '1.65' && workingTone.isLiveStatus, 'working tone')
 const needsInputTone = resolveDotTone('needs-input', '#cf2d56')
@@ -161,7 +169,7 @@ const hex = resolveBadge(state, 'reviewer', { dotState: 'idle', projectColor: nu
 assert(hex.name === 'reviewer', 'custom slug')
 assert(hex.label === undefined, 'no text label on custom role')
 assert(hex.paths[0] === HEXAGON.paths[0], 'hexagon')
-assert(hex.iconColor === 'var(--ui-text-quaternary)', 'ungrouped idle uses quaternary')
+assert(hex.iconColor === '#38bdf8', 'ungrouped idle uses role color')
 
 state.assignments.reviewer.invalid_reason = 'rendered section is too long.'
 const warn = resolveBadge(state, 'reviewer', { dotState: 'needs-input', statusLabel: 'Needs input' })
@@ -220,6 +228,44 @@ assert(workerActive.paths[0] === gear && workerActive.circles.length === 0, 'loc
 assert(workerActive.filled && workerActive.iconColor === 'var(--ui-accent)', 'working gear active')
 const workerPath = renderBadge(workerActive).props.children.props.children.props.children[0]
 assert(workerPath.props.fill === 'currentColor' && workerPath.props.fillRule === 'evenodd', 'gear evenodd transparent center')
+
+const chiefHead = BUILTIN_ICONS.chief.paths[0]
+const chiefAntenna = BUILTIN_ICONS.chief.paths[1]
+const chiefMouth = BUILTIN_ICONS.chief.paths[2]
+assert(BUILTIN_ICONS.chief.color === 'amber' && BUILTIN_ICONS.chief.strokeWidth === '1.55', 'chief amber spec')
+assert((chiefHead.match(/z/gi) || []).length === 3, 'head plus two eye cutouts in one path')
+const chiefState = {
+  assignments: {
+    root: { role: 'chief', source: 'explicit', invalid_reason: null },
+  },
+  roles: [
+    { name: 'chief', icon: { source: 'builtin', paths: ['M0 0'], color: 'teal' } },
+  ],
+  active_segment_to_root: {},
+}
+const chiefIdleProject = resolveBadge(chiefState, 'root', { dotState: 'idle', projectColor: '#cf2d56' })
+assert(chiefIdleProject.paths[0] === chiefHead && chiefIdleProject.paths[1] === chiefAntenna, 'locked chief geometry')
+assert(chiefIdleProject.iconColor === '#cf2d56' && !chiefIdleProject.filled, 'idle chief keeps project color')
+const chiefIdleSolo = resolveBadge(chiefState, 'root', { dotState: 'idle', projectColor: null })
+assert(chiefIdleSolo.iconColor === '#f59e0b' && !chiefIdleSolo.filled && chiefIdleSolo.opacity === 0.78, 'standalone chief idles amber')
+const chiefWorking = resolveBadge(chiefState, 'root', { dotState: 'working', projectColor: null })
+assert(chiefWorking.filled && chiefWorking.iconColor === 'var(--ui-accent)', 'working chief uses accent')
+const chiefPaths = renderBadge(chiefWorking).props.children.props.children.props.children
+assert(chiefPaths[0].props.fill === 'currentColor' && chiefPaths[0].props.fillRule === 'evenodd', 'filled head punches eye holes')
+assert(chiefPaths[1].props.fill === 'currentColor' && chiefPaths[1].props.fillRule === 'evenodd', 'antenna tip fills')
+assert(chiefPaths[2].props.d === chiefMouth && chiefPaths[2].props.fill === undefined, 'mouth stays a stroke')
+const chiefNeeds = resolveBadge(chiefState, 'root', { dotState: 'needs-input', projectColor: null })
+assert(chiefNeeds.filled && chiefNeeds.iconColor === 'var(--color-amber-500, #f59e0b)', 'needs-input chief stays status amber')
+chiefState.roles[0].icon = {
+  source: 'custom',
+  paths: ['M1 1h4z'],
+  circles: [],
+  color: 'rose',
+}
+const chiefOverride = resolveBadge(chiefState, 'root', { dotState: 'idle', projectColor: null })
+assert(chiefOverride.iconColor === '#fb7185' && chiefOverride.paths[0] === 'M1 1h4z', 'role-meta color override idles in that color')
+const ownerSolo = resolveBadge(state, 'root', { dotState: 'idle', projectColor: null })
+assert(ownerSolo.iconColor === '#2dd4bf', 'standalone owner idles in role color')
 
 const fallbackDot = { type: 'span', props: { className: 'default-dot' } }
 globalThis.__QUERY = { isLoading: true }

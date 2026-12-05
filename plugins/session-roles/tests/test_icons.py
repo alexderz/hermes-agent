@@ -20,6 +20,7 @@ from hermes_plugins.session_roles.icons import (
     MANAGER_PATHS,
     OWNER_PATHS,
     WORKER_PATHS,
+    CHIEF_PATHS,
     IconSpecError,
     clear_icon,
     generate_icon,
@@ -97,7 +98,13 @@ def test_validator_accepts_palette_geometry_and_rejects_markup():
     assert OWNER_PATHS[0].startswith("M2.2 12.5")
     assert MANAGER_PATHS[0].startswith("M8 1.8")
     assert WORKER_PATHS[0].startswith("M6.8 1.8")
+    assert CHIEF_PATHS[0].startswith("M1.8 4.4H14.2")
+    assert CHIEF_PATHS[0].count("z") == 3
+    assert CHIEF_PATHS[1].endswith("z")
+    assert not CHIEF_PATHS[2].endswith("z")
     assert HEX_PATHS[0].startswith("M8 2")
+    assert BUILTIN_SPECS["chief"]["color"] == "amber"
+    assert BUILTIN_SPECS["chief"]["stroke_width"] == "1.55"
     for spec in BUILTIN_SPECS.values():
         validate_icon_spec({k: spec[k] for k in ("paths", "circles", "color")})
 
@@ -117,7 +124,7 @@ def test_generation_failure_keeps_the_role_and_the_hexagon():
     assert "default hexagon" in info["icon_warning"]
     assert public_icon("reviewer")["source"] == "fallback"
     assert (roles_dir() / "reviewer.md").is_file()
-    for role_name in ("owner", "manager", "worker"):
+    for role_name in ("owner", "manager", "worker", "chief"):
         llm.kwargs = None
         builtin = write_role_with_icon(
             role_name, "Do the job.", ctx=Ctx(llm), auto_icon=True

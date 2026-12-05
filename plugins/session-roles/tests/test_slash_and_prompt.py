@@ -72,7 +72,7 @@ def test_unknown_lists_seeded_roles(db):
     session_id = create_session(db, "chat")
     text = handle_role_command("missing", session_id=session_id)
     assert text == (
-        "Unknown role 'missing'. Available roles: manager, owner, worker. "
+        "Unknown role 'missing'. Available roles: chief, manager, owner, worker. "
         "Run /role list to inspect."
     )
     extra = handle_role_command("owner extra", session_id=session_id)
