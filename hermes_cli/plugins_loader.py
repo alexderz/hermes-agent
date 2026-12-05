@@ -22,7 +22,13 @@ from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Union
 
-from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+from hermes_constants import (
+    get_hermes_home,
+    get_process_hermes_home,
+    hermes_home_key,
+    reset_hermes_home_override,
+    set_hermes_home_override,
+)
 from registration_lifecycle import replacement_coordinator
 from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group
 from hermes_cli.plugins_manifest import PluginManifest, manifest_key, portable_mcp_server_name, validate_config_schema
@@ -202,6 +208,66 @@ def _load_error_text(exc: BaseException) -> str:
     if isinstance(exc, SystemExit):
         return f"SystemExit({exc.code!r}) raised during import/register()"
     return str(exc)
+
+
+def _capture_shared_registrations() -> dict:
+    """Process-global providers and delegated runtimes that already exist.
+
+    A later home's ``register()`` can replace or share those objects and then
+    fail. The failure path must not drop what another home already owns.
+    """
+    captured: dict = {"providers": {}, "sources": {}, "aliases": {}, "runtimes": {}}
+    providers_mod = sys.modules.get("providers")
+    if providers_mod is not None:
+        registry = getattr(providers_mod, "_REGISTRY", None)
+        if isinstance(registry, dict):
+            captured["providers"] = dict(registry)
+        sources = getattr(providers_mod, "_SOURCES", None)
+        if isinstance(sources, dict):
+            captured["sources"] = dict(sources)
+        aliases = getattr(providers_mod, "_ALIASES", None)
+        if isinstance(aliases, dict):
+            captured["aliases"] = dict(aliases)
+    runtime_mod = sys.modules.get("agent.delegated_runtime")
+    if runtime_mod is not None:
+        registry = getattr(runtime_mod, "_REGISTRY", None)
+        if isinstance(registry, dict):
+            captured["runtimes"] = dict(registry)
+    return captured
+
+
+def _restore_preserved_registrations(preserved: dict) -> None:
+    """Put back providers and delegated runtimes a failed load replaced or removed."""
+    if not preserved:
+        return
+    providers_mod = sys.modules.get("providers")
+    if providers_mod is not None:
+        registry = getattr(providers_mod, "_REGISTRY", None)
+        sources = getattr(providers_mod, "_SOURCES", None)
+        aliases = getattr(providers_mod, "_ALIASES", None)
+        changed = False
+        profiles = preserved.get("providers") or {}
+        if isinstance(registry, dict):
+            for name, prev in profiles.items():
+                if registry.get(name) is not prev:
+                    registry[name] = prev
+                    if isinstance(sources, dict) and name in (preserved.get("sources") or {}):
+                        sources[name] = preserved["sources"][name]
+                    changed = True
+        if changed and isinstance(aliases, dict):
+            for alias, target in (preserved.get("aliases") or {}).items():
+                if target in profiles:
+                    aliases[alias] = target
+        if changed and hasattr(providers_mod, "_PROVIDER_LIST_CACHE"):
+            providers_mod._PROVIDER_LIST_CACHE = None
+    runtime_mod = sys.modules.get("agent.delegated_runtime")
+    if runtime_mod is None:
+        return
+    registry = getattr(runtime_mod, "_REGISTRY", None)
+    if isinstance(registry, dict):
+        for mode, prev in (preserved.get("runtimes") or {}).items():
+            if registry.get(mode) is not prev:
+                registry[mode] = prev
 
 
 def _dist_name(req: str) -> str:
@@ -600,6 +666,48 @@ class PluginLoaderMixin:
         for warning in validate_config_schema(plugin_id, manifest.config_schema, settings):
             logger.warning("Plugin %s config: %s", plugin_id, warning)
 
+    def _skip_duplicate_plugin(self, plugin_key: str) -> bool:
+        """True when a non-launch home must not call ``register()`` for *plugin_key*.
+
+        Launch scope is ``hermes_home_key(get_process_hermes_home())``. If this
+        manager is not that home and another manager already has the plugin
+        enabled, the launch copy wins and this load is skipped.
+        """
+        if self.scope_key == hermes_home_key(get_process_hermes_home()):
+            return False
+        from hermes_cli.plugins import _plugin_managers_by_home
+
+        for manager in _plugin_managers_by_home.values():
+            if manager is self:
+                continue
+            loaded = manager._plugins.get(plugin_key)
+            if loaded is not None and loaded.enabled and not loaded.load_failed:
+                return True
+        return False
+
+    def _dispose_registrations_preserving(self, owned: list, preserved: dict) -> None:
+        """Dispose *owned* registrations without dropping another home's provider or runtime.
+
+        Unload callbacks that target an object snapshotted before ``register()``
+        are skipped. After dispose, any of those objects this load replaced are
+        put back. Registrations this load created still run.
+        """
+        provider_ids = frozenset(id(obj) for obj in (preserved.get("providers") or {}).values())
+        runtime_ids = frozenset(id(obj) for obj in (preserved.get("runtimes") or {}).values())
+        tokens: list[tuple] = []
+        providers_mod = sys.modules.get("providers")
+        runtime_mod = sys.modules.get("agent.delegated_runtime")
+        if providers_mod is not None and provider_ids and hasattr(providers_mod, "_UNREGISTER_KEEP"):
+            tokens.append((providers_mod._UNREGISTER_KEEP, providers_mod._UNREGISTER_KEEP.set(provider_ids)))
+        if runtime_mod is not None and runtime_ids and hasattr(runtime_mod, "_UNREGISTER_KEEP"):
+            tokens.append((runtime_mod._UNREGISTER_KEEP, runtime_mod._UNREGISTER_KEEP.set(runtime_ids)))
+        try:
+            self._dispose_registrations(owned)
+        finally:
+            for var, token in reversed(tokens):
+                var.reset(token)
+            _restore_preserved_registrations(preserved)
+
     def _load_plugin(self, manifest: PluginManifest) -> None:
         """Import a plugin module and call its ``register(ctx)`` function."""
         with self._discovery_lock, _plugin_home_scope(self.owner_home):
@@ -614,6 +722,17 @@ class PluginLoaderMixin:
             "Loading plugin '%s' (source=%s, kind=%s, path=%s)",
             plugin_key, manifest.source, manifest.kind, manifest.path,
         )
+        if self._skip_duplicate_plugin(plugin_key):
+            # Launch home already loaded this identity. Do not call register():
+            # a second copy would record an unload that removes the shared provider.
+            logger.info(
+                "Plugin '%s' skipped: duplicate already loaded because launch scope already loaded it",
+                plugin_key,
+            )
+            loaded.load_failed = False
+            loaded.enabled = False
+            self._plugins[plugin_key] = loaded
+            return
         if manifest.portable:
             self._load_portable_plugin(manifest, loaded)
             return
@@ -625,6 +744,7 @@ class PluginLoaderMixin:
             self._plugins[plugin_key] = loaded
             return
         registration_start = len(self._registration_order)
+        preserved: dict = {}
         module_name = self._policy_module_name(manifest)
         self._track_tool_override_policy(manifest, module_name)
         ctx = PluginContext(manifest, self)
@@ -661,6 +781,9 @@ class PluginLoaderMixin:
                 loaded.error = "no register() function"
                 logger.warning("Plugin '%s' has no register() function", manifest.name)
                 return False
+            # Identities another home already owns, before this register() can
+            # replace them or record an unload for them.
+            preserved.update(_capture_shared_registrations())
             register_fn(ctx)
             return True
 
@@ -677,8 +800,12 @@ class PluginLoaderMixin:
             # whole process (and every other plugin's registry) down with it; KeyboardInterrupt still propagates.
             # PluginLoadTimeout lands here as well: the abandoned worker's later registrations are refused
             # by ``ctx``, and whatever it registered before hanging is disposed below.
+            # This manager's ledger only. Skip unloads that would remove a
+            # provider or delegated runtime that existed before register(), then
+            # put back anything this load replaced. Objects this load created
+            # are still disposed.
             owned = [r for r in self._registration_order if r.plugin_key == plugin_key]
-            self._dispose_registrations(owned)
+            self._dispose_registrations_preserving(owned, preserved)
             self._forget_registrations(owned)
             loaded.error = _load_error_text(exc)
             loaded.load_failed = True

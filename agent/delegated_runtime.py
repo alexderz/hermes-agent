@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, fields
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,10 @@ class DelegatedRuntimeSpec:
 
 _LOCK = threading.RLock()
 _REGISTRY: dict[str, DelegatedRuntimeSpec] = {}
+# Object ids a failing plugin load must not unregister (another home already owns them).
+_UNREGISTER_KEEP: ContextVar[frozenset | None] = ContextVar(
+    "_delegated_runtime_unregister_keep", default=None
+)
 _BUILTIN_API_MODES: frozenset[str] = frozenset({"codex_app_server"})
 _CORE_NON_DELEGATED_API_MODES: frozenset[str] = frozenset(
     {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"}
@@ -120,6 +125,28 @@ def _normalize_mode(api_mode: Any) -> Optional[str]:
         return None
     normalized = api_mode.strip().lower()
     return normalized or None
+
+
+def _same_noncallable_spec(existing: DelegatedRuntimeSpec, spec: DelegatedRuntimeSpec) -> bool:
+    """True when the mode and every field that is not a function match.
+
+    A second load of the same plugin builds new function objects, so callable
+    fields are not part of the identity. ``None`` is not callable: a missing
+    callback differs from a function, and any other non-callable difference
+    still conflicts.
+    """
+    for item in fields(existing):
+        left = getattr(existing, item.name)
+        right = getattr(spec, item.name)
+        left_callable = callable(left)
+        right_callable = callable(right)
+        if left_callable or right_callable:
+            if left_callable != right_callable:
+                return False
+            continue
+        if left != right:
+            return False
+    return True
 
 
 def _register_builtin_delegated_runtime(spec: DelegatedRuntimeSpec) -> None:
@@ -155,6 +182,16 @@ def register_delegated_runtime(
     with _LOCK:
         existing = _REGISTRY.get(mode)
         if existing is not None and not replace:
+            # Same mode and the same non-callable fields is the same runtime
+            # loaded again (callables are new objects per load). Leave the
+            # registered object in place. A different non-callable field still
+            # conflicts. ``replace=True`` overwrites either way.
+            if _same_noncallable_spec(existing, spec):
+                logger.debug(
+                    "Delegated runtime %s is already registered with an identical spec",
+                    mode,
+                )
+                return existing
             raise ValueError(f"Delegated runtime {mode!r} is already registered")
         _REGISTRY[mode] = spec
     return spec
@@ -179,6 +216,10 @@ def unregister_delegated_runtime(
         if current is None:
             return False
         if expected is not None and current is not expected:
+            return False
+        keep = _UNREGISTER_KEEP.get()
+        if keep and ((expected is not None and id(expected) in keep) or id(current) in keep):
+            # This runtime belonged to another home before the failing register().
             return False
         del _REGISTRY[mode]
         return True

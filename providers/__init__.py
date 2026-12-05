@@ -102,6 +102,9 @@ class _HomeLayer:
     # ``providers.plugin_reload`` compares and swaps when a plugin is updated (#153300)
     trees: dict[str, tuple[str, str]] = field(default_factory=dict)
     owner: dict[str, str] = field(default_factory=dict)
+    # profile name -> names ``plugins.disabled`` may use for the plugin that published it
+    # (directory, ``model-providers/<dir>``, manifest name). Set when the profile is published.
+    profile_idents: dict[str, frozenset] = field(default_factory=dict)
 
 
 _HOME_LAYERS: dict[str, _HomeLayer] = {}
@@ -111,6 +114,11 @@ _HOME_LAYERS_LOCK = threading.Lock()
 # across the import itself — a thread mid-``import hermes_cli.auth`` (whose import calls
 # ``list_providers()``) would block on it while the scanning thread waits on that module's import lock.
 _REGISTRATION_TARGET: ContextVar[_HomeLayer | None] = ContextVar("_provider_registration_target", default=None)
+# Object ids a failing plugin load must not unregister (another home already owns them).
+_UNREGISTER_KEEP: ContextVar[frozenset | None] = ContextVar("_provider_unregister_keep", default=None)
+# Names ``plugins.disabled`` may use for the plugin currently being published into a home layer.
+_PROFILE_IDENTS: ContextVar[frozenset | None] = ContextVar("_provider_profile_idents", default=None)
+_DROPPING_DISABLED = False
 # Set by :func:`bundled_profiles`: registrations made in this context are collected, nothing else.
 _COLLECT: ContextVar[list | None] = ContextVar("_provider_collect", default=None)
 # Profile names an in-process import may register (None = all). Set while a hosted plugin's
@@ -176,6 +184,8 @@ def register_provider(profile: ProviderProfile) -> None:
         layer.registry[profile.name] = profile
         for alias in profile.aliases:
             layer.aliases[alias] = profile.name
+        idents = _PROFILE_IDENTS.get() or frozenset({profile.name, *(profile.aliases or ())})
+        layer.profile_idents[profile.name] = frozenset(idents)
     else:
         _REGISTRY[profile.name] = profile
         _SOURCES[profile.name] = _current_source or "runtime"
@@ -206,6 +216,10 @@ def unregister_provider(name: str, *, expected: ProviderProfile | None = None) -
 
     current = _REGISTRY.get(name)
     if current is None or (expected is not None and current is not expected):
+        return False
+    keep = _UNREGISTER_KEEP.get()
+    if keep and ((expected is not None and id(expected) in keep) or (expected is None and id(current) in keep)):
+        # This object belonged to another home before the failing register().
         return False
     del _REGISTRY[name]
     _SOURCES.pop(name, None)
@@ -286,6 +300,7 @@ def get_provider_profile(name: str) -> ProviderProfile | None:
         _discover_providers()
     layer, home, key = _bound_home_layer()
     checked = _refresh_home_layer(layer, home, key)
+    _drop_disabled_published(layer)
 
     def lookup(n: str) -> ProviderProfile | None:
         canonical = layer.aliases.get(n) or _ALIASES.get(n, n)
@@ -415,6 +430,57 @@ def profile_for_host(url: str, *, metadata: bool = False) -> ProviderProfile | N
     return found
 
 
+def _disabled_plugin_names() -> set[str]:
+    """``plugins.disabled`` spellings, the same list a home-plugin scan consults."""
+    try:
+        from hermes_cli.plugins_discovery import _get_disabled_plugins
+        return set(_get_disabled_plugins())
+    except Exception:
+        return set()
+
+
+def _drop_disabled_published(layer: _HomeLayer) -> None:
+    """Remove profiles a previous scan published for a plugin that is now disabled.
+
+    ``_import_plugin_dir`` returns without importing when ``_plugin_disabled`` is
+    true, which leaves the last published profile in the layer the picker reads.
+    ``profile_idents`` holds the names ``_plugin_disabled`` compares (directory,
+    ``model-providers/<dir>``, manifest name). Overlap with ``plugins.disabled``
+    unregisters that profile. No second teardown path: this is the layer registry
+    the skipped import would otherwise leave behind.
+    """
+    global _DROPPING_DISABLED
+    if _DROPPING_DISABLED or not layer.profile_idents:
+        return
+    _DROPPING_DISABLED = True
+    try:
+        disabled = _disabled_plugin_names()
+        if disabled:
+            _drop_disabled_published_locked(layer, disabled)
+    finally:
+        _DROPPING_DISABLED = False
+
+
+def _drop_disabled_published_locked(layer: _HomeLayer, disabled: set[str]) -> None:
+    global _PROVIDER_LIST_CACHE, _REGISTRY_GENERATION
+    changed = False
+    for name, idents in list(layer.profile_idents.items()):
+        if not (set(idents) & disabled):
+            continue
+        current = layer.registry.pop(name, None)
+        layer.profile_idents.pop(name, None)
+        layer.owner.pop(name, None)
+        if current is None:
+            continue
+        for alias in list(layer.aliases):
+            if layer.aliases.get(alias) == name:
+                layer.aliases.pop(alias, None)
+        changed = True
+    if changed:
+        _PROVIDER_LIST_CACHE = None
+        _REGISTRY_GENERATION += 1
+
+
 def list_providers() -> list[ProviderProfile]:
     """Return all registered provider profiles (one per canonical name); the bound home's
     ``$HERMES_HOME`` plugins shadow process-wide profiles of the same name."""
@@ -422,6 +488,7 @@ def list_providers() -> list[ProviderProfile]:
     if not _discovered:
         _discover_providers()
     layer = _home_layer()
+    _drop_disabled_published(layer)
     if _PROVIDER_LIST_CACHE is None:
         # Deduplicate: _REGISTRY has canonical names; _ALIASES points to same objects
         seen: set[int] = set()

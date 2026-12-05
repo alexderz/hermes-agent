@@ -147,9 +147,30 @@ class TestRegistry:
         assert is_delegated_runtime("") is False
         assert get_delegated_runtime("unknown_mode") is None
 
-        spec2 = DelegatedRuntimeSpec(api_mode="sample_delegated", run_turn=_dummy_turn)
+        def _other_turn(agent, **kwargs):
+            return _dummy_turn(agent, **kwargs)
+
+        # Different callables, same non-callable fields: a second load is a no-op.
+        spec2 = DelegatedRuntimeSpec(api_mode="sample_delegated", run_turn=_other_turn)
+        assert register_delegated_runtime(spec2) is spec1
+        assert get_delegated_runtime("sample_delegated") is spec1
+
+        # Any non-callable difference still conflicts.
+        spec_conflict = DelegatedRuntimeSpec(
+            api_mode="sample_delegated",
+            run_turn=_other_turn,
+            owns_authoritative_thread=False,
+        )
         with pytest.raises(ValueError, match="already registered"):
-            register_delegated_runtime(spec2)
+            register_delegated_runtime(spec_conflict)
+        close_none = DelegatedRuntimeSpec(
+            api_mode="sample_delegated",
+            run_turn=_other_turn,
+            close_session=lambda agent: None,
+        )
+        with pytest.raises(ValueError, match="already registered"):
+            register_delegated_runtime(close_none)
+
         cleanup_modes(spec2, replace=True)
         assert get_delegated_runtime("sample_delegated") is spec2
 
