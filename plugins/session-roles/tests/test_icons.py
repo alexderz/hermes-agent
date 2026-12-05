@@ -20,6 +20,7 @@ from hermes_plugins.session_roles.icons import (
     MANAGER_PATHS,
     OWNER_PATHS,
     WORKER_PATHS,
+    CHIEF_CIRCLES,
     CHIEF_PATHS,
     IconSpecError,
     clear_icon,
@@ -98,10 +99,12 @@ def test_validator_accepts_palette_geometry_and_rejects_markup():
     assert OWNER_PATHS[0].startswith("M2.2 12.5")
     assert MANAGER_PATHS[0].startswith("M8 1.8")
     assert WORKER_PATHS[0].startswith("M6.8 1.8")
-    assert CHIEF_PATHS[0].startswith("M1.8 4.4H14.2")
+    assert CHIEF_PATHS[0].startswith("M3.6 5H12.4")
+    assert len(CHIEF_PATHS[0]) <= 256
     assert CHIEF_PATHS[0].count("z") == 3
-    assert CHIEF_PATHS[1].endswith("z")
-    assert not CHIEF_PATHS[2].endswith("z")
+    assert CHIEF_PATHS[1] == "M8 5V2.6"
+    assert not CHIEF_PATHS[1].endswith("z")
+    assert CHIEF_CIRCLES == [{"cx": 8.0, "cy": 1.9, "r": 1.0}]
     assert HEX_PATHS[0].startswith("M8 2")
     assert BUILTIN_SPECS["chief"]["color"] == "amber"
     assert BUILTIN_SPECS["chief"]["stroke_width"] == "1.55"

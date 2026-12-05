@@ -230,10 +230,11 @@ const workerPath = renderBadge(workerActive).props.children.props.children.props
 assert(workerPath.props.fill === 'currentColor' && workerPath.props.fillRule === 'evenodd', 'gear evenodd transparent center')
 
 const chiefHead = BUILTIN_ICONS.chief.paths[0]
-const chiefAntenna = BUILTIN_ICONS.chief.paths[1]
-const chiefMouth = BUILTIN_ICONS.chief.paths[2]
+const chiefStem = BUILTIN_ICONS.chief.paths[1]
 assert(BUILTIN_ICONS.chief.color === 'amber' && BUILTIN_ICONS.chief.strokeWidth === '1.55', 'chief amber spec')
-assert((chiefHead.match(/z/gi) || []).length === 3, 'head plus two eye cutouts in one path')
+assert(chiefHead.length <= 256 && (chiefHead.match(/z/gi) || []).length === 3, 'head plus two eye cutouts in one path')
+assert(chiefStem === 'M8 5V2.6', 'antenna stem is a stroke')
+assert(BUILTIN_ICONS.chief.circles.length === 1 && BUILTIN_ICONS.chief.circles[0].r === 1, 'antenna ball circle')
 const chiefState = {
   assignments: {
     root: { role: 'chief', source: 'explicit', invalid_reason: null },
@@ -244,16 +245,23 @@ const chiefState = {
   active_segment_to_root: {},
 }
 const chiefIdleProject = resolveBadge(chiefState, 'root', { dotState: 'idle', projectColor: '#cf2d56' })
-assert(chiefIdleProject.paths[0] === chiefHead && chiefIdleProject.paths[1] === chiefAntenna, 'locked chief geometry')
+assert(chiefIdleProject.paths[0] === chiefHead && chiefIdleProject.paths[1] === chiefStem, 'locked chief geometry')
+assert(chiefIdleProject.circles[0].cx === 8 && chiefIdleProject.circles[0].cy === 1.9, 'locked antenna ball')
 assert(chiefIdleProject.iconColor === '#cf2d56' && !chiefIdleProject.filled, 'idle chief keeps project color')
 const chiefIdleSolo = resolveBadge(chiefState, 'root', { dotState: 'idle', projectColor: null })
 assert(chiefIdleSolo.iconColor === '#f59e0b' && !chiefIdleSolo.filled && chiefIdleSolo.opacity === 0.78, 'standalone chief idles amber')
+const idleNodes = renderBadge(chiefIdleSolo).props.children.props.children.props.children
+assert(idleNodes[2].type === 'circle' && idleNodes[2].props.fill === 'currentColor' && idleNodes[2].props.stroke === 'none', 'idle antenna ball is filled')
 const chiefWorking = resolveBadge(chiefState, 'root', { dotState: 'working', projectColor: null })
 assert(chiefWorking.filled && chiefWorking.iconColor === 'var(--ui-accent)', 'working chief uses accent')
 const chiefPaths = renderBadge(chiefWorking).props.children.props.children.props.children
 assert(chiefPaths[0].props.fill === 'currentColor' && chiefPaths[0].props.fillRule === 'evenodd', 'filled head punches eye holes')
-assert(chiefPaths[1].props.fill === 'currentColor' && chiefPaths[1].props.fillRule === 'evenodd', 'antenna tip fills')
-assert(chiefPaths[2].props.d === chiefMouth && chiefPaths[2].props.fill === undefined, 'mouth stays a stroke')
+assert(chiefPaths[1].props.d === chiefStem && chiefPaths[1].props.fill === undefined, 'antenna stem stays a stroke')
+assert(chiefPaths[2].type === 'circle' && chiefPaths[2].props.fill === 'currentColor' && chiefPaths[2].props.stroke === 'none', 'working antenna ball is filled')
+const chiefStalled = resolveBadge(chiefState, 'root', { dotState: 'stalled', projectColor: null })
+assert(chiefStalled.hubHollow && !chiefStalled.filled, 'stalled chief is hollow')
+const stalledBall = renderBadge(chiefStalled).props.children.props.children.props.children[2]
+assert(stalledBall.type === 'circle' && stalledBall.props.fill === 'none' && stalledBall.props.strokeWidth === '1.3', 'stalled antenna ball is a stroke')
 const chiefNeeds = resolveBadge(chiefState, 'root', { dotState: 'needs-input', projectColor: null })
 assert(chiefNeeds.filled && chiefNeeds.iconColor === 'var(--color-amber-500, #f59e0b)', 'needs-input chief stays status amber')
 chiefState.roles[0].icon = {
