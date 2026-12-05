@@ -2755,16 +2755,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return err
         sessions = (store := self._store_beside(await self._ensure_store_async())).aio.sessions
         fork_id = str(body.get("id") or body.get("session_id") or f"api_{int(time.time())}_{uuid.uuid4().hex[:8]}").strip()
-        if not fork_id or re.search(r'[\r\n\x00]', fork_id):
+        from gateway.session import _is_path_unsafe
+        if not fork_id or re.search(r'[\r\n\x00]', fork_id) or _is_path_unsafe(fork_id):
             return _error_response("Invalid session ID", 400, code="invalid_session_id")
+        if len(fork_id) > self._MAX_SESSION_HEADER_LEN:
+            return _error_response("Session ID too long", 400, code="invalid_session_id")
         if await sessions.get(fork_id) is not None:
             return _error_response(f"Session already exists: {fork_id}", 409, code="session_exists")
 
-        # CLI /branch semantics: create the child, then end the original as branched (child first, so
-        # a failed create never leaves the source ended with no fork, #11030).
-        # ``_branched_from`` is the durable branch marker (same as CLI /branch): with the child created
-        # first, the timestamp fallback in _BRANCH_CHILD_SQL (child.started_at >= parent.ended_at) no
-        # longer holds, and an unmarked child would vanish from default session listings.
         from gateway.platforms.api_server_fork import create_forked_session
         await create_forked_session(self, sessions, store, source, source_id, fork_id)
         await sessions.end(source_id, "branched")

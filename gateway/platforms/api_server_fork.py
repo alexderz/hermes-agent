@@ -10,7 +10,13 @@ logger = logging.getLogger(__name__)
 
 
 async def create_forked_session(adapter, sessions, store, source, source_id, fork_id) -> None:
-    """Create the child row, merging a runtime fork patch when the source is delegated."""
+    """Create the child row, merging a runtime fork patch when the source is delegated.
+
+    Callers validate ``fork_id`` before this runs. The child row is created
+    before the source is ended, so a failed create never leaves the source
+    ended with no fork. The branch marker is written on the child row; a
+    timestamp fallback is not enough to keep the fork listable.
+    """
     from persistence.conversation.sessions import NewSession, SessionLineageKind
 
     patch = await fork_patch_for_source(source, source_id, fork_id, store)

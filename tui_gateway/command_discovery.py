@@ -325,6 +325,8 @@ def slash_completions(text: str = "", scope=None) -> dict:
 
 
 _RUNTIME_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_RUNTIME_DESCRIPTION_MAX = 200
+_RUNTIME_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def query_runtime_commands(agent, taken: set[str] | None = None) -> list[tuple[str, str]]:
@@ -338,7 +340,9 @@ def resolve_runtime_commands(agent, *, builtin_names=None, skill_names=None) -> 
     Callers must already be inside the session profile and workspace scope.
     ``builtin_names`` and ``skill_names`` are extra blocked slugs. The helper
     also blocks built-ins, aliases, retired commands, quick and plugin commands,
-    and skills visible in the current scope. Invalid slugs are dropped.
+    and skills visible in the current scope. Invalid slugs are dropped. If any
+    collision source cannot be read, return ``[]``: an incomplete block list
+    must not publish a slug that might collide.
     """
     if agent is None:
         return []
@@ -352,12 +356,21 @@ def resolve_runtime_commands(agent, *, builtin_names=None, skill_names=None) -> 
     except Exception:
         logger.warning("delegated runtime list_commands failed", exc_info=True)
         return []
-    return _keep_runtime_commands(raw, _collision_slugs(builtin_names, skill_names))
+    blocked = _collision_slugs(builtin_names, skill_names)
+    if blocked is None:
+        return []
+    return _keep_runtime_commands(raw, blocked)
 
 
 def sanitize_runtime_commands(raw, *, taken: set[str]) -> list[tuple[str, str]]:
-    """Keep valid slash slugs that do not collide with ``taken`` or known commands."""
-    return _keep_runtime_commands(raw, _collision_slugs(taken, set()))
+    """Keep valid slash slugs that do not collide with ``taken`` or known commands.
+
+    A collision source that raises yields ``[]`` rather than an incomplete block list.
+    """
+    blocked = _collision_slugs(taken, set())
+    if blocked is None:
+        return []
+    return _keep_runtime_commands(raw, blocked)
 
 
 def _keep_runtime_commands(raw, blocked: set[str]) -> list[tuple[str, str]]:
@@ -391,12 +404,22 @@ def _runtime_item(item) -> tuple[str | None, str]:
     slug = str(item.get("name") or "").strip().lstrip("/").lower()
     if not _RUNTIME_SLUG.fullmatch(slug):
         return None, ""
-    return slug, str(item.get("description") or "Runtime command")
+    return slug, _runtime_description(item.get("description"))
 
 
-def _collision_slugs(builtin_names, skill_names) -> set[str]:
-    """Built-ins, aliases, retired, quick, plugin, and skill slugs, plus caller extras."""
+def _runtime_description(value) -> str:
+    """Drop C0/C1 controls (including ESC and OSC) and cap the blurb."""
+    cleaned = " ".join(_RUNTIME_CONTROL_CHARS.sub(" ", str(value or "Runtime command")).split())
+    if len(cleaned) > _RUNTIME_DESCRIPTION_MAX:
+        cleaned = cleaned[:_RUNTIME_DESCRIPTION_MAX].rstrip()
+    return cleaned or "Runtime command"
+
+
+def _collision_slugs(builtin_names, skill_names) -> set[str] | None:
+    """Blocked slugs, or None when a source failed and the set would be incomplete."""
     blocked = _blocked_slugs()
+    if blocked is None:
+        return None
     blocked.update(_normalize_slugs(builtin_names))
     blocked.update(_normalize_slugs(skill_names))
     blocked.update(item[0].lstrip("/").lower() for item in (*_TUI_EXTRA, *_SLASH_EXTRAS))
@@ -408,6 +431,7 @@ def _collision_slugs(builtin_names, skill_names) -> set[str]:
             blocked.update(str(name).lstrip("/").lower() for name in quick)
     except Exception:
         logger.debug("quick command lookup failed", exc_info=True)
+        return None
     try:
         from hermes_cli.plugins import get_plugin_commands
 
@@ -415,6 +439,7 @@ def _collision_slugs(builtin_names, skill_names) -> set[str]:
         blocked.update(str(name).lstrip("/").lower() for name in plugins)
     except Exception:
         logger.debug("plugin command lookup failed", exc_info=True)
+        return None
     return blocked
 
 
@@ -424,7 +449,8 @@ def _normalize_slugs(names) -> set[str]:
     return {str(name).strip().lstrip("/").lower() for name in names if str(name).strip()}
 
 
-def _blocked_slugs() -> set[str]:
+def _blocked_slugs() -> set[str] | None:
+    """Built-in, retired, and skill slugs, or None when one of those sources raises."""
     blocked: set[str] = set()
     try:
         from hermes_cli.commands import COMMAND_REGISTRY, retired_command
@@ -436,18 +462,21 @@ def _blocked_slugs() -> set[str]:
                 blocked.add(cmd.name.lower())
     except Exception:
         logger.debug("built-in command lookup failed", exc_info=True)
+        return None
     try:
         from hermes_cli.commands import retired_command_notices
 
         blocked.update(str(name).lstrip("/").lower() for name in retired_command_notices())
     except Exception:
         logger.debug("retired command lookup failed", exc_info=True)
+        return None
     try:
         from agent.skill_commands import get_interactive_skill_commands
 
         blocked.update(str(key).lstrip("/").lower() for key in get_interactive_skill_commands())
     except Exception:
         logger.debug("skill command lookup failed", exc_info=True)
+        return None
     return blocked
 
 

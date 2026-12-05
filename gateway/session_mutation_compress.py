@@ -368,9 +368,11 @@ def _ambiguous_delegated_compact(*, headline=None):
 def _reserve_delegated_compact(store, session_id, request_id):
     """Persist this request_id in the ledger before the external compact.
 
-    Returns False when *request_id* is already reserved: the caller must not
-    call ``compact_session``. Returns True only after the new entry is durable
-    against the latest ledger. Returns None when the write cannot be confirmed.
+    Returns False when *request_id* is already reserved, or when a new id would
+    grow the unresolved ledger past ``_MAX_DELEGATED_COMPACT_RESERVATIONS``.
+    The caller must not call ``compact_session``. Existing unresolved ids are
+    never evicted. Returns True only after the new entry is durable against
+    the latest ledger. Returns None when the write cannot be confirmed.
 
     A SQLite store claims the id inside one ``BEGIN IMMEDIATE`` transaction
     (``reserve_delegated_compact``). The write lock is held before the ledger
@@ -425,7 +427,8 @@ async def _run_delegated_compact(authority, live, request, snapshot, policy, sto
             logger.warning('delegated compact reservation failed', exc_info=True)
             return _ambiguous_delegated_compact()
         if state is False:
-            logger.warning('refusing repeated delegated compact for an unfinished request')
+            logger.warning(
+                'refusing delegated compact: request is unfinished or the reservation ledger is full')
             return _ambiguous_delegated_compact()
         if state is not True:
             logger.warning('delegated compact reservation was not durable')

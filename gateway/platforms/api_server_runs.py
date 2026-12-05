@@ -416,6 +416,17 @@ def _make_run_event_callback(self, run_id: str, loop: asyncio.AbstractEventLoop,
             if event_type == "tool.completed":
                 event_fields["preview"] = _tool_completed_preview(
                     kwargs.get("result"), redact_sensitive_text)
+            elif event_type == "tool.progress":
+                # The progress blurb arrives as ``preview`` and sometimes ``message``.
+                # Same forced redaction as the neighboring public-stream fields, before publish.
+                if preview is not None:
+                    event_fields["preview"] = redact_sensitive_text(str(preview), force=True)
+                message = kwargs.get("message")
+                if message is not None:
+                    redacted = redact_sensitive_text(str(message), force=True)
+                    event_fields["message"] = redacted
+                    if preview is None:
+                        event_fields["preview"] = redacted
             _push(_run_event(run_id, event_type, **event_fields))
         elif event_type in {"subagent.start", "subagent.complete"}:
             event = _run_event(run_id, event_type)

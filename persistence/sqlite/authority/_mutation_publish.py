@@ -84,6 +84,18 @@ def _delegated_compress_receipt(holder, conn, session_id, prepared):
 
 DELEGATED_COMPACT_PENDING = '_delegated_compact_pending'
 DELEGATED_COMPACT_RESERVATIONS = '_delegated_compact_reservations'
+# Distinct unresolved request ids. A new id past this cap is refused; existing ids stay.
+_MAX_DELEGATED_COMPACT_RESERVATIONS = 128
+
+
+def _ledger_can_add(ledger, request_id) -> bool:
+    """False when *request_id* is reserved, or a new id would pass the unresolved cap.
+
+    Callers must not evict or overwrite an existing unresolved id to make room.
+    """
+    if request_id in ledger:
+        return False
+    return len(ledger) < _MAX_DELEGATED_COMPACT_RESERVATIONS
 
 
 def delegated_compact_ledger(config):
@@ -267,7 +279,7 @@ def _reserve_on_connection(conn, session_id, request_id):
     if config is None:
         raise LookupError(session_id)
     ledger = delegated_compact_ledger(config)
-    if request_id in ledger:
+    if not _ledger_can_add(ledger, request_id):
         return False
     ledger[request_id] = {'status': 'pending'}
     config[DELEGATED_COMPACT_RESERVATIONS] = {
@@ -332,7 +344,7 @@ def _fallback_reserve(store, session_id, request_id):
         if config is None:
             raise LookupError(session_id)
         ledger = delegated_compact_ledger(config)
-        if request_id in ledger:
+        if not _ledger_can_add(ledger, request_id):
             return False
         prior = set(ledger)
         ledger[request_id] = {'status': 'pending'}
@@ -374,7 +386,9 @@ def reserve_delegated_compact(store, session_id, request_id):
     write lock is held before ``model_config`` is read, the id is added only
     when it is absent, and every other ledger entry is written back. A second
     connection, thread, or process cannot overwrite that claim. False means
-    the id was already reserved and the row was not modified.
+    the id was already reserved, or a new id would grow the unresolved ledger
+    past ``_MAX_DELEGATED_COMPACT_RESERVATIONS``. The row is not modified, and
+    no existing unresolved id is evicted or overwritten.
 
     Non-SQLite fakes (``get`` / ``get_model_config_value`` plus
     ``patch_model_config``, no SQLite connection) take the module lock instead.

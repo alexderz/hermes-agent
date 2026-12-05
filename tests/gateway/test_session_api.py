@@ -177,6 +177,49 @@ async def test_forked_session_stays_listable_and_parent_survives_failed_fork(ada
 
 
 @pytest.mark.asyncio
+async def test_unsafe_fork_ids_are_rejected_before_fork_session(adapter, session_db):
+    """Path-unsafe and oversized fork ids never reach a delegated fork_session."""
+    from agent.delegated_runtime import (
+        DelegatedRuntimeSpec, register_delegated_runtime, unregister_delegated_runtime,
+    )
+
+    calls = []
+
+    def fork_session(**kwargs):
+        calls.append(kwargs.get("child_session_id"))
+        return {"thread": "ok"}
+
+    spec = DelegatedRuntimeSpec(
+        api_mode="fork_id_probe", run_turn=lambda *_a, **_k: {}, fork_session=fork_session)
+    register_delegated_runtime(spec)
+    try:
+        seed_session(
+            session_db, "parent", "api_server", model_config={"api_mode": "fork_id_probe"})
+        app = _create_session_app(adapter)
+        oversized = "a" * (adapter._MAX_SESSION_HEADER_LEN + 1)
+        async with TestClient(TestServer(app)) as cli:
+            for fork_id, message in (
+                ("../evil", "Invalid session ID"),
+                ("a/b", "Invalid session ID"),
+                (oversized, "Session ID too long"),
+            ):
+                resp = await cli.post("/api/sessions/parent/fork", json={"id": fork_id})
+                body = await resp.json()
+                assert resp.status == 400, fork_id
+                assert body["error"]["code"] == "invalid_session_id"
+                assert body["error"]["message"] == message
+            assert calls == []
+            listed = await (await cli.get("/api/sessions")).json()
+            assert {row["id"] for row in listed["data"]} == {"parent"}
+
+            ok = await cli.post("/api/sessions/parent/fork", json={"id": "fork-child"})
+            assert ok.status == 201
+        assert calls == ["fork-child"]
+    finally:
+        unregister_delegated_runtime("fork_id_probe", expected=spec)
+
+
+@pytest.mark.asyncio
 async def test_list_sessions_resurrects_bot_chat_off_the_event_loop(adapter, session_db, monkeypatch):
     """Canonical Bot Chat recovery must not run SQLite work in the HTTP loop."""
     session_id = seed_session(session_db, "archived-bot-chat", "gateway_botmode")
