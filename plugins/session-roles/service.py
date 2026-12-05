@@ -6,6 +6,12 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from hermes_constants import (
+    get_hermes_home,
+    reset_hermes_home_override,
+    set_hermes_home_override,
+)
+
 from .events import emit_assignments, emit_roles
 from .icons import (
     BUILTIN_ROLES,
@@ -233,7 +239,7 @@ def empty_list_message() -> str:
     return f"No roles defined yet in {display_roles_dir()}."
 
 
-def build_state() -> dict[str, Any]:
+def _build_single_home_state() -> dict[str, Any]:
     roles = []
     for inspection in list_roles():
         roles.append(
@@ -290,3 +296,115 @@ def build_state() -> dict[str, Any]:
         "roles": roles,
         "active_segment_to_root": segments,
     }
+
+
+def _multiplex_profiles_enabled() -> bool:
+    """True only when this home's config.yaml sets ``gateway.multiplex_profiles``.
+
+    The merged loader defaults that key to true. An unset file must stay off, or a
+    standalone home would badge every sibling. Any read or shape error is off.
+    """
+    try:
+        from hermes_yaml import safe_load
+
+        path = get_hermes_home() / "config.yaml"
+        if not path.is_file():
+            return False
+        loaded = safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        logger.debug("session-roles multiplex flag unreadable", exc_info=True)
+        return False
+    if not isinstance(loaded, dict):
+        return False
+    gateway = loaded.get("gateway") or {}
+    if not isinstance(gateway, dict):
+        return False
+    return bool(gateway.get("multiplex_profiles", False))
+
+
+def _sibling_icon(sib_icons: dict[str, Any], role: Any) -> Any:
+    if not isinstance(role, str) or not role:
+        return None
+    icon = sib_icons.get(role)
+    if icon:
+        return icon
+    return public_icon(role)
+
+
+def _absorb_sibling(
+    assignments: dict[str, Any],
+    segments: dict[str, Any],
+    profile_name: str,
+    sib: dict[str, Any],
+) -> None:
+    roles = sib.get("roles") or []
+    sib_icons = {
+        role["name"]: role["icon"]
+        for role in roles
+        if isinstance(role, dict) and role.get("name") and role.get("icon")
+    }
+    for cid, entry in (sib.get("assignments") or {}).items():
+        if cid in assignments or not isinstance(entry, dict):
+            continue
+        copied = dict(entry)
+        copied["icon"] = _sibling_icon(sib_icons, entry.get("role"))
+        copied["profile"] = profile_name
+        assignments[cid] = copied
+    for seg, root in (sib.get("active_segment_to_root") or {}).items():
+        if seg not in segments:
+            segments[seg] = root
+
+
+def _merge_sibling_profile_states(state: dict[str, Any]) -> None:
+    """Copy sibling assignments into ``state`` without touching this home's roles.
+
+    Each copied row keeps the sibling profile's resolved icon, so a shared role
+    name cannot pick up the launch profile's color.
+    """
+    if not _multiplex_profiles_enabled():
+        return
+    profiles_dir = get_hermes_home() / "profiles"
+    if not profiles_dir.is_dir():
+        return
+    assignments = state.setdefault("assignments", {})
+    segments = state.setdefault("active_segment_to_root", {})
+    if not isinstance(assignments, dict) or not isinstance(segments, dict):
+        return
+    try:
+        children = sorted(profiles_dir.iterdir(), key=lambda path: path.name)
+    except OSError:
+        logger.debug("session-roles sibling profile scan failed", exc_info=True)
+        return
+    for prof_dir in children:
+        if prof_dir.is_symlink() or not prof_dir.is_dir():
+            continue
+        marker = prof_dir / "plugin-data" / "session-roles" / "assignments.json"
+        try:
+            if not marker.is_file():
+                continue
+        except OSError:
+            logger.debug(
+                "session-roles sibling profile skipped: %s",
+                prof_dir.name,
+                exc_info=True,
+            )
+            continue
+        try:
+            token = set_hermes_home_override(str(prof_dir))
+            try:
+                sibling = _build_single_home_state()
+                _absorb_sibling(assignments, segments, prof_dir.name, sibling)
+            finally:
+                reset_hermes_home_override(token)
+        except Exception:
+            logger.debug(
+                "session-roles sibling profile skipped: %s",
+                prof_dir.name,
+                exc_info=True,
+            )
+
+
+def build_state() -> dict[str, Any]:
+    state = _build_single_home_state()
+    _merge_sibling_profile_states(state)
+    return state

@@ -182,7 +182,9 @@ export function resolveBadge(state, sessionId, options) {
   const entry = lookupAssignment(state, sessionId)
   if (!entry || !entry.role) return null
   const name = String(entry.role)
-  const icon = roleIcon(state, name)
+  // A multiplexed sibling row carries its own profile's icon. Launch rows do not,
+  // and keep resolving through this home's role list.
+  const icon = entry.icon || roleIcon(state, name)
   const opts = options || {}
   const statusLabel = opts.statusLabel ? String(opts.statusLabel) : ''
   if (entry.invalid_reason) {

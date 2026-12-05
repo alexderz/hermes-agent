@@ -352,4 +352,46 @@ const legacySlots = []
 legacyPlugin.register({ onEvent() {}, register(slot) { legacySlots.push(slot) } })
 assert(legacySlots[0].area === 'sessionRow.leading', 'legacy host falls back to leading area')
 
+const multiplexState = {
+  assignments: {
+    primary: { role: 'chief', source: 'explicit', invalid_reason: null },
+    sibling: {
+      role: 'chief',
+      source: 'explicit',
+      invalid_reason: null,
+      profile: 'peer',
+      icon: { source: 'custom', paths: ['M1 1h4z'], circles: [], color: 'teal' },
+    },
+    builtinPeer: {
+      role: 'chief',
+      source: 'explicit',
+      invalid_reason: null,
+      profile: 'peer',
+      icon: { source: 'builtin', paths: ['M9 9h2z'], circles: [], color: 'rose' },
+    },
+    fallbackPeer: {
+      role: 'reviewer',
+      source: 'explicit',
+      invalid_reason: null,
+      profile: 'peer',
+      icon: { source: 'fallback', paths: ['M9 9h2z'], circles: [], color: 'rose' },
+    },
+  },
+  roles: [
+    { name: 'chief', icon: { source: 'custom', paths: ['M2 2h4z'], circles: [], color: 'amethyst' } },
+    { name: 'reviewer', icon: { source: 'custom', paths: ['M3 3h4z'], circles: [], color: 'rose' } },
+  ],
+  active_segment_to_root: { siblingTip: 'sibling' },
+}
+const primaryChief = resolveBadge(multiplexState, 'primary', { dotState: 'idle', projectColor: null })
+assert(primaryChief.paths[0] === 'M2 2h4z' && primaryChief.iconColor === '#c084fc', 'primary chief uses launch role color')
+const siblingChief = resolveBadge(multiplexState, 'sibling', { dotState: 'idle', projectColor: null })
+assert(siblingChief.paths[0] === 'M1 1h4z' && siblingChief.iconColor === '#2dd4bf', 'sibling chief uses its own custom icon')
+const siblingViaTip = resolveBadge(multiplexState, 'siblingTip', { dotState: 'idle', projectColor: null })
+assert(siblingViaTip.iconColor === '#2dd4bf', 'sibling segment uses the carried icon')
+const builtinPeer = resolveBadge(multiplexState, 'builtinPeer', { dotState: 'idle', projectColor: null })
+assert(builtinPeer.paths[0] === chiefHouse && builtinPeer.iconColor === '#f59e0b', 'builtin sibling icon stays the locked chief')
+const fallbackPeer = resolveBadge(multiplexState, 'fallbackPeer', { dotState: 'idle', projectColor: null })
+assert(fallbackPeer.paths[0] === HEXAGON.paths[0] && fallbackPeer.iconColor === '#38bdf8', 'fallback sibling icon does not use loose geometry')
+
 console.log('desktop plugin checks passed')
