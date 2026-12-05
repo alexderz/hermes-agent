@@ -154,7 +154,7 @@ const PLUGIN_DECISIONS_KEY = 'hermes.desktop.pluginDecisions.v2'
 beforeEach(() => {
   vi.useFakeTimers()
   vi.clearAllMocks()
-  window.localStorage.removeItem(PLUGIN_DECISIONS_KEY)
+  window.localStorage.setItem(PLUGIN_DECISIONS_KEY, JSON.stringify({ 'hermes-bots': true }))
   hostMock.onEvent = vi.fn(() => vi.fn())
   hostMock.profileRoutes = vi.fn(async () => [route('a'), route('b')])
   hostMock.requestProfile = vi.fn(async () => ({}))
@@ -344,6 +344,40 @@ describe('the 30s drain does not open a gateway socket with nothing to deliver (
     await pushAndSettle(1, { connectionId: 'a' })
 
     expect(calls.filter(call => call.method === 'bot_relay.outbox.drain').map(call => call.connectionId)).toEqual(['a'])
+
+    stopBotRelay()
+  })
+
+  it('does not dial when Bot Mode is absent from pluginDecisions (default-off), and runs once explicitly enabled', async () => {
+    window.localStorage.removeItem(PLUGIN_DECISIONS_KEY)
+
+    const calls = respondWith(call => {
+      if (call.method === 'profiles.list') {
+        return { profiles: [{ name: call.connectionId === 'a' ? 'default' : 'ops' }] }
+      }
+
+      if (call.method === 'bot_relay.outbox.drain') {
+        return { envelopes: [] }
+      }
+
+      return {}
+    })
+
+    const { startBotRelay, stopBotRelay } = await loadRelay()
+
+    startBotRelay()
+    await vi.advanceTimersByTimeAsync(0)
+    await pushAndSettle(1, { connectionId: 'a' })
+    await vi.advanceTimersByTimeAsync(RELAY_DRAIN_INTERVAL_MS)
+
+    expect(calls).toHaveLength(0)
+
+    window.localStorage.setItem(PLUGIN_DECISIONS_KEY, JSON.stringify({ 'hermes-bots': true }))
+    await pushAndSettle(1, { connectionId: 'a' })
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(calls.filter(call => call.method === 'bot_relay.outbox.drain').map(call => call.connectionId)).toEqual(['a'])
+    expect(calls.filter(call => call.method === 'bot_relay.roster.sync')).toHaveLength(2)
 
     stopBotRelay()
   })

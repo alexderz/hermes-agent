@@ -106,7 +106,7 @@ const routesWithOutboxWork = new Set<string>()
 function relayBotModeOn(): boolean {
   const decisions = host.pluginDecisions?.get() ?? {}
 
-  return ID in decisions ? Boolean(decisions[ID]) : true
+  return ID in decisions ? Boolean(decisions[ID]) : false
 }
 
 function noteRelayOutboxWork(event?: { connectionId?: string }) {
