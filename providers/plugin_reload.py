@@ -296,6 +296,10 @@ def _publish(layer, base_name: str, module_name: str, fingerprint: str, staging,
         for name in previous - staging.registry.keys():
             layer.registry.pop(name, None)
             del layer.owner[name]
+            layer.profile_idents.pop(name, None)
+        for name, idents in staging.profile_idents.items():
+            if layer.owner.get(name) == base_name:
+                layer.profile_idents[name] = idents
         live = layer.trees.get(base_name)
         if live is not None:
             layer.hosted.discard(live[1])

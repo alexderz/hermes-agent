@@ -666,15 +666,19 @@ class PluginLoaderMixin:
         for warning in validate_config_schema(plugin_id, manifest.config_schema, settings):
             logger.warning("Plugin %s config: %s", plugin_id, warning)
 
-    def _skip_duplicate_plugin(self, plugin_key: str) -> bool:
-        """True when a non-launch home must not call ``register()`` for *plugin_key*.
+    def _skip_duplicate_plugin(self, manifest: PluginManifest) -> bool:
+        """True when a non-launch home must not call ``register()`` for *manifest*.
 
-        Launch scope is ``hermes_home_key(get_process_hermes_home())``. If this
-        manager is not that home and another manager already has the plugin
-        enabled, the launch copy wins and this load is skipped.
+        Launch scope is ``hermes_home_key(get_process_hermes_home())`` and always
+        loads. Any other home skips a bundled plugin (launch owns those) and a
+        user plugin the launch home also has installed, even if launch has not
+        loaded it yet. A plugin only the other home has installed still loads.
         """
         if self.scope_key == hermes_home_key(get_process_hermes_home()):
             return False
+        if manifest.source == "bundled":
+            return True
+        plugin_key = manifest_key(manifest)
         from hermes_cli.plugins import _plugin_managers_by_home
 
         for manager in _plugin_managers_by_home.values():
@@ -683,7 +687,13 @@ class PluginLoaderMixin:
             loaded = manager._plugins.get(plugin_key)
             if loaded is not None and loaded.enabled and not loaded.load_failed:
                 return True
-        return False
+        launch_plugins = Path(hermes_home_key(get_process_hermes_home())) / "plugins"
+        names = [manifest.name]
+        if manifest.key:
+            names.append(manifest.key)
+        if manifest.path:
+            names.append(Path(manifest.path).name)
+        return any((launch_plugins / name).is_dir() for name in names if name)
 
     def _dispose_registrations_preserving(self, owned: list, preserved: dict) -> None:
         """Dispose *owned* registrations without dropping another home's provider or runtime.
@@ -722,7 +732,7 @@ class PluginLoaderMixin:
             "Loading plugin '%s' (source=%s, kind=%s, path=%s)",
             plugin_key, manifest.source, manifest.kind, manifest.path,
         )
-        if self._skip_duplicate_plugin(plugin_key):
+        if self._skip_duplicate_plugin(manifest):
             # Launch home already loaded this identity. Do not call register():
             # a second copy would record an unload that removes the shared provider.
             logger.info(

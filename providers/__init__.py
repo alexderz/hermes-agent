@@ -775,6 +775,24 @@ def _user_module_name(plugin_dir: Path, home_key: str) -> str:
     return f"_hermes_user_provider_{digest}_{plugin_dir.name.replace('-', '_')}"
 
 
+def _disabled_name_set(plugin_dir: Path) -> frozenset:
+    """Names ``plugins.disabled`` may use for this directory, matching ``_plugin_disabled``."""
+    manifest_name = _manifest_field(plugin_dir, "name") or plugin_dir.name
+    return frozenset({plugin_dir.name, f"model-providers/{plugin_dir.name}", manifest_name})
+
+
+def _retire_disabled_provider(names: frozenset) -> None:
+    """Drop a profile this directory already published, including one stored under its own name only."""
+    layer = _REGISTRATION_TARGET.get()
+    if layer is None:
+        return
+    for profile_name in list(layer.registry):
+        idents = set(layer.profile_idents.get(profile_name, ())) | {profile_name}
+        if idents & set(names):
+            layer.profile_idents[profile_name] = names
+    _drop_disabled_published(layer)
+
+
 def _import_plugin_dir(plugin_dir: Path, source: str, *, home_key: str = "") -> None:
     """Import a single plugin directory so it self-registers.
 
@@ -782,17 +800,23 @@ def _import_plugin_dir(plugin_dir: Path, source: str, *, home_key: str = "") -> 
     """
     if not (plugin_dir / "__init__.py").exists():
         return
-    if source != "bundled" and _plugin_disabled(plugin_dir):
-        logger.debug("Skipping disabled provider plugin %s (plugins.disabled)", plugin_dir.name)
-        return
-    if source != "bundled" and _plugin_recalled(plugin_dir):
-        return
-    if source == "bundled":
-        # A stable import path (``plugins.model_providers.<name>``) so relative imports work.
-        _exec_plugin_module(plugin_dir, source, f"plugins.model_providers.{plugin_dir.name.replace('-', '_')}")
-        return
-    # User plugins load under a per-home module name so profiles don't alias each other.
-    _import_user_plugin_dir(plugin_dir, source, _user_module_name(plugin_dir, home_key))
+    names = _disabled_name_set(plugin_dir)
+    ident_token = _PROFILE_IDENTS.set(names)
+    try:
+        if source != "bundled" and _plugin_disabled(plugin_dir):
+            _retire_disabled_provider(names)
+            logger.debug("Skipping disabled provider plugin %s (plugins.disabled)", plugin_dir.name)
+            return
+        if source != "bundled" and _plugin_recalled(plugin_dir):
+            return
+        if source == "bundled":
+            # A stable import path (``plugins.model_providers.<name>``) so relative imports work.
+            _exec_plugin_module(plugin_dir, source, f"plugins.model_providers.{plugin_dir.name.replace('-', '_')}")
+            return
+        # User plugins load under a per-home module name so profiles don't alias each other.
+        _import_user_plugin_dir(plugin_dir, source, _user_module_name(plugin_dir, home_key))
+    finally:
+        _PROFILE_IDENTS.reset(ident_token)
 
 
 def _import_user_plugin_dir(plugin_dir: Path, source: str, module_name: str) -> None:

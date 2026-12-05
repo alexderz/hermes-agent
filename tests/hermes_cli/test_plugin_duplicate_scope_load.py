@@ -175,6 +175,56 @@ def test_failed_second_scope_keeps_the_first_provider(two_homes, monkeypatch):
     assert runtime.run_turn(None)["final_response"] == "launch"
 
 
+def test_non_launch_skips_bundled_before_launch_loads(two_homes, caplog, monkeypatch):
+    from hermes_cli.plugins_manifest import PluginManifest
+
+    launch, other = two_homes
+    launch_manager, other_manager = _bind_managers(launch, other, monkeypatch)
+    missing = other / "plugins" / "not-here"
+    bundled = PluginManifest(
+        name="not-here", source="bundled", path=str(missing), key="not-here",
+    )
+    with caplog.at_level(logging.INFO, logger="hermes_cli.plugins"):
+        other_manager._load_plugin(bundled)
+    skipped = other_manager._plugins["not-here"]
+    assert skipped.enabled is False and skipped.load_failed is False
+    assert any(
+        "not-here" in rec.message and "duplicate" in rec.message and "launch scope" in rec.message
+        for rec in caplog.records
+    )
+    _write_plugin(launch, description="launch", fail=False)
+    launch_manager._load_plugin(_manifest(launch))
+    profile = get_provider_profile("scope-demo")
+    assert profile is not None and profile.description == "launch"
+
+
+def test_import_records_disabled_names(tmp_path, monkeypatch):
+    import providers
+
+    home = tmp_path / "launch"
+    home.mkdir()
+    _write_plugin(home, description="launch", fail=False)
+    plugin_dir = home / "plugins" / "scope-demo"
+    seen = {}
+
+    def capture(plugin_dir, source, module_name):
+        seen["idents"] = providers._PROFILE_IDENTS.get()
+
+    monkeypatch.setattr(providers, "_import_user_plugin_dir", capture)
+    providers._import_plugin_dir(plugin_dir, "user", home_key=hermes_home_key(home))
+    assert seen["idents"] is not None
+    assert "model-providers/scope-demo" in seen["idents"]
+
+    layer = providers._HomeLayer()
+    staging = providers._HomeLayer()
+    staging.registry["scope-demo"] = ProviderProfile(name="scope-demo", description="launch")
+    staging.profile_idents["scope-demo"] = seen["idents"]
+    from providers.plugin_reload import _publish
+
+    _publish(layer, "scope-demo", "mod", "fp", staging, replacing=False)
+    assert layer.profile_idents["scope-demo"] == seen["idents"]
+
+
 def test_disabling_a_provider_plugin_drops_it_from_the_picker(tmp_path, monkeypatch):
     """A disabled provider leaves the layer the model picker reads, in this process."""
     launch = tmp_path / "launch"
