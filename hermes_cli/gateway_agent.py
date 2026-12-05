@@ -638,9 +638,10 @@ class GatewayAgent:
         """Main's manual ``/compress`` seam (``compress_now``) as ``session.mutate compress``: the
         gateway summarizes and commits; the returned transcript is the gateway's compacted history.
         ``verbatim_tail`` rows are stamped as stored, so ``compress_now`` does not rejoin them.
-        The gateway's own report (``summary``: flags and note (with the reason)) is kept for ``compress_now``;
-        a ``noop`` answer (a failed summary or nothing removable) committed nothing, so the history,
-        the tail and the compression count stay as they were."""
+        The gateway's own report (``summary``: flags and note (with the reason)) is kept for ``compress_now``.
+        ``noop``, ``delegated``, ``aborted`` and ``failed`` committed no transcript write, so the
+        history and the tail persistence markers stay as they were. Only a completed native compact
+        (``delegated`` and ``compacted``) advances the compression count."""
         from agent.context_compressor import _DB_PERSISTED_MARKER
         from agent.conversation_compression import COMPACTION_STATUS
         from hermes_cli.gateway_client import COMPRESS_RPC_TIMEOUT
@@ -659,7 +660,12 @@ class GatewayAgent:
                                       operation="compress", payload=payload) or {}
         if isinstance(result.get("summary"), dict):
             self.compression_summary = result["summary"]
-        if result.get("status") == "noop":
+        status = result.get("status")
+        if status in {"noop", "delegated", "aborted", "failed"}:
+            # No transcript write. Do not stamp caller-owned tail rows as persisted.
+            # A completed native compact still counts; a failure, abort, or noop does not.
+            if status == "delegated" and result.get("compacted") is True:
+                self.context_compressor.compression_count += 1
             return list(messages), system_message
         for row in verbatim_tail or ():
             row[_DB_PERSISTED_MARKER] = True

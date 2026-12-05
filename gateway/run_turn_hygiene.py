@@ -809,6 +809,8 @@ class GatewayTurnHygieneMixin:
             )
             if str(_hyg_runtime.get("api_mode") or "").lower() == "codex_app_server":
                 await self._hmwa_hygiene_codex_compaction(hs, plan, history, session_entry, session_key, _hyg_runtime)
+            elif _hygiene_skips_delegated(_hyg_runtime):
+                pass
             elif _hyg_runtime.get("api_key"):
                 # Pass the FULL transcript (tool results included) as the agent loop does: filtering
                 # to user/assistant starved the compressor (tool results are the bulk of context).
@@ -845,3 +847,11 @@ class GatewayTurnHygieneMixin:
                 session_entry.session_id, len(bounded), len(history), hs.hard_msg_limit,
             )
         return bounded
+
+
+def _hygiene_skips_delegated(runtime) -> bool:
+    """Delegated runtimes compact themselves. Hygiene must not rewrite their transcript."""
+    from agent.delegated_runtime import get_delegated_runtime
+
+    spec = get_delegated_runtime((runtime or {}).get("api_mode"))
+    return spec is not None and not spec.supports_hermes_compaction

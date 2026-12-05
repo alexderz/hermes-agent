@@ -92,3 +92,30 @@ def test_manual_compress_reports_the_gateways_committed_summary(make_agent):
     assert result.summary == fallback
     assert len(result.after_messages) == 2
     assert agent.context_compressor.compression_count == 1
+
+
+@pytest.mark.parametrize("status", ["aborted", "failed"])
+def test_aborted_and_failed_compress_leaves_the_tail_unmarked(make_agent, status):
+    """A non-mutating native compact must not stamp the verbatim tail as persisted."""
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+
+    agent, client = make_agent([])
+    client.mutate_replies.append({
+        "status": status,
+        "summary": {"headline": f"{status} summary", "note": "kept", "aborted": status == "aborted"},
+        "compacted": False,
+    })
+    agent.suppress_status_output = True
+    tail = [{"role": "user", "content": "verbatim tail"}]
+    messages = [{"role": "user", "content": "older"}, *tail]
+    frozen = [dict(row) for row in messages]
+    count_before = agent.context_compressor.compression_count
+    returned, prompt = agent._compress_context(messages, "system", verbatim_tail=tail)
+    assert returned == messages
+    assert prompt == "system"
+    assert messages == frozen
+    assert _DB_PERSISTED_MARKER not in tail[0]
+    assert agent.compression_summary["headline"] == f"{status} summary"
+    assert agent.context_compressor.compression_count == count_before
+    resumes = [method for method, _params in client.calls if method == "session.resume"]
+    assert resumes == ["session.resume"]

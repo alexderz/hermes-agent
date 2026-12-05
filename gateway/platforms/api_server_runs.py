@@ -169,6 +169,9 @@ _FIXED_EVENT_FIELDS = {
     "tool.completed": lambda tool, preview, kw: {
         "tool": tool, "duration": round(kw.get("duration", 0), 3), "error": kw.get("is_error", False),
         **_call_id(kw)},
+    "tool.progress": lambda tool, preview, kw: {
+        "tool": tool, "preview": preview, "progress": kw.get("progress"), "total": kw.get("total"),
+        "percent": kw.get("percent"), **_call_id(kw)},
     "reasoning.available": lambda tool, preview, kw: {"text": preview or ""}}
 _TOOL_COMPLETED_PREVIEW_MAX_CHARS = 500
 

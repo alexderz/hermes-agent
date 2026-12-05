@@ -6,6 +6,7 @@ builders. Keep the legacy catalog and completion semantics identical here.
 import contextlib
 from importlib import import_module
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -321,3 +322,168 @@ def slash_completions(text: str = "", scope=None) -> dict:
         bare = not text[len("/verbose details"):]  # the candidates carry their own leading space
         return {"items": details_items, "replace_from": len(text) if bare else text.rfind(" ") + 1}
     return {"items": items, "replace_from": text.rfind(" ") + 1 if " " in text else 1}
+
+
+_RUNTIME_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def query_runtime_commands(agent, taken: set[str] | None = None) -> list[tuple[str, str]]:
+    """``list_commands`` for a live delegated agent, sanitized. Failures yield ``[]``."""
+    return resolve_runtime_commands(agent, builtin_names=taken or set(), skill_names=set())
+
+
+def resolve_runtime_commands(agent, *, builtin_names=None, skill_names=None) -> list[tuple[str, str]]:
+    """Validated runtime commands that do not collide in this profile and workspace.
+
+    Callers must already be inside the session profile and workspace scope.
+    ``builtin_names`` and ``skill_names`` are extra blocked slugs. The helper
+    also blocks built-ins, aliases, retired commands, quick and plugin commands,
+    and skills visible in the current scope. Invalid slugs are dropped.
+    """
+    if agent is None:
+        return []
+    from agent.delegated_runtime import get_delegated_runtime
+
+    spec = get_delegated_runtime(getattr(agent, "api_mode", None))
+    if spec is None or spec.list_commands is None:
+        return []
+    try:
+        raw = spec.list_commands(agent)
+    except Exception:
+        logger.warning("delegated runtime list_commands failed", exc_info=True)
+        return []
+    return _keep_runtime_commands(raw, _collision_slugs(builtin_names, skill_names))
+
+
+def sanitize_runtime_commands(raw, *, taken: set[str]) -> list[tuple[str, str]]:
+    """Keep valid slash slugs that do not collide with ``taken`` or known commands."""
+    return _keep_runtime_commands(raw, _collision_slugs(taken, set()))
+
+
+def _keep_runtime_commands(raw, blocked: set[str]) -> list[tuple[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    seen = set(blocked)
+    kept: list[tuple[str, str]] = []
+    for item in raw:
+        slug, desc = _runtime_item(item)
+        if slug is None or slug in seen:
+            continue
+        seen.add(slug)
+        kept.append((slug, desc))
+    return kept
+
+
+def apply_runtime_commands(result: dict, agent, *, completion: bool, text: str = "") -> dict:
+    """Merge a live runtime's commands into a catalog or completion payload."""
+    commands = resolve_runtime_commands(
+        agent, builtin_names=_taken_names(result, completion), skill_names=set())
+    if not commands:
+        return result
+    if completion:
+        return _merge_runtime_completions(result, commands, text)
+    return _merge_runtime_catalog(result, commands)
+
+
+def _runtime_item(item) -> tuple[str | None, str]:
+    if not isinstance(item, dict):
+        return None, ""
+    slug = str(item.get("name") or "").strip().lstrip("/").lower()
+    if not _RUNTIME_SLUG.fullmatch(slug):
+        return None, ""
+    return slug, str(item.get("description") or "Runtime command")
+
+
+def _collision_slugs(builtin_names, skill_names) -> set[str]:
+    """Built-ins, aliases, retired, quick, plugin, and skill slugs, plus caller extras."""
+    blocked = _blocked_slugs()
+    blocked.update(_normalize_slugs(builtin_names))
+    blocked.update(_normalize_slugs(skill_names))
+    blocked.update(item[0].lstrip("/").lower() for item in (*_TUI_EXTRA, *_SLASH_EXTRAS))
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        quick = load_config_readonly().get("quick_commands") or {}
+        if isinstance(quick, dict):
+            blocked.update(str(name).lstrip("/").lower() for name in quick)
+    except Exception:
+        logger.debug("quick command lookup failed", exc_info=True)
+    try:
+        from hermes_cli.plugins import get_plugin_commands
+
+        plugins = get_plugin_commands() or {}
+        blocked.update(str(name).lstrip("/").lower() for name in plugins)
+    except Exception:
+        logger.debug("plugin command lookup failed", exc_info=True)
+    return blocked
+
+
+def _normalize_slugs(names) -> set[str]:
+    if not names:
+        return set()
+    return {str(name).strip().lstrip("/").lower() for name in names if str(name).strip()}
+
+
+def _blocked_slugs() -> set[str]:
+    blocked: set[str] = set()
+    try:
+        from hermes_cli.commands import COMMAND_REGISTRY, retired_command
+
+        for cmd in COMMAND_REGISTRY:
+            blocked.add(cmd.name.lower())
+            blocked.update(alias.lower() for alias in cmd.aliases)
+            if retired_command(cmd.name) is not None:
+                blocked.add(cmd.name.lower())
+    except Exception:
+        logger.debug("built-in command lookup failed", exc_info=True)
+    try:
+        from hermes_cli.commands import retired_command_notices
+
+        blocked.update(str(name).lstrip("/").lower() for name in retired_command_notices())
+    except Exception:
+        logger.debug("retired command lookup failed", exc_info=True)
+    try:
+        from agent.skill_commands import get_interactive_skill_commands
+
+        blocked.update(str(key).lstrip("/").lower() for key in get_interactive_skill_commands())
+    except Exception:
+        logger.debug("skill command lookup failed", exc_info=True)
+    return blocked
+
+
+def _taken_names(result: dict, completion: bool) -> set[str]:
+    if completion:
+        return {str(item.get("text") or "").lstrip("/").lower() for item in result.get("items") or []}
+    names = {str(key).lstrip("/").lower() for key in (result.get("canon") or {})}
+    names.update(str(key).lstrip("/").lower() for key in (result.get("skills") or {}))
+    return names
+
+
+def _merge_runtime_catalog(result: dict, commands: list[tuple[str, str]]) -> dict:
+    rows = []
+    canon = result.setdefault("canon", {})
+    meta = result.setdefault("commands", {})
+    pairs = result.setdefault("pairs", [])
+    for slug, desc in commands:
+        key = f"/{slug}"
+        if key.lower() in canon:
+            continue
+        canon[key.lower()] = key
+        pairs.append([key, desc])
+        meta[key] = {"argument_mode": "text", "desktop": None, "source": "runtime"}
+        rows.append([key, desc])
+    if rows:
+        result.setdefault("categories", []).append({"name": "Runtime", "pairs": rows})
+    return result
+
+
+def _merge_runtime_completions(result: dict, commands: list[tuple[str, str]], text: str) -> dict:
+    items = list(result.get("items") or [])
+    present = {str(item.get("text") or "").lower() for item in items}
+    query = text.lower()
+    for slug, desc in commands:
+        key = f"/{slug}"
+        if key.lower() in present or not key.startswith(query):
+            continue
+        items.append({**_item(key, desc), "kind": "command", "source": "runtime"})
+    return {**result, "items": items}

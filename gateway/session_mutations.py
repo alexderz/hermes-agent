@@ -244,9 +244,13 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
         from gateway.session_local_mcp import prepare_branch_editor
         # Discovery launches the child's servers: the fences (receipt, revision, generation, idle) answer first.
         prepared, editor_servers = await prepare_branch_editor(authority, ref, editor_servers, prepare_only)
+        from gateway.session_mutation_fork import attach_delegated_fork
+        prepared = await attach_delegated_fork(authority, ref, live, store, params, prepared, prepare_only)
     if operation in {*_POLICY, 'compress'}:
         prepared = await prepare_only()
         if 'snapshot' in prepared:
+            if operation == 'compress':
+                prepared = {**prepared, 'request_id': params['request_id']}
             from gateway.session_mutation_model import prepare_model
             from gateway.session_mutation_compress import prepare_compress
             from gateway.session_mutation_policy import PREPARE
@@ -254,10 +258,15 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
             prepare = {'model': prepare_model, 'compress': prepare_compress, **PREPARE,
                        'editor_mcp': partial(prepare_editor_mcp, servers=editor_servers)}[operation]
             prepared = await prepare(authority, live, params['payload'], prepared)
-            if prepared.get('status') in {'preview', 'noop', 'confirmation_required'}:
-                # ``--preview`` and a compress that removes nothing are read-only reports, and a
-                # guarded model target awaits the user's confirmation: no receipt, no publication,
-                # no eviction.
+            from gateway.session_mutation_compress import delegated_receipt_ready
+            if (prepared.get('status') in {'preview', 'noop', 'confirmation_required', 'aborted', 'failed'}
+                    or (prepared.get('status') == 'delegated' and not delegated_receipt_ready(prepared))):
+                # Preview, a compress that removes nothing, a guarded model confirmation,
+                # and an aborted or failed native compact write no receipt. A successful
+                # native compact falls through and commits a receipt without touching messages.
+                # If that commit fails after compact_session, this request_id stays in the
+                # per-request ledger. A later request must not erase it. An exact retry of
+                # the same request_id must not compact again.
                 return {'session_id': ref.session_id, 'operation': operation, **prepared}
     applied = False
     result = None
@@ -320,7 +329,11 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
     current = authority_persistence(authority).sessions.get(ref.session_id)
     owns_projection = current is not None and (
         current.runtime_generation == result.get('execution_generation', params.get('expected_generation')))
-    if operation == 'compress' and applied and owns_projection and live is not None:
+    delegated_compress = operation == 'compress' and isinstance(result, dict) and result.get('status') == 'delegated'
+    if delegated_compress and applied and live is not None:
+        from gateway.session_mutation_compress import note_delegated_compress
+        note_delegated_compress(authority, ref, live, result)
+    elif operation == 'compress' and applied and owns_projection and live is not None:
         # Before the boundary evicts the agent whose compressor holds the running count.
         from gateway.session_usage import note_compression
         note_compression(authority, ref, live)
@@ -358,6 +371,9 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
 
 def _project_committed(authority, ref, operation, result):
     """Publish a committed receipt's runtime projections (safe to repeat on exact retry)."""
+    if operation == 'compress' and isinstance(result, dict) and result.get('status') == 'delegated':
+        # The runtime owns the thread. Do not restore the local transcript or evict the resident agent.
+        return
     if operation in _POLICY:
         from gateway.session_local import publish_local_policy
         # The edit policy is read per edit, never by the built agent: it keeps its agent (and prompt cache).

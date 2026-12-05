@@ -828,6 +828,84 @@ class GatewaySessionCommandsMixin:
             return t("gateway.compress.codex_compacted")
         return t("gateway.compress.codex_incomplete")
 
+    async def _compress_delegated_runtime(self, session_key, session_entry, request, runtime_kwargs):
+        """Manual /compress for a plugin runtime that owns compaction. ``None`` means not that case.
+
+        The cached agent stays cached. A runtime without ``compact_session`` gets a clear refusal
+        instead of the misleading no-provider reply.
+        """
+        from agent.conversation_compression_delegated import NATIVE_COMPACTION_ONLY
+        from agent.delegated_runtime import get_delegated_runtime
+        from gateway.run import _AGENT_PENDING_SENTINEL
+
+        spec = get_delegated_runtime(runtime_kwargs.get("api_mode"))
+        if spec is None or spec.supports_hermes_compaction:
+            return None
+        if spec.compact_session is None:
+            return NATIVE_COMPACTION_ONLY
+        if getattr(request, "preview", False):
+            return (
+                f"Preview: delegated runtime ({spec.api_mode}) owns native compaction; "
+                "run /compress without --preview to compact its active thread."
+            )
+        agent = self._cached_agent_for(session_key, lockless_fallback=True)
+        if agent is _AGENT_PENDING_SENTINEL:
+            agent = None
+        try:
+            result = await self._run_in_executor_with_context(lambda: spec.compact_session(
+                agent, session_id=session_entry.session_id, persistence=self.persistence,
+                focus_topic=request.focus_topic, force=True,
+            ))
+        except Exception as exc:
+            logger.warning("delegated runtime compact_session failed", exc_info=True)
+            return t("gateway.compress.failed", error=exc)
+        if not isinstance(result, dict):
+            result = {}
+        from agent.conversation_compression_delegated import normalize_delegated_compact_result
+        normalized = normalize_delegated_compact_result(result)
+        summary = normalized["summary"]
+        lines = [summary.get("headline"), summary.get("token_line"), summary.get("note"), summary.get("error")]
+        text = "\n".join(str(line) for line in lines if line)
+        if text:
+            return text
+        if normalized["compacted"]:
+            return "Context compacted."
+        if normalized["noop"]:
+            return "Nothing to compact."
+        if normalized["aborted"]:
+            return "Compaction aborted."
+        if normalized["failed"]:
+            return "Compaction failed."
+        return "Compaction failed."
+
+    async def _delegated_branch_model_config(self, source, session_key, parent_session_id, child_session_id):
+        """Runtime fork patch for messaging /branch, or None. A fork error still branches locally."""
+        from agent.delegated_runtime_fork import fork_patch, merge_fork_model_config, runtime_spec
+        from gateway.run import _AGENT_PENDING_SENTINEL
+
+        _model, runtime = self._resolve_session_agent_runtime(source=source, session_key=session_key)
+        spec = runtime_spec((runtime or {}).get("api_mode"))
+        if spec is None or spec.fork_session is None:
+            return None
+        resident = self._cached_agent_for(session_key, lockless_fallback=True)
+        if resident is _AGENT_PENDING_SENTINEL:
+            resident = None
+
+        def run():
+            return fork_patch(
+                spec, parent_session_id=parent_session_id, child_session_id=child_session_id,
+                persistence=self.persistence, agent=resident,
+            )
+
+        try:
+            patch = await self._run_in_executor_with_context(run)
+        except Exception:
+            logger.warning("delegated runtime fork_session failed", exc_info=True)
+            return None
+        if not patch:
+            return None
+        return merge_fork_model_config({}, patch, parent_session_id)
+
     async def _handle_compress_command_inner(self, event: MessageEvent) -> str:
         """Handle /compress -- manually compress conversation context; ``/compress <focus>`` tells
         the summariser what to preserve. Flags/positional forms are parsed by the shared core."""
@@ -846,6 +924,9 @@ class GatewaySessionCommandsMixin:
         if request.aggressive and not request.preview:
             return _agg_note
         if request.preview:
+            delegated_reply = await self._delegated_owned_preview(source, session_entry, request)
+            if delegated_reply is not None:
+                return delegated_reply
             return _compress_preview_reply(history, request.partial, request.keep_last, request.focus_topic, _agg_note)
         try:
             return await self._run_manual_compression(source, session_entry, history, request)
@@ -869,6 +950,9 @@ class GatewaySessionCommandsMixin:
             # Context lives in the server-side thread of the LIVE cached agent; a temporary agent
             # has none (and finally-eviction would destroy the real context).
             return await self._compress_codex_app_server_session(session_key, session_entry.session_id)
+        delegated_reply = await self._compress_delegated_runtime(session_key, session_entry, request, runtime_kwargs)
+        if delegated_reply is not None:
+            return delegated_reply
         if not runtime_kwargs.get("api_key"):
             return t("gateway.compress.no_provider")
         # FULL transcript (tool results included), like auto-compress: user/assistant-only starves
@@ -905,6 +989,35 @@ class GatewaySessionCommandsMixin:
             await self._cleanup_agent_resources_off_loop(tmp_agent, context="manual compression",
                                                          session_key=session_key)
         return "\n".join(_manual_compression_reply_lines(summary, compressor, request.focus_topic))
+
+    async def _delegated_owned_preview(self, source, session_entry, request):
+        """Delegated ``/compress --preview``, or ``None`` so the Hermes preview runs.
+
+        A bare runner double has the resolver method but no live runtime state. Do not
+        resolve credentials just to discover that this session is not delegated.
+        """
+        from gateway.run import GatewayRunner
+
+        if isinstance(self, GatewayRunner) and not hasattr(self, "_profile_adapters"):
+            return None
+        key_for = getattr(self, "_session_key_for_source", None)
+        resolver = getattr(self, "_resolve_session_agent_runtime", None)
+        if not callable(key_for) or not callable(resolver):
+            return None
+        try:
+            session_key = key_for(source)
+            try:
+                resolved = resolver(source=source, session_key=session_key, record_notice=False)
+            except TypeError:
+                resolved = resolver(source=source, session_key=session_key)
+        except Exception:
+            logger.debug("delegated compress preview lookup failed", exc_info=True)
+            return None
+        runtime_kwargs = resolved[1] if isinstance(resolved, tuple) and len(resolved) >= 2 else None
+        if not isinstance(runtime_kwargs, dict):
+            return None
+        return await self._compress_delegated_runtime(
+            session_key, session_entry, request, runtime_kwargs)
 
     async def _build_manual_compression_agent(self, session_id: str, model, runtime_kwargs: dict):
         """Build the throwaway AIAgent that performs a manual /compress rewrite of *session_id*."""
@@ -1365,6 +1478,8 @@ class GatewaySessionCommandsMixin:
             current_title = await store.aio.sessions.get_title(current_entry.session_id)
             branch_title = await store.aio.sessions.next_title_in_lineage(current_title or "branch")
         parent_session_id = current_entry.session_id
+        model_config = await self._delegated_branch_model_config(
+            source, session_key, parent_session_id, new_session_id)
         # The thread is created BEFORE the clone so a failed create never orphans a branch row;
         # ``None`` = branch in place (--here, no threads here, or the adapter could not open one).
         dest_source = None if stay_here else await self._branch_open_thread(source, branch_title)
@@ -1394,7 +1509,8 @@ class GatewaySessionCommandsMixin:
                 parent_session_id=parent_session_id, lineage_kind=SessionLineageKind.BRANCH,
                 user_id=dest_source.user_id, session_key=dest_key, chat_id=dest_source.chat_id,
                 chat_type=dest_source.chat_type, thread_id=dest_source.thread_id, origin=_branch_origin,
-                display_name=current_entry.display_name, system_prompt=(parent.system_prompt if parent else None) or None))
+                display_name=current_entry.display_name, system_prompt=(parent.system_prompt if parent else None) or None,
+                model_config=model_config))
         except Exception as e:
             logger.error("Failed to create branch session: %s", e)
             return t("gateway.branch.create_failed", error=e)

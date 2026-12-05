@@ -762,6 +762,7 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         _, branch_name = parse_branch_args(_command_arg(cmd_original))
         now = datetime.now()
         from approval.yolo import transfer_session_yolo, with_session_yolo
+        from agent.delegated_runtime_fork import cli_branch_config
         # Create the child BEFORE ending the parent: a failed create_session or gateway branch (or its /yolo
         # carry) must leave the session the user is still on open, not ended "branched" with no branch (#11030).
         # The stable ``_branched_from`` marker keeps the branch visible in /resume + /sessions even after the
@@ -780,10 +781,14 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             self._session_db.create_session(
                 session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
                 model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
-                model_config=with_session_yolo({"max_iterations": self.max_turns, "reasoning_config":
-                                                self.reasoning_config, "_branched_from": parent_session_id}, parent_session_id))
+                model_config=with_session_yolo(
+                    cli_branch_config(self, parent_session_id, new_session_id), parent_session_id))
         except Exception as e:
             return _cp(f"  {_gt('branch.create_failed', error=e)}")
+        # Close the parent's live runtime session while agent.session_id is still the parent.
+        # _sync_agent_to_session below repoints that id at the child.
+        from agent.delegated_runtime import close_delegated_runtime_sessions
+        close_delegated_runtime_sessions(getattr(self, "agent", None))
         _end_current_session(self, "branched")
         # Best-effort chunked copy (a failed copy still yields a usable branch); the api_content
         # sidecar lets the branch's first turn replay the parent's exact wire bytes (warm cache).

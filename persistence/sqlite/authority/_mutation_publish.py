@@ -3,6 +3,8 @@ prepared summary, branch an independent local route with its copied transcript a
 target for a local conversation."""
 
 import json
+import sqlite3
+import threading
 import time
 import uuid
 
@@ -31,6 +33,8 @@ def _profile_from_session_key(session_key):
 
 
 def compress_in_transaction(holder, conn, session_id, payload, prepared):
+    if isinstance(prepared, dict) and prepared.get('delegated'):
+        return _delegated_compress_receipt(holder, conn, session_id, prepared)
     snapshot = validate_prepared(holder, conn, session_id, prepared)
     policy = snapshot['receipt']['policy']
     target = snapshot['target']
@@ -57,6 +61,349 @@ def compress_in_transaction(holder, conn, session_id, payload, prepared):
                    'summary': prepared.get('summary')}
 
 
+def _delegated_compress_receipt(holder, conn, session_id, prepared):
+    """Record a native compact without rewriting the local transcript.
+
+    The runtime already changed its own thread. This write is the retry receipt
+    only: no message rows, no generation bump, so the resident agent stays.
+    Revision still advances for the logical session (the caller applies ``affected``).
+    Only this request_id is popped from the pre-invocation ledger, in this same
+    transaction. Other unresolved request ids stay. A crash before commit
+    leaves the ledger in place.
+    """
+    snapshot = validate_prepared(holder, conn, session_id, prepared)
+    clear_delegated_compact_pending(conn, snapshot['target'], prepared.get('request_id'))
+    raw_summary = prepared.get('summary')
+    summary = raw_summary if isinstance(raw_summary, dict) else {}
+    target = snapshot['target']
+    return {session_id}, {
+        'status': 'delegated', 'summary': summary, 'compacted': True,
+        'target_session_id': target, 'previous_target_session_id': target,
+    }
+
+
+DELEGATED_COMPACT_PENDING = '_delegated_compact_pending'
+DELEGATED_COMPACT_RESERVATIONS = '_delegated_compact_reservations'
+
+
+def delegated_compact_ledger(config):
+    """Unresolved ``request_id -> {"status": "pending"}`` entries.
+
+    The durable ledger is ``_delegated_compact_reservations``. A leftover
+    single-slot ``_delegated_compact_pending`` value is included so an older
+    reservation still fences its request_id. Entries are copied.
+    """
+    ledger = {}
+    if not isinstance(config, dict):
+        return ledger
+    raw = config.get(DELEGATED_COMPACT_RESERVATIONS)
+    if isinstance(raw, dict):
+        for key, entry in raw.items():
+            if not isinstance(key, str) or not key:
+                continue
+            ledger[key] = dict(entry) if isinstance(entry, dict) else {'status': 'pending'}
+    legacy = config.get(DELEGATED_COMPACT_PENDING)
+    legacy_id = legacy.get('request_id') if isinstance(legacy, dict) else None
+    if isinstance(legacy_id, str) and legacy_id and legacy_id not in ledger:
+        ledger[legacy_id] = {'status': 'pending'}
+    return ledger
+
+
+def drop_delegated_compact_request(config, request_id):
+    """Pop one request_id from *config*. Other unresolved ids stay.
+
+    The ledger key is removed only when it becomes empty. A legacy single-slot
+    entry is removed only when it names *request_id*. Returns True when
+    *config* changed.
+    """
+    if not isinstance(config, dict) or not isinstance(request_id, str) or not request_id:
+        return False
+    changed = False
+    raw = config.get(DELEGATED_COMPACT_RESERVATIONS)
+    if isinstance(raw, dict) and request_id in raw:
+        remaining = {key: value for key, value in raw.items() if key != request_id}
+        if remaining:
+            config[DELEGATED_COMPACT_RESERVATIONS] = remaining
+        else:
+            config.pop(DELEGATED_COMPACT_RESERVATIONS, None)
+        changed = True
+    legacy = config.get(DELEGATED_COMPACT_PENDING)
+    if isinstance(legacy, dict) and legacy.get('request_id') == request_id:
+        config.pop(DELEGATED_COMPACT_PENDING, None)
+        changed = True
+    return changed
+
+
+def clear_delegated_compact_pending(conn, session_id, request_id):
+    """Pop one pre-compact reservation on this connection.
+
+    No-op when *request_id* is missing or not reserved. An older receipt cannot
+    clear another request's ledger entry, and a newer receipt cannot erase an
+    older unresolved request_id.
+    """
+    if not session_id or not isinstance(request_id, str) or not request_id:
+        return
+    config = _read_session_model_config(conn, session_id)
+    if not isinstance(config, dict) or not drop_delegated_compact_request(config, request_id):
+        return
+    _write_session_model_config(conn, session_id, config)
+
+
+# In-process lock for non-SQLite fakes only. A real SQLite store never takes
+# this lock: claim and confirmed-noop removal run inside one BEGIN IMMEDIATE
+# transaction, so SQLite holds the write lock before model_config is read.
+_DELEGATED_COMPACT_FALLBACK_LOCK = threading.RLock()
+
+
+def _load_model_config(raw):
+    if raw in (None, ''):
+        return {}
+    try:
+        config = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def _read_session_model_config(conn, session_id):
+    """The session's model_config dict, or None when the row is missing.
+
+    Callers that need a lost-update-free read invoke this only after
+    ``BEGIN IMMEDIATE`` has taken the write lock.
+    """
+    row = conn.execute(
+        'SELECT model_config FROM sessions WHERE id=?', (session_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return _load_model_config(row[0])
+
+
+def _write_session_model_config(conn, session_id, config):
+    conn.execute(
+        'UPDATE sessions SET model_config=? WHERE id=?',
+        (json.dumps(config) if config else None, session_id),
+    )
+
+
+def _holder_execute_write(store):
+    """``holder._execute_write`` when *store* is a real SQLite store, else None.
+
+    ``_execute_write`` runs ``BEGIN IMMEDIATE`` before the callback, so the
+    callback's ``SELECT model_config`` cannot race another writer. Test doubles
+    that invent attributes are not SQLite stores.
+    """
+    for candidate in _store_candidates(store):
+        holder_fn = getattr(candidate, 'holder', None)
+        if not callable(holder_fn):
+            continue
+        holder = holder_fn()
+        execute = getattr(holder, '_execute_write', None)
+        conn = getattr(holder, '_conn', None)
+        if callable(execute) and isinstance(conn, sqlite3.Connection):
+            return execute
+    return None
+
+
+def _store_candidates(store):
+    candidates = [store]
+    sessions = getattr(store, 'sessions', None)
+    if sessions is not None:
+        candidates.append(sessions)
+        inner = getattr(sessions, '_store', None)
+        if inner is not None:
+            candidates.append(inner)
+    runtime = getattr(store, 'runtime', None)
+    if runtime is not None:
+        candidates.append(runtime)
+        inner = getattr(runtime, '_store', None)
+        if inner is not None:
+            candidates.append(inner)
+    return candidates
+
+
+def _explicit_sqlite_connection(store):
+    """A caller-owned connection, for a store that is not a ``SQLiteStore``."""
+    candidates = [getattr(store, '_conn', None)]
+    sessions = getattr(store, 'sessions', None)
+    if sessions is not None:
+        candidates.append(getattr(sessions, '_db', None))
+        candidates.append(getattr(sessions, '_conn', None))
+    for conn in candidates:
+        if isinstance(conn, sqlite3.Connection):
+            return conn
+    return None
+
+
+def _begin_immediate(conn, fn):
+    """Run *fn(conn)* in one ``BEGIN IMMEDIATE`` transaction on *conn*."""
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        result = fn(conn)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return result
+
+
+def _sqlite_immediate(store):
+    """A ``fn(conn)`` runner inside ``BEGIN IMMEDIATE``, or None for a fake store.
+
+    Real SQLite stores always take this path. The module lock is not a
+    substitute: another connection, thread, or process would still lose updates.
+    """
+    execute = _holder_execute_write(store)
+    if execute is not None:
+        return execute
+    conn = _explicit_sqlite_connection(store)
+    if conn is None:
+        return None
+    return lambda fn, _conn=conn: _begin_immediate(_conn, fn)
+
+
+def _reserve_on_connection(conn, session_id, request_id):
+    config = _read_session_model_config(conn, session_id)
+    if config is None:
+        raise LookupError(session_id)
+    ledger = delegated_compact_ledger(config)
+    if request_id in ledger:
+        return False
+    ledger[request_id] = {'status': 'pending'}
+    config[DELEGATED_COMPACT_RESERVATIONS] = {
+        key: dict(value) for key, value in ledger.items()
+    }
+    _write_session_model_config(conn, session_id, config)
+    return True
+
+
+def _clear_on_connection(conn, session_id, request_id):
+    config = _read_session_model_config(conn, session_id)
+    if config is None:
+        return False
+    if drop_delegated_compact_request(config, request_id):
+        _write_session_model_config(conn, session_id, config)
+    return True
+
+
+def _fallback_config(store, session_id):
+    """model_config from a non-SQLite store, or None when it cannot be read."""
+    sessions = getattr(store, 'sessions', None)
+    if sessions is None:
+        return None
+    getter = getattr(sessions, 'get', None)
+    if callable(getter):
+        return _config_from_record(getter(session_id))
+    value_getter = getattr(sessions, 'get_model_config_value', None)
+    if not callable(value_getter):
+        return None
+    config = {}
+    for key in (DELEGATED_COMPACT_RESERVATIONS, DELEGATED_COMPACT_PENDING):
+        value = value_getter(session_id, key, None)
+        if value is not None:
+            config[key] = value
+    return config
+
+
+def _config_from_record(record):
+    config = getattr(record, 'model_config', None) if record is not None else None
+    if config is None and isinstance(record, dict):
+        config = record.get('model_config')
+    if isinstance(config, str) and config.strip():
+        config = _load_model_config(config)
+    if isinstance(config, dict):
+        return dict(config)
+    return {} if record is not None else None
+
+
+def _patch_model_config(store, session_id, patch):
+    sessions = getattr(store, 'sessions', None)
+    patcher = getattr(sessions, 'patch_model_config', None) if sessions is not None else None
+    if not callable(patcher):
+        patcher = getattr(store, 'patch_model_config', None)
+    if not callable(patcher):
+        raise RuntimeError('store cannot patch model_config')
+    patcher(session_id, patch)
+
+
+def _fallback_reserve(store, session_id, request_id):
+    with _DELEGATED_COMPACT_FALLBACK_LOCK:
+        config = _fallback_config(store, session_id)
+        if config is None:
+            raise LookupError(session_id)
+        ledger = delegated_compact_ledger(config)
+        if request_id in ledger:
+            return False
+        prior = set(ledger)
+        ledger[request_id] = {'status': 'pending'}
+        _patch_model_config(store, session_id, {
+            DELEGATED_COMPACT_RESERVATIONS: {
+                key: dict(value) for key, value in ledger.items()
+            },
+        })
+        stored = delegated_compact_ledger(_fallback_config(store, session_id) or {})
+        if request_id not in stored or not prior <= set(stored):
+            raise RuntimeError('delegated compact reservation was not durable')
+        if stored[request_id].get('status') != 'pending':
+            raise RuntimeError('delegated compact reservation was not durable')
+        return True
+
+
+def _fallback_clear(store, session_id, request_id):
+    with _DELEGATED_COMPACT_FALLBACK_LOCK:
+        current = _fallback_config(store, session_id)
+        if not isinstance(current, dict):
+            return False
+        config = dict(current)
+        raw = config.get(DELEGATED_COMPACT_RESERVATIONS)
+        if isinstance(raw, dict):
+            config[DELEGATED_COMPACT_RESERVATIONS] = dict(raw)
+        if not drop_delegated_compact_request(config, request_id):
+            return True
+        _patch_model_config(store, session_id, {
+            DELEGATED_COMPACT_RESERVATIONS: config.get(DELEGATED_COMPACT_RESERVATIONS),
+            DELEGATED_COMPACT_PENDING: config.get(DELEGATED_COMPACT_PENDING),
+        })
+        return True
+
+
+def reserve_delegated_compact(store, session_id, request_id):
+    """Claim *request_id* against the latest ledger. True when newly reserved.
+
+    Real SQLite stores always take one ``BEGIN IMMEDIATE`` transaction: the
+    write lock is held before ``model_config`` is read, the id is added only
+    when it is absent, and every other ledger entry is written back. A second
+    connection, thread, or process cannot overwrite that claim. False means
+    the id was already reserved and the row was not modified.
+
+    Non-SQLite fakes (``get`` / ``get_model_config_value`` plus
+    ``patch_model_config``, no SQLite connection) take the module lock instead.
+    That lock does not cover real SQLite stores.
+    """
+    if not session_id or not isinstance(request_id, str) or not request_id:
+        return False
+    writer = _sqlite_immediate(store)
+    if writer is None:
+        return _fallback_reserve(store, session_id, request_id)
+    return writer(lambda conn: _reserve_on_connection(conn, session_id, request_id))
+
+
+def clear_delegated_compact_reservation(store, session_id, request_id):
+    """Drop one confirmed no-effect reservation. Other request ids stay.
+
+    Real SQLite stores always pop *request_id* inside one ``BEGIN IMMEDIATE``
+    transaction, so a reservation added by another connection between the read
+    and the write is not erased. The ledger key is removed only when it becomes
+    empty. Non-SQLite fakes take the module lock; real SQLite stores do not.
+    """
+    if not session_id or not isinstance(request_id, str) or not request_id:
+        return False
+    writer = _sqlite_immediate(store)
+    if writer is None:
+        return _fallback_clear(store, session_id, request_id)
+    return writer(lambda conn: _clear_on_connection(conn, session_id, request_id))
+
+
 def _branch_boundary(conn, target, through):
     """Highest row id the branch copies. ``through`` must name an active row of the physical
     target (after compression that is the continuation, whose ids the viewer was shown); rows
@@ -79,6 +426,12 @@ def _branch_boundary(conn, target, through):
     return through
 
 
+def child_model_config(prepared, target):
+    """Runtime fork patch plus the branch marker. The marker always wins."""
+    fork_mc = (prepared or {}).get('child_model_config') or {}
+    return {**fork_mc, '_branched_from': target}
+
+
 def _child_policy(policy, child, prepared):
     """The parent's frozen policy, except editor MCP servers: the gateway prepared the child's own
     selection under the child's own scope (gateway/session_local_mcp.py ``prepare_branch_editor``).
@@ -86,7 +439,7 @@ def _child_policy(policy, child, prepared):
     A branch starts at Default (``ask``), as main's ACP ``fork_session`` did."""
     if 'edit_approval_policy' in policy:
         policy = {**policy, 'edit_approval_policy': 'ask'}
-    if prepared is None:
+    if prepared is None or 'editor_mcp_json' not in prepared:
         if policy.get('editor_mcp_json'):
             raise AuthorityRefusal('runtime_coordination_required')
         return policy
@@ -119,9 +472,10 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
     entry = SessionEntry(route, child, now, now, origin=source, platform=Platform.LOCAL)
     parent = conn.execute('SELECT * FROM sessions WHERE id=?', (target,)).fetchone()
     from ..conversation._store.compression import _publish_child_session_row
+    child_mc = child_model_config(prepared, target)
     _publish_child_session_row(holder, conn, parent, parent_session_id=target,
         child_session_id=child, source=policy['source'], model=policy['model'],
-        model_config={'_branched_from': target}, system_prompt=None,
+        model_config=child_mc, system_prompt=None,
         cwd=policy['cwd'], profile_name=parent['profile_name'])
     conn.execute('UPDATE sessions SET session_key=?,chat_id=?,origin_json=?,system_prompt_hash=? WHERE id=?',
                  (route, child, _json(source.to_dict()), parent['system_prompt_hash'], child))

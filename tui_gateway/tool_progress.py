@@ -114,6 +114,47 @@ def _tool_summary(name: str, result: str, duration_s: float | None) -> str | Non
     return f"{entry[1]} {n} {entry[2] if n == 1 else entry[3]}{suffix}" if n is not None else None
 
 
+def normalize_plan_update(name, preview, kwargs) -> dict | None:
+    """A live ``todo.updated`` payload: a todo list and a positive revision, else None."""
+    del preview
+    source = kwargs if isinstance(kwargs, dict) else {}
+    todos = source.get("todos")
+    revision = source.get("revision")
+    if not isinstance(todos, list) and isinstance(name, dict):
+        todos = name.get("todos")
+        revision = name.get("revision")
+    if not isinstance(todos, list) or isinstance(revision, bool):
+        return None
+    try:
+        revision = int(revision)
+    except (TypeError, ValueError):
+        return None
+    if revision <= 0:
+        return None
+    normalized = _client_todos(todos)
+    if todos and not normalized:
+        return None
+    return {"todos": normalized, "revision": revision}
+
+
+def _client_todos(todos: list) -> list[dict]:
+    """Todo entries in the same schema ``TodoStore`` persists. Invalid rows are dropped."""
+    from tools.todo_tool import TodoStore
+
+    kept: list[dict] = []
+    for item in todos:
+        if not isinstance(item, dict):
+            continue
+        try:
+            kept.append(TodoStore._validate(item))
+        except ValueError:
+            continue
+    if not kept:
+        return []
+    TodoStore._sanitize_parents(kept)
+    return TodoStore._normalize_order(kept)
+
+
 def _normalize_todo_state(value: object) -> dict | None:
     """Return a client-safe full todo snapshot or ``None`` when malformed."""
     if not isinstance(value, dict) or not isinstance(value.get("todos"), list):
@@ -122,7 +163,10 @@ def _normalize_todo_state(value: object) -> dict | None:
         revision = max(0, int(value.get("revision") or 0))
     except (TypeError, ValueError):
         return None
-    todos = list(value["todos"])
+    raw = list(value["todos"])
+    todos = _client_todos(raw)
+    if raw and not todos:
+        return None
     # Unused TodoStore snapshot() is {todos: [], revision: 0}: attaching it on resume stamps a client
     # watermark and blocks unversioned tool.start merges. Empty at revision >= 1 is a real clear.
     if not todos and revision == 0:
@@ -506,8 +550,19 @@ def _progress_subagent(sid: str, name: str, preview, kw, event_type):
 
 # event_type -> (handler, requires): `requires` names the arg that must be truthy for the row to be
 # emitted at all ("name" / "preview" / None).
+def _progress_todo_updated(sid, name, preview, kw):
+    payload = normalize_plan_update(name, preview, kw)
+    if payload is None:
+        return
+    session = _sessions.get(sid)
+    if session is not None:
+        _cache_todo_state(session, payload)
+    _emit("todo.updated", sid, payload)
+
+
 _PROGRESS_HANDLERS = {
     "tool.output_risk": (_progress_output_risk, "name"), "tool.progress": (_progress_tool_progress, "name"),
+    "todo.updated": (_progress_todo_updated, None),
     "reasoning.available": (_progress_reasoning, "preview"),
     "moa.reference": (_progress_moa_reference, "name"),
     # Answer-only drops MoA content (references, progress/phase lines that land in the reasoning

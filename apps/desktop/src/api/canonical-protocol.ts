@@ -109,7 +109,14 @@ function mutationSummary(operation: string, value: Record<string, unknown>): str
   if (operation === 'branch') { return `branch: ${value.branched_session_id}` }
 
   if (operation === 'compress') {
-    return value.status === 'preview' ? (value.lines as string[]).join('\n') : `compress: ${value.target_session_id ?? value.session_id}`
+    if (value.status === 'preview') { return (value.lines as string[]).join('\n') }
+    const summary = value.summary as { headline?: unknown, token_line?: unknown, note?: unknown, error?: unknown } | undefined
+    const lines = [summary?.headline, summary?.token_line, summary?.note, summary?.error]
+      .filter((line): line is string => typeof line === 'string' && line.length > 0)
+    if (lines.length && (value.status === 'noop' || value.status === 'delegated' || value.status === 'aborted' || value.status === 'failed')) {
+      return lines.join('\n')
+    }
+    return lines.join('\n') || `compress: ${value.target_session_id ?? value.session_id}`
   }
 
   return `${operation}: ok`

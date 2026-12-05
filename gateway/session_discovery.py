@@ -1,5 +1,6 @@
 """Authenticated, profile-bound discovery without legacy execution dispatch."""
 import asyncio
+import contextlib
 from pathlib import Path
 
 from persistence.core.errors import AuthorityRefusal
@@ -27,12 +28,36 @@ async def discover_commands(authority, actor, params, *, completion=False):
         if params.get('profile') and not profile_matches_home(params['profile'], home):
             raise AuthorityRefusal('profile_mismatch')
         from gateway.run import _profile_runtime_scope
-        from tui_gateway.command_discovery import command_catalog, slash_completions
+        from tui_gateway.command_discovery import apply_runtime_commands, command_catalog, slash_completions
+        # session:read already succeeded above when session_id was supplied. The resident
+        # lookup runs only after that, inside the same profile and workspace scope as skills.
         with _profile_runtime_scope(home):
-            return (slash_completions(params.get('text', ''), scope=scope) if completion
-                    else command_catalog(scope=scope))
+            with scope if scope is not None else contextlib.nullcontext():
+                result = (slash_completions(params.get('text', '')) if completion
+                          else command_catalog())
+                return apply_runtime_commands(
+                    result, _resident_delegated_agent(authority, params.get('session_id')),
+                    completion=completion, text=params.get('text', ''))
 
     return await asyncio.to_thread(discover)
+
+
+def _resident_delegated_agent(authority, session_id):
+    """The live cached agent for a session, or None. Lookup failures are not discovery failures."""
+    if not session_id:
+        return None
+    live = getattr(authority, 'sessions', {}).get(session_id)
+    if live is None:
+        return None
+    cached = getattr(getattr(authority, 'runner', None), '_cached_agent_for', None)
+    if not callable(cached):
+        return None
+    try:
+        return cached(live.route)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning('resident agent lookup failed', exc_info=True)
+        return None
 
 
 async def list_plugins(authority, actor, params):

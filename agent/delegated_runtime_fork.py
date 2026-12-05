@@ -1,0 +1,146 @@
+"""Fail-soft ``fork_session`` helpers shared by branch surfaces.
+
+A returned patch is merged into the child ``model_config``. ``_branched_from``
+always names the parent, never a value the runtime tried to set.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+# Well under Python's recursion limit. A deeper callback result is dropped
+# instead of failing the local branch.
+MAX_FORK_PATCH_DEPTH = 32
+
+
+def merge_fork_model_config(
+    base: Optional[dict[str, Any]], patch: Any, parent_session_id: str,
+) -> dict[str, Any]:
+    """``base`` plus a runtime patch, with ``_branched_from`` winning."""
+    merged = dict(base or {})
+    if isinstance(patch, dict):
+        for key, value in patch.items():
+            if key != "_branched_from":
+                merged[key] = value
+    merged["_branched_from"] = parent_session_id
+    return merged
+
+
+def fork_patch(spec: Any, **kwargs: Any) -> Optional[dict[str, Any]]:
+    """Call ``spec.fork_session`` if set. Errors are logged and become ``None``."""
+    fork = getattr(spec, "fork_session", None) if spec is not None else None
+    if not callable(fork):
+        return None
+    try:
+        return accept_fork_patch(fork(**kwargs))
+    except Exception:
+        logger.warning("delegated runtime fork_session failed", exc_info=True)
+        return None
+
+
+def accept_fork_patch(patch: Any) -> Optional[dict[str, Any]]:
+    """A fork patch safe to persist, or ``None``.
+
+    Every dict key must be a string, every number must be finite, and every
+    value must be strict JSON. Excessive nesting is dropped here so it never
+    reaches Python's recursion limit. ``_branched_from`` is never taken from
+    the runtime. A bad patch is a warning and ``None``, never a failed branch.
+    """
+    try:
+        return _accept_fork_patch(patch)
+    except Exception:
+        logger.warning(
+            "delegated runtime fork_session returned a non-serializable patch",
+            exc_info=True,
+        )
+        return None
+
+
+def _accept_fork_patch(patch: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(patch, dict) or not patch:
+        return None
+    cleaned: dict[str, Any] = {}
+    for key, value in patch.items():
+        if not isinstance(key, str):
+            logger.warning("delegated runtime fork_session returned a non-string key")
+            return None
+        if key != "_branched_from":
+            cleaned[key] = value
+    if not cleaned:
+        return None
+    if not _strict_json_value(cleaned):
+        logger.warning("delegated runtime fork_session returned a non-serializable patch")
+        return None
+    try:
+        encoded = json.dumps(cleaned, allow_nan=False)
+        decoded = json.loads(encoded)
+    except (TypeError, ValueError, RecursionError):
+        logger.warning("delegated runtime fork_session returned a non-serializable patch")
+        return None
+    if (
+        not isinstance(decoded, dict)
+        or not all(isinstance(key, str) for key in decoded)
+        or decoded != cleaned
+    ):
+        logger.warning("delegated runtime fork_session returned a non-serializable patch")
+        return None
+    return decoded
+
+
+def _strict_json_value(value: Any) -> bool:
+    """True when *value* is finite strict JSON no deeper than the cap.
+
+    Dict keys are not stringified. ``NaN`` and infinities are rejected. The
+    walk is iterative so a deep callback result cannot raise ``RecursionError``.
+    """
+    stack = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > MAX_FORK_PATCH_DEPTH:
+            return False
+        if current is None or isinstance(current, (str, bool)):
+            continue
+        if isinstance(current, int):
+            continue
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                return False
+            continue
+        if isinstance(current, list):
+            stack.extend((item, depth + 1) for item in current)
+            continue
+        if isinstance(current, dict):
+            for key, item in current.items():
+                if not isinstance(key, str):
+                    return False
+                stack.append((item, depth + 1))
+            continue
+        return False
+    return True
+
+
+def runtime_spec(api_mode: Any):
+    from agent.delegated_runtime import get_delegated_runtime
+
+    return get_delegated_runtime(api_mode)
+
+
+def cli_branch_config(cli, parent_session_id: str, child_session_id: str) -> dict[str, Any]:
+    """Model config for a standalone CLI branch, including a fail-soft runtime patch."""
+    config = {
+        "max_iterations": cli.max_turns,
+        "reasoning_config": cli.reasoning_config,
+        "_branched_from": parent_session_id,
+    }
+    agent = getattr(cli, "agent", None)
+    spec = runtime_spec(getattr(agent, "api_mode", None))
+    patch = fork_patch(
+        spec, parent_session_id=parent_session_id, child_session_id=child_session_id,
+        persistence=getattr(cli, "_session_db", None), agent=agent,
+    )
+    return merge_fork_model_config(config, patch, parent_session_id)

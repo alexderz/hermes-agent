@@ -277,6 +277,43 @@ def _skill_directive(name, arg, route):
             **({'notice': t('cli.skills.skipped_missing', names=', '.join(missing))} if missing else {})}
 
 
+def _runtime_or_skill_directive(authority, live, name, arg):
+    """Built-ins and quick commands already ran. Skills win; then a validated runtime command."""
+    from agent.skill_commands import get_interactive_skill_commands, resolve_slash_key
+    if resolve_slash_key(name, get_interactive_skill_commands()) is not None:
+        return _skill_directive(name, arg, live.route)
+    sent = _runtime_command_send(authority, live, name, arg)
+    if sent is not None:
+        return sent
+    raise AuthorityRefusal('unsupported_command')
+
+
+def _runtime_command_send(authority, live, name, arg):
+    agent = _cached_resident(authority, live)
+    if agent is None:
+        return None
+    from tui_gateway.command_discovery import resolve_runtime_commands
+
+    slug = str(name or '').strip().lstrip('/').lower()
+    for canonical, _desc in resolve_runtime_commands(agent, builtin_names=set(), skill_names=set()):
+        if canonical != slug:
+            continue
+        text = '/' + canonical + (' ' + arg if arg else '')
+        return {'type': 'send', 'message': text, 'display': text}
+    return None
+
+
+def _cached_resident(authority, live):
+    cached = getattr(getattr(authority, 'runner', None), '_cached_agent_for', None)
+    if not callable(cached):
+        return None
+    try:
+        return cached(live.route)
+    except Exception:
+        logger.warning('resident agent lookup failed', exc_info=True)
+        return None
+
+
 async def _tui_read(authority, actor, ref, name, arg, before):
     """Main's TUI sidecar text for a TUI session's /status or /context read, else None;
     ``before`` (its ``pre_command``) runs once the read is accepted."""
@@ -523,7 +560,7 @@ async def execute_command(connection, ref, params, *, dispatch=False):
     if definition is None:
         def build():  # in the session's folder: its trusted project skills, as its catalog lists them
             with _profile_runtime_scope(home), _session_workspace(authority.runner, live.source):
-                return _skill_directive(name, arg, live.route)
+                return _runtime_or_skill_directive(authority, live, name, arg)
         return await asyncio.to_thread(build)
 
     if canonical in _INFO_READS:

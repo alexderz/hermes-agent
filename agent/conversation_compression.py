@@ -3962,6 +3962,7 @@ def compress_context(
     # Delegated runtimes may own the authoritative thread and/or decline Hermes compaction.
     # `is True`: MagicMock attributes are truthy.
     checkpoint_required = getattr(agent, "compression_checkpoint_required", False) is True
+    from agent.conversation_compression_delegated import route_delegated_compaction
     from agent.delegated_runtime import get_delegated_runtime
 
     delegated_spec = get_delegated_runtime(getattr(agent, "api_mode", None))
@@ -3981,16 +3982,10 @@ def compress_context(
                 task_id=task_id, force=force,
             )
         if not delegated_spec.supports_hermes_compaction:
-            logger.info(
-                "Skipping Hermes context compression for delegated runtime %s (owns_authoritative_thread=%s)",
-                delegated_spec.api_mode, delegated_spec.owns_authoritative_thread,
+            return route_delegated_compaction(
+                agent, messages, system_message, delegated_spec, commit_fence=commit_fence, attempt=attempt,
+                approx_tokens=approx_tokens, task_id=task_id, force=force, focus_topic=focus_topic,
             )
-            _emit_bypassed_attempt_telemetry(
-                agent, attempt.started_at, commit_status="skipped",
-                failure_class="delegated_runtime_unsupported",
-                approx_tokens=approx_tokens, route=delegated_spec.api_mode, attempt_seed=attempt.seed,
-            )
-            return messages, _existing_system_prompt(agent, system_message)
 
     # All automatic entrypoints honor compressor cooldown/breaker state; hygiene's
     # fresh AIAgent loads the persisted streak via bind_session_state() first.

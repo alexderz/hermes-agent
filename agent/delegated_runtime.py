@@ -61,6 +61,25 @@ class DelegatedRuntimeSpec:
             host id. ``None`` means the envelope uses host id ``"stdio"``.
             The callback must not open a socket. It is not called while the
             spec is constructed.
+        compact_session: Optional callback
+            ``(agent, *, session_id, persistence=None, focus_topic=None, force=True,
+            approx_tokens=None, task_id="default", cwd=None, request_id=None,
+            idempotency_key=None) -> dict``. Manual compaction only, and only
+            when Hermes compaction is not supported. ``request_id`` and
+            ``idempotency_key`` are passed when the callback accepts them, so a
+            retried mutation can be reconciled if the receipt was not stored.
+            The dict may include ``compacted``, ``noop``, ``aborted``,
+            ``headline``, ``token_line``, ``note`` and ``error``. ``aborted``
+            and a non-empty ``error`` are failures even if ``compacted`` is
+            also set. ``None`` means this runtime does not expose manual compaction.
+        fork_session: Optional callback
+            ``(*, parent_session_id, child_session_id, persistence=None,
+            agent=None, cwd=None, through_message_id=None) -> dict | None``.
+            A returned dict is merged into the child session's ``model_config``.
+            It must be JSON with string keys. A malformed patch is dropped.
+            ``_branched_from`` is never overwritten by the patch.
+        list_commands: Optional callback ``(agent) -> list[{"name", "description"}]``.
+            Leading slashes are optional; callers normalize and drop collisions.
 
     Note:
         Delegated runtimes that install interrupt/steer hooks via
@@ -78,6 +97,9 @@ class DelegatedRuntimeSpec:
     background_review_fallback_mode: Optional[str] = None
     close_session: Optional[Callable[[Any], None]] = None
     lease_host_id: Optional[Callable[[Any], str]] = None
+    compact_session: Optional[Callable[..., dict[str, Any]]] = None
+    fork_session: Optional[Callable[..., Optional[dict[str, Any]]]] = None
+    list_commands: Optional[Callable[[Any], list[dict[str, Any]]]] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.api_mode, str) or not self.api_mode.strip():
@@ -106,6 +128,10 @@ class DelegatedRuntimeSpec:
             raise TypeError("DelegatedRuntimeSpec.close_session must be callable or None")
         if self.lease_host_id is not None and not callable(self.lease_host_id):
             raise TypeError("DelegatedRuntimeSpec.lease_host_id must be callable or None")
+        for name in ("compact_session", "fork_session", "list_commands"):
+            callback = getattr(self, name)
+            if callback is not None and not callable(callback):
+                raise TypeError(f"DelegatedRuntimeSpec.{name} must be callable or None")
 
 
 _LOCK = threading.RLock()

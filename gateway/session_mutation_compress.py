@@ -38,6 +38,9 @@ async def prepare_compress(authority, live, payload, prepared):
     from hermes_cli.partial_compress import (
         rejoin_compressed_head_and_tail, split_history_for_partial_compress, summarize_compress_preview)
     from utils import is_truthy_value
+    # An exact retry is the saved receipt (no snapshot). Do not compact again.
+    if not isinstance(prepared, dict) or 'snapshot' not in prepared:
+        return prepared
     request = compress_request(payload)
     snapshot = prepared['snapshot']
     policy = restore_policy(snapshot['receipt']['policy'])
@@ -46,8 +49,10 @@ async def prepare_compress(authority, live, payload, prepared):
     if options.get('checkpoint_required'):
         raise AuthorityRefusal('compression_checkpoint_required')
     model, runtime = authority.runner._resolve_session_agent_runtime(source=live.source, session_key=live.route)
-    if runtime.get('api_mode') == 'codex_app_server':
-        raise AuthorityRefusal('runtime_coordination_required')
+    delegated = await prepare_delegated_compress(
+        authority, live, request, snapshot, policy, runtime, prepared=prepared)
+    if delegated is not None:
+        return delegated
     store = authority_persistence(authority)
     history = [m.as_openai_message() for m in store.messages.read_conversation(snapshot['target'])]
     messages = [m for m in history if m.get('role') in {'user', 'assistant', 'tool'}]
@@ -273,3 +278,204 @@ def _request_tokens(agent, messages, row=None):
         from agent.tool_snapshot import pinned_tool_defs
         tools = pinned_tool_defs(pin) or None
     return estimate_request_tokens_rough(messages, system_prompt=prompt, tools=tools)
+
+
+async def prepare_delegated_compress(authority, live, request, snapshot, policy, runtime, *, prepared=None):
+    """Native compact for a delegated runtime that does not use Hermes compaction.
+
+    ``None`` means the caller should continue with Hermes compression. A runtime
+    that owns its thread but has no ``compact_session`` is refused, including
+    ``codex_app_server``. A receipt (no snapshot) is returned as-is: the callback
+    must not run again.
+    """
+    if prepared is not None and (not isinstance(prepared, dict) or 'snapshot' not in prepared):
+        return prepared
+    from agent.delegated_runtime import get_delegated_runtime
+
+    spec = get_delegated_runtime(runtime.get('api_mode'))
+    if spec is None or spec.supports_hermes_compaction:
+        return None
+    if spec.compact_session is None:
+        raise AuthorityRefusal('runtime_coordination_required')
+    from gateway.session_persistence import authority_persistence
+
+    store = authority_persistence(authority)
+    if request.preview:
+        return _delegated_preview(store, snapshot, spec)
+    base = prepared if isinstance(prepared, dict) and 'snapshot' in prepared else {'snapshot': snapshot}
+    return await _run_delegated_compact(
+        authority, live, request, snapshot, policy, store, spec, prepared=base)
+
+
+def note_delegated_compress(authority, ref, live, prepared) -> None:
+    """A committed native compact counts once. Aborts, failures and retries do not."""
+    if not isinstance(prepared, dict) or prepared.get('status') != 'delegated':
+        return
+    raw_summary = prepared.get('summary')
+    summary = raw_summary if isinstance(raw_summary, dict) else {}
+    if (not prepared.get('compacted') or summary.get('aborted') or summary.get('error')
+            or summary.get('failed') or live is None):
+        return
+    from gateway.session_usage import note_compression
+
+    note_compression(authority, ref, live)
+
+
+def delegated_receipt_ready(prepared) -> bool:
+    """True when a native compact changed external state and can take a receipt."""
+    if not isinstance(prepared, dict) or prepared.get('status') != 'delegated':
+        return False
+    if 'snapshot' not in prepared or not prepared.get('delegated'):
+        return False
+    raw_summary = prepared.get('summary')
+    summary = raw_summary if isinstance(raw_summary, dict) else {}
+    return bool(prepared.get('compacted')) and not summary.get('aborted') and not summary.get('error') and not summary.get('failed')
+
+
+def _delegated_preview(store, snapshot, spec):
+    history = [m.as_openai_message() for m in store.messages.read_conversation(snapshot['target'])]
+    messages = [m for m in history if m.get('role') in {'user', 'assistant', 'tool'}]
+    line = (
+        f"Delegated runtime ({spec.api_mode}) owns native compaction; "
+        "run /compress to compact its active thread."
+    )
+    return {
+        'status': 'preview', 'lines': [line], 'head_count': 0, 'tail_count': 0,
+        'message_count': len(messages),
+    }
+
+
+def _ambiguous_delegated_compact(*, headline=None):
+    """A same-request retry, or an attempt whose external effect is unknown."""
+    summary = {
+        'headline': headline or (
+            'Previous compaction request did not finish cleanly; retry with a new request.'
+        ),
+        'token_line': '',
+        'note': '',
+        'error': 'delegated_compact_ambiguous',
+        'aborted': True,
+        'noop': False,
+        'compacted': False,
+        'failed': True,
+    }
+    return {
+        'status': 'aborted', 'summary': summary, 'compacted': False,
+        'aborted': True, 'failed': True, 'error': 'delegated_compact_ambiguous',
+    }
+
+
+def _reserve_delegated_compact(store, session_id, request_id):
+    """Persist this request_id in the ledger before the external compact.
+
+    Returns False when *request_id* is already reserved: the caller must not
+    call ``compact_session``. Returns True only after the new entry is durable
+    against the latest ledger. Returns None when the write cannot be confirmed.
+
+    A SQLite store claims the id inside one ``BEGIN IMMEDIATE`` transaction
+    (``reserve_delegated_compact``). The write lock is held before the ledger
+    is read, so another connection cannot overwrite the claim.
+    """
+    from persistence.sqlite.authority._mutation_publish import reserve_delegated_compact
+
+    if not isinstance(request_id, str) or not request_id:
+        return None
+    return reserve_delegated_compact(store, session_id, request_id)
+
+
+def _explicit_non_mutating_noop(raw_result):
+    """True only when the callback positively says it did not mutate."""
+    return (
+        isinstance(raw_result, dict)
+        and raw_result.get('noop') is True
+        and raw_result.get('compacted') is not True
+        and raw_result.get('aborted') is not True
+        and not raw_result.get('error')
+    )
+
+
+def _clear_delegated_compact_reservation(store, session_id, request_id):
+    """Drop one confirmed no-effect reservation. Other request ids stay.
+
+    A SQLite store removes only this id inside one ``BEGIN IMMEDIATE``
+    transaction, so a reservation added by another writer is preserved.
+    """
+    from persistence.sqlite.authority._mutation_publish import (
+        clear_delegated_compact_reservation,
+    )
+
+    try:
+        clear_delegated_compact_reservation(store, session_id, request_id)
+    except Exception:
+        logger.warning('delegated compact reservation clear failed', exc_info=True)
+
+
+async def _run_delegated_compact(authority, live, request, snapshot, policy, store, spec, *, prepared=None):
+    if not isinstance(prepared, dict) or 'snapshot' not in prepared:
+        return prepared
+    cached_agent = getattr(authority.runner, '_cached_agent_for', None)
+    resident = cached_agent(live.route) if callable(cached_agent) and live is not None else None
+    request_id = prepared.get('request_id')
+    target = snapshot['target']
+    reserved = False
+    if request_id:
+        try:
+            state = _reserve_delegated_compact(store, target, request_id)
+        except Exception:
+            logger.warning('delegated compact reservation failed', exc_info=True)
+            return _ambiguous_delegated_compact()
+        if state is False:
+            logger.warning('refusing repeated delegated compact for an unfinished request')
+            return _ambiguous_delegated_compact()
+        if state is not True:
+            logger.warning('delegated compact reservation was not durable')
+            return _ambiguous_delegated_compact()
+        reserved = True
+
+    def run():
+        from agent.conversation_compression_delegated import accepted_callback_kwargs
+        from gateway.session_policy import policy_scope
+
+        candidates = {
+            'session_id': snapshot['target'], 'persistence': store,
+            'focus_topic': request.focus_topic, 'force': True, 'cwd': getattr(policy, 'cwd', None),
+        }
+        if request_id:
+            candidates['request_id'] = request_id
+            candidates['idempotency_key'] = request_id
+        kwargs = accepted_callback_kwargs(spec.compact_session, candidates)
+        with policy_scope(policy, authority=authority):
+            return spec.compact_session(resident, **kwargs)
+
+    try:
+        result = await asyncio.to_thread(run)
+    except Exception:
+        logger.warning('delegated runtime compact_session failed', exc_info=True)
+        # An exception does not prove the external compact did not land.
+        # Keep this request_id reserved so a retry cannot call compact_session again.
+        return _ambiguous_delegated_compact(headline=(
+            'Compaction attempt did not complete cleanly and may have taken effect; '
+            'retry with a new request.'
+        ))
+    outcome = _delegated_compress_result(result if isinstance(result, dict) else {}, prepared)
+    if reserved and not delegated_receipt_ready(outcome) and _explicit_non_mutating_noop(result):
+        _clear_delegated_compact_reservation(store, target, request_id)
+    return outcome
+
+
+def _delegated_compress_result(result, prepared=None):
+    from agent.conversation_compression_delegated import normalize_delegated_compact_result
+
+    normalized = normalize_delegated_compact_result(result)
+    summary = normalized['summary']
+    if normalized['compacted']:
+        body = {'delegated': True, 'status': 'delegated', 'summary': summary, 'compacted': True}
+        if isinstance(prepared, dict) and 'snapshot' in prepared:
+            return {**prepared, **body}
+        return body
+    if normalized['noop']:
+        return {'status': 'noop', 'summary': summary}
+    return {
+        'status': 'aborted', 'summary': summary, 'compacted': False,
+        'aborted': True, 'failed': normalized['failed'],
+    }

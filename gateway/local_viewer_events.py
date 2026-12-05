@@ -126,6 +126,27 @@ def _publish_subagent(turn, event_type, payload) -> None:
         stream.publish(session_id, payload, event_type=event_type, execution={})
 
 
+def _publish_tool_progress(turn, name, preview, kwargs) -> None:
+    from tools.context import tool_progress_payload
+
+    turn._publish_execution("tool.progress", tool_progress_payload(name, preview, kwargs))
+
+
+def _publish_todo_updated(turn, name, preview, kwargs) -> None:
+    from tui_gateway.tool_progress import normalize_plan_update
+
+    payload = normalize_plan_update(name, preview, kwargs)
+    if payload is None:
+        return
+    turn._publish_execution("todo.updated", payload)
+
+
+_DIRECT_PROGRESS = {
+    "tool.progress": _publish_tool_progress,
+    "todo.updated": _publish_todo_updated,
+}
+
+
 def publish_progress(turn, event_type, name, preview, kwargs) -> None:
     """``subagent.*``, ``reasoning.available`` and the MoA facade events from the agent's progress callback; a classic CLI renders MoA references whatever its reasoning display (main's ``_on_tool_progress``), while other viewers get them only with reasoning shown."""
     if isinstance(event_type, str) and event_type.startswith("subagent."):
@@ -135,9 +156,9 @@ def publish_progress(turn, event_type, name, preview, kwargs) -> None:
         _publish_subagent(turn, event_type, _subagent_payload(
             event_type, name, preview, kwargs, show_reasoning=show_reasoning(turn)))
         return
-    if event_type == "tool.progress":
-        from tools.context import tool_progress_payload
-        turn._publish_execution(event_type, tool_progress_payload(name, preview, kwargs))
+    direct = _DIRECT_PROGRESS.get(event_type)
+    if direct is not None:
+        direct(turn, name, preview, kwargs)
         return
     if event_type != "reasoning.available" and event_type not in _MOA_KEYS:
         return

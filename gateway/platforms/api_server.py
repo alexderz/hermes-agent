@@ -2765,10 +2765,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # ``_branched_from`` is the durable branch marker (same as CLI /branch): with the child created
         # first, the timestamp fallback in _BRANCH_CHILD_SQL (child.started_at >= parent.ended_at) no
         # longer holds, and an unmarked child would vanish from default session listings.
-        await sessions.create(NewSession(
-            session_id=fork_id, source="api_server", model=source.get("model"),
-            system_prompt=source.get("system_prompt"), parent_session_id=source_id,
-            lineage_kind=SessionLineageKind.BRANCH))
+        from gateway.platforms.api_server_fork import create_forked_session
+        await create_forked_session(self, sessions, store, source, source_id, fork_id)
         await sessions.end(source_id, "branched")
         rows = await store.aio.messages.read_transcript(source_id)
         await store.aio.messages.replace_transcript(

@@ -409,12 +409,14 @@ class GatewayChatView:
                 self.mutations.acknowledge(original, operation, payload)
                 print('\n'.join(result['lines']))
                 return True
-            if result.get('status') == 'noop':
-                # Nothing removable (gateway/session_mutation_compress.py), or a `/model reset` already
-                # on the configured default (its note): main's report, nothing committed.
+            if result.get('status') in {'noop', 'delegated', 'aborted', 'failed'}:
+                # Nothing removable, a native compact, or an aborted/failed native compact:
+                # print the summary and do not adopt a new transcript.
                 self.mutations.acknowledge(original, operation, payload)
                 summary = result.get('summary') or {'note': result.get('note')}
-                print('\n'.join(filter(None, (summary.get('headline'), summary.get('token_line'), summary.get('note')))))
+                print('\n'.join(filter(None, (
+                    summary.get('headline'), summary.get('token_line'), summary.get('note'),
+                    summary.get('error')))))
                 return True
             target = result.get('branched_session_id', original)
             await self.adopt(await self.client.rpc('session.resume', session_id=target))
