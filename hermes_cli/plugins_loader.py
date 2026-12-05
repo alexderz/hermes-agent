@@ -395,6 +395,36 @@ def adopt_published_dependencies() -> bool:
         return False
 
 
+def _registers_global_provider_or_runtime(manifest: PluginManifest) -> bool:
+    """True when *manifest* registers a process-global model provider or delegated runtime.
+
+    Those two registries are process-wide, so a second home's ``register()`` can
+    unload the copy the launch home already owns. Commands, hooks, tools, and
+    home-scoped providers live on the manager that loaded them and must load
+    on every profile. A local ``register_provider`` helper (dashboard auth)
+    is not a model provider.
+    """
+    if manifest.kind == "model-provider":
+        return True
+    if "delegated_runtime" in (manifest.capabilities or ()):
+        return True
+    plugin_path = manifest.path
+    if not plugin_path:
+        return False
+    init_file = Path(plugin_path) / "__init__.py"
+    try:
+        source = init_file.read_text(encoding="utf-8", errors="replace")[: 16 * 1024]
+    except OSError:
+        return False
+    if "register_delegated_runtime" in source:
+        return True
+    return "register_provider" in source and (
+        "ProviderProfile" in source
+        or "from providers" in source
+        or "providers.register_provider" in source
+    )
+
+
 class PluginLoaderMixin:
     def on_plugin_loaded(self, callback: Callable[[list[dict[str, Any]]], Any]) -> Callable[[], None]:
         """Subscribe to "a discovery sweep loaded plugins this process did not have": fires from INSIDE
@@ -669,12 +699,16 @@ class PluginLoaderMixin:
     def _skip_duplicate_plugin(self, manifest: PluginManifest) -> bool:
         """True when a non-launch home must not call ``register()`` for *manifest*.
 
-        Launch scope is ``hermes_home_key(get_process_hermes_home())`` and always
-        loads. Any other home skips a bundled plugin (launch owns those) and a
-        user plugin the launch home also has installed, even if launch has not
-        loaded it yet. A plugin only the other home has installed still loads.
+        Launch scope always loads. Per-home plugins (commands, hooks, tools,
+        home-scoped providers) also load on every profile: each manager has
+        its own registries. Only a plugin that registers a process-global
+        model provider or delegated runtime is owned by the launch home, even
+        if launch has not loaded it yet. A global plugin only the other home
+        has installed still loads.
         """
         if self.scope_key == hermes_home_key(get_process_hermes_home()):
+            return False
+        if not _registers_global_provider_or_runtime(manifest):
             return False
         if manifest.source == "bundled":
             return True

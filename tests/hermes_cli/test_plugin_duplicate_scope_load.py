@@ -182,7 +182,11 @@ def test_non_launch_skips_bundled_before_launch_loads(two_homes, caplog, monkeyp
     launch_manager, other_manager = _bind_managers(launch, other, monkeypatch)
     missing = other / "plugins" / "not-here"
     bundled = PluginManifest(
-        name="not-here", source="bundled", path=str(missing), key="not-here",
+        name="not-here",
+        source="bundled",
+        path=str(missing),
+        key="not-here",
+        kind="model-provider",
     )
     with caplog.at_level(logging.INFO, logger="hermes_cli.plugins"):
         other_manager._load_plugin(bundled)
@@ -196,6 +200,126 @@ def test_non_launch_skips_bundled_before_launch_loads(two_homes, caplog, monkeyp
     launch_manager._load_plugin(_manifest(launch))
     profile = get_provider_profile("scope-demo")
     assert profile is not None and profile.description == "launch"
+
+
+def _command_source() -> str:
+    return textwrap.dedent(
+        """
+        def register(ctx):
+            def handle(raw_args):
+                return "ok"
+            ctx.register_command("role", handle, description="set role")
+        """
+    )
+
+
+def _write_command_plugin(home: Path, name: str = "home-role") -> None:
+    plugin_dir = home / "plugins" / name
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.yaml").write_text(
+        f"name: {name}\nversion: '0.0.1'\ndescription: per-home command\n",
+        encoding="utf-8",
+    )
+    (plugin_dir / "__init__.py").write_text(_command_source(), encoding="utf-8")
+
+
+def _command_manifest(home: Path, *, source: str, name: str = "home-role"):
+    from hermes_cli.plugins_manifest import PluginManifest
+
+    return PluginManifest(
+        name=name,
+        version="0.0.1",
+        description="per-home command",
+        source=source,
+        path=str(home / "plugins" / name),
+        key=name,
+    )
+
+
+def test_bundled_per_home_command_loads_on_both_homes(two_homes, monkeypatch):
+    launch, other = two_homes
+    _write_command_plugin(launch)
+    _write_command_plugin(other)
+    launch_manager, other_manager = _bind_managers(launch, other, monkeypatch)
+
+    launch_manager._load_plugin(_command_manifest(launch, source="bundled"))
+    other_manager._load_plugin(_command_manifest(other, source="bundled"))
+
+    launch_loaded = launch_manager._plugins["home-role"]
+    other_loaded = other_manager._plugins["home-role"]
+    assert launch_loaded.enabled is True and launch_loaded.load_failed is False
+    assert other_loaded.enabled is True and other_loaded.load_failed is False
+    assert "role" in launch_manager._plugin_commands
+    assert "role" in other_manager._plugin_commands
+    assert launch_manager._plugin_commands is not other_manager._plugin_commands
+
+
+def test_user_per_home_plugin_loads_when_installed_in_both_homes(two_homes, monkeypatch):
+    launch, other = two_homes
+    _write_command_plugin(launch, "shared-note")
+    _write_command_plugin(other, "shared-note")
+    launch_manager, other_manager = _bind_managers(launch, other, monkeypatch)
+
+    launch_manager._load_plugin(_command_manifest(launch, source="user", name="shared-note"))
+    other_manager._load_plugin(_command_manifest(other, source="user", name="shared-note"))
+
+    other_loaded = other_manager._plugins["shared-note"]
+    assert other_loaded.enabled is True and other_loaded.load_failed is False
+    assert "role" in other_manager._plugin_commands
+    assert "role" in launch_manager._plugin_commands
+    assert launch_manager._plugin_commands is not other_manager._plugin_commands
+
+
+def test_non_launch_skips_bundled_delegated_runtime_before_launch_loads(
+    two_homes, caplog, monkeypatch,
+):
+    from hermes_cli.plugins_manifest import PluginManifest
+
+    launch, other = two_homes
+    _, other_manager = _bind_managers(launch, other, monkeypatch)
+    missing = other / "plugins" / "runtime-only"
+    bundled = PluginManifest(
+        name="runtime-only",
+        source="bundled",
+        path=str(missing),
+        key="runtime-only",
+        capabilities=["delegated_runtime"],
+    )
+    with caplog.at_level(logging.INFO, logger="hermes_cli.plugins"):
+        other_manager._load_plugin(bundled)
+    skipped = other_manager._plugins["runtime-only"]
+    assert skipped.enabled is False and skipped.load_failed is False
+    assert any(
+        "runtime-only" in rec.message
+        and "duplicate" in rec.message
+        and "launch scope" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_local_register_provider_helper_is_not_a_global_provider(tmp_path):
+    from hermes_cli.plugins_loader import _registers_global_provider_or_runtime
+    from hermes_cli.plugins_manifest import PluginManifest
+
+    plugin = tmp_path / "dash-auth"
+    plugin.mkdir()
+    (plugin / "__init__.py").write_text(
+        "def register_provider(ctx, provider):\n"
+        "    ctx.register_dashboard_auth_provider(provider)\n",
+        encoding="utf-8",
+    )
+    manifest = PluginManifest(
+        name="dash-auth", source="bundled", path=str(plugin), key="dash-auth",
+    )
+    assert _registers_global_provider_or_runtime(manifest) is False
+
+    (plugin / "__init__.py").write_text(
+        "from providers import register_provider\n"
+        "from providers.base import ProviderProfile\n"
+        "register_provider(ProviderProfile(name='x'))\n",
+        encoding="utf-8",
+    )
+    assert _registers_global_provider_or_runtime(manifest) is True
 
 
 def test_import_records_disabled_names(tmp_path, monkeypatch):

@@ -38,11 +38,8 @@ export const BUILTIN_ICONS = {
     strokeWidth: '1.55',
   },
   chief: {
-    paths: [
-      'M3.6 5H12.4Q14.6 5 14.6 7.2V12.2Q14.6 14.4 12.4 14.4H3.6Q1.4 14.4 1.4 12.2V7.2Q1.4 5 3.6 5z M6.65 9.7a1.45 1.45 0 1 0-2.9 0 1.45 1.45 0 1 0 2.9 0z M12.25 9.7a1.45 1.45 0 1 0-2.9 0 1.45 1.45 0 1 0 2.9 0z',
-      'M8 5V2.6',
-    ],
-    circles: [{ cx: 8, cy: 1.9, r: 1 }],
+    paths: ['M8 1.8L14.2 7.2H12.4V13.8H3.6V7.2H1.8z'],
+    circles: [],
     color: 'amber',
     strokeWidth: '1.55',
   },

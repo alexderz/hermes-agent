@@ -30,13 +30,9 @@ MANAGER_PATHS = [
 WORKER_PATHS = [
     "M6.8 1.8h2.4l.4 1.6 1.3.7 1.5-.6 1.2 2.1-1.2 1.1v2.6l1.2 1.1-1.2 2.1-1.5-.6-1.3.7-.4 1.6H6.8l-.4-1.6-1.3-.7-1.5.6-1.2-2.1 1.2-1.1V6.7L2.4 5.6l1.2-2.1 1.5.6 1.3-.7z M10 8a2 2 0 1 0-4 0 2 2 0 1 0 4 0z"
 ]
-# Rounded head and both circular eye cutouts are one compound path so evenodd
-# fill keeps the eyes open. The antenna stem is a stroke; the ball is a circle.
-CHIEF_PATHS = [
-    "M3.6 5H12.4Q14.6 5 14.6 7.2V12.2Q14.6 14.4 12.4 14.4H3.6Q1.4 14.4 1.4 12.2V7.2Q1.4 5 3.6 5z M6.65 9.7a1.45 1.45 0 1 0-2.9 0 1.45 1.45 0 1 0 2.9 0z M12.25 9.7a1.45 1.45 0 1 0-2.9 0 1.45 1.45 0 1 0 2.9 0z",
-    "M8 5V2.6",
-]
-CHIEF_CIRCLES = [{"cx": 8.0, "cy": 1.9, "r": 1.0}]
+# Single closed house outline. No interior marks: at 13px a stroke wider
+# than a window gap turns a small glyph into a rectangle.
+CHIEF_PATHS = ["M8 1.8L14.2 7.2H12.4V13.8H3.6V7.2H1.8z"]
 HEX_PATHS = ["M8 2l5.2 3v6L8 14l-5.2-3V5L8 2z"]
 
 BUILTIN_SPECS: dict[str, dict[str, Any]] = {
@@ -60,7 +56,7 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     },
     "chief": {
         "paths": CHIEF_PATHS,
-        "circles": CHIEF_CIRCLES,
+        "circles": [],
         "color": "amber",
         "stroke_width": "1.55",
     },
