@@ -36,16 +36,21 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
     resolve_passthrough_value = None
     multiplex_active = False
     is_global_env = lambda _name: False
+    is_delegated_env_isolated = lambda _name: False
     try:
-        from terminal_backends.env_passthrough import get_all_passthrough, resolve_passthrough_value
+        from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
+            get_all_passthrough, is_delegated_env_isolated, resolve_passthrough_value,
+        )
         from agent.secret_scope import _is_global_env as is_global_env, is_multiplex_active
         multiplex_active = is_multiplex_active()
         passthrough_keys = set(get_all_passthrough())
     except Exception:
         pass
     implicit_forward = {k for k in passthrough_keys if not _is_hermes_internal_secret(k)}
-    forward_keys = set(explicit_forward) | {
-        k for k in implicit_forward if not _is_provider_env_blocklisted(k)}
+    forward_keys = {
+        k for k in set(explicit_forward) | {k for k in implicit_forward if not _is_provider_env_blocklisted(k)}
+        if not is_delegated_env_isolated(k)
+    }
     hermes_env = hermes_env_loader() if forward_keys else {}
     exec_env: dict[str, str] = {}
     unset_names: set[str] = set()

@@ -65,8 +65,14 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
     OS-essential allowlist passes by exact name.
     """
     try:
-        from terminal_backends.env_passthrough import is_env_passthrough, resolve_passthrough_value, scoped_passthrough_additions
+        from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
+            is_delegated_env_isolated,
+            is_env_passthrough,
+            resolve_passthrough_value,
+            scoped_passthrough_additions,
+        )
     except Exception:
+        is_delegated_env_isolated = lambda _: False
         is_env_passthrough = lambda _: False
         resolve_passthrough_value = lambda _name, _fallback: None
         scoped_passthrough_additions = lambda _present: {}
@@ -79,6 +85,8 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
     # repo module that reads one would see it silently unset — log the drop, point at the opt-in.
     _dropped_hermes = []
     for k, v in source_env.items():
+        if is_delegated_env_isolated(k):
+            continue
         if is_passthrough(k):
             resolved = resolve_passthrough_value(k, v)
             if resolved is not None:
@@ -94,7 +102,10 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
             _dropped_hermes.append(k)
     # Declared names only the bound profile scope holds (a routed profile's own .env / sources
     # never enter the process env) — the loop above sees only names ``source_env`` carries.
-    scrubbed.update((k, v) for k, v in scoped_passthrough_additions(scrubbed).items() if is_passthrough(k))
+    scrubbed.update(
+        (k, v) for k, v in scoped_passthrough_additions(scrubbed).items()
+        if is_passthrough(k) and not is_delegated_env_isolated(k)
+    )
     if _dropped_hermes:
         logger.debug(
             "execute_code: dropped %d non-allowlisted HERMES_* var(s) from the "

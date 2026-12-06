@@ -21,6 +21,7 @@ import socket
 import stat
 import struct
 import threading
+import time
 import weakref
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,7 @@ _secret_slot_lock = threading.Lock()
 _secret_slots: dict[tuple[str, str], dict] = {}
 _active_call_lock = threading.Lock()
 _active_calls: dict[int, list[dict]] = {}
+_lease_calls: dict[str, list[dict]] = {}
 
 
 class _Runtime:
@@ -557,6 +559,10 @@ def _enqueue_call(conn: _Conn, frame: dict) -> None:
         "cancel": threading.Event(),
         "commit_lock": threading.Lock(),
         "committed": False,
+        "aborted": False,
+        "deadline_monotonic": time.monotonic() + (
+            SECRET_CAPTURE_TIMEOUT_S if frame.get("name") == "secret_capture" else DEFAULT_CALL_TIMEOUT_S
+        ),
         "done": False,
     }
     if frame.get("name") == "secret_capture":
@@ -771,11 +777,15 @@ def reset_secret_prompt_slots() -> None:
         _secret_slots.clear()
     with _active_call_lock:
         _active_calls.clear()
+        _lease_calls.clear()
 
 
 def _track_call(conn: _Conn, item: dict) -> None:
     with _active_call_lock:
         _active_calls.setdefault(id(conn), []).append(item)
+        token = item.get("lease")
+        if isinstance(token, str) and token:
+            _lease_calls.setdefault(token, []).append(item)
 
 
 def _untrack_call(conn: _Conn, item: dict) -> None:
@@ -783,20 +793,44 @@ def _untrack_call(conn: _Conn, item: dict) -> None:
         rows = _active_calls.get(id(conn), [])
         if item in rows:
             rows.remove(item)
+        token = item.get("lease")
+        if isinstance(token, str):
+            bound = _lease_calls.get(token, [])
+            if item in bound:
+                bound.remove(item)
+            if not bound:
+                _lease_calls.pop(token, None)
 
 
 def _abort_locked(item: dict) -> None:
+    """Mark the call aborted under ``commit_lock``. Never takes ``_env_write_lock``.
+
+    A write that already set ``committed`` is left alone: the caller must return
+    that result instead of ``tool_timeout``.
+    """
     lock = item.get("commit_lock")
+    cancel = item.get("cancel")
     if not isinstance(lock, type(threading.Lock())):
-        cancel = item.get("cancel")
+        item["aborted"] = True
         if isinstance(cancel, threading.Event):
             cancel.set()
         return
     with lock:
-        if not item.get("committed") and not item.get("done"):
-            cancel = item.get("cancel")
-            if isinstance(cancel, threading.Event):
-                cancel.set()
+        if item.get("committed"):
+            return
+        item["aborted"] = True
+        if isinstance(cancel, threading.Event):
+            cancel.set()
+
+
+def abort_calls_for_lease(token: str) -> None:
+    """Abort every open call bound to a revoked lease token."""
+    if not isinstance(token, str) or not token:
+        return
+    with _active_call_lock:
+        rows = list(_lease_calls.get(token, []))
+    for item in rows:
+        _abort_locked(item)
 
 
 def _abort_call(conn: _Conn, call_id: Any) -> None:
@@ -850,10 +884,17 @@ def _start_secret_capture(agent: Any, item: dict) -> None:
         return
     item["slot"] = (home_key, session_id)
     _track_call(item["conn"], item)
-    threading.Thread(
+    worker = threading.Thread(
         target=_secret_capture_thread, args=(agent, item, lease), daemon=True,
         name="delegated-secret-capture",
-    ).start()
+    )
+    try:
+        worker.start()
+    except (RuntimeError, OSError):
+        logger.debug("secret capture thread failed to start", exc_info=True)
+        _untrack_call(item["conn"], item)
+        release_secret_prompt(home_key, session_id, item)
+        _error(item["conn"], item["id"], "session_tool_unavailable")
 
 
 def _secret_capture_thread(agent: Any, item: dict, lease: Any) -> None:
@@ -880,16 +921,36 @@ def _secret_capture_thread(agent: Any, item: dict, lease: Any) -> None:
                 item["done"] = True
             finished.set()
 
-    threading.Thread(target=_body, daemon=True).start()
+    body = threading.Thread(target=_body, daemon=True, name="delegated-secret-body")
     try:
-        if not finished.wait(SECRET_CAPTURE_TIMEOUT_S):
+        try:
+            body.start()
+        except (RuntimeError, OSError):
+            logger.debug("secret capture body failed to start", exc_info=True)
+            _error(conn, call_id, "session_tool_unavailable")
+            return
+        deadline = item.get("deadline_monotonic")
+        remaining = SECRET_CAPTURE_TIMEOUT_S
+        if isinstance(deadline, (int, float)) and not isinstance(deadline, bool):
+            remaining = deadline - time.monotonic()
+        if remaining <= 0 or not finished.wait(remaining):
             _abort_locked(item)
             finished.wait(5.0)
         text = box.get("text")
         if isinstance(text, str):
             _result(conn, call_id, ok=True, text=text)
             return
-        if item["cancel"].is_set():
+        with item["commit_lock"]:
+            committed = bool(item.get("committed"))
+        if committed:
+            finished.wait(1.0)
+            text = box.get("text")
+            if isinstance(text, str):
+                _result(conn, call_id, ok=True, text=text)
+                return
+            _result(conn, call_id, ok=False, text="session_tool_unavailable")
+            return
+        if item.get("aborted") or item["cancel"].is_set():
             _result(conn, call_id, ok=False, text="tool_timeout")
             return
         _result(conn, call_id, ok=False, text="session_tool_unavailable")
@@ -993,8 +1054,13 @@ def _run_call(agent: Any, item: dict) -> None:
 
 
 def enqueue_lease_frame(agent: Any, lease: Any, *, clear: bool) -> None:
-    """Unicast one lease frame. A full writer queue drops the frame and does not raise."""
+    """Unicast one lease frame. A full writer queue drops the frame and does not raise.
+
+    A clear also aborts open captures bound to that lease before the frame is queued.
+    """
     token = getattr(lease, "token", None)
+    if clear and isinstance(token, str):
+        abort_calls_for_lease(token)
     if not isinstance(token, str):
         return
     payload = {"type": "lease_clear" if clear else "lease_set", "lease": token}
@@ -1015,6 +1081,9 @@ def _notify_stdio_lease_set(agent: Any, lease: Any) -> None:
 
 
 def _notify_stdio_lease_clear(agent: Any, lease: Any) -> None:
+    token = getattr(lease, "token", None)
+    if isinstance(token, str):
+        abort_calls_for_lease(token)
     enqueue_lease_frame(agent, lease, clear=True)
 
 
@@ -1072,15 +1141,32 @@ class StdioBridgeClient:
         _stdio_client_for_tests = self
         return True
 
-    def tool_call(self, name: str, arguments: dict, *, timeout: float, on_started=None) -> str:
-        event = threading.Event()
-        waiter: dict[str, Any] = {"event": event, "frame": None}
+    def begin_tool_call(self) -> dict[str, Any] | None:
+        """Allocate a call id and register its send/cancel state before any worker starts."""
         with self._wait_lock:
             if self._sock is None or self._stop.is_set():
-                return json.dumps({"error": "session_tool_unavailable", "tool": name})
+                return None
             self._seq += 1
             call_id = str(self._seq)
-            self._waiters[call_id] = waiter
+            state = {
+                "id": call_id,
+                "sent": False,
+                "cancelled": False,
+                "event": threading.Event(),
+                "frame": None,
+            }
+            self._waiters[call_id] = state
+            return state
+
+    def tool_call(
+        self, name: str, arguments: dict, *, timeout: float, on_started=None, call_state=None,
+    ) -> str:
+        state = call_state if isinstance(call_state, dict) and isinstance(call_state.get("id"), str) else None
+        if state is None:
+            state = self.begin_tool_call()
+        if state is None:
+            return json.dumps({"error": "session_tool_unavailable", "tool": name})
+        call_id = state["id"]
         if callable(on_started):
             try:
                 on_started(call_id)
@@ -1088,19 +1174,15 @@ class StdioBridgeClient:
                 logger.debug("tool call start hook failed", exc_info=True)
         try:
             try:
-                self._write({
-                    "type": "tool_call",
-                    "id": call_id,
-                    "name": name,
-                    "arguments": arguments if isinstance(arguments, dict) else {},
-                    "lease": self.lease_token,
-                })
+                sent = self._transmit_tool_call(state, name, arguments)
             except OSError:
                 return json.dumps({"error": "session_tool_unavailable", "tool": name})
-            answered = event.wait(timeout)
+            if not sent:
+                return json.dumps({"error": "tool_timeout", "tool": name})
+            answered = state["event"].wait(timeout)
             with self._wait_lock:
                 self._waiters.pop(call_id, None)
-                frame = waiter["frame"]
+                frame = state.get("frame")
         finally:
             # Always retire the waiter: a write error, timeout, or late frame
             # must not keep per-call state alive for the rest of the session.
@@ -1120,11 +1202,49 @@ class StdioBridgeClient:
         return json.dumps({"error": code, "tool": name})
 
     def cancel_tool_call(self, call_id: str) -> None:
-        """Ask the parent to cancel one in-flight call. Best-effort; never raises."""
+        """Cancel one call. ``tool_cancel`` is sent only after ``tool_call``, under ``_send_lock``."""
+        if not isinstance(call_id, str):
+            return
+        with self._wait_lock:
+            state = self._waiters.get(call_id)
+        if not isinstance(state, dict):
+            return
+        event = state.get("event")
         try:
-            self._write({"type": "tool_cancel", "id": call_id})
+            with self._send_lock:
+                state["cancelled"] = True
+                if state.get("sent") is not True:
+                    return
+                sock = self._sock
+                if sock is None:
+                    return
+                data = (json.dumps({"type": "tool_cancel", "id": call_id}) + "\n").encode()
+                sock.sendall(data)
         except OSError:
             return
+        finally:
+            if isinstance(event, threading.Event):
+                event.set()
+
+    def _transmit_tool_call(self, state: dict[str, Any], name: str, arguments: dict) -> bool:
+        """Write ``tool_call`` unless cancellation already won. Caller does not hold ``_send_lock``."""
+        payload = {
+            "type": "tool_call",
+            "id": state["id"],
+            "name": name,
+            "arguments": arguments if isinstance(arguments, dict) else {},
+            "lease": self.lease_token,
+        }
+        data = (json.dumps(payload) + "\n").encode()
+        with self._send_lock:
+            if state.get("cancelled"):
+                return False
+            sock = self._sock
+            if sock is None:
+                raise OSError("closed")
+            sock.sendall(data)
+            state["sent"] = True
+        return True
 
     def close(self) -> None:
         with self._wait_lock:

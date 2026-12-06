@@ -13,14 +13,17 @@ whose metadata names a file destination (``clarify(secret_file=...)``) is saved 
 
 A delegated ``secret_capture`` call passes controls in metadata (``timeout_s``, ``cancel_check``,
 ``commit_lock``, ``require_overwrite_confirm``, ``delegated_file_confinement``). Those controls are
-not placed on the wire. After the viewer answers, the write runs under ``commit_lock`` and is
-discarded if the call was cancelled, timed out, or the turn is no longer live.
+not placed on the wire. The write is admitted only at the persistence boundary, under
+``commit_lock`` and, for ``.env``, ``_env_write_lock``: deadline, cancellation,
+interruption, and live lease membership are checked immediately before the
+mutation. ``committed`` is set only after that write succeeds.
 """
 from __future__ import annotations
 
 import contextlib
 import logging
 import threading
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -67,14 +70,77 @@ def _turn_dead(agent, metadata) -> bool:
     lease = metadata.get("lease")
     if lease is None:
         return False
-    ref = agent
-    agent_ref = getattr(lease, "agent_ref", None)
-    if callable(agent_ref):
-        resolved = agent_ref()
-        if resolved is None:
-            return True
-        ref = resolved
-    return getattr(ref, "_current_turn_id", None) != getattr(lease, "turn_id", None)
+    from agent.delegated_mcp_scope import is_lease_live
+    return not is_lease_live(lease, expected_host_id="stdio")
+
+
+def _deadline_elapsed(metadata) -> bool:
+    state = metadata.get("call_state") if isinstance(metadata, dict) else None
+    if not isinstance(state, dict):
+        return False
+    deadline = state.get("deadline_monotonic")
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+        return False
+    return time.monotonic() >= deadline
+
+
+def commit_admitted(agent, metadata) -> bool:
+    """True only when a persistence write may proceed. Caller holds ``commit_lock``.
+
+    Does not acquire ``commit_lock`` or ``_env_write_lock``. Lock order is
+    ``commit_lock`` then ``_env_write_lock``. ``_abort_locked`` takes only
+    ``commit_lock``.
+    """
+    meta = metadata if isinstance(metadata, dict) else {}
+    state = meta.get("call_state")
+    if isinstance(state, dict) and state.get("aborted"):
+        return False
+    if _cancel_fired(meta.get("cancel_check")):
+        return False
+    if _deadline_elapsed(meta):
+        return False
+    if bool(getattr(agent, "_interrupt_requested", False)):
+        return False
+    if meta.get("lease") is not None and _turn_dead(agent, meta):
+        return False
+    return True
+
+
+def admission_block_reason(agent, metadata) -> str | None:
+    """Why ``commit_admitted`` is false, or None when the write may proceed."""
+    if commit_admitted(agent, metadata):
+        return None
+    if _deadline_elapsed(metadata):
+        return "timed_out"
+    if bool(getattr(agent, "_interrupt_requested", False)) or _turn_dead(agent, metadata):
+        return "interrupted"
+    return "cancelled"
+
+
+def _unanswered_reason(agent, metadata, result) -> str:
+    blocked = admission_block_reason(agent, metadata)
+    if blocked:
+        return blocked
+    if result is None:
+        return "timed_out"
+    return "cancelled"
+
+
+def _shown_fingerprint(metadata) -> str | None:
+    provenance = metadata.get("provenance") if isinstance(metadata, dict) else None
+    if not isinstance(provenance, dict):
+        return None
+    finger = provenance.get("existing_key_fingerprint")
+    if not isinstance(finger, dict):
+        return None
+    shown = finger.get("prefix")
+    return shown if isinstance(shown, str) else None
+
+
+def _delegated_write(metadata) -> bool:
+    return isinstance(metadata, dict) and (
+        metadata.get("lease") is not None or isinstance(metadata.get("call_state"), dict)
+    )
 
 
 def _combined_cancelled(agent, metadata) -> bool:
@@ -116,27 +182,63 @@ def _ascii_env_value(value: str) -> str | None:
     return cleaned
 
 
-def _fingerprint(value: str) -> str:
-    import hashlib
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+def _save_delegated_env(agent, var_name, value, result, meta) -> dict:
+    """Record isolation, then save under ``commit_lock`` then ``_env_write_lock``."""
+    from hermes_cli.credential_lifecycle import save_delegated_env_credential
+    from terminal_backends.env_passthrough import (
+        forget_delegated_env_capture,
+        is_delegated_env_captured,
+        record_delegated_env_capture,
+    )
 
+    was_marked = is_delegated_env_captured(var_name)
+    record_delegated_env_capture(var_name)
+    lock = _lock_of(meta)
+    state = meta.get("call_state") if isinstance(meta.get("call_state"), dict) else {}
 
-def _overwrite_blocked(var_name: str, result, metadata) -> bool:
-    """Re-read the profile ``.env`` under the commit lock. Never returns the stored value."""
-    from hermes_cli.config import load_env
+    def _admitted() -> bool:
+        return commit_admitted(agent, meta)
 
-    existing = load_env().get(var_name) or ""
-    if not existing:
-        return False
-    if not isinstance(result, dict) or result.get("confirm_overwrite") is not True:
-        return True
-    provenance = metadata.get("provenance") if isinstance(metadata, dict) else None
-    shown = None
-    if isinstance(provenance, dict):
-        finger = provenance.get("existing_key_fingerprint")
-        if isinstance(finger, dict):
-            shown = finger.get("prefix")
-    return isinstance(shown, str) and bool(shown) and _fingerprint(existing) != shown
+    def _committed() -> None:
+        _mark_committed(meta)
+
+    try:
+        outcome = save_delegated_env_credential(
+            var_name,
+            value,
+            commit_lock=lock,
+            admitted=_admitted,
+            confirm_overwrite=isinstance(result, dict) and result.get("confirm_overwrite") is True,
+            shown_fingerprint=_shown_fingerprint(meta),
+            mark_committed=_committed,
+        )
+    except Exception:
+        if not was_marked and not state.get("committed"):
+            forget_delegated_env_capture(var_name)
+        raise
+    if not outcome.get("ok"):
+        if not was_marked and not state.get("committed"):
+            forget_delegated_env_capture(var_name)
+        reason = str(outcome.get("reason") or "rejected")
+        if reason == "cancelled":
+            reason = admission_block_reason(agent, meta) or "cancelled"
+        if reason == "overwrite_unconfirmed":
+            return {
+                "success": False,
+                "skipped": True,
+                "reason": "overwrite_unconfirmed",
+                "stored_as": var_name,
+                "validated": False,
+                "message": "Existing profile secret was not overwritten.",
+            }
+        return _skipped(var_name, reason, "Secret setup was skipped.")
+    return {
+        "success": True,
+        "stored_as": var_name,
+        "validated": False,
+        "skipped": False,
+        "message": "Secret stored securely. The secret value was not exposed to the model.",
+    }
 
 
 @contextlib.contextmanager
@@ -167,34 +269,43 @@ def secret_prompt_scope(turn, agent):
         )
         value = result.get("value") if isinstance(result, dict) else ""
         if not isinstance(value, str) or not value:
-            return _skipped(var_name, "cancelled", "Secret setup was skipped.")
+            return _skipped(var_name, _unanswered_reason(agent, meta, result), "Secret setup was skipped.")
+        from agent.secret_file_writer import destination_of, secret_file_answer
+        if (destination := destination_of(meta)) is not None:
+            confined = meta.get("delegated_file_confinement") is True
+            lock = _lock_of(meta) if _delegated_write(meta) else None
+
+            def _guard() -> bool:
+                return commit_admitted(agent, meta)
+
+            def _committed() -> None:
+                _mark_committed(meta)
+
+            stored = secret_file_answer(
+                destination, value, delegated_confinement=confined,
+                commit_guard=_guard if lock is not None else None,
+                commit_lock=lock,
+                on_committed=_committed if lock is not None else None,
+            )
+            if stored.get("reason") == "cancelled":
+                blocked = admission_block_reason(agent, meta)
+                if blocked:
+                    stored = {**stored, "reason": blocked}
+            return stored
+        delegated = isinstance(meta.get("provenance"), dict)
+        if delegated:
+            cleaned = _ascii_env_value(value)
+            if cleaned is None:
+                return _skipped(var_name, "rejected", "Secret setup was skipped.")
+            return _save_delegated_env(agent, var_name, cleaned, result, meta)
         with _lock_of(meta):
             if _combined_cancelled(agent, meta):
                 return _skipped(var_name, "cancelled", "Secret setup was skipped.")
-            from agent.secret_file_writer import destination_of, secret_file_answer
-            if (destination := destination_of(meta)) is not None:
-                confined = meta.get("delegated_file_confinement") is True
-                _mark_committed(meta)
-                return secret_file_answer(destination, value, delegated_confinement=confined)
-            delegated = isinstance(meta.get("provenance"), dict)
-            if delegated:
-                cleaned = _ascii_env_value(value)
-                if cleaned is None:
-                    return _skipped(var_name, "rejected", "Secret setup was skipped.")
-                value = cleaned
-                if _overwrite_blocked(var_name, result, meta):
-                    return {
-                        "success": False,
-                        "skipped": True,
-                        "reason": "overwrite_unconfirmed",
-                        "stored_as": var_name,
-                        "validated": False,
-                        "message": "Existing profile secret was not overwritten.",
-                    }
-            _mark_committed(meta)
-            from hermes_cli.config import save_env_value_secure
-            return {**save_env_value_secure(var_name, value), "skipped": False,
-                    "message": "Secret stored securely. The secret value was not exposed to the model."}
+        from hermes_cli.config import save_env_value_secure
+        saved = save_env_value_secure(var_name, value)
+        _mark_committed(meta)
+        return {**saved, "skipped": False,
+                "message": "Secret stored securely. The secret value was not exposed to the model."}
 
     callback.accepts_secret_file = True
     callback.shows_model_provenance = True

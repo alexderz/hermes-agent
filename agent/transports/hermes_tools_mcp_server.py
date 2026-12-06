@@ -222,7 +222,20 @@ def _secret_capture_handler():
             return json.dumps({"error": "session_tool_unavailable", "tool": "secret_capture"})
         import agent.transports.delegated_mcp_uds as uds
 
-        call_id: dict[str, str | None] = {"value": None}
+        call_state = None
+        begin = getattr(client, "begin_tool_call", None)
+        if callable(begin):
+            try:
+                call_state = begin()
+            except Exception:  # health: allow BLE001 -- registration must not open a card
+                logger.debug("secret_capture call registration failed", exc_info=True)
+                call_state = None
+            if call_state is None:
+                return json.dumps({"error": "session_tool_unavailable", "tool": "secret_capture"})
+
+        call_id: dict[str, str | None] = {
+            "value": call_state.get("id") if isinstance(call_state, dict) else None,
+        }
         stop = threading.Event()
 
         def _started(cid: str) -> None:
@@ -232,12 +245,17 @@ def _secret_capture_handler():
             ctx, stop, interval=interval, total=uds.SECRET_CAPTURE_TIMEOUT_S,
         ))
         try:
+            kwargs = {
+                "timeout": uds.SECRET_CAPTURE_CLIENT_TIMEOUT_S,
+                "on_started": _started,
+            }
+            if call_state is not None:
+                kwargs["call_state"] = call_state
             return await asyncio.to_thread(
                 client.tool_call,
                 "secret_capture",
                 dict(arguments),
-                timeout=uds.SECRET_CAPTURE_CLIENT_TIMEOUT_S,
-                on_started=_started,
+                **kwargs,
             )
         except asyncio.CancelledError:
             cid = call_id["value"]

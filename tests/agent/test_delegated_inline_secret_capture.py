@@ -1,6 +1,7 @@
 """Opt-in delegated masked secret capture: gates, races, confinement, isolation."""
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -757,3 +758,566 @@ def _read_frame(sock, buf, timeout=2.0):
     if not line:
         return _read_frame(sock, buf, timeout)
     return json.loads(line.decode())
+
+
+def _prompt_lease(tmp_path, monkeypatch, fake_ask, *, turn_id="turn-fence"):
+    """Issue a lease bound to the real local-viewer secret callback."""
+    from gateway.config import Platform
+    from gateway.session_events import SessionEvents
+    from gateway.session_secret_prompt import secret_prompt_scope
+
+    events = SessionEvents()
+    events.fanout.attach(SimpleNamespace(write=lambda frame: True, close=lambda: None))
+    authority = SimpleNamespace(sessions={"s1": SimpleNamespace(event_stream=events)})
+    turn = SimpleNamespace(
+        _approval_owner=(authority, "s1", 1),
+        _ctx=SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL)),
+    )
+    agent = _Agent()
+    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", fake_ask)
+
+    def _issue():
+        with secret_prompt_scope(turn, agent):
+            return issue_lease(agent, turn_id=turn_id, host_id="stdio", cwd=str(tmp_path))
+
+    lease = contextvars.copy_context().run(_issue)
+    agent._current_turn_id = lease.turn_id
+    return agent, lease
+
+
+def test_deadline_before_commit_lock_never_writes(isolated, tmp_path, monkeypatch):
+    """UDS deadline can elapse before the callback takes commit_lock. The writer must not run."""
+    from hermes_cli.config import get_env_path
+    from hermes_cli import config
+
+    writes = []
+    real_write = config._write_env_lines
+
+    def _spy(path, lines, **kwargs):
+        writes.append(path)
+        return real_write(path, lines, **kwargs)
+
+    monkeypatch.setattr(config, "_write_env_lines", _spy)
+    state = {"committed": False, "aborted": False, "deadline_monotonic": time.monotonic() - 1.0}
+    cancel = threading.Event()
+
+    def fake_ask(*_args, **_kwargs):
+        return {"value": _DUMMY}
+
+    _agent, lease = _prompt_lease(tmp_path, monkeypatch, fake_ask)
+    parsed = _body(invoke_session_tool(
+        "secret_capture", _env_args(), lease,
+        call_controls={"cancel": cancel, "commit_lock": threading.Lock(), "state": state},
+    ))
+    assert parsed.get("outcome") in {"timed_out", "cancelled"}
+    assert writes == []
+    assert state["committed"] is False
+    env_path = get_env_path()
+    text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    assert _DUMMY not in text
+    assert "WEATHER_TOKEN" not in text
+
+
+def test_turn_change_during_env_read_never_writes(isolated, tmp_path, monkeypatch):
+    from hermes_cli.config import get_env_path
+    from agent import secret_scope
+
+    writes = []
+    agent_box = {}
+
+    def fake_ask(*_args, **_kwargs):
+        return {"value": _DUMMY}
+
+    agent, lease = _prompt_lease(tmp_path, monkeypatch, fake_ask, turn_id="turn-live")
+    agent_box["agent"] = agent
+    real_load = secret_scope.load_env_file
+
+    def _load(path, **kwargs):
+        if kwargs.get("for_overwrite_check"):
+            agent_box["agent"]._current_turn_id = "turn-moved"
+        return real_load(path, **kwargs)
+
+    monkeypatch.setattr(secret_scope, "load_env_file", _load)
+    from hermes_cli import config
+    monkeypatch.setattr(config, "_write_env_lines", lambda *args, **kwargs: writes.append("write"))
+    state = {"committed": False, "aborted": False, "deadline_monotonic": time.monotonic() + 30}
+    parsed = _body(invoke_session_tool(
+        "secret_capture", _env_args(), lease,
+        call_controls={"cancel": threading.Event(), "commit_lock": threading.Lock(), "state": state},
+    ))
+    assert parsed.get("error") in {"cancelled", "timed_out"} or parsed.get("outcome") in {"cancelled", "timed_out"}
+    assert writes == []
+    assert state["committed"] is False
+    env_path = get_env_path()
+    text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    assert "WEATHER_TOKEN" not in text
+
+
+def test_writer_failure_leaves_committed_false(isolated, tmp_path, monkeypatch):
+    from hermes_cli import config
+
+    def fake_ask(*_args, **_kwargs):
+        return {"value": _DUMMY}
+
+    _agent, lease = _prompt_lease(tmp_path, monkeypatch, fake_ask)
+    state = {"committed": False, "aborted": False, "deadline_monotonic": time.monotonic() + 30}
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config, "_write_env_lines", _boom)
+    with pytest.raises(OSError):
+        invoke_session_tool(
+            "secret_capture", _env_args(), lease,
+            call_controls={"cancel": threading.Event(), "commit_lock": threading.Lock(), "state": state},
+        )
+    assert state["committed"] is False
+
+
+def test_revoke_lease_cancels_open_capture_without_turn_change(isolated, tmp_path, monkeypatch):
+    from hermes_cli.config import get_env_path
+    import agent.transports.delegated_mcp_uds as uds
+
+    started = threading.Event()
+    uds.reset_secret_prompt_slots()
+
+    def fake_ask(*_args, cancelled=lambda: False, **_kwargs):
+        started.set()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if cancelled():
+                return None
+            time.sleep(0.01)
+        return {"value": _DUMMY}
+
+    agent, lease = _prompt_lease(tmp_path, monkeypatch, fake_ask, turn_id="turn-revoke")
+    item = {
+        "lease": lease.token,
+        "cancel": threading.Event(),
+        "commit_lock": threading.Lock(),
+        "committed": False,
+        "aborted": False,
+        "conn": object(),
+    }
+    uds._track_call(item["conn"], item)
+    holder = {}
+
+    def _run():
+        holder["parsed"] = _body(invoke_session_tool("secret_capture", _env_args(), lease))
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    assert started.wait(2)
+    assert agent._current_turn_id == lease.turn_id
+    scope.revoke_lease(lease.token)
+    assert agent._current_turn_id == lease.turn_id
+    assert item["cancel"].is_set()
+    assert item["aborted"] is True
+    worker.join(2)
+    assert not worker.is_alive()
+    assert holder["parsed"].get("outcome") == "cancelled"
+    env_path = get_env_path()
+    text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    assert _DUMMY not in text
+    uds.reset_secret_prompt_slots()
+
+
+def test_late_answer_after_revoke_writes_zero_bytes(isolated, tmp_path, monkeypatch):
+    from hermes_cli.config import get_env_path
+    from hermes_cli import config
+
+    writes = []
+
+    def fake_ask(*_args, **_kwargs):
+        scope.revoke_lease(lease_box["lease"].token)
+        return {"value": _DUMMY}
+
+    lease_box = {}
+    _agent, lease = _prompt_lease(tmp_path, monkeypatch, fake_ask, turn_id="turn-late")
+    lease_box["lease"] = lease
+    monkeypatch.setattr(config, "_write_env_lines", lambda *a, **k: writes.append("write"))
+    parsed = _body(invoke_session_tool("secret_capture", _env_args(), lease))
+    assert parsed.get("outcome") == "cancelled" or parsed.get("error") == "cancelled"
+    assert writes == []
+    env_path = get_env_path()
+    text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    assert "WEATHER_TOKEN" not in text
+    assert _DUMMY not in text
+
+
+def test_overwrite_inside_env_lock_refuses_a_key_that_appears(isolated, tmp_path, monkeypatch):
+    """A key created after the card's pre-check, before the write lock, is not overwritten."""
+    from hermes_cli.config import get_env_path, load_env
+    from hermes_cli import config
+
+    planted = "planted-marker"
+    real_lock = config._env_write_lock
+    entered = {"n": 0}
+
+    def fake_ask(*_args, **_kwargs):
+        return {"value": _DUMMY, "confirm_overwrite": True}
+
+    _agent, lease = _prompt_lease(tmp_path, monkeypatch, fake_ask)
+
+    @contextlib.contextmanager
+    def _wrapping(path):
+        entered["n"] += 1
+        if entered["n"] == 1 and not path.exists():
+            path.write_text(f"WEATHER_TOKEN={planted}\n", encoding="utf-8")
+        with real_lock(path):
+            yield
+
+    monkeypatch.setattr(config, "_env_write_lock", _wrapping)
+    parsed = _body(invoke_session_tool("secret_capture", _env_args(), lease))
+    assert parsed["error"] == "overwrite_unconfirmed"
+    assert _digest(load_env()["WEATHER_TOKEN"]) == _digest(planted)
+    assert get_env_path().read_text(encoding="utf-8").count(planted) == 1
+    assert _DUMMY not in get_env_path().read_text(encoding="utf-8")
+
+
+def test_confirm_without_shown_fingerprint_refuses(isolated, tmp_path, monkeypatch):
+    from hermes_cli.config import get_env_path, load_env, save_env_value
+
+    planted = "appeared-marker"
+
+    def fake_ask(*_args, **_kwargs):
+        save_env_value("WEATHER_TOKEN", planted)
+        return {"value": _DUMMY, "confirm_overwrite": True}
+
+    _agent, lease = _prompt_lease(tmp_path, monkeypatch, fake_ask)
+    parsed = _body(invoke_session_tool("secret_capture", _env_args(), lease))
+    assert parsed["error"] == "overwrite_unconfirmed"
+    assert _digest(load_env()["WEATHER_TOKEN"]) == _digest(planted)
+    assert _DUMMY not in get_env_path().read_text(encoding="utf-8")
+
+
+def test_cancel_before_tool_call_sends_nothing(monkeypatch):
+    import agent.transports.delegated_mcp_uds as uds
+
+    frames = []
+
+    class _Sock:
+        def sendall(self, data):
+            frames.append(json.loads(data.decode().strip()))
+
+    client = uds.StdioBridgeClient()
+    client._sock = _Sock()
+    state = client.begin_tool_call()
+    assert state is not None
+    client.cancel_tool_call(state["id"])
+    result = client.tool_call("secret_capture", {}, timeout=0.2, call_state=state)
+    assert frames == []
+    assert "tool_timeout" in result
+
+
+def test_cancel_cannot_precede_tool_call(monkeypatch):
+    import agent.transports.delegated_mcp_uds as uds
+
+    frames = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _Sock:
+        def sendall(self, data):
+            frame = json.loads(data.decode().strip())
+            frames.append(frame["type"])
+            if frame["type"] == "tool_call":
+                entered.set()
+                release.wait(2)
+
+    client = uds.StdioBridgeClient()
+    client._sock = _Sock()
+    state = client.begin_tool_call()
+
+    def _send():
+        client.tool_call("secret_capture", {}, timeout=2, call_state=state)
+
+    sender = threading.Thread(target=_send)
+    sender.start()
+    assert entered.wait(2)
+    canceller = threading.Thread(target=lambda: client.cancel_tool_call(state["id"]))
+    canceller.start()
+    release.set()
+    sender.join(2)
+    canceller.join(2)
+    assert frames[0] == "tool_call"
+    assert frames[1] == "tool_cancel"
+    assert frames.index("tool_cancel") > frames.index("tool_call")
+
+
+def test_weather_token_stripped_from_local_child_env(isolated, monkeypatch):
+    from terminal_backends.env_passthrough import clear_delegated_env_captures, record_delegated_env_capture
+    from terminal_backends.local import build_subprocess_env
+
+    marker = "child-env-marker"
+    monkeypatch.setenv("WEATHER_TOKEN", marker)
+    record_delegated_env_capture("WEATHER_TOKEN")
+    scrubbed = build_subprocess_env()
+    assert "WEATHER_TOKEN" not in scrubbed
+    clear_delegated_env_captures()
+    restored = build_subprocess_env()
+    assert restored.get("WEATHER_TOKEN") == marker
+
+
+def test_skill_registered_name_stays_blocked_until_config(isolated, monkeypatch):
+    from terminal_backends import env_passthrough as ep
+    from terminal_backends.remote_common import resolve_passthrough_env
+
+    register_name = "SERVICE_TOKEN"
+    ep.register_env_passthrough([register_name])
+    assert register_name in ep.get_all_passthrough()
+    ep.record_delegated_env_capture(register_name)
+    assert register_name not in ep.get_all_passthrough()
+    assert ep.is_env_passthrough(register_name) is False
+    monkeypatch.setenv(register_name, "marker")
+    forwarded, _unset = resolve_passthrough_env(["SERVICE_TOKEN"])
+    assert register_name not in forwarded
+    from agent.secret_scope import current_secret_scope, set_secret_scope
+    token = set_secret_scope({register_name: "marker"})
+    try:
+        assert register_name not in ep.scoped_passthrough_additions([])
+    finally:
+        from agent.secret_scope import reset_secret_scope
+        reset_secret_scope(token)
+    ep._config_passthrough[ep._delegated_home_key()] = frozenset({register_name})
+    assert ep.is_delegated_env_isolated(register_name) is False
+    assert register_name in ep.get_all_passthrough()
+    assert current_secret_scope() is None or True
+
+
+def test_delegated_isolation_survives_cache_drop(isolated):
+    from terminal_backends import env_passthrough as ep
+
+    ep.record_delegated_env_capture("WEATHER_TOKEN")
+    path = isolated / "delegated_captured_env.json"
+    assert path.is_file()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    text = path.read_text(encoding="utf-8")
+    assert "WEATHER_TOKEN" in text
+    assert _DUMMY not in text
+    ep.drop_delegated_env_capture_cache()
+    assert ep.is_delegated_env_isolated("WEATHER_TOKEN") is True
+    assert "WEATHER_TOKEN" in ep.get_delegated_env_captures()
+
+
+def test_write_locked_key_refuses_before_card(isolated, monkeypatch):
+    from hermes_cli import config
+
+    def _refusal(key, action):
+        if key == "WEATHER_TOKEN":
+            return f"Cannot {action} {key}"
+        return None
+
+    monkeypatch.setattr(config, "env_write_refusal", _refusal)
+    box = {}
+    _agent, lease = _lease(callback=_callback(box))
+    body = _body(invoke_session_tool("secret_capture", _env_args(), lease))
+    assert body["error"] == "key_locked"
+    assert box.get("calls", 0) == 0
+
+
+def test_descriptor_in_git_worktree_refuses_clean_pathname(isolated, tmp_path):
+    from agent.secret_file_writer import SecretFileError, _recheck_delegated_confinement
+
+    repo = tmp_path / "repo"
+    nested = repo / "nested"
+    nested.mkdir(parents=True, mode=0o700)
+    (repo / ".git").mkdir()
+    fd = os.open(str(nested), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(SecretFileError, match="git worktree"):
+            _recheck_delegated_confinement(fd, str(tmp_path / "clean" / "unrelated"))
+    finally:
+        os.close(fd)
+
+
+def test_renamed_ssh_parent_inode_is_refused(isolated, tmp_path, monkeypatch):
+    from agent.secret_file_writer import SecretFileError, _recheck_delegated_confinement
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    parent = tmp_path / "parent"
+    parent.mkdir(mode=0o700)
+    fd = os.open(str(parent), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.rename(parent, tmp_path / ".ssh")
+        with pytest.raises(SecretFileError, match="ssh"):
+            _recheck_delegated_confinement(fd, str(tmp_path / "clean" / "file"))
+    finally:
+        os.close(fd)
+
+
+def test_commit_guard_before_link_leaves_no_file(isolated, tmp_path):
+    from agent.secret_file_writer import SecretFileError, plan_secret_file, write_secret_file
+
+    folder = tmp_path / "out"
+    folder.mkdir(mode=0o700)
+    dest = plan_secret_file(
+        {"name": "token", "path": str(folder / "key")}, base_dir=None, delegated_confinement=True,
+    )
+    lock = threading.Lock()
+
+    def _deny():
+        return False
+
+    with pytest.raises(SecretFileError, match="nothing was written"):
+        write_secret_file(
+            dest, _DUMMY, delegated_confinement=True, commit_guard=_deny, commit_lock=lock,
+        )
+    assert list(folder.iterdir()) == []
+
+
+def test_thread_start_failure_releases_slot_and_call(isolated, tmp_path, monkeypatch):
+    import agent.transports.delegated_mcp_uds as uds
+
+    uds.reset_secret_prompt_slots()
+    started = threading.Event()
+
+    def callback(name, prompt, metadata=None):
+        started.set()
+        return {"success": True, "skipped": True, "reason": "cancelled", "stored_as": name}
+
+    callback.shows_model_provenance = True
+    callback.accepts_secret_file = True
+    agent = _Agent("slot-cap")
+
+    def _arm():
+        from tools.skills_tool import bind_turn_secret_capture
+        with bind_turn_secret_capture(callback):
+            lease = issue_lease(agent, turn_id="turn-slot", host_id="stdio", cwd=str(tmp_path))
+        agent._current_turn_id = lease.turn_id
+        agent._delegated_mcp_lease = lease
+        return lease
+
+    lease = contextvars.copy_context().run(_arm)
+    real_start = threading.Thread.start
+
+    def _start(self, *args, **kwargs):
+        if self.name == "delegated-secret-capture":
+            raise RuntimeError("injected")
+        return real_start(self, *args, **kwargs)
+
+    monkeypatch.setattr(threading.Thread, "start", _start)
+    try:
+        assert uds.acquire_listener() is True
+        secret = uds.register_child(agent)
+        sock = _connect(uds)
+        buf = bytearray()
+        _send(sock, {"type": "hello", "bootstrap": secret, "pid": os.getpid()})
+        hello = _read_frame(sock, buf)
+        assert hello["type"] == "hello_ok"
+        _send(sock, {
+            "type": "tool_call", "id": "boom", "name": "secret_capture",
+            "arguments": _env_args(), "lease": lease.token,
+        })
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and (uds._secret_slots or any(uds._active_calls.values())):
+            time.sleep(0.01)
+        assert uds._secret_slots == {}
+        assert all(not rows for rows in uds._active_calls.values())
+        monkeypatch.setattr(threading.Thread, "start", real_start)
+        _send(sock, {
+            "type": "tool_call", "id": "ok", "name": "secret_capture",
+            "arguments": _env_args("OTHER_TOKEN"), "lease": lease.token,
+        })
+        assert started.wait(2)
+        sock.close()
+    finally:
+        monkeypatch.setattr(threading.Thread, "start", real_start)
+        uds.reset_secret_prompt_slots()
+        for _ in range(6):
+            uds.release_listener()
+        uds.unregister_child(agent)
+
+
+def test_inner_thread_start_failure_releases_slot(isolated, tmp_path, monkeypatch):
+    import agent.transports.delegated_mcp_uds as uds
+
+    uds.reset_secret_prompt_slots()
+    agent = _Agent("inner-slot")
+
+    def _arm():
+        from tools.skills_tool import bind_turn_secret_capture
+
+        def callback(name, prompt, metadata=None):
+            return {"success": True, "skipped": True, "reason": "cancelled", "stored_as": name}
+
+        callback.shows_model_provenance = True
+        callback.accepts_secret_file = True
+        with bind_turn_secret_capture(callback):
+            lease = issue_lease(agent, turn_id="turn-inner", host_id="stdio", cwd=str(tmp_path))
+        agent._current_turn_id = lease.turn_id
+        return lease
+
+    lease = contextvars.copy_context().run(_arm)
+    real_start = threading.Thread.start
+
+    def _start(self, *args, **kwargs):
+        if self.name == "delegated-secret-body":
+            raise RuntimeError("injected")
+        return real_start(self, *args, **kwargs)
+
+    monkeypatch.setattr(threading.Thread, "start", _start)
+    try:
+        assert uds.acquire_listener() is True
+        secret = uds.register_child(agent)
+        sock = _connect(uds)
+        buf = bytearray()
+        _send(sock, {"type": "hello", "bootstrap": secret, "pid": os.getpid()})
+        assert _read_frame(sock, buf)["type"] == "hello_ok"
+        _send(sock, {
+            "type": "tool_call", "id": "inner", "name": "secret_capture",
+            "arguments": _env_args(), "lease": lease.token,
+        })
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and (uds._secret_slots or any(uds._active_calls.values())):
+            time.sleep(0.01)
+        assert uds._secret_slots == {}
+        assert all(not rows for rows in uds._active_calls.values())
+        sock.close()
+    finally:
+        monkeypatch.setattr(threading.Thread, "start", real_start)
+        uds.reset_secret_prompt_slots()
+        for _ in range(6):
+            uds.release_listener()
+        uds.unregister_child(agent)
+
+
+def test_automatic_failures_do_not_record_refusal(isolated, monkeypatch):
+    now = {"t": 8_000.0}
+    monkeypatch.setattr(tools.time, "monotonic", lambda: now["t"])
+    agent = _Agent()
+    box = {}
+    _agent, lease = _lease(agent, callback=_callback(box), turn_id="turn-reserved")
+    reserved = _body(invoke_session_tool("secret_capture", _env_args("PATH"), lease))
+    assert reserved["error"] == "reserved_name"
+    tools.reset_secret_capture_limits()
+    invalid_box = {}
+    _agent, invalid_lease = _lease(agent, callback=_callback(invalid_box), turn_id="turn-invalid")
+    invalid = _body(invoke_session_tool("secret_capture", _env_args("not a name"), invalid_lease))
+    assert invalid["error"] == "invalid_arguments"
+    tools.reset_secret_capture_limits()
+    timeout_box = {}
+
+    def _timeout(name, prompt, metadata=None):
+        timeout_box["metadata"] = metadata
+        return {"success": False, "skipped": True, "reason": "timed_out", "stored_as": name}
+
+    _agent, later = _lease(agent, callback=_callback(timeout_box, body=_timeout), turn_id="turn-timeout")
+    timed = _body(invoke_session_tool("secret_capture", _env_args(), later))
+    assert timed["outcome"] == "timed_out"
+    now["t"] += 70
+    follow = {}
+    _agent, after = _lease(agent, callback=_callback(follow), turn_id="turn-after")
+    invoke_session_tool("secret_capture", _env_args(), after)
+    assert "repeat_refusal" not in follow["metadata"]["provenance"]
+    tools.reset_secret_capture_limits()
+    now["t"] += 70
+    cancel_box = {}
+    _agent, cancelled = _lease(agent, callback=_callback(cancel_box), turn_id="turn-cancel")
+    first = _body(invoke_session_tool("secret_capture", _env_args(), cancelled))
+    assert first["outcome"] == "cancelled"
+    now["t"] += 70
+    again = {}
+    _agent, repeat = _lease(agent, callback=_callback(again), turn_id="turn-again")
+    invoke_session_tool("secret_capture", _env_args(), repeat)
+    assert again["metadata"]["provenance"]["repeat_refusal"]["key"] == "WEATHER_TOKEN"

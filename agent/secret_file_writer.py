@@ -163,23 +163,90 @@ def _refuse_delegated_confinement(path: str) -> None:
             "A delegated secret is never saved in a group- or world-writable folder.")
 
 
-def _recheck_delegated_confinement(dfd: int, path: str) -> None:
-    """Re-check confinement on the opened parent descriptor before any byte is written."""
-    _refuse_delegated_confinement(path)
+def _ssh_dir_identities() -> set[tuple[int, int]]:
+    """``~/.ssh`` identities from ``lstat``, plus the target if that path is a symlink."""
+    path = os.path.expanduser("~/.ssh")
+    found: set[tuple[int, int]] = set()
     try:
-        st = os.fstat(dfd)
+        st = os.lstat(path)
+    except OSError:
+        return found
+    found.add((st.st_dev, st.st_ino))
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            followed = os.stat(path)
+        except OSError:
+            return found
+        found.add((followed.st_dev, followed.st_ino))
+    return found
+
+
+def _git_marker_present(dir_fd: int) -> bool:
+    """True when ``.git`` exists on this directory fd. Missing is the only pass."""
+    try:
+        os.stat(".git", dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
     except OSError as exc:
         raise SecretFileError(f"Cannot inspect the destination folder: {exc.strerror}.") from None
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    return True
+
+
+def _refuse_walked_dir(fd: int, *, ssh_ids: set[tuple[int, int]], final: bool) -> None:
+    """Descriptor-bound confinement for one directory fd. Does not use a pathname."""
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        raise SecretFileError(f"Cannot inspect the destination folder: {exc.strerror}.") from None
+    if (st.st_dev, st.st_ino) in ssh_ids:
+        raise SecretFileError("A delegated secret is never saved under the ssh directory.")
+    if _git_marker_present(fd):
+        raise SecretFileError("A delegated secret is never saved inside a git worktree.")
+    if final and st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise SecretFileError(
             "A delegated secret is never saved in a group- or world-writable folder.")
+
+
+def _recheck_delegated_confinement(dfd: int, path: str) -> None:
+    """Re-check confinement from the opened parent fd, walking ancestors by descriptor.
+
+    *path* is not trusted: a clean pathname paired with a fd inside a git worktree,
+    a renamed parent, or ``~/.ssh`` still refuses. The caller's fd is not closed.
+    """
+    del path
+    ssh_ids = _ssh_dir_identities()
+    _refuse_walked_dir(dfd, ssh_ids=ssh_ids, final=True)
     try:
-        os.stat(".git", dir_fd=dfd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
+        start = os.fstat(dfd)
     except OSError as exc:
         raise SecretFileError(f"Cannot inspect the destination folder: {exc.strerror}.") from None
-    raise SecretFileError("A delegated secret is never saved inside a git worktree.")
+    seen = {(start.st_dev, start.st_ino)}
+    fd = dfd
+    owned = False
+    try:
+        while True:
+            try:
+                parent = os.open("..", _DIR | os.O_RDONLY, dir_fd=fd)
+            except OSError as exc:
+                raise SecretFileError(f"Cannot inspect the destination folder: {exc.strerror}.") from None
+            try:
+                parent_st = os.fstat(parent)
+            except OSError as exc:
+                os.close(parent)
+                raise SecretFileError(f"Cannot inspect the destination folder: {exc.strerror}.") from None
+            ident = (parent_st.st_dev, parent_st.st_ino)
+            if ident in seen:
+                os.close(parent)
+                break
+            seen.add(ident)
+            if owned:
+                os.close(fd)
+            fd = parent
+            owned = True
+            _refuse_walked_dir(fd, ssh_ids=ssh_ids, final=False)
+    finally:
+        if owned:
+            os.close(fd)
 
 
 def plan_secret_file(spec, *, base_dir: str | None, delegated_confinement: bool = False) -> dict:
@@ -224,16 +291,23 @@ _DIR = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os
 _O_PATH = getattr(os, "O_PATH", 0)  # Linux: search-only folders on the way; elsewhere O_RDONLY
 
 
-def _open_parent(parent: str) -> tuple[int, bool]:
+def _open_parent(parent: str, *, delegated_confinement: bool = False) -> tuple[int, bool]:
     """A descriptor for *parent*, reached from ``/`` one component at a time with no symlink followed.
     Returns ``(fd, syncable)``; a folder this user may search but not read is held by ``O_PATH`` and
-    cannot be fsynced."""
+    cannot be fsynced. Delegated confinement is checked on every directory fd in that walk."""
+    ssh_ids = _ssh_dir_identities() if delegated_confinement else set()
     fd = os.open("/", os.O_DIRECTORY | os.O_RDONLY | os.O_CLOEXEC)
     parts = [p for p in parent.split("/") if p]
     syncable = True
     try:
+        if delegated_confinement:
+            _refuse_walked_dir(fd, ssh_ids=ssh_ids, final=not parts)
         for i, part in enumerate(parts):
-            if i < len(parts) - 1:
+            if delegated_confinement and part in {".git", ".ssh"}:
+                raise SecretFileError(
+                    "A delegated secret cannot be saved on a path with a .git or .ssh component.")
+            final = i == len(parts) - 1
+            if not final:
                 nfd = os.open(part, _DIR | (_O_PATH or os.O_RDONLY), dir_fd=fd)
             else:
                 try:
@@ -244,6 +318,8 @@ def _open_parent(parent: str) -> tuple[int, bool]:
                     nfd, syncable = os.open(part, _DIR | _O_PATH, dir_fd=fd), False
             os.close(fd)
             fd = nfd
+            if delegated_confinement:
+                _refuse_walked_dir(fd, ssh_ids=ssh_ids, final=final)
         return fd, syncable
     except BaseException:
         os.close(fd)
@@ -288,6 +364,38 @@ def _fill(fd: int, data: bytes, gid: int, mode: int) -> os.stat_result:
     return os.fstat(fd)
 
 
+def _link_if_admitted(
+    fd: int, tmp: str | None, leaf: str, dfd: int, *,
+    commit_guard, commit_lock, on_committed, after_link=None,
+) -> None:
+    """Link the file only while admission still holds. A refusal unlinks any temp name."""
+    def _refuse() -> None:
+        if tmp is not None:
+            _remove_quietly(tmp, dfd)
+        raise SecretFileError(
+            "The secret capture ended before the file was saved; nothing was written.")
+
+    def _commit() -> None:
+        _link(fd, tmp, leaf, dfd)
+        if callable(after_link):
+            after_link()
+        if callable(on_committed):
+            on_committed()
+
+    if commit_guard is None and commit_lock is None:
+        _commit()
+        return
+    if isinstance(commit_lock, type(__import__("threading").Lock())):
+        with commit_lock:
+            if commit_guard is not None and not commit_guard():
+                _refuse()
+            _commit()
+        return
+    if commit_guard is not None and not commit_guard():
+        _refuse()
+    _commit()
+
+
 def _link(fd: int, tmp: str | None, leaf: str, dfd: int) -> None:
     """Give the written file its name; ``EEXIST`` if anything is there (never replaces)."""
     if tmp is None:
@@ -330,7 +438,10 @@ def _remove_quietly(name: str, dfd: int) -> None:
         pass
 
 
-def write_secret_file(destination: dict, value: str, *, delegated_confinement: bool = False) -> dict:
+def write_secret_file(
+    destination: dict, value: str, *, delegated_confinement: bool = False,
+    commit_guard=None, commit_lock=None, on_committed=None,
+) -> dict:
     """Create ``destination['path']`` holding *value* (trailing CR/LF stripped). Never overwrites, never
     follows a symlink. Returns the stored facts (no value); raises ``SecretFileError``."""
     path = os.path.normpath(str(destination.get("path") or "/"))
@@ -347,7 +458,7 @@ def write_secret_file(destination: dict, value: str, *, delegated_confinement: b
                               "written. Ask the user to paste it again.")
     parent, leaf = os.path.split(path)
     try:
-        dfd, syncable = _open_parent(parent)
+        dfd, syncable = _open_parent(parent, delegated_confinement=delegated_confinement)
     except OSError as exc:
         raise _fail(exc, f"opening the folder {parent}") from None
     try:
@@ -368,10 +479,15 @@ def write_secret_file(destination: dict, value: str, *, delegated_confinement: b
             except OSError as exc:
                 raise _fail(exc, f"writing a file in {parent}") from None
             try:
-                _link(fd, tmp, leaf, dfd)
+                _link_if_admitted(
+                    fd, tmp, leaf, dfd,
+                    commit_guard=commit_guard, commit_lock=commit_lock, on_committed=on_committed,
+                    after_link=lambda: _check_linked(dfd, leaf, st, path),
+                )
+            except SecretFileError:
+                raise
             except OSError as exc:
                 raise _fail(exc, f"naming the file {path}") from None
-            _check_linked(dfd, leaf, st, path)
         finally:
             os.close(fd)
             if tmp is not None:
@@ -394,13 +510,25 @@ def _sync_folder(dfd: int) -> str | None:
     return None
 
 
-def secret_file_answer(destination: dict, value: str, *, delegated_confinement: bool = False) -> dict:
+def secret_file_answer(
+    destination: dict, value: str, *, delegated_confinement: bool = False,
+    commit_guard=None, commit_lock=None, on_committed=None,
+) -> dict:
     """A surface secret callback's result for a file destination: saved, skipped (empty) or failed."""
     if not value.rstrip("\r\n"):
         return {"success": True, "skipped": True, "reason": "cancelled", "message": "Secret entry was skipped."}
     try:
-        saved = write_secret_file(destination, value, delegated_confinement=delegated_confinement)
+        saved = write_secret_file(
+            destination, value, delegated_confinement=delegated_confinement,
+            commit_guard=commit_guard, commit_lock=commit_lock, on_committed=on_committed,
+        )
     except SecretFileError as exc:
-        return {"success": False, "skipped": False, "reason": "write_failed", "error": str(exc)}
+        text = str(exc)
+        if "ended before the file was saved" in text:
+            return {
+                "success": False, "skipped": True, "reason": "cancelled",
+                "message": "Secret entry was skipped.",
+            }
+        return {"success": False, "skipped": False, "reason": "write_failed", "error": text}
     return {"success": True, "skipped": False, "secret_file": saved,
             "message": f"Secret saved to {saved['path']}. The value was not exposed to the model."}

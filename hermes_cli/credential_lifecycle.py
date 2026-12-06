@@ -9,11 +9,14 @@ provider credential should route through :func:`save_provider_env_credential` /
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+import hashlib
+import threading
+from typing import Any, Callable, Dict, List
 
 __all__ = [
     "purge_env_credential_references",
     "remove_provider_env_credential",
+    "save_delegated_env_credential",
     "save_provider_env_credential",
 ]
 
@@ -200,6 +203,102 @@ def save_provider_env_credential(env_var: str, value: str) -> dict[str, Any]:
     _for_each_provider(providers, "agent.credential_pool.load_pool")
 
     return {"ok": True, "key": env_var, "config_updates": config_updates}
+
+
+def save_delegated_env_credential(
+    env_var: str,
+    value: str,
+    *,
+    commit_lock,
+    admitted: Callable[[], bool],
+    confirm_overwrite: bool,
+    shown_fingerprint: str | None,
+    mark_committed: Callable[[], None],
+) -> dict[str, Any]:
+    """Delegated ``.env`` save. Admission and the shown fingerprint share the write.
+
+    Lock order is ``commit_lock`` then ``_env_write_lock``. ``admitted`` and
+    ``mark_committed`` must not acquire either lock. Cancellation takes only
+    ``commit_lock``. ``committed`` is set only after the file write returns.
+    The returned dict never includes a secret value.
+    """
+    from agent.redact import register_vault_redaction_value  # health: allow PLC0415 -- redact imports config
+    from agent.secret_scope import load_env_file  # health: allow PLC0415 -- loaded with config
+    from hermes_cli.config import (  # health: allow PLC0415 -- config imports this module
+        _env_line_defines_key,
+        _env_write_lock,
+        _publish_env_value,
+        _quote_env_value,
+        _read_env_lines,
+        _write_env_lines,
+        ensure_hermes_home,
+        env_write_refusal,
+        get_env_path,
+        invalidate_env_cache,
+        normalize_env_value_for_write,
+        validate_env_var_name_for_write,
+    )
+
+    if not isinstance(commit_lock, type(threading.Lock())):
+        return {"ok": False, "reason": "cancelled"}
+    if env_write_refusal(env_var, "set"):
+        return {"ok": False, "reason": "key_locked"}
+    validate_env_var_name_for_write(env_var)
+    value = normalize_env_value_for_write(env_var, value)
+    ensure_hermes_home()
+    env_path = get_env_path()
+    previous = None
+    with commit_lock:
+        with _env_write_lock(env_path):
+            if not admitted():
+                return {"ok": False, "reason": "cancelled"}
+            if env_write_refusal(env_var, "set"):
+                return {"ok": False, "reason": "key_locked"}
+            existing = load_env_file(env_path, for_overwrite_check=True).get(env_var) or ""
+            if not admitted():
+                return {"ok": False, "reason": "cancelled"}
+            if existing and not _shown_fingerprint_matches(
+                existing, confirm_overwrite, shown_fingerprint,
+            ):
+                return {"ok": False, "reason": "overwrite_unconfirmed"}
+            if not admitted():
+                return {"ok": False, "reason": "cancelled"}
+            previous = existing or None
+            _replace_env_key_locked(env_path, env_var, value, _read_env_lines, _quote_env_value,
+                                    _env_line_defines_key, _write_env_lines)
+        mark_committed()
+    _publish_env_value(env_var, value)
+    invalidate_env_cache()
+    if value and isinstance(previous, str) and previous and previous != value:
+        _scrub_config_yaml_mirrors(previous, value)
+    providers = _providers_for_env_var(env_var)
+    _for_each_provider(providers, "hermes_cli.auth.unsuppress_credential_source", f"env:{env_var}")
+    _for_each_provider(providers, "agent.credential_pool.load_pool")
+    register_vault_redaction_value(value)
+    return {"ok": True}
+
+
+def _shown_fingerprint_matches(existing, confirm_overwrite, shown_fingerprint) -> bool:
+    if confirm_overwrite is not True:
+        return False
+    if not isinstance(shown_fingerprint, str) or len(shown_fingerprint) != 12:
+        return False
+    digest = hashlib.sha256(existing.encode("utf-8")).hexdigest()[:12]
+    return digest == shown_fingerprint
+
+
+def _replace_env_key_locked(env_path, key, value, read_lines, quote, defines, write_lines) -> None:
+    """Caller holds ``_env_write_lock``."""
+    lines = read_lines(env_path) if env_path.exists() else []
+    serialized = quote(value)
+    idx = next((i for i, line in enumerate(lines) if defines(line, key)), None)
+    if idx is not None:
+        lines[idx] = f"{key}={serialized}\n"
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(f"{key}={serialized}\n")
+    write_lines(env_path, lines, preserve_mode=env_path.exists())
 
 
 def remove_provider_env_credential(env_var: str) -> dict[str, Any]:

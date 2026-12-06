@@ -6,9 +6,15 @@ forwarded values resolve through the profile's secret scope, not the process env
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import threading
+from pathlib import Path
 from typing import Iterable
+
 from hermes_cli.config import cfg_get
+from hermes_constants import get_hermes_home, hermes_home_key
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +36,11 @@ logger = logging.getLogger(__name__)
 # previous ContextVar also never actually isolated anything within one
 # process running a single profile (the common deployment).
 _allowed_env_vars: set[str] = set()
-# Names captured by a delegated masked prompt. They do not auto-join the child
-# passthrough list. An operator ``terminal.env_passthrough`` entry still forwards.
-_delegated_captured_env_vars: set[str] = set()
+# Names captured by a delegated masked prompt, keyed by profile home. Values are
+# never stored. An operator ``terminal.env_passthrough`` entry still forwards.
+_CAPTURE_FILE = "delegated_captured_env.json"
+_delegated_capture_lock = threading.Lock()
+_delegated_captured_by_home: dict[str, set[str]] = {}
 
 
 def _get_allowed() -> set[str]:
@@ -68,35 +76,174 @@ def _is_hermes_provider_credential(name: str) -> bool:
     return _is_hermes_internal_secret(name) or _is_provider_env_blocklisted(name)
 
 
+def _delegated_home_key() -> str:
+    try:
+        return hermes_home_key()
+    except (RuntimeError, OSError):
+        return ""
+
+
+def _delegated_home() -> Path | None:
+    try:
+        return Path(get_hermes_home())
+    except (RuntimeError, OSError):
+        return None
+
+
+def _capture_path() -> Path | None:
+    home = _delegated_home()
+    if home is None:
+        return None
+    return home / _CAPTURE_FILE
+
+
+def _read_capture_names(path: Path) -> set[str]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        logger.debug("delegated capture list unreadable", exc_info=True)
+        return set()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.debug("delegated capture list is not a name list")
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {item.strip() for item in data if isinstance(item, str) and item.strip()}
+
+
+def _write_capture_names(path: Path, names: set[str]) -> None:
+    """Persist names only, mode 0600. Never writes a value."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(sorted(names)) + "\n").encode("utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _captured_names_locked() -> set[str]:
+    key = _delegated_home_key()
+    cached = _delegated_captured_by_home.get(key)
+    if cached is not None:
+        return cached
+    path = _capture_path()
+    names = _read_capture_names(path) if path is not None else set()
+    _delegated_captured_by_home[key] = names
+    return names
+
+
+def _persist_names_locked(names: set[str]) -> None:
+    path = _capture_path()
+    if path is not None:
+        _write_capture_names(path, names)
+
+
 def _delegated_blocks(name: str) -> bool:
     folded = name.casefold()
-    return any(item.casefold() == folded for item in _delegated_captured_env_vars)
+    with _delegated_capture_lock:
+        names = _captured_names_locked()
+        return any(item.casefold() == folded for item in names)
 
 
 def record_delegated_env_capture(name: str) -> None:
-    """Remember a delegated masked-capture name so it is not auto-forwarded."""
+    """Remember a delegated masked-capture name so it is not auto-forwarded.
+
+    The profile file stores names only. Isolation survives a process restart and
+    is keyed by profile home so multiplexed profiles do not share the set.
+    """
     cleaned = name.strip() if isinstance(name, str) else ""
-    if cleaned:
-        _delegated_captured_env_vars.add(cleaned)
+    if not cleaned:
+        return
+    with _delegated_capture_lock:
+        names = _captured_names_locked()
+        folded = cleaned.casefold()
+        if any(item.casefold() == folded for item in names):
+            return
+        names.add(cleaned)
+        _persist_names_locked(names)
+
+
+def forget_delegated_env_capture(name: str) -> None:
+    """Drop one name. Used when a delegated save refuses and the name was new."""
+    cleaned = name.strip() if isinstance(name, str) else ""
+    if not cleaned:
+        return
+    with _delegated_capture_lock:
+        names = _captured_names_locked()
+        folded = cleaned.casefold()
+        kept = {item for item in names if item.casefold() != folded}
+        if len(kept) == len(names):
+            return
+        names.clear()
+        names.update(kept)
+        _persist_names_locked(names)
 
 
 def is_delegated_env_captured(name: str) -> bool:
     return isinstance(name, str) and _delegated_blocks(name)
 
 
+def get_config_passthrough() -> frozenset[str]:
+    """Operator ``terminal.env_passthrough`` names for the active profile."""
+    return _load_config_passthrough()
+
+
+def is_delegated_env_isolated(name: str) -> bool:
+    """True when a delegated capture must stay out of every child environment.
+
+    An explicit ``terminal.env_passthrough`` entry is the only release. Skill
+    registration does not release a captured name.
+    """
+    if not isinstance(name, str) or not name.strip():
+        return False
+    if not _delegated_blocks(name):
+        return False
+    return name not in get_config_passthrough()
+
+
 def get_delegated_env_captures() -> frozenset[str]:
-    return frozenset(_delegated_captured_env_vars)
+    with _delegated_capture_lock:
+        return frozenset(_captured_names_locked())
+
+
+def drop_delegated_env_capture_cache() -> None:
+    """Forget the in-memory cache. The next read reloads the profile file."""
+    with _delegated_capture_lock:
+        _delegated_captured_by_home.clear()
 
 
 def clear_delegated_env_captures() -> None:
-    _delegated_captured_env_vars.clear()
+    with _delegated_capture_lock:
+        _delegated_captured_by_home.clear()
+        path = _capture_path()
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def get_env_exposure_map() -> dict[str, list[str]]:
     """Names only. Delegated captures stay isolated from the child passthrough list."""
+    captured = get_delegated_env_captures()
+    isolated = sorted(name for name in captured if is_delegated_env_isolated(name))
     return {
         "passthrough": sorted(get_all_passthrough()),
-        "delegated_captured_isolated": sorted(_delegated_captured_env_vars),
+        "delegated_captured_isolated": isolated,
     }
 
 
@@ -191,7 +338,8 @@ def get_all_passthrough() -> frozenset[str]:
     """Return the union of skill-registered and config-based passthrough vars, minus names
     that have become Hermes-managed credentials since they were accepted."""
     return frozenset(name for name in frozenset(_get_allowed()) | _load_config_passthrough()
-                     if not _is_hermes_provider_credential(name))
+                     if not _is_hermes_provider_credential(name)
+                     and not is_delegated_env_isolated(name))
 
 
 def resolve_passthrough_value(name: str, fallback: str | None = None) -> str | None:
@@ -228,7 +376,7 @@ def scoped_passthrough_additions(present: Iterable[str]) -> dict[str, str]:
     present = set(present)
     additions: dict[str, str] = {}
     for name in get_all_passthrough():
-        if name in present or _is_global_env(name):
+        if name in present or _is_global_env(name) or is_delegated_env_isolated(name):
             continue
         value = scope.get(name)
         if value is not None:

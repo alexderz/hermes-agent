@@ -1422,7 +1422,6 @@ def _invoke_secret_capture(arguments: Any, lease: Any, call_controls: Any = None
     target_key = name
     limited = _consume_secret_rate(home_key, lease.session_id, str(getattr(lease, "turn_id", "") or ""))
     if limited:
-        _record_secret_refusal(home_key, lease.session_id, target_key)
         return tool_error("secret_capture", limited, key=target_key)
 
     def _body() -> str:
@@ -1458,8 +1457,10 @@ def _invoke_secret_capture(arguments: Any, lease: Any, call_controls: Any = None
             if not _ENV_VAR_NAME_RE.match(name):
                 return tool_error("secret_capture", "invalid_arguments", key="name")
             if _reserved_env_name(name):
-                _record_secret_refusal(home_key, lease.session_id, name)
                 return tool_error("secret_capture", "reserved_name", key=name)
+            from hermes_cli.config import env_write_refusal
+            if env_write_refusal(name, "set"):
+                return tool_error("secret_capture", "key_locked", key=name)
             fingerprint = _existing_env_fingerprint(name)
             if fingerprint:
                 metadata["require_overwrite_confirm"] = True
@@ -1476,7 +1477,6 @@ def _invoke_secret_capture(arguments: Any, lease: Any, call_controls: Any = None
             try:
                 dest = plan_secret_file(spec, base_dir=_delegated_base_dir(lease), delegated_confinement=True)
             except SecretFileError as exc:
-                _record_secret_refusal(home_key, lease.session_id, name)
                 return json.dumps(
                     {"error": "secret_file_refused", "tool": "secret_capture", "message": str(exc)},
                     ensure_ascii=False,
@@ -1490,10 +1490,10 @@ def _invoke_secret_capture(arguments: Any, lease: Any, call_controls: Any = None
         stored = stored if isinstance(stored, dict) else {}
         reason = str(stored.get("reason") or "")
         if reason == "overwrite_unconfirmed" or stored.get("error") == "overwrite_unconfirmed":
-            _record_secret_refusal(home_key, lease.session_id, target_key)
             return tool_error("secret_capture", "overwrite_unconfirmed", key=target_key)
         if not (stored.get("success") and not stored.get("skipped")):
-            _record_secret_refusal(home_key, lease.session_id, target_key)
+            if reason == "cancelled":
+                _record_secret_refusal(home_key, lease.session_id, target_key)
             outcome = "timed_out" if reason in {"timeout", "timed_out"} else "cancelled"
             return json.dumps(
                 {"error": outcome if outcome == "timed_out" else "cancelled", "tool": "secret_capture",

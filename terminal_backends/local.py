@@ -316,16 +316,23 @@ def _filter_secret_env(
     context-entitled first-party ``BUZZ_*`` vars; the latter are used directly, never
     scope-resolved (UnscopedSecretError under multiplex)."""
     try:
-        from terminal_backends.env_passthrough import is_env_passthrough, resolve_passthrough_value
+        from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
+            is_delegated_env_isolated, is_env_passthrough, resolve_passthrough_value,
+        )
     except Exception:
         is_env_passthrough, resolve_passthrough_value = (lambda _: False), (lambda _n, fb: fb)
+        is_delegated_env_isolated = lambda _name: False
     plugin_strip_folded = frozenset(k.upper() for k in plugin_strip)
     registered = _registered_adapter_secret_env() | _home_declared_key_env()
     for key, value in items.items():
+        if is_delegated_env_isolated(key):
+            continue
         if key.startswith(_HERMES_PROVIDER_ENV_FORCE_PREFIX):
             if not unwrap_force:
                 continue
             key = key[len(_HERMES_PROVIDER_ENV_FORCE_PREFIX):]
+            if is_delegated_env_isolated(key):
+                continue
             if not _is_hermes_internal_secret(key):
                 out[key] = value
             continue

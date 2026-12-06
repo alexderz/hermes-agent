@@ -27,7 +27,7 @@ CALLER_KINDS = frozenset({"operator", "subagent", "fork", "cron", "oneshot"})
 
 _DUMMY_LEASE = "A" * 43
 _LOCK = threading.Lock()
-_ROWS: list["DelegatedMcpLease"] = []
+_ROWS: list[DelegatedMcpLease] = []
 
 _ONESHOT_CONTEXT_SOURCES = frozenset({"kanban", "tool", "oneshot", "a2a"})
 _ONESHOT_RECORD_SOURCES = frozenset({"kanban", "tool", "oneshot", "a2a", "webhook"})
@@ -95,8 +95,11 @@ def _reject(
     raise DelegatedMcpLeaseError("lease rejected")
 
 
-def _purge_locked(agent: Any) -> None:
+def _purge_locked(agent: Any) -> list[str]:
+    """Drop this agent's rows. Returns their tokens. Caller aborts captures outside the lock."""
+    dropped = [row.token for row in _ROWS if row.agent_ref() is agent]
     _ROWS[:] = [row for row in _ROWS if row.agent_ref() is not agent]
+    return dropped
 
 
 def _drop_dead_locked() -> None:
@@ -216,9 +219,10 @@ def issue_lease(
     )
     # Purge and insert share the lock. The lock is not re-entrant.
     with _LOCK:
-        _purge_locked(agent)
+        dropped = _purge_locked(agent)
         _drop_dead_locked()
         _ROWS.append(lease)
+    _abort_revoked_leases(dropped)
     return lease
 
 
@@ -304,15 +308,53 @@ def validate_lease(
     return matched
 
 
+def is_lease_live(lease: Any, *, expected_host_id: str = "stdio") -> bool:
+    """True when *lease* is still the live row. No reject log.
+
+    Membership is the row object, not the turn-id string: ``matched is lease``
+    and the agent's current turn still equals ``lease.turn_id``.
+    """
+    token = getattr(lease, "token", None)
+    matched = _scan(token)
+    if matched is None or matched is not lease:
+        return False
+    if expected_host_id != matched.host_id:
+        return False
+    ref = matched.agent_ref()
+    if ref is None:
+        return False
+    return getattr(ref, "_current_turn_id", None) == matched.turn_id
+
+
+def _abort_revoked_leases(tokens: list[str]) -> None:
+    """Cancel open captures for revoked tokens. Never called while ``_LOCK`` is held."""
+    if not tokens:
+        return
+    try:
+        from agent.transports.delegated_mcp_uds import abort_calls_for_lease
+    except ImportError:
+        return
+    for token in tokens:
+        try:
+            abort_calls_for_lease(token)
+        except Exception:
+            logger.debug("delegated capture abort failed", exc_info=True)
+
+
 def revoke_lease(token: Any) -> None:
-    """Drop a lease. Unknown tokens and non-strings are a no-op."""
+    """Drop a lease and cancel captures bound to it. Unknown tokens are a no-op."""
     if not isinstance(token, str):
         return
     with _LOCK:
-        _ROWS[:] = [row for row in _ROWS if row.token != token]
+        kept = [row for row in _ROWS if row.token != token]
+        found = len(kept) != len(_ROWS)
+        _ROWS[:] = kept
+    if found:
+        _abort_revoked_leases([token])
 
 
 def purge_agent_leases(agent: Any) -> None:
-    """Drop every row whose agent is this object."""
+    """Drop every row whose agent is this object and cancel its open captures."""
     with _LOCK:
-        _purge_locked(agent)
+        dropped = _purge_locked(agent)
+    _abort_revoked_leases(dropped)
