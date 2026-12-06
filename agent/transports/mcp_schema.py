@@ -95,7 +95,9 @@ def register_passthrough_tool(
     name: str,
     description: str,
     parameters: dict,
-    handler: Callable[..., str],
+    handler: Callable[..., Any],
+    is_async: bool = False,
+    context_kwarg: str | None = None,
 ) -> None:
     """Put ``parameters`` on ``Tool.parameters`` unchanged."""
     metadata = _PassthroughMetadata(arg_model=_PassthroughArgs)
@@ -106,6 +108,7 @@ def register_passthrough_tool(
         description=description or "",
         parameters=parameters,
         fn_metadata=metadata,
-        is_async=False,
+        is_async=is_async,
+        context_kwarg=context_kwarg,
     )
     server._tool_manager._tools[name] = tool

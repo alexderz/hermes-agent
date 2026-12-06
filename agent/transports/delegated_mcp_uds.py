@@ -12,6 +12,7 @@ from __future__ import annotations
 import atexit
 import hmac
 import json
+import logging
 import os
 import queue
 import secrets
@@ -27,6 +28,8 @@ from typing import Any
 SOCKET_ENV = "HERMES_DELEGATED_MCP_SOCKET"
 BOOTSTRAP_ENV = "HERMES_DELEGATED_MCP_BOOTSTRAP"
 DEFAULT_CALL_TIMEOUT_S = 60.0
+SECRET_CAPTURE_TIMEOUT_S = 600.0
+SECRET_CAPTURE_CLIENT_TIMEOUT_S = 610.0
 MAX_FRAME_BYTES = 1 << 20
 WRITER_QUEUE_MAX = 16
 # Bound on the client's diagnostic frame history. The client lives as long as
@@ -36,6 +39,7 @@ LIST_CONNECT_BUDGET_S = 1.0
 HOST_ID = "stdio"
 _BOOTSTRAP_MAX_LEN = 128
 _CANCEL_ATTR = "_delegated_mcp_cancel"
+logger = logging.getLogger(__name__)
 
 _SOCK_NAME = "bridge.sock"
 _DUMMY_BOOTSTRAP = secrets.token_urlsafe(32)
@@ -44,12 +48,16 @@ _state = threading.Lock()
 _conn_lock = threading.Lock()
 _worker_lock = threading.Lock()
 _refs = 0
-_runtime: "_Runtime | None" = None
-_conns: list["_Conn"] = []
+_runtime: _Runtime | None = None
+_conns: list[_Conn] = []
 _children: list[tuple[str, weakref.ref, Any]] = []
-_workers: dict[int, "_Worker"] = {}
+_workers: dict[int, _Worker] = {}
 _atexit_registered = False
-_stdio_client_for_tests: "StdioBridgeClient | None" = None
+_stdio_client_for_tests: StdioBridgeClient | None = None
+_secret_slot_lock = threading.Lock()
+_secret_slots: dict[tuple[str, str], dict] = {}
+_active_call_lock = threading.Lock()
+_active_calls: dict[int, list[dict]] = {}
 
 
 class _Runtime:
@@ -324,8 +332,7 @@ def _shutdown_runtime(runtime: _Runtime) -> None:
 def _atexit_release() -> None:
     global _refs
     with _state:
-        if _refs > 1:
-            _refs = 1
+        _refs = min(_refs, 1)
     release_listener()
 
 
@@ -441,8 +448,7 @@ def _apply_send(conn: _Conn, data: bytes) -> bool:
     if sent is None or sent >= len(data):
         conn.pending = None
         return True
-    if sent < 0:
-        sent = 0
+    sent = max(sent, 0)
     conn.pending = data[sent:]
     return False
 
@@ -485,6 +491,7 @@ def _result(conn: _Conn, call_id: Any, *, ok: bool, text: str) -> None:
 def _drop(conn: _Conn) -> None:
     if conn.closed:
         return
+    _abort_conn_calls(conn)
     conn.closed = True
     try:
         conn.sock.shutdown(socket.SHUT_WR)
@@ -508,6 +515,13 @@ def _hello(conn: _Conn, frame: dict) -> None:
     conn.bind(agent)
     _ensure_worker(agent)
     body: dict[str, Any] = {"type": "hello_ok", "server_id": secrets.token_hex(8)}
+    try:
+        from agent.transports.delegated_mcp_tools import is_inline_secret_capture_enabled
+        enabled = is_inline_secret_capture_enabled()
+    except Exception:  # health: allow BLE001 -- a config read must not block hello; default stays closed
+        logger.debug("inline secret capture flag read failed", exc_info=True)
+        enabled = False
+    body["inline_secret_capture"] = enabled is True
     lease = getattr(agent, "_delegated_mcp_lease", None)
     token = getattr(lease, "token", None) if lease is not None else None
     if isinstance(token, str) and token:
@@ -541,7 +555,13 @@ def _enqueue_call(conn: _Conn, frame: dict) -> None:
         "arguments": arguments,
         "lease": frame.get("lease"),
         "cancel": threading.Event(),
+        "commit_lock": threading.Lock(),
+        "committed": False,
+        "done": False,
     }
+    if frame.get("name") == "secret_capture":
+        _start_secret_capture(agent, item)
+        return
     worker = _ensure_worker(agent)
     try:
         worker.queue.put_nowait(item)
@@ -566,6 +586,9 @@ def _handle_line(conn: _Conn, line: bytes) -> None:
             _drop(conn)
             return
         _hello(conn, frame)
+        return
+    if frame.get("type") == "tool_cancel":
+        _abort_call(conn, frame.get("id"))
         return
     if frame.get("type") == "tool_call":
         _enqueue_call(conn, frame)
@@ -716,10 +739,164 @@ def _dispatch_lock(agent: Any) -> threading.Lock:
     return lock
 
 
-def _invoke_session_tool(lease: Any, name: Any, arguments: Any) -> str:
+def _invoke_session_tool(lease: Any, name: Any, arguments: Any, call_controls: Any = None) -> str:
     from agent.transports.delegated_mcp_tools import invoke_session_tool
 
-    return invoke_session_tool(name, arguments, lease)
+    return invoke_session_tool(name, arguments, lease, call_controls=call_controls)
+
+
+def _slot_key(lease: Any) -> tuple[str, str]:
+    return (str(getattr(lease, "home_key", "") or ""), str(getattr(lease, "session_id", "") or ""))
+
+
+def claim_secret_prompt(home_key: str, session_id: str, item: dict) -> bool:
+    key = (home_key, session_id)
+    with _secret_slot_lock:
+        if key in _secret_slots:
+            return False
+        _secret_slots[key] = item
+        return True
+
+
+def release_secret_prompt(home_key: str, session_id: str, item: dict | None = None) -> None:
+    key = (home_key, session_id)
+    with _secret_slot_lock:
+        current = _secret_slots.get(key)
+        if item is None or current is item:
+            _secret_slots.pop(key, None)
+
+
+def reset_secret_prompt_slots() -> None:
+    with _secret_slot_lock:
+        _secret_slots.clear()
+    with _active_call_lock:
+        _active_calls.clear()
+
+
+def _track_call(conn: _Conn, item: dict) -> None:
+    with _active_call_lock:
+        _active_calls.setdefault(id(conn), []).append(item)
+
+
+def _untrack_call(conn: _Conn, item: dict) -> None:
+    with _active_call_lock:
+        rows = _active_calls.get(id(conn), [])
+        if item in rows:
+            rows.remove(item)
+
+
+def _abort_locked(item: dict) -> None:
+    lock = item.get("commit_lock")
+    if not isinstance(lock, type(threading.Lock())):
+        cancel = item.get("cancel")
+        if isinstance(cancel, threading.Event):
+            cancel.set()
+        return
+    with lock:
+        if not item.get("committed") and not item.get("done"):
+            cancel = item.get("cancel")
+            if isinstance(cancel, threading.Event):
+                cancel.set()
+
+
+def _abort_call(conn: _Conn, call_id: Any) -> None:
+    with _active_call_lock:
+        rows = list(_active_calls.get(id(conn), []))
+    for item in rows:
+        if item.get("id") == call_id:
+            _abort_locked(item)
+
+
+def _abort_conn_calls(conn: _Conn) -> None:
+    with _active_call_lock:
+        rows = list(_active_calls.get(id(conn), []))
+    for item in rows:
+        _abort_locked(item)
+
+
+def _secret_prompt_busy(conn: _Conn, call_id: Any) -> None:
+    _result(conn, call_id, ok=True, text=json.dumps(
+        {"error": "secret_prompt_in_progress", "tool": "secret_capture"},
+        ensure_ascii=False,
+    ))
+
+
+def _validated_secret_lease(agent: Any, item: dict):
+    from agent.delegated_mcp_scope import DelegatedMcpLeaseError, validate_lease
+
+    try:
+        lease = validate_lease(item["lease"], expected_host_id=HOST_ID)
+    except DelegatedMcpLeaseError:
+        _error(item["conn"], item["id"], "lease_revoked")
+        return None
+    ref = lease.agent_ref()
+    if ref is None or getattr(ref, "_current_turn_id", None) != lease.turn_id:
+        _error(item["conn"], item["id"], "lease_revoked")
+        return None
+    if ref is not agent:
+        _error(item["conn"], item["id"], "session_mismatch")
+        return None
+    return lease
+
+
+def _start_secret_capture(agent: Any, item: dict) -> None:
+    """Run secret_capture off the worker lock so other session tools keep moving."""
+    lease = _validated_secret_lease(agent, item)
+    if lease is None:
+        return
+    home_key, session_id = _slot_key(lease)
+    if not claim_secret_prompt(home_key, session_id, item):
+        _secret_prompt_busy(item["conn"], item["id"])
+        return
+    item["slot"] = (home_key, session_id)
+    _track_call(item["conn"], item)
+    threading.Thread(
+        target=_secret_capture_thread, args=(agent, item, lease), daemon=True,
+        name="delegated-secret-capture",
+    ).start()
+
+
+def _secret_capture_thread(agent: Any, item: dict, lease: Any) -> None:
+    conn = item["conn"]
+    call_id = item["id"]
+    box: dict[str, Any] = {}
+    finished = threading.Event()
+    controls = {
+        "cancel": item["cancel"],
+        "commit_lock": item["commit_lock"],
+        "state": item,
+    }
+
+    def _body() -> None:
+        try:
+            if item["cancel"].is_set():
+                return
+            box["text"] = _invoke_session_tool(lease, item["name"], item["arguments"], controls)
+        except Exception:  # health: allow BLE001 -- the public result must not include the exception text
+            logger.debug("secret capture call failed", exc_info=True)
+            box["error"] = "session_tool_unavailable"
+        finally:
+            with item["commit_lock"]:
+                item["done"] = True
+            finished.set()
+
+    threading.Thread(target=_body, daemon=True).start()
+    try:
+        if not finished.wait(SECRET_CAPTURE_TIMEOUT_S):
+            _abort_locked(item)
+            finished.wait(5.0)
+        text = box.get("text")
+        if isinstance(text, str):
+            _result(conn, call_id, ok=True, text=text)
+            return
+        if item["cancel"].is_set():
+            _result(conn, call_id, ok=False, text="tool_timeout")
+            return
+        _result(conn, call_id, ok=False, text="session_tool_unavailable")
+    finally:
+        _untrack_call(conn, item)
+        home_key, session_id = item.get("slot") or ("", "")
+        release_secret_prompt(home_key, session_id, item)
 
 
 def _publish_call_cancel(agent: Any, lease: Any, cancel: threading.Event) -> None:
@@ -792,7 +969,7 @@ def _run_call(agent: Any, item: dict) -> None:
                 box["text"] = _invoke_session_tool(lease, item["name"], item["arguments"])
                 if cancel.is_set():
                     return
-            except Exception as exc:  # noqa: BLE001 — worker turns this into a public code
+            except Exception as exc:
                 box["error"] = exc
             finally:
                 done.set()
@@ -846,6 +1023,7 @@ class StdioBridgeClient:
 
     def __init__(self) -> None:
         self.lease_token: str | None = None
+        self.inline_secret_capture = False
         # Recent frames only: this client outlives every individual call, and the
         # diagnostic history must not grow with the session.
         self.frames: list[dict] = []
@@ -883,6 +1061,7 @@ class StdioBridgeClient:
         if not isinstance(frame, dict) or frame.get("type") != "hello_ok":
             self.close()
             return False
+        self.inline_secret_capture = frame.get("inline_secret_capture") is True
         self._note_lease(frame)
         self._remember_frame(frame)
         sock.settimeout(0.2)
@@ -893,7 +1072,7 @@ class StdioBridgeClient:
         _stdio_client_for_tests = self
         return True
 
-    def tool_call(self, name: str, arguments: dict, *, timeout: float) -> str:
+    def tool_call(self, name: str, arguments: dict, *, timeout: float, on_started=None) -> str:
         event = threading.Event()
         waiter: dict[str, Any] = {"event": event, "frame": None}
         with self._wait_lock:
@@ -902,6 +1081,11 @@ class StdioBridgeClient:
             self._seq += 1
             call_id = str(self._seq)
             self._waiters[call_id] = waiter
+        if callable(on_started):
+            try:
+                on_started(call_id)
+            except Exception:  # health: allow BLE001 -- a start hook must not block the call
+                logger.debug("tool call start hook failed", exc_info=True)
         try:
             try:
                 self._write({
@@ -934,6 +1118,13 @@ class StdioBridgeClient:
         text = frame.get("text")
         code = text if isinstance(text, str) and text else "session_tool_unavailable"
         return json.dumps({"error": code, "tool": name})
+
+    def cancel_tool_call(self, call_id: str) -> None:
+        """Ask the parent to cancel one in-flight call. Best-effort; never raises."""
+        try:
+            self._write({"type": "tool_cancel", "id": call_id})
+        except OSError:
+            return
 
     def close(self) -> None:
         with self._wait_lock:

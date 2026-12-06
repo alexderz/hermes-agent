@@ -25,9 +25,11 @@ class ServerRequestParams(Params):
 
 class ValueResult(Result):
     """The answer to any one-string prompt (sudo, secret, vault prompts, desktop bridges):
-    ``''`` means skipped / declined."""
+    ``''`` means skipped / declined. ``confirm_overwrite`` is set only by a viewer that
+    drew an existing-key warning and the operator confirmed replacement."""
 
     value: str
+    confirm_overwrite: bool | None = None
 
 
 # ── clarify ───────────────────────────────────────────────────────────────────────────────────

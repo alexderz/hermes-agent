@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 # previous ContextVar also never actually isolated anything within one
 # process running a single profile (the common deployment).
 _allowed_env_vars: set[str] = set()
+# Names captured by a delegated masked prompt. They do not auto-join the child
+# passthrough list. An operator ``terminal.env_passthrough`` entry still forwards.
+_delegated_captured_env_vars: set[str] = set()
 
 
 def _get_allowed() -> set[str]:
@@ -65,6 +68,38 @@ def _is_hermes_provider_credential(name: str) -> bool:
     return _is_hermes_internal_secret(name) or _is_provider_env_blocklisted(name)
 
 
+def _delegated_blocks(name: str) -> bool:
+    folded = name.casefold()
+    return any(item.casefold() == folded for item in _delegated_captured_env_vars)
+
+
+def record_delegated_env_capture(name: str) -> None:
+    """Remember a delegated masked-capture name so it is not auto-forwarded."""
+    cleaned = name.strip() if isinstance(name, str) else ""
+    if cleaned:
+        _delegated_captured_env_vars.add(cleaned)
+
+
+def is_delegated_env_captured(name: str) -> bool:
+    return isinstance(name, str) and _delegated_blocks(name)
+
+
+def get_delegated_env_captures() -> frozenset[str]:
+    return frozenset(_delegated_captured_env_vars)
+
+
+def clear_delegated_env_captures() -> None:
+    _delegated_captured_env_vars.clear()
+
+
+def get_env_exposure_map() -> dict[str, list[str]]:
+    """Names only. Delegated captures stay isolated from the child passthrough list."""
+    return {
+        "passthrough": sorted(get_all_passthrough()),
+        "delegated_captured_isolated": sorted(_delegated_captured_env_vars),
+    }
+
+
 def register_env_passthrough(var_names: Iterable[str]) -> list[str]:
     """Register env var names as allowed in sandboxed environments (typically a
     skill's ``required_environment_variables``). Hermes-managed provider credentials
@@ -78,6 +113,9 @@ def register_env_passthrough(var_names: Iterable[str]) -> list[str]:
         "Skills must not override the execute_code sandbox's "
         "credential scrubbing; see GHSA-rhgp-j443-p4rf."
     )):
+        if _delegated_blocks(name):
+            logger.debug("env passthrough: refusing delegated-captured name %s", name)
+            continue
         _get_allowed().add(name)
         logger.debug("env passthrough: registered %s", name)
     return [n for n in names if n and n not in _get_allowed()]
@@ -135,9 +173,18 @@ def is_env_passthrough(var_name: str) -> bool:
     """True if *var_name* was registered by a skill or listed in config and is not a
     Hermes-managed credential NOW. Ownership changes after acceptance (a platform plugin
     registered later declares the name in its ``required_env`` or manifest), so the refusal applied at registration
-    is re-applied here, where every child builder consumes the allowlist."""
-    return ((var_name in _get_allowed() or var_name in _load_config_passthrough())
-            and not _is_hermes_provider_credential(var_name))
+    is re-applied here, where every child builder consumes the allowlist.
+
+    A delegated masked capture does not join the skill list. An explicit
+    ``terminal.env_passthrough`` config entry remains operator-controlled.
+    """
+    if _is_hermes_provider_credential(var_name):
+        return False
+    if var_name in _load_config_passthrough():
+        return True
+    if _delegated_blocks(var_name):
+        return False
+    return var_name in _get_allowed()
 
 
 def get_all_passthrough() -> frozenset[str]:

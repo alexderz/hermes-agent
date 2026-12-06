@@ -121,7 +121,68 @@ def _refuse_hidden_characters(spec: dict) -> None:
                                   f"(U+{ord(hidden):04X}); use plain visible text.")
 
 
-def plan_secret_file(spec, *, base_dir: str | None) -> dict:
+def _refuse_delegated_confinement(path: str) -> None:
+    """Extra refusals for a delegated secret file. The message never includes a value."""
+    parts = [part for part in path.split("/") if part]
+    if any(part in {".git", ".ssh"} for part in parts):
+        raise SecretFileError(
+            "A delegated secret cannot be saved on a path with a .git or .ssh component.")
+    try:
+        ssh_home = os.path.realpath(os.path.expanduser("~/.ssh"))
+        real_path = os.path.realpath(path)
+    except OSError as exc:
+        raise SecretFileError(f"Cannot inspect the secret path: {exc.strerror}.") from None
+    if ssh_home and ssh_home != "/":
+        try:
+            if os.path.commonpath([ssh_home, real_path]) == ssh_home:
+                raise SecretFileError("A delegated secret is never saved under the ssh directory.")
+        except ValueError:
+            pass
+    parent = os.path.dirname(path)
+    current = os.path.abspath(parent)
+    while True:
+        marker = os.path.join(current, ".git")
+        try:
+            if os.path.lexists(marker):
+                raise SecretFileError(
+                    "A delegated secret is never saved inside a git worktree.")
+        except SecretFileError:
+            raise
+        except OSError as exc:
+            raise SecretFileError(f"Cannot inspect {current}: {exc.strerror}.") from None
+        nxt = os.path.dirname(current)
+        if nxt == current:
+            break
+        current = nxt
+    try:
+        st = os.lstat(parent)
+    except OSError as exc:
+        raise SecretFileError(f"Cannot inspect {parent}: {exc.strerror}.") from None
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise SecretFileError(
+            "A delegated secret is never saved in a group- or world-writable folder.")
+
+
+def _recheck_delegated_confinement(dfd: int, path: str) -> None:
+    """Re-check confinement on the opened parent descriptor before any byte is written."""
+    _refuse_delegated_confinement(path)
+    try:
+        st = os.fstat(dfd)
+    except OSError as exc:
+        raise SecretFileError(f"Cannot inspect the destination folder: {exc.strerror}.") from None
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise SecretFileError(
+            "A delegated secret is never saved in a group- or world-writable folder.")
+    try:
+        os.stat(".git", dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise SecretFileError(f"Cannot inspect the destination folder: {exc.strerror}.") from None
+    raise SecretFileError("A delegated secret is never saved inside a git worktree.")
+
+
+def plan_secret_file(spec, *, base_dir: str | None, delegated_confinement: bool = False) -> dict:
     """Validate a ``secret_file`` request; the destination the card shows and the writer gets."""
     from hermes_platform.host import facts
     if facts.os_family() == "windows":
@@ -149,6 +210,8 @@ def plan_secret_file(spec, *, base_dir: str | None) -> dict:
     if group not in groups:
         raise SecretFileError(f"{group} is not one of this user's groups; {_identity()}.")
     _check_components(path)
+    if delegated_confinement:
+        _refuse_delegated_confinement(path)
     parent = os.path.dirname(path)
     if not os.access(parent, os.W_OK | os.X_OK, effective_ids=os.access in os.supports_effective_ids):
         raise SecretFileError(f"The folder {parent} is not writable by this user; {_identity()}.")
@@ -267,7 +330,7 @@ def _remove_quietly(name: str, dfd: int) -> None:
         pass
 
 
-def write_secret_file(destination: dict, value: str) -> dict:
+def write_secret_file(destination: dict, value: str, *, delegated_confinement: bool = False) -> dict:
     """Create ``destination['path']`` holding *value* (trailing CR/LF stripped). Never overwrites, never
     follows a symlink. Returns the stored facts (no value); raises ``SecretFileError``."""
     path = os.path.normpath(str(destination.get("path") or "/"))
@@ -288,6 +351,13 @@ def write_secret_file(destination: dict, value: str) -> dict:
     except OSError as exc:
         raise _fail(exc, f"opening the folder {parent}") from None
     try:
+        if delegated_confinement:
+            try:
+                _recheck_delegated_confinement(dfd, path)
+            except SecretFileError:
+                raise
+            except OSError as exc:
+                raise _fail(exc, f"checking the folder {parent}") from None
         try:
             fd, tmp = _create(dfd, leaf)
         except OSError as exc:
@@ -324,12 +394,12 @@ def _sync_folder(dfd: int) -> str | None:
     return None
 
 
-def secret_file_answer(destination: dict, value: str) -> dict:
+def secret_file_answer(destination: dict, value: str, *, delegated_confinement: bool = False) -> dict:
     """A surface secret callback's result for a file destination: saved, skipped (empty) or failed."""
     if not value.rstrip("\r\n"):
         return {"success": True, "skipped": True, "reason": "cancelled", "message": "Secret entry was skipped."}
     try:
-        saved = write_secret_file(destination, value)
+        saved = write_secret_file(destination, value, delegated_confinement=delegated_confinement)
     except SecretFileError as exc:
         return {"success": False, "skipped": False, "reason": "write_failed", "error": str(exc)}
     return {"success": True, "skipped": False, "secret_file": saved,

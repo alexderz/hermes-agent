@@ -22,9 +22,14 @@ import json
 import logging
 import os
 import sys
+import asyncio
+import threading
+import time
 from typing import Annotated, Any, Optional
 
 logger = logging.getLogger(__name__)
+
+_SECRET_PROGRESS_INTERVAL_S = 15.0
 
 # The ``[mcp_servers.<name>]`` key under which the runtime migration registers this server. Every
 # codex-side reference to it (worker ``-c mcp_servers.<name>.env.*`` overrides, elicitation
@@ -188,6 +193,68 @@ def _session_handler(tool_name: str):
     return _dispatch
 
 
+async def _secret_progress_beats(ctx, stop: threading.Event, *, interval: float, total: float) -> None:
+    """Best-effort progress while a masked prompt is open. Never includes a value."""
+    started = time.monotonic()
+    while not stop.is_set():
+        await asyncio.sleep(interval)
+        if stop.is_set():
+            return
+        report = getattr(ctx, "report_progress", None)
+        if not callable(report):
+            continue
+        try:
+            await report(
+                progress=time.monotonic() - started,
+                total=total,
+                message="waiting for masked secret entry",
+            )
+        except Exception:  # health: allow BLE001 -- progress is best-effort and must not include a value
+            logger.debug("secret_capture progress heartbeat failed", exc_info=True)
+
+
+def _secret_capture_handler():
+    interval = _SECRET_PROGRESS_INTERVAL_S
+
+    async def _dispatch(ctx=None, **arguments: Any) -> str:
+        client = _BRIDGE_CLIENT
+        if client is None or getattr(client, "_sock", None) is None:
+            return json.dumps({"error": "session_tool_unavailable", "tool": "secret_capture"})
+        import agent.transports.delegated_mcp_uds as uds
+
+        call_id: dict[str, str | None] = {"value": None}
+        stop = threading.Event()
+
+        def _started(cid: str) -> None:
+            call_id["value"] = cid
+
+        beats = asyncio.create_task(_secret_progress_beats(
+            ctx, stop, interval=interval, total=uds.SECRET_CAPTURE_TIMEOUT_S,
+        ))
+        try:
+            return await asyncio.to_thread(
+                client.tool_call,
+                "secret_capture",
+                dict(arguments),
+                timeout=uds.SECRET_CAPTURE_CLIENT_TIMEOUT_S,
+                on_started=_started,
+            )
+        except asyncio.CancelledError:
+            cid = call_id["value"]
+            if isinstance(cid, str):
+                with contextlib.suppress(Exception):
+                    client.cancel_tool_call(cid)
+            raise
+        finally:
+            stop.set()
+            beats.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await beats
+
+    _dispatch.__name__ = "secret_capture"
+    return _dispatch
+
+
 def _attach_session_tools(server: Any) -> None:
     """Register the session tools after a hello to the parent socket."""
     global _BRIDGE_CLIENT
@@ -220,6 +287,17 @@ def _attach_session_tools(server: Any) -> None:
             description=description,
             parameters=parameters,
             handler=_session_handler(name),
+        )
+    if getattr(client, "inline_secret_capture", False) is True:
+        description, parameters = delegated.secret_capture_spec()
+        mcp_schema.register_passthrough_tool(
+            server,
+            name="secret_capture",
+            description=description,
+            parameters=parameters,
+            handler=_secret_capture_handler(),
+            is_async=True,
+            context_kwarg="ctx",
         )
     server._lowlevel_server.instructions = _session_instructions()
     server._session_tools_attached = True

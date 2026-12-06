@@ -536,9 +536,9 @@ DEFAULT_CONFIG = {
         # multi-profile fleets). 0 = unlimited.
         "discovery_concurrency": 4,
     },
-    # Tool-output truncation. max_bytes: terminal_tool output cap in chars (head+tail kept; 50_000 ≈
-    # 12-15K tokens). max_lines: max `limit` one read_file call may request before clamping.
-    # max_line_length: per-line cap in read_file's line-numbered view (chars).
+    # Off unless boolean true: the tool stays hidden and a direct call is refused.
+    "delegated_mcp": {"inline_secret_capture": False},
+    # Tool-output truncation: max_bytes, max_lines, and max_line_length.
     "tool_output": {"max_bytes": 50000, "max_lines": 2000, "max_line_length": 2000},
     # Tool loop guardrails: warnings and the identical-call steer (not run again, turn continues) are
     # on everywhere; hard_stop_enabled only governs the same_tool_failure turn halt.

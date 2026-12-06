@@ -1254,7 +1254,13 @@ class GatewayAgent:
         A ``clarify(secret_file=...)`` card is neither shown nor answered here: this panel shows only the
         agent's text, not the file's destination, and every viewer gets the request, so even a skip from
         this terminal would settle it for the Webapp or desktop app, which draw the destination."""
-        destination = (params.get("metadata") or {}).get("destination")
+        metadata = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
+        if metadata.get("provenance"):
+            from hermes_cli.banner import cprint
+            cprint("\n  Secret request shows who asked and where it is stored. "
+                   "Enter it in the Hermes Webapp or desktop app.")
+            return _UNANSWERED
+        destination = metadata.get("destination")
         if isinstance(destination, dict) and destination.get("kind") == "file":
             from hermes_cli.banner import cprint
             cprint(f"\n  🔑 Secret for {destination.get('path') or 'a file'}: enter it in the Hermes Webapp or "

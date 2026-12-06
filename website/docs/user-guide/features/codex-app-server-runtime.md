@@ -521,4 +521,6 @@ If you find a bug, [open an issue](https://github.com/NousResearch/hermes-agent/
         └──────────────────────────────────────────────────────────┘
 ```
 
+Masked secret capture on a delegated stdio turn stays off unless `delegated_mcp.inline_secret_capture` is boolean true. The model never sees the value. A captured name is stored for Hermes-side use and is not forwarded into the delegated child shell unless an operator lists it in `terminal.env_passthrough`.
+
 For implementation details, see [PR #24182](https://github.com/NousResearch/hermes-agent/pull/24182) and the [Codex app-server protocol README](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md).

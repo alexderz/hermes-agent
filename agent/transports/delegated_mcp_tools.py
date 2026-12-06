@@ -17,6 +17,8 @@ import json
 import logging
 import secrets
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 from typing import Any, Callable
@@ -51,6 +53,49 @@ SESSION_TOOL_NAMES = (
     "tool_describe",
     "tool_call",
 )
+
+# Opt-in stdio tool. Not part of SESSION_TOOL_NAMES, so remote HTTP never lists it.
+OPT_IN_STDIO_SESSION_TOOLS = ("secret_capture",)
+
+_SECRET_CAPTURE_DESCRIPTION = (
+    "Ask the operator to type one masked secret. You never see the value. "
+    "kind is secret_env (stored in the profile .env for Hermes-side use, not passed "
+    "into this delegated runtime's child shell unless an operator explicitly allows "
+    "the name) or secret_file (saved to a new file under the session directory). "
+    "Pass one question saying what the secret is for. Do not ask the operator to paste it into chat."
+)
+_SECRET_CAPTURE_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "kind": {"type": "string", "enum": ["secret_env", "secret_file"]},
+        "name": {"type": "string"},
+        "question": {"type": "string"},
+        "path": {"type": "string"},
+        "access": {"type": "string", "enum": ["private", "standard"]},
+        "group": {"type": "string"},
+    },
+    "required": ["kind", "name", "question"],
+}
+_RESERVED_ENV_EXACT = frozenset({
+    "PATH", "IFS", "ENV", "BASH_ENV", "PROMPT_COMMAND", "SHELL", "HOME", "USER",
+    "LOGNAME", "TMPDIR", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "OPENROUTER_BASE_URL",
+})
+_RESERVED_ENV_PREFIXES = (
+    "HERMES_", "LD_", "DYLD_", "PYTHON", "XDG_", "GIT_", "SSH_", "SSL_CERT_",
+)
+_SECRET_RATE_PER_TURN = 1
+_SECRET_RATE_PER_HOUR = 3
+_SECRET_RATE_WINDOW_S = 3600.0
+_SECRET_CONTROLS: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "delegated_secret_call_controls", default=None,
+)
+_secret_rate_lock = threading.Lock()
+_secret_turn_used: dict[tuple[str, str], str] = {}
+_secret_hour_stamps: dict[tuple[str, str], list[float]] = {}
+_secret_refusals: dict[tuple[str, str], list[tuple[str, float]]] = {}
 
 SESSION_CONTEXT_PARAMETERS = {
     "type": "object",
@@ -192,6 +237,7 @@ _ALLOWLISTS: dict[str, frozenset[str]] = {
     "tool_search": frozenset({"queries", "limit"}),
     "tool_describe": frozenset({"names"}),
     "tool_call": frozenset({"calls"}),
+    "secret_capture": frozenset({"kind", "name", "question", "path", "access", "group"}),
 }
 
 _LEASE: contextvars.ContextVar[Any] = contextvars.ContextVar(
@@ -1165,8 +1211,326 @@ _HANDLERS: dict[str, Callable[[Any, dict[str, Any]], str]] = {
 }
 
 
-def invoke_session_tool(name: str, arguments: Any, lease: Any) -> str:
+def secret_capture_spec() -> tuple[str, dict[str, Any]]:
+    return _SECRET_CAPTURE_DESCRIPTION, _SECRET_CAPTURE_PARAMETERS
+
+
+def is_inline_secret_capture_enabled() -> bool:
+    """True only when config sets the flag to boolean true. Any other value stays closed."""
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config()
+    except Exception:
+        logger.debug("inline secret capture config read failed", exc_info=True)
+        return False
+    section = cfg.get("delegated_mcp") if isinstance(cfg, dict) else None
+    if not isinstance(section, dict):
+        return False
+    return section.get("inline_secret_capture") is True
+
+
+def bind_secret_call_controls(cancel, commit_lock, state) -> contextvars.Token:
+    return _SECRET_CONTROLS.set({
+        "cancel": cancel,
+        "commit_lock": commit_lock,
+        "state": state,
+    })
+
+
+def reset_secret_call_controls(token: contextvars.Token) -> None:
+    _SECRET_CONTROLS.reset(token)
+
+
+def reset_secret_capture_limits() -> None:
+    """Test helper. Clears per-session rate and refusal history."""
+    with _secret_rate_lock:
+        _secret_turn_used.clear()
+        _secret_hour_stamps.clear()
+        _secret_refusals.clear()
+
+
+def _secret_controls(call_controls: Any) -> dict[str, Any]:
+    bound = _SECRET_CONTROLS.get()
+    if isinstance(bound, dict):
+        return bound
+    return call_controls if isinstance(call_controls, dict) else {}
+
+
+def _record_secret_refusal(home_key: str, session_id: str, key: str) -> None:
+    if not key:
+        return
+    bucket = (home_key, session_id)
+    with _secret_rate_lock:
+        rows = _secret_refusals.setdefault(bucket, [])
+        rows.append((key, time.monotonic()))
+        if len(rows) > 32:
+            del rows[:-32]
+
+
+def _repeat_refusal(home_key: str, session_id: str, key: str) -> dict[str, Any] | None:
+    now = time.monotonic()
+    with _secret_rate_lock:
+        rows = list(_secret_refusals.get((home_key, session_id), ()))
+    latest = None
+    for name, stamp in rows:
+        if name == key and (latest is None or stamp > latest):
+            latest = stamp
+    if latest is None:
+        return None
+    return {"key": key, "minutes_ago": max(0, int((now - latest) // 60))}
+
+
+def _consume_secret_rate(home_key: str, session_id: str, turn_id: str) -> str | None:
+    now = time.monotonic()
+    bucket = (home_key, session_id)
+    with _secret_rate_lock:
+        stamps = [stamp for stamp in _secret_hour_stamps.get(bucket, []) if now - stamp < _SECRET_RATE_WINDOW_S]
+        _secret_hour_stamps[bucket] = stamps
+        if _secret_turn_used.get(bucket) == turn_id:
+            return "rate_limited"
+        if len(stamps) >= _SECRET_RATE_PER_HOUR:
+            return "rate_limited"
+        _secret_turn_used[bucket] = turn_id
+        stamps.append(now)
+        return None
+
+
+def _reserved_env_name(name: str) -> bool:
+    folded = name.upper()
+    if folded in _RESERVED_ENV_EXACT or any(folded.startswith(prefix) for prefix in _RESERVED_ENV_PREFIXES):
+        return True
+    from hermes_constants import is_launch_only_env_key
+    if is_launch_only_env_key(name):
+        return True
+    try:
+        from hermes_cli.config import validate_env_var_name_for_write
+        validate_env_var_name_for_write(name)
+    except ValueError:
+        return True
+    return False
+
+
+def _fingerprint_prefix(value: str) -> str:
+    import hashlib
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+def _existing_env_fingerprint(name: str) -> str | None:
+    from hermes_cli.config import load_env
+    existing = load_env().get(name) or ""
+    if not existing:
+        return None
+    return _fingerprint_prefix(existing)
+
+
+def _runtime_label(lease: Any) -> str:
+    agent = lease.agent_ref() if callable(getattr(lease, "agent_ref", None)) else None
+    for owner in (agent, getattr(agent, "transport", None) if agent is not None else None):
+        mode = getattr(owner, "api_mode", None)
+        if callable(mode):
+            try:
+                mode = mode()
+            except Exception:  # health: allow BLE001 -- api_mode probes are best-effort; a failure stays "delegated"
+                logger.debug("delegated runtime label probe failed", exc_info=True)
+                mode = None
+        if isinstance(mode, str) and mode.strip():
+            return mode.strip()
+    return "delegated"
+
+
+def _delegated_base_dir(lease: Any) -> str | None:
+    import os
+    cwd = getattr(lease, "cwd", None)
+    if not isinstance(cwd, str) or not cwd.strip():
+        return None
+    try:
+        real = os.path.realpath(cwd)
+    except OSError:
+        return None
+    if os.path.isdir(real):
+        return real
+    return None
+
+
+def _provenance(lease: Any, summary: str, *, target_key: str, fingerprint: str | None) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "requested_by": "model",
+        "session_id": lease.session_id,
+        "runtime": _runtime_label(lease),
+        "caller_kind": lease.caller_kind,
+        "destination_summary": summary,
+    }
+    repeat = _repeat_refusal(getattr(lease, "home_key", "") or "", lease.session_id, target_key)
+    if repeat is not None:
+        body["repeat_refusal"] = repeat
+    if fingerprint:
+        body["existing_key_fingerprint"] = {"algorithm": "sha256", "prefix": fingerprint}
+    return body
+
+
+def _secret_callback():
+    from gateway.session_context import session_is_messaging_surface
+    from tools.skills_tool_setup import resolve_secret_capture_callback
+    if session_is_messaging_surface():
+        return None
+    return resolve_secret_capture_callback()
+
+
+def _surface_refused(lease: Any, callback) -> str | None:
+    if getattr(lease, "host_id", None) != "stdio":
+        return tool_error("secret_capture", "caller_forbidden")
+    if getattr(lease, "caller_kind", None) != "operator":
+        return tool_error("secret_capture", "caller_forbidden")
+    if is_inline_secret_capture_enabled() is not True:
+        return tool_error("secret_capture", "caller_forbidden")
+    if callback is None or getattr(callback, "shows_model_provenance", False) is not True:
+        return tool_error("secret_capture", "caller_forbidden")
+    return None
+
+
+def _delegated_env_notice(name: str) -> str:
+    return (
+        f"Stored in this profile's .env as {name} for Hermes-side use. "
+        "It is not passed into the delegated runtime's child shell environment "
+        "unless an operator explicitly allows that name. You never see the value. "
+        "Do not ask the operator to paste it into chat."
+    )
+
+
+def _invoke_secret_capture(arguments: Any, lease: Any, call_controls: Any = None) -> str:
+    """Opt-in masked capture. Identity and provenance are machine-supplied."""
+    if lease is None:
+        return tool_error("secret_capture", "lease_required")
+    callback = _run(lease, _secret_callback)
+    refused = _surface_refused(lease, callback)
+    if refused:
+        return refused
+    prepared, error = _prepare("secret_capture", arguments)
+    if error:
+        return error
+    assert prepared is not None
+    kind = prepared.get("kind")
+    name = str(prepared.get("name") or "").strip()
+    question = str(prepared.get("question") or "").strip()
+    if kind not in {"secret_env", "secret_file"} or not name or not question:
+        return tool_error("secret_capture", "invalid_arguments")
+    if kind == "secret_file" and getattr(callback, "accepts_secret_file", False) is not True:
+        return tool_error("secret_capture", "caller_forbidden")
+    if callback is None:
+        return tool_error("secret_capture", "caller_forbidden")
+    home_key = getattr(lease, "home_key", "") or ""
+    target_key = name
+    limited = _consume_secret_rate(home_key, lease.session_id, str(getattr(lease, "turn_id", "") or ""))
+    if limited:
+        _record_secret_refusal(home_key, lease.session_id, target_key)
+        return tool_error("secret_capture", limited, key=target_key)
+
+    def _body() -> str:
+        token = None
+        if isinstance(call_controls, dict):
+            token = bind_secret_call_controls(
+                call_controls.get("cancel"), call_controls.get("commit_lock"), call_controls.get("state"),
+            )
+        try:
+            return _capture_with_controls()
+        finally:
+            if token is not None:
+                reset_secret_call_controls(token)
+
+    def _capture_with_controls() -> str:
+        controls = _secret_controls(call_controls)
+        cancel = controls.get("cancel")
+        commit_lock = controls.get("commit_lock")
+        state = controls.get("state")
+        if not isinstance(state, dict):
+            state = {}
+        from agent.transports.delegated_mcp_uds import SECRET_CAPTURE_TIMEOUT_S
+        metadata: dict[str, Any] = {
+            "source": "agent",
+            "timeout_s": SECRET_CAPTURE_TIMEOUT_S,
+            "cancel_check": cancel,
+            "commit_lock": commit_lock,
+            "lease": lease,
+            "call_state": state,
+        }
+        if kind == "secret_env":
+            from tools.skills_tool_setup import _ENV_VAR_NAME_RE
+            if not _ENV_VAR_NAME_RE.match(name):
+                return tool_error("secret_capture", "invalid_arguments", key="name")
+            if _reserved_env_name(name):
+                _record_secret_refusal(home_key, lease.session_id, name)
+                return tool_error("secret_capture", "reserved_name", key=name)
+            fingerprint = _existing_env_fingerprint(name)
+            if fingerprint:
+                metadata["require_overwrite_confirm"] = True
+            metadata["provenance"] = _provenance(
+                lease, f"profile .env variable {name}", target_key=name, fingerprint=fingerprint,
+            )
+            prompt = question
+            stored = callback(name, prompt, metadata)
+        else:
+            from agent.secret_file_writer import SecretFileError, plan_secret_file
+            spec = {"name": name, "path": prepared.get("path"), "access": prepared.get("access"),
+                    "group": prepared.get("group")}
+            spec = {key: value for key, value in spec.items() if value not in (None, "")}
+            try:
+                dest = plan_secret_file(spec, base_dir=_delegated_base_dir(lease), delegated_confinement=True)
+            except SecretFileError as exc:
+                _record_secret_refusal(home_key, lease.session_id, name)
+                return json.dumps(
+                    {"error": "secret_file_refused", "tool": "secret_capture", "message": str(exc)},
+                    ensure_ascii=False,
+                )
+            metadata["delegated_file_confinement"] = True
+            metadata["destination"] = {key: dest[key] for key in ("kind", "path", "mode", "owner", "group")}
+            summary = f"file {dest['path']} ({dest['mode']}, {dest['owner']}:{dest['group']})"
+            metadata["provenance"] = _provenance(lease, summary, target_key=name, fingerprint=None)
+            facts = f"{dest['path']} ({dest['mode']}, {dest['owner']}:{dest['group']})"
+            stored = callback(name, f"Will be saved to {facts}\n\n{question}", metadata)
+        stored = stored if isinstance(stored, dict) else {}
+        reason = str(stored.get("reason") or "")
+        if reason == "overwrite_unconfirmed" or stored.get("error") == "overwrite_unconfirmed":
+            _record_secret_refusal(home_key, lease.session_id, target_key)
+            return tool_error("secret_capture", "overwrite_unconfirmed", key=target_key)
+        if not (stored.get("success") and not stored.get("skipped")):
+            _record_secret_refusal(home_key, lease.session_id, target_key)
+            outcome = "timed_out" if reason in {"timeout", "timed_out"} else "cancelled"
+            return json.dumps(
+                {"error": outcome if outcome == "timed_out" else "cancelled", "tool": "secret_capture",
+                 "outcome": outcome, "key": target_key},
+                ensure_ascii=False,
+            )
+        if kind == "secret_env":
+            from tools.clarify_secret import env_secret_receipt
+            env_secret_receipt(name, stored, session_id=lease.session_id, delegated=True)
+            return json.dumps(
+                {"ok": True, "kind": "secret_env", "stored_as": name, "outcome": "submitted",
+                 "notice": _delegated_env_notice(name)},
+                ensure_ascii=False,
+            )
+        from tools.clarify_secret import file_secret_receipt
+        saved_raw = stored.get("secret_file")
+        saved = saved_raw if isinstance(saved_raw, dict) else {}
+        try:
+            file_secret_receipt(metadata["destination"], stored, session_id=lease.session_id)
+        except Exception:  # health: allow BLE001 -- receipt failures must not echo a secret; type only
+            logger.debug("secret_file receipt failed", exc_info=True)
+            return tool_error("secret_capture", "session_tool_unavailable")
+        facts = {key: saved[key] for key in ("path", "mode", "owner", "group", "bytes") if key in saved}
+        return json.dumps(
+            {"ok": True, "kind": "secret_file", "saved_to": saved.get("path"), "outcome": "submitted",
+             "secret_file": facts,
+             "notice": "Saved to the file named above. You never see the value. Do not print it."},
+            ensure_ascii=False,
+        )
+
+    return _run(lease, _body)
+
+
+def invoke_session_tool(name: str, arguments: Any, lease: Any, *, call_controls: Any = None) -> str:
     """Run one session tool against ``lease``. The client does not choose identity."""
+    if name == "secret_capture":
+        return _invoke_secret_capture(arguments, lease, call_controls)
     if name not in _HANDLERS:
         label = name if isinstance(name, str) else "unknown"
         return tool_error(label, "invalid_arguments")

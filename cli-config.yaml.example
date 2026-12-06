@@ -1709,6 +1709,16 @@ platform_toolsets:
 #     events: true
 
 # =============================================================================
+# Delegated MCP secret capture
+# =============================================================================
+# Off unless set to boolean true. A delegated stdio turn may then ask for one
+# masked secret. The value stays in this profile's .env for Hermes-side use and
+# is not passed into the delegated child shell unless an operator lists the
+# name under terminal.env_passthrough.
+# delegated_mcp:
+#   inline_secret_capture: false
+
+# =============================================================================
 # Text-to-Speech
 # =============================================================================
 # Global gateway auto-TTS is disabled by default. With it enabled, all preserves

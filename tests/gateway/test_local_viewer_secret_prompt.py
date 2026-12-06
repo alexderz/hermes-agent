@@ -86,13 +86,13 @@ def test_interactive_secret_wait_has_no_deadline_and_interrupts(monkeypatch):
     turn, peer = _turn(Platform.LOCAL)
     agent = SimpleNamespace(_interrupt_requested=False)
     options = {}
-    original = session_server_requests.ask_viewer
+    original = session_server_requests.ask_viewer_result
 
     def capture_options(*args, **kwargs):
         options.update(kwargs)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(session_server_requests, 'ask_viewer', capture_options)
+    monkeypatch.setattr(session_server_requests, 'ask_viewer_result', capture_options)
     out = {}
     with finite_turn_scope(False), secret_prompt_scope(turn, agent):
         worker = threading.Thread(target=propagate_context_to_thread(lambda: out.update(

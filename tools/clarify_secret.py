@@ -18,6 +18,7 @@ import re
 import unicodedata
 
 from hermes_constants import display_hermes_home
+from terminal_backends.env_passthrough import record_delegated_env_capture, register_env_passthrough
 from tools.registry import tool_error
 from tools.skills_tool_setup import _ENV_VAR_NAME_RE, resolve_secret_capture_callback
 
@@ -73,17 +74,20 @@ def _record_capture(secret_kind: str, receipt: dict, *, session_id: str = "", qu
 
 
 def env_secret_receipt(name: str, stored, *, session_id: str = "", question_id: str | None = None,
-                       profile_home: str | None = None) -> dict:
+                       profile_home: str | None = None, delegated: bool = False) -> dict:
     """The one safe ``secret_env`` receipt both capture paths use (and the passthrough join).
 
     The in-turn path passes the callback's result here after the surface saved; out of turn
     ``capture_env_secret`` saves first and passes the native result. Neither can drift from the
-    receipt shape or the allowlist rule.
+    receipt shape or the allowlist rule. ``delegated=True`` records the name as isolated: it does
+    not join the child-shell passthrough list.
     """
     if not (isinstance(stored, dict) and stored.get("success") and not stored.get("skipped")):
         raise SecretCaptureRefusal(f"{name} was not stored.")
-    from terminal_backends.env_passthrough import register_env_passthrough
-    register_env_passthrough([name])
+    if delegated:
+        record_delegated_env_capture(name)
+    else:
+        register_env_passthrough([name])
     if not session_id or profile_home is None:
         bound_session, bound_home = _capture_origin()
         session_id = session_id or bound_session
