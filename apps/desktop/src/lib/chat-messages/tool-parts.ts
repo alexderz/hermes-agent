@@ -457,7 +457,129 @@ export const hasUnresolvedToolCall = (message: ChatMessage) =>
  * Newest-first among unresolved parts: interim boundaries append bubbles, so
  * the owner of an in-flight call is the most recent message that carries the
  * id without a result.
+ *
+ * Lookups against one messages snapshot share an index. `mutateStream` publishes
+ * a new array, so the key is that array. `applyStoredToolResult` is the in-place
+ * writer on this path and drops the index before returning.
  */
+const toolOwnerIndexes = new WeakMap<readonly ChatMessage[], Map<string, string>>()
+
+const OWNER_LEN = '\0len'
+const OWNER_IDX = '\0@'
+const OWNER_META = '\0#'
+const OWNER_NEXT = '\0>'
+
+/** Snapshot index for `toolCallOwnerMessageId`. Absent until a lookup builds it. */
+export function toolCallOwnerIndex(messages: readonly ChatMessage[]): Map<string, string> | undefined {
+  return toolOwnerIndexes.get(messages)
+}
+
+function invalidateToolCallOwnerIndex(messages: readonly ChatMessage[]): void {
+  toolOwnerIndexes.delete(messages)
+}
+
+function buildToolOwnerIndex(messages: readonly ChatMessage[]): Map<string, string> {
+  const index = new Map<string, string>()
+  index.set(OWNER_LEN, String(messages.length))
+
+  for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
+    const id = messages[messageIndex]?.id
+
+    if (id) {
+      index.set(OWNER_IDX + id, String(messageIndex))
+    }
+  }
+
+  for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
+    const message = messages[messageIndex]
+    const unresolved = new Map<string, boolean>()
+
+    for (const part of message.parts) {
+      if (part.type !== 'tool-call' || !part.toolCallId || Object.hasOwn(part, 'result')) {
+        continue
+      }
+
+      const unsealed = part.completedAt === undefined
+      unresolved.set(part.toolCallId, Boolean(unresolved.get(part.toolCallId)) || unsealed)
+    }
+
+    for (const [toolCallId, unsealed] of unresolved) {
+      const meta = `${messageIndex}\t${message.pending ? 1 : 0}\t${message.interim ? 1 : 0}\t${unsealed ? 1 : 0}`
+      const head = index.get(toolCallId)
+
+      if (head === undefined) {
+        index.set(toolCallId, message.id)
+        index.set(OWNER_META + toolCallId + '\0' + messageIndex, meta)
+        index.set(OWNER_NEXT + toolCallId, String(messageIndex))
+      } else {
+        const tail = index.get(OWNER_NEXT + toolCallId + '\0tail') ?? index.get(OWNER_NEXT + toolCallId)
+
+        if (tail !== undefined) {
+          index.set(OWNER_NEXT + toolCallId + '\0' + tail, String(messageIndex))
+          index.set(OWNER_META + toolCallId + '\0' + messageIndex, meta)
+          index.set(OWNER_NEXT + toolCallId + '\0tail', String(messageIndex))
+        }
+      }
+    }
+  }
+
+  return index
+}
+
+function ownerIndex(messages: readonly ChatMessage[]): Map<string, string> {
+  const cached = toolOwnerIndexes.get(messages)
+
+  if (cached && cached.get(OWNER_LEN) === String(messages.length)) {
+    return cached
+  }
+
+  const built = buildToolOwnerIndex(messages)
+  toolOwnerIndexes.set(messages, built)
+
+  return built
+}
+
+function ownerFromIndex(
+  messages: readonly ChatMessage[],
+  stableId: string,
+  phase: 'running' | 'complete',
+  turnAnchorId?: null | string
+): string | null {
+  const index = ownerIndex(messages)
+  let cursor = index.get(OWNER_NEXT + stableId)
+
+  if (cursor === undefined) {
+    return null
+  }
+
+  if (phase === 'complete') {
+    return index.get(stableId) ?? null
+  }
+
+  const anchorRaw = turnAnchorId ? index.get(OWNER_IDX + turnAnchorId) : undefined
+  const anchorIndex = anchorRaw === undefined ? -1 : Number(anchorRaw)
+
+  while (cursor !== undefined) {
+    const raw = index.get(OWNER_META + stableId + '\0' + cursor)
+
+    if (!raw) {
+      return null
+    }
+
+    const [indexRaw, pending, interim, unsealed] = raw.split('\t')
+    const messageIndex = Number(indexRaw)
+    const inFlight = pending === '1' || (interim === '1' && messageIndex > anchorIndex)
+
+    if (unsealed === '1' || inFlight) {
+      return messages[messageIndex]?.id ?? null
+    }
+
+    cursor = index.get(OWNER_NEXT + stableId + '\0' + cursor)
+  }
+
+  return null
+}
+
 export function toolCallOwnerMessageId(
   messages: ChatMessage[],
   payload: GatewayEventPayload | undefined,
@@ -470,37 +592,7 @@ export function toolCallOwnerMessageId(
     return null
   }
 
-  const anchorIndex = turnAnchorId ? messages.findIndex(message => message.id === turnAnchorId) : -1
-
-  for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
-    const message = messages[messageIndex]
-
-    for (const part of message.parts) {
-      if (part.type !== 'tool-call' || part.toolCallId !== stableId || Object.hasOwn(part, 'result')) {
-        continue
-      }
-
-      // A sealed-without-result part is a reconciled owner for a late
-      // COMPLETION (#113035: the call's own result arriving after settle) no
-      // matter whether the turn has settled. A RUNNING event on a sealed
-      // part is a NEW call reusing the id; only re-arm it when the owner is
-      // still in flight — the interim-boundary / mid-turn-user-message paths
-      // that re-arm a sealed part mark the owning message itself `interim`,
-      // so this is per-row evidence. A sealed part on a settled prior turn
-      // (`pending`/`interim` both false) is history, not the new call's owner;
-      // a session-wide boundary bit is deliberately not consulted, since it
-      // can be raised by a different bubble than the candidate row.
-      const inFlight = message.pending || (message.interim && messageIndex > anchorIndex)
-
-      if (phase === 'running' && part.completedAt !== undefined && !inFlight) {
-        continue
-      }
-
-      return message.id
-    }
-  }
-
-  return null
+  return ownerFromIndex(messages, stableId, phase, turnAnchorId)
 }
 
 const sameJson = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right)
@@ -1099,6 +1191,7 @@ export function applyStoredToolResult(messages: ChatMessage[], toolMessage: Sess
     }
 
     messages[i] = { ...message, parts, serverRowSpan: (message.serverRowSpan ?? 1) + 1 }
+    invalidateToolCallOwnerIndex(messages)
 
     return true
   }
