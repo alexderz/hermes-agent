@@ -488,6 +488,10 @@ export function ChatRuntimeBoundary({
     [runtimeId, storedId, tailProfile, view, history.page, history.revealOlder]
   )
 
+  const retractWindow = useCallback(() => {
+    setWindowPages(pages => (pages > 1 ? 1 : pages))
+  }, [])
+
   // An open history page carries its own reach: its first prompt is the anchor,
   // and the around window reports whether rows precede it. Reading that as
   // "nothing earlier" (the live-tail flags) retired every way back — the rail
@@ -502,6 +506,7 @@ export function ChatRuntimeBoundary({
     () => ({
       olderAvailable,
       expandWindow,
+      retractWindow,
       revealRow,
       returnToLatest,
       // Live navigation reads the session store. Broadcasting the changing
@@ -510,7 +515,7 @@ export function ChatRuntimeBoundary({
       isHistorical,
       newerAvailable
     }),
-    [expandWindow, olderAvailable, revealRow, returnToLatest, historicalMessages, isHistorical, newerAvailable]
+    [expandWindow, retractWindow, olderAvailable, revealRow, returnToLatest, historicalMessages, isHistorical, newerAvailable]
   )
 
   const runtime = useIncrementalExternalStoreRuntime<ThreadMessage>({

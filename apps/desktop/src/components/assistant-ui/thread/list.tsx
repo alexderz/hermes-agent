@@ -24,6 +24,7 @@ import { useI18n } from '@/i18n'
 import { messagePaintWeight } from '@/lib/render-weight'
 import { $touchPointer } from '@/lib/touch-interaction'
 import { cn } from '@/lib/utils'
+import { $promptJumpBySession } from '@/store/prompt-jump'
 import {
   COMPOSER_CLEARANCE_SLOT,
   getThreadScrollPosition,
@@ -164,6 +165,9 @@ const BACKFILL_STEP = 290
 // itself; this only stops a truncated-window fetch that never lands from
 // re-arming forever.
 const PARKED_OFFSET_MAX_PAGES = 96
+
+/** Idle at the bottom before an expanded window collapses back to the tail. */
+export const BOTTOM_RETRACT_IDLE_MS = 5_000
 
 // A reader parked this long has stopped scrolling past the composer; bring it back.
 const COMPOSER_UNDIM_AFTER_STALL_MS = 5000
@@ -603,7 +607,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     [scrollRef, scrollToBottom]
   )
 
-  const { olderAvailable, expandWindow, isHistorical, returnToLatest } = useTranscriptWindow()
+  const { olderAvailable, expandWindow, isHistorical, returnToLatest, retractWindow } = useTranscriptWindow()
 
   useEffect(() => {
     $mountedTranscriptPanes.set($mountedTranscriptPanes.get() + 1)
@@ -672,6 +676,9 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const applyRestoreRef = useRef<(() => void) | null>(null)
   // Pages auto-spent toward the current parked offset; reset at each park.
   const autoGrowPagesRef = useRef(0)
+  // True while a bottom retract is removing rows above the tail. Near-top
+  // auto-expand must not treat that shrink as a request for older history.
+  const retractPinRef = useRef(false)
   // Bumped when the settle loop parks an offset, so the grow effect below
   // re-runs with fresh state even when no other dependency changed.
   const [restoreGrowTick, setRestoreGrowTick] = useState(0)
@@ -833,6 +840,50 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const landingResultRef = useRef<(messageId: string | null) => void>(() => {})
   const landingPageRef = useRef({ groups, hiddenCount, weightedGroups })
   landingPageRef.current = { groups, hiddenCount, weightedGroups }
+
+  // Retract timer and pin flag, not an atom mirror.
+  // eslint-disable-next-line no-restricted-syntax
+  useEffect(() => {
+    if (!paneVisible || !isAtBottom || isHistorical || jumpHeld) {
+      return
+    }
+
+    const timer = window.setTimeout(() => {
+      const viewport = scrollRef.current
+
+      const remaining = viewport
+        ? viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
+        : Number.POSITIVE_INFINITY
+
+      const jumpLoading = scrollSessionId
+        ? $promptJumpBySession.get()[scrollSessionId]?.phase === 'loading'
+        : false
+
+      if (
+        !viewport ||
+        isHistorical ||
+        jumpHeld ||
+        jumpLoading ||
+        landingIntentRef.current ||
+        viewport.hasAttribute('data-editing') ||
+        hasTranscriptTextSelection(viewport) ||
+        windowRequestRef.current ||
+        restoreFromBottomRef.current != null ||
+        !loadSettledRef.current ||
+        remaining > 70
+      ) {
+        return
+      }
+
+      retractPinRef.current = true
+      restoreFromBottomRef.current = null
+      anchorHeightRef.current = null
+      setRenderBudget(budget => (budget > paneBudget ? paneBudget : budget))
+      retractWindow()
+    }, BOTTOM_RETRACT_IDLE_MS)
+
+    return () => window.clearTimeout(timer)
+  }, [isAtBottom, isHistorical, jumpHeld, paneBudget, paneVisible, retractWindow, scrollRef, scrollSessionId, sessionKey])
 
   useLayoutEffect(() => {
     const next = Boolean(shellRef.current?.closest('[data-hud-shell]'))
@@ -1637,6 +1688,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     }
 
     const tryShowEarlier = (wheelDeltaY?: number) => {
+      if (retractPinRef.current) {
+        return
+      }
+
       if (
         shouldAutoShowEarlier({
           action: resolveShowEarlierAction(hiddenCount, olderAvailable),
@@ -1721,6 +1776,15 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
   useLayoutEffect(() => {
     const el = scrollRef.current
+
+    if (retractPinRef.current && el) {
+      const bottom = Math.max(0, el.scrollHeight - el.clientHeight)
+      el.scrollTop = bottom
+      requestAnimationFrame(() => {
+        retractPinRef.current = false
+      })
+    }
+
     const intent = landingIntentRef.current
     let landed = false
     let holdRestore = false
@@ -1815,7 +1879,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     const el = scrollRef.current
     const restoreFromBottom = restoreFromBottomRef.current
 
-    if (!el || restoreFromBottom == null || el.scrollHeight >= restoreFromBottom) {
+    if (!el || retractPinRef.current || restoreFromBottom == null || el.scrollHeight >= restoreFromBottom) {
       return
     }
 
