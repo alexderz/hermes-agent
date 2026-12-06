@@ -954,6 +954,11 @@ Spend up to ~{_LEAN_SESSION_LOG_BUDGET_TOKENS} tokens here — this section is t
 # Anchor ledger: mechanically harvested exact identifiers, no LLM, so needle facts
 # (SHAs, ids, error strings) cannot be paraphrased away; also a session_search map.
 _LEAN_ANCHOR_HEADING = "## Anchor Index (mechanically extracted, exact)"
+_LEAN_MECHANICAL_HEADINGS = frozenset({
+    _LEAN_ANCHOR_HEADING,
+    _LEAN_USER_MESSAGES_HEADING,
+    _LEAN_RECOVERY_HEADING,
+})
 _LEAN_ANCHOR_BUDGET_CHARS = 7_000
 _ANCHOR_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("PRs/issues", re.compile(r"#\d{3,6}\b"), 120),
@@ -967,6 +972,29 @@ _ANCHOR_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
 _ANCHOR_NOISE = frozenset({
     "@teknium", "@teknium1",  # session owner, in every transcript
 })
+
+
+def _strip_lean_mechanical_sections(summary: str) -> str:
+    """Drop lean mechanical sections so the next compaction does not see them.
+
+    A section starts at a markdown heading line (``## ...`` at column 0) that is
+    one of the three mechanical headings, and ends at the next ``## `` heading
+    or the end of the text. Prose headings and inline mentions are kept.
+    """
+    if not summary or not any(heading in summary for heading in _LEAN_MECHANICAL_HEADINGS):
+        return summary
+    kept: list[str] = []
+    skipping = False
+    for line in summary.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if body.startswith("## "):
+            if body.strip() in _LEAN_MECHANICAL_HEADINGS:
+                skipping = True
+                continue
+            skipping = False
+        if not skipping:
+            kept.append(line)
+    return "".join(kept).rstrip()
 
 
 def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
@@ -3590,6 +3618,9 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             # See #32106.
             summary = _reinject_pruned_skill_markers(summary, _pruned_skill_names)
             summary = self._ground_historical_task_snapshot(summary, turns_to_summarize)
+            # An echoed mechanical heading must not suppress a fresh one, and must
+            # not be what the next compaction reads as the previous summary.
+            summary = _strip_lean_mechanical_sections(summary)
             summary = self._augment_summary_lean(summary, turns_to_summarize)
             self._validate_summary_user_provenance(summary, has_user_turn)
             # A detached stale attempt must not publish its late summary onto shared compressor state:
@@ -3606,8 +3637,12 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             return self._on_summary_failure(e, turns_to_summarize, focus_topic, memory_context)
 
     def _record_summary_success(self, summary: str) -> None:
-        """A healthy summary becomes the iterative base and clears the failure state."""
-        self._previous_summary = summary
+        """A healthy summary becomes the iterative base and clears the failure state.
+
+        The transcript keeps the summary it was given, including fresh lean
+        sections. The rolling input for the next compaction does not.
+        """
+        self._previous_summary = _strip_lean_mechanical_sections(summary)
         self._clear_compression_failure_cooldown()
         self._summary_model_fallen_back = False
         self._last_summary_error = None
@@ -4659,7 +4694,8 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         summary_idx, summary_body = summary_hits[-1]
         if not self._previous_summary:
-            self._previous_summary = "\n\n".join(body for _, body in summary_hits if body) or self._previous_summary
+            joined = "\n\n".join(body for _, body in summary_hits if body)
+            self._previous_summary = _strip_lean_mechanical_sections(joined) if joined else self._previous_summary
         # Zero-user provenance (#64650) rides on the newest handoff hit.
         provenance = messages[summary_idx].get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY)
         if real_user_present:
@@ -4817,7 +4853,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         # The fallback row replaces the older handoff in the transcript, and the next compaction drops
         # handoff rows from its window as "already folded into _previous_summary". Publish it like a
         # real summary so its anchors reach the next summarizer instead of the stale in-memory one.
-        self._previous_summary = self._strip_summary_prefix(summary)
+        self._previous_summary = _strip_lean_mechanical_sections(self._strip_summary_prefix(summary))
         return summary
 
     def _assemble_tail(
