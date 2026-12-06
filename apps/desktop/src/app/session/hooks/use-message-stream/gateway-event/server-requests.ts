@@ -26,6 +26,7 @@ import { dispatchNativeNotification } from '@/store/native-notifications'
 import type { PreviewOwner } from '@/store/preview-ownership'
 import {
   type SecretFileDestination,
+  type SecretProvenance,
   setSecretRequest,
   setSudoRequest,
   setVaultCodeRequest,
@@ -389,10 +390,67 @@ function secretFileDestination(metadata: unknown): SecretFileDestination | undef
   return { group: str(dest.group), mode: str(dest.mode), owner: str(dest.owner), path: str(dest.path) }
 }
 
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+
+const provenString = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+
+const provenMinutes = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
+
+/** Machine-supplied `metadata.provenance`. Malformed metadata yields undefined — never throws. */
+function secretProvenance(metadata: unknown): SecretProvenance | undefined {
+  try {
+    const raw = asRecord(asRecord(metadata)?.provenance)
+
+    if (!raw) {
+      return undefined
+    }
+
+    const requestedBy = provenString(raw.requested_by)
+    const sessionId = provenString(raw.session_id)
+    const runtime = provenString(raw.runtime)
+    const callerKind = provenString(raw.caller_kind)
+    const destinationSummary = provenString(raw.destination_summary)
+
+    if (
+      requestedBy === undefined ||
+      sessionId === undefined ||
+      runtime === undefined ||
+      callerKind === undefined ||
+      destinationSummary === undefined
+    ) {
+      return undefined
+    }
+
+    const provenance: SecretProvenance = { callerKind, destinationSummary, requestedBy, runtime, sessionId }
+    const repeat = asRecord(raw.repeat_refusal)
+    const repeatKey = provenString(repeat?.key)
+    const minutesAgo = provenMinutes(repeat?.minutes_ago)
+
+    if (repeatKey !== undefined && minutesAgo !== undefined) {
+      provenance.repeatRefusal = { key: repeatKey, minutesAgo }
+    }
+
+    const finger = asRecord(raw.existing_key_fingerprint)
+    const algorithm = provenString(finger?.algorithm)
+    const prefix = provenString(finger?.prefix)
+
+    if (algorithm !== undefined && prefix !== undefined) {
+      provenance.existingKeyFingerprint = { algorithm, prefix }
+    }
+
+    return provenance
+  } catch {
+    return undefined
+  }
+}
+
 const secret: Handler = ctx => {
   const p = ctx.request.params
   const envVar = str(p.env_var)
   const promptText = str(p.prompt)
+  const provenance = secretProvenance(p.metadata)
 
   if (declineIfSessionStopped(ctx)) {
     return
@@ -406,7 +464,8 @@ const secret: Handler = ctx => {
     envVar,
     prompt: promptText,
     requestId: ctx.request.id,
-    sessionId: ctx.sessionId || null
+    sessionId: ctx.sessionId || null,
+    ...(provenance ? { provenance } : {})
   })
   markNeedsInput(ctx)
   notifyInput(ctx, promptText || envVar || translateNow('notifications.native.inputBody'))

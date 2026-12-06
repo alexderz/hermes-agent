@@ -171,4 +171,52 @@ describe('protected entry', () => {
     expect(stageReceipt).not.toHaveBeenCalled()
     expect($sessions.get().s.rows[0].state).toBe('open')
   })
+
+  it('shows an inline error when capture is refused, with the input cleared and the secret absent', async () => {
+    stageReceipt = vi.fn(async () => ({ data: { ok: false }, status: 400 }))
+    bindQuestionsApi({ ...api, stageReceipt })
+    mount(secretQuestion())
+    render(<QuestionDetail />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enter via native protected prompt' }))
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: VALUE } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    const alert = await screen.findByRole('alert')
+
+    expect(alert.textContent).toBe('The protected value was not saved.')
+    expect(alert.textContent).not.toContain(VALUE)
+    expect((screen.getByLabelText('Value') as HTMLInputElement).value).toBe('')
+    expect(screen.queryByDisplayValue(VALUE)).toBeNull()
+    expect(screen.getByTestId('questions-secret').textContent).not.toContain(VALUE)
+
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'x' } })
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('shows an inline error when capture is cancelled and strips the secret from the reason', async () => {
+    captureSecret = vi.fn(async () => {
+      throw Object.assign(new Error(`capture failed: ${VALUE}`), {
+        data: { detail: 'Existing file was not overwritten', reason: 'secret_capture_refused' }
+      })
+    })
+    bindQuestionsApi({ ...api, captureSecret })
+    mount(secretQuestion())
+    render(<QuestionDetail />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Enter via native protected prompt' }))
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: VALUE } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    const alert = await screen.findByRole('alert')
+
+    expect(alert.textContent).toBe('Existing file was not overwritten')
+    expect(alert.textContent).not.toContain(VALUE)
+    expect((screen.getByLabelText('Value') as HTMLInputElement).value).toBe('')
+    expect(screen.getByTestId('questions-secret').textContent).not.toContain(VALUE)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByLabelText('Value')).toBeNull()
+  })
 })

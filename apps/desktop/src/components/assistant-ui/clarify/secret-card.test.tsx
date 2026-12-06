@@ -3,8 +3,11 @@ import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { useRuntimeMessageRepository } from '@/app/chat/runtime-repository'
+import type { ServerRequestContext } from '@/app/session/hooks/use-message-stream/gateway-event/server-request-context'
+import { handleServerRequest } from '@/app/session/hooks/use-message-stream/gateway-event/server-requests'
 import { I18nProvider } from '@/i18n'
 import { type ChatMessage, restorePendingClarifyToolCall } from '@/lib/chat-messages'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { $gateway } from '@/store/gateway'
 import { $notifications, clearNotifications } from '@/store/notifications'
 import { $activeGatewayProfile } from '@/store/profile'
@@ -248,5 +251,190 @@ describe('inline secret entry', () => {
     expect(parts[0]).toMatchObject({ clarifyRequestId: 'r1' })
     const { result } = renderHook(() => useRuntimeMessageRepository(replay))
     expect(result.current.messages[0].message.content[0]).toMatchObject({ clarifyRequestId: 'r1' })
+  })
+})
+
+describe('delegated secret provenance', () => {
+  const deps: ServerRequestContext['deps'] = {
+    activeSessionIdRef: { current: 's1' },
+    sessionInterrupted: () => false,
+    sessionStateByRuntimeIdRef: { current: new Map() },
+    updateSessionState: (_sid, update) => update(createClientSessionState('s1')),
+    upsertToolCall: () => undefined
+  }
+
+  const provenance = {
+    caller_kind: 'operator',
+    destination_summary: 'profile .env as WEATHER_TOKEN',
+    requested_by: 'model',
+    runtime: 'codex',
+    session_id: 'sess-prov'
+  }
+
+  function delegatedRequest(extra: Record<string, unknown> = {}): SecretRequest {
+    return {
+      ...request,
+      envVar: 'WEATHER_TOKEN',
+      prompt: 'Model wording stays outside the provenance panel',
+      provenance: {
+        callerKind: 'operator',
+        destinationSummary: 'profile .env as WEATHER_TOKEN',
+        requestedBy: 'model',
+        runtime: 'codex',
+        sessionId: 'sess-prov',
+        ...extra
+      }
+    }
+  }
+
+  function openFromWire(metadata: unknown) {
+    $activeSessionId.set('s1')
+    $activeGatewayProfile.set('default')
+    $connection.set({ connectionId: 'conn-a', mode: 'ssh' } as never)
+    handleServerRequest(
+      {
+        connectionId: 'conn-a',
+        fail: vi.fn(),
+        id: 'r-prov',
+        method: 'secret',
+        params: {
+          env_var: 'WEATHER_TOKEN',
+          metadata,
+          prompt: 'Enter the token',
+          session_id: 's1'
+        },
+        profile: 'default',
+        respond: vi.fn()
+      },
+      deps,
+      's1'
+    )
+  }
+
+  it('parses machine-supplied provenance, including repeat refusal and an existing-key fingerprint', () => {
+    openFromWire({
+      provenance: {
+        ...provenance,
+        existing_key_fingerprint: { algorithm: 'sha256', prefix: 'a1b2c3d4e5f6' },
+        repeat_refusal: { key: 'WEATHER_TOKEN', minutes_ago: 0 }
+      }
+    })
+
+    expect($secretRequest.get()?.provenance).toEqual({
+      callerKind: 'operator',
+      destinationSummary: 'profile .env as WEATHER_TOKEN',
+      existingKeyFingerprint: { algorithm: 'sha256', prefix: 'a1b2c3d4e5f6' },
+      repeatRefusal: { key: 'WEATHER_TOKEN', minutesAgo: 0 },
+      requestedBy: 'model',
+      runtime: 'codex',
+      sessionId: 'sess-prov'
+    })
+  })
+
+  it('drops malformed provenance and invalid optional fields without throwing', () => {
+    expect(() => openFromWire({ provenance: 'spoofed' })).not.toThrow()
+    expect($secretRequest.get()?.provenance).toBeUndefined()
+    expect($secretRequest.get()?.envVar).toBe('WEATHER_TOKEN')
+
+    clearSecretRequest()
+    openFromWire({
+      provenance: {
+        ...provenance,
+        existing_key_fingerprint: { algorithm: 'sha256' },
+        repeat_refusal: { key: 'WEATHER_TOKEN', minutes_ago: -1 }
+      }
+    })
+
+    expect($secretRequest.get()?.provenance).toEqual({
+      callerKind: 'operator',
+      destinationSummary: 'profile .env as WEATHER_TOKEN',
+      requestedBy: 'model',
+      runtime: 'codex',
+      sessionId: 'sess-prov'
+    })
+
+    clearSecretRequest()
+    openFromWire({ provenance: { requested_by: 1, session_id: null } })
+    expect($secretRequest.get()?.provenance).toBeUndefined()
+  })
+
+  it('renders requested-by-model facts apart from the model prompt', () => {
+    const view = render(tree(delegatedRequest()))
+    const panel = view.container.querySelector('[data-slot="secret-provenance"]')
+
+    expect(panel?.textContent).toContain('Requested by model')
+    expect(panel?.textContent).toContain('sess-prov')
+    expect(panel?.textContent).toContain('codex')
+    expect(panel?.textContent).toContain('operator')
+    expect(panel?.textContent).toContain('profile .env as WEATHER_TOKEN')
+    expect(panel?.textContent).not.toContain('Model wording stays outside the provenance panel')
+    expect(screen.getByText('Session')).toBeTruthy()
+    expect(screen.getByText('Runtime')).toBeTruthy()
+    expect(screen.getByText('Caller')).toBeTruthy()
+    expect(screen.getByText('Destination')).toBeTruthy()
+  })
+
+  it.each([
+    [0, 'You refused WEATHER_TOKEN less than a minute ago'],
+    [1, 'You refused WEATHER_TOKEN 1 minute ago'],
+    [12, 'You refused WEATHER_TOKEN 12 minutes ago']
+  ])('warns when the same key was refused %s minutes ago', (minutes: number, expected: string) => {
+    render(tree(delegatedRequest({ repeatRefusal: { key: 'WEATHER_TOKEN', minutesAgo: minutes } })))
+
+    expect(screen.getByRole('status').textContent).toBe(expected)
+  })
+
+  it('requires an explicit overwrite confirmation before Save, and Cancel never confirms', () => {
+    const respond = vi.fn()
+
+    const parked = delegatedRequest({
+      existingKeyFingerprint: { algorithm: 'sha256', prefix: 'a1b2c3d4e5f6' }
+    })
+
+    setSecretRequest(parked)
+    rememberServerRequest({ fail: vi.fn(), id: 'r1', method: 'secret', params: {}, respond })
+    $gateway.set({ request: vi.fn() } as never)
+    render(tree(parked))
+
+    expect(screen.getByRole('alert').textContent).toContain('WEATHER_TOKEN')
+    expect(screen.getByRole('alert').textContent).toContain('SHA256 prefix: a1b2c3d4e5f6')
+
+    const input = screen.getByLabelText('WEATHER_TOKEN')
+    const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement
+    const box = screen.getByRole('checkbox') as HTMLInputElement
+
+    expect(box.type).toBe('checkbox')
+    expect(box.checked).toBe(false)
+    fireEvent.change(input, { target: { value: 'dummy-value' } })
+    expect(save.disabled).toBe(true)
+    fireEvent.submit(input.closest('form')!)
+    expect(respond).not.toHaveBeenCalled()
+
+    fireEvent.click(box)
+    expect(save.disabled).toBe(false)
+    fireEvent.click(save)
+    expect(respond).toHaveBeenCalledExactlyOnceWith({ confirm_overwrite: true, value: 'dummy-value' })
+    expect(JSON.stringify($notifications.get())).not.toContain('dummy-value')
+    expect(readSecretDraft(parked)).toBe('')
+
+    cleanup()
+    respond.mockClear()
+    clearNotifications()
+    setSecretRequest(parked)
+    rememberServerRequest({ fail: vi.fn(), id: 'r1', method: 'secret', params: {}, respond })
+    $gateway.set({ request: vi.fn() } as never)
+    render(tree(parked))
+    fireEvent.change(screen.getByLabelText('WEATHER_TOKEN'), { target: { value: 'dummy-cancel' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(respond).toHaveBeenCalledExactlyOnceWith({ value: '' })
+    expect(JSON.stringify(respond.mock.calls)).not.toContain('confirm_overwrite')
+    expect(JSON.stringify(respond.mock.calls)).not.toContain('dummy-cancel')
+  })
+
+  it('leaves a non-delegated secret card without a provenance panel', () => {
+    const view = render(tree(request))
+
+    expect(view.container.querySelector('[data-slot="secret-provenance"]')).toBeNull()
+    expect(screen.queryByRole('checkbox')).toBeNull()
   })
 })

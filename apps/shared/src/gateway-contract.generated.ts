@@ -5871,9 +5871,10 @@ export interface SudoRequestParams {
   session_id: string
   command?: string
 }
-/** The answer to any one-string prompt (sudo, secret, vault prompts, desktop bridges): ``''`` means skipped / declined. */
+/** The answer to any one-string prompt (sudo, secret, vault prompts, desktop bridges): ``''`` means skipped / declined. ``confirm_overwrite`` is set only by a viewer that drew an existing-key warning and the operator confirmed replacement. */
 export interface ValueResult {
   value: string
+  confirm_overwrite?: boolean | null
 }
 export interface SecretRequestParams {
   session_id: string

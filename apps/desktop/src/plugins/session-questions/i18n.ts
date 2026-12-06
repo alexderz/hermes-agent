@@ -99,6 +99,9 @@ export const text = {
     reenter: 'Re-enter via native protected prompt',
     save: 'Save',
     cancel: 'Cancel',
+    captureRefused: 'The protected value was not saved.',
+    captureCancelled: 'The protected entry was cancelled. Nothing was saved.',
+    captureUnavailable: 'Protected entry is unavailable right now.',
     storedAs: 'Stored as',
     value: 'Value',
     valuePlaceholder: 'Enter the protected value'

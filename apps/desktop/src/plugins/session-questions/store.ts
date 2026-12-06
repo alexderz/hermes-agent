@@ -5,8 +5,9 @@
  * memory that dies on reload. Nothing here polls: a read happens on focus, on
  * a scoped session event, on an explicit retry, and once for an uncertain press.
  *
- * Secret values never enter this module. `captureSecret` passes the caller's
- * value straight to the native RPC and stores only the projected safe receipt.
+ * Secret values never enter this module's state. `captureSecret` passes the
+ * caller's value straight to the native RPC and stores only the projected safe
+ * receipt. A failure reason is stripped of that value before it is returned.
  */
 
 import { randomUuid } from '@hermes/plugin-sdk'
@@ -1228,16 +1229,64 @@ function isUnsupportedCapture(error: unknown): boolean {
   return /not available|unsupported|unknown method|method not found|gateway unavailable/i.test(message)
 }
 
+const CAPTURE_REASON_LIMIT = 160
+
+function captureText(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function sanitizeCaptureText(text: string, secret: string): string {
+  let cleaned = ''
+
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+
+    cleaned += code < 0x20 || code === 0x7f ? ' ' : char
+  }
+
+  if (secret) {
+    cleaned = cleaned.split(secret).join('')
+  }
+
+  return cleaned.replace(/\s+/g, ' ').trim()
+}
+
+/** Gateway text safe to show. The typed value is removed before this returns. */
+function safeCaptureReason(error: unknown, secret: string): string {
+  const data =
+    error && typeof error === 'object' && 'data' in error ? (error as { data?: unknown }).data : undefined
+
+  const record = data && typeof data === 'object' ? (data as { detail?: unknown; reason?: unknown }) : {}
+
+  const message = error instanceof Error ? error.message : ''
+
+  const cleaned =
+    sanitizeCaptureText(captureText(record.detail), secret) ||
+    sanitizeCaptureText(captureText(record.reason), secret) ||
+    sanitizeCaptureText(message, secret)
+
+  return cleaned.slice(0, CAPTURE_REASON_LIMIT)
+}
+
+export type SecretCaptureStatus = 'cancelled' | 'refused' | 'staged' | 'unavailable'
+
+export interface SecretCaptureOutcome {
+  /** Safe non-secret text. Never the typed value. Omitted on success. */
+  reason?: string
+  status: SecretCaptureStatus
+}
+
+function captureFailure(status: Exclude<SecretCaptureStatus, 'staged'>, reason = ''): SecretCaptureOutcome {
+  return reason ? { reason, status } : { status }
+}
+
 /** One protected capture: the value goes to the native method only; the plugin
  *  stores the projected safe receipt on the still-open question. */
-export async function captureSecret(
-  row: QuestionRow,
-  value: string
-): Promise<'cancelled' | 'refused' | 'staged' | 'unavailable'> {
+export async function captureSecret(row: QuestionRow, value: string): Promise<SecretCaptureOutcome> {
   if (!api || !api.canCaptureSecret()) {
     $canCapture.set(false)
 
-    return 'unavailable'
+    return captureFailure('unavailable')
   }
 
   const sessionId = row.session_id || $focusedSession.get() || ''
@@ -1248,29 +1297,29 @@ export async function captureSecret(
     result = await api.captureSecret(sessionId, row.id, value)
   } catch (error) {
     if (epoch !== storeEpoch) {
-      return 'cancelled'
+      return captureFailure('cancelled')
     }
 
     if (isUnsupportedCapture(error)) {
       $canCapture.set(false)
 
-      return 'unavailable'
+      return captureFailure('unavailable', safeCaptureReason(error, value))
     }
 
-    return 'cancelled'
+    return captureFailure('cancelled', safeCaptureReason(error, value))
   }
 
   if (epoch !== storeEpoch) {
-    return 'cancelled'
+    return captureFailure('cancelled')
   }
 
   const receipt = projectSafeReceipt(row.secret_kind, row.secret_facts, result)
 
   if (Object.keys(receipt).length === 0) {
-    return 'refused'
+    return captureFailure('refused')
   }
 
-  return (await stageReceipt(row.id, receipt)) ? 'staged' : 'refused'
+  return (await stageReceipt(row.id, receipt)) ? { status: 'staged' } : captureFailure('refused')
 }
 
 export function retryList(): void {

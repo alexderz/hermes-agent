@@ -249,6 +249,17 @@ export interface SecretFileDestination {
   group: string
 }
 
+/** Machine-supplied facts for a delegated secret card. The model cannot set these. */
+export interface SecretProvenance {
+  requestedBy: string
+  sessionId: string
+  runtime: string
+  callerKind: string
+  destinationSummary: string
+  repeatRefusal?: { key: string; minutesAgo: number }
+  existingKeyFingerprint?: { algorithm: string; prefix: string }
+}
+
 export interface SecretRequest extends KeyedPrompt {
   connectionId?: string
   profile?: string
@@ -256,6 +267,7 @@ export interface SecretRequest extends KeyedPrompt {
   prompt: string
   requestId: string
   destination?: SecretFileDestination
+  provenance?: SecretProvenance
 }
 
 // External password-manager unlock (agent/vault_backends): `vault.unlock_prompt`

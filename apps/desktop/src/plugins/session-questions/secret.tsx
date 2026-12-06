@@ -62,6 +62,7 @@ export function SecretPanel({ row }: { row: QuestionRow }) {
   const canCapture = useValue($canCapture)
   const [panelOpen, setPanelOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const rows = factRows(row)
   const hasReceipt = Boolean(row.safe_receipt)
@@ -82,7 +83,26 @@ export function SecretPanel({ row }: { row: QuestionRow }) {
 
   const cancel = () => {
     clearInputValue(inputRef)
+    setError(null)
     setPanelOpen(false)
+  }
+
+  const failureText = (status: 'cancelled' | 'refused' | 'unavailable', reason: string): string => {
+    const safe = reason.trim()
+
+    if (safe) {
+      return safe
+    }
+
+    if (status === 'refused') {
+      return text.secret.captureRefused
+    }
+
+    if (status === 'cancelled') {
+      return text.secret.captureCancelled
+    }
+
+    return text.secret.captureUnavailable
   }
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -98,14 +118,26 @@ export function SecretPanel({ row }: { row: QuestionRow }) {
       return
     }
 
+    setError(null)
     setBusy(true)
 
     try {
       const result = await captureSecret(row, value)
 
-      if (result === 'staged' || result === 'unavailable') {
+      if (result.status === 'staged') {
+        setError(null)
+        setPanelOpen(false)
+
+        return
+      }
+
+      setError(failureText(result.status, result.reason ?? ''))
+
+      if (result.status === 'unavailable') {
         setPanelOpen(false)
       }
+    } catch {
+      setError(text.secret.captureCancelled)
     } finally {
       setBusy(false)
     }
@@ -132,6 +164,12 @@ export function SecretPanel({ row }: { row: QuestionRow }) {
         </dl>
       ) : null}
 
+      {error ? (
+        <p className="mt-2 text-xs text-destructive" role="alert">
+          {error}
+        </p>
+      ) : null}
+
       {!canCapture ? (
         <div className="mt-2 text-xs text-muted-foreground">{text.secret.noEntry}</div>
       ) : panelOpen ? (
@@ -140,6 +178,7 @@ export function SecretPanel({ row }: { row: QuestionRow }) {
             aria-label={text.secret.value}
             autoComplete="off"
             disabled={busy}
+            onChange={() => setError(null)}
             placeholder={text.secret.valuePlaceholder}
             ref={inputRef}
             type="password"
@@ -156,7 +195,10 @@ export function SecretPanel({ row }: { row: QuestionRow }) {
       ) : (
         <Button
           className="mt-2"
-          onClick={() => setPanelOpen(true)}
+          onClick={() => {
+            setError(null)
+            setPanelOpen(true)
+          }}
           size="sm"
           type="button"
           variant="secondary"

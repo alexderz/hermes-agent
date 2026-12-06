@@ -49167,11 +49167,23 @@
       },
       "ValueResult": {
         "additionalProperties": false,
-        "description": "The answer to any one-string prompt (sudo, secret, vault prompts, desktop bridges):\n``''`` means skipped / declined.",
+        "description": "The answer to any one-string prompt (sudo, secret, vault prompts, desktop bridges):\n``''`` means skipped / declined. ``confirm_overwrite`` is set only by a viewer that\ndrew an existing-key warning and the operator confirmed replacement.",
         "properties": {
           "value": {
             "title": "Value",
             "type": "string"
+          },
+          "confirm_overwrite": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Confirm Overwrite"
           }
         },
         "required": [

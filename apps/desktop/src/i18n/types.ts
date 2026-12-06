@@ -4244,6 +4244,18 @@ export interface Translations extends NoticeTranslations {
     secretPlaceholder: string
     secretSavedTo: string
     secretFileFacts: (mode: string, owner: string) => string
+    secretRequestedByModel: string
+    secretMachineSupplied: string
+    secretProvenanceSession: string
+    secretProvenanceRuntime: string
+    secretProvenanceCaller: string
+    secretProvenanceDestination: string
+    secretRepeatRefusal: (key: string, when: string) => string
+    secretRepeatLessThanMinute: string
+    secretRepeatOneMinute: string
+    secretRepeatMinutes: (count: number) => string
+    secretOverwriteWarning: (name: string, fingerprint: string) => string
+    secretOverwriteConfirm: string
     vaultUnlockSendFailed: string
     vaultUnlockTitle: (name: string) => string
     vaultUnlockDesc: (name: string) => string
