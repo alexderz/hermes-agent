@@ -48,7 +48,7 @@ const HOP_MS = 170
 interface JumpMessage {
   content: unknown
   id: string
-  metadata?: { custom?: { attachmentRefs?: unknown; rowId?: unknown } }
+  metadata?: { custom?: { attachmentRefs?: unknown; compaction?: unknown; rowId?: unknown } }
   role?: string
 }
 
@@ -95,7 +95,7 @@ function rowIdOf(message: JumpMessage): number | undefined {
 
 export function humanPrompts(messages: readonly JumpMessage[]): JumpMessage[] {
   return messages.filter(message => {
-    if (message.role !== 'user' || !message.id) {
+    if (message.role !== 'user' || !message.id || message.metadata?.custom?.compaction) {
       return false
     }
 

@@ -790,6 +790,7 @@ export interface SessionMessage {
    */
   row_id?: number
   id?: number
+  compacted_messages?: number
   text?: unknown
   timestamp?: number
   tool_call_id?: null | string

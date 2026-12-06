@@ -4,6 +4,7 @@ import { useRef } from 'react'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { cn } from '@/lib/utils'
+import { openOutlineSheet } from '@/store/outline-sheet'
 import { $promptJumpBySession, type PromptJumpEntry, requestPromptJump } from '@/store/prompt-jump'
 import { $hideThreadTimeline } from '@/store/thread-timeline'
 
@@ -37,6 +38,8 @@ export function PromptJumpPill({ held = false, hud, paneVisible, sessionId, topP
   const railOff = useStore($hideThreadTimeline)
   const visible = Boolean(entry?.visible && topPillMode && paneVisible && !hud)
   const hasShownRef = useRef(false)
+  const holdTimer = useRef<number | null>(null)
+  const holdOrigin = useRef<{ x: number; y: number } | null>(null)
 
   if (visible) {
     hasShownRef.current = true
@@ -47,7 +50,54 @@ export function PromptJumpPill({ held = false, hud, paneVisible, sessionId, topP
   const loading = entry?.phase === 'loading'
   const blocked = held || loading
 
+  const suppressClick = useRef(false)
+
+  const cancelHold = () => {
+    if (holdTimer.current != null) {
+      window.clearTimeout(holdTimer.current)
+      holdTimer.current = null
+    }
+  }
+
+  const onPointerDown = (event: React.PointerEvent) => {
+    if (!visible || blocked || !sessionId) {
+      return
+    }
+
+    const origin = { x: event.clientX, y: event.clientY }
+    holdOrigin.current = origin
+    holdTimer.current = window.setTimeout(() => {
+      holdTimer.current = null
+      suppressClick.current = true
+      openOutlineSheet(sessionId)
+    }, 450)
+  }
+
+  const onPointerMove = (event: React.PointerEvent) => {
+    const origin = holdOrigin.current
+
+    if (!origin) {
+      return
+    }
+
+    if (Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > 10) {
+      holdOrigin.current = null
+      cancelHold()
+    }
+  }
+
+  const onPointerEnd = () => {
+    holdOrigin.current = null
+    cancelHold()
+  }
+
   const activate = () => {
+    if (suppressClick.current) {
+      suppressClick.current = false
+
+      return
+    }
+
     if (!visible || blocked) {
       return
     }
@@ -80,6 +130,10 @@ export function PromptJumpPill({ held = false, hud, paneVisible, sessionId, topP
         event.preventDefault()
         activate()
       }}
+      onPointerCancel={onPointerEnd}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerEnd}
       style={{ top: 'var(--sticky-human-top)' }}
       tabIndex={visible ? 0 : -1}
       type="button"

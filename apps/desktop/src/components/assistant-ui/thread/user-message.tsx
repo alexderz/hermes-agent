@@ -49,12 +49,14 @@ export function StickyHumanMessageContainer({
   attachments,
   children,
   messageId,
-  pinned = true
+  pinned = true,
+  rowId
 }: {
   attachments?: ReactNode
   children: ReactNode
   messageId?: string
   pinned?: boolean
+  rowId?: number
 }) {
   return (
     // Fragment, not a wrapper: a wrapping element becomes the sticky's
@@ -70,6 +72,7 @@ export function StickyHumanMessageContainer({
         data-message-id={messageId}
         data-role="user"
         data-slot="aui_user-message-root"
+        data-transcript-row={rowId}
       >
         {children}
       </div>
@@ -527,6 +530,11 @@ export const UserMessage: FC<{
   const pinned = useContext(StickyHumanPinnedContext)
   const touch = useStore($touchPointer)
   const messageId = useAuiState(s => s.message.id)
+  const transcriptRowId = useAuiState(s => {
+    const value = s.message.metadata?.custom?.rowId
+
+    return typeof value === 'number' ? value : undefined
+  })
   const content = useAuiState(s => s.message.content)
   const messageText = messageContentText(content)
   const threadRunning = useAuiState(s => s.thread.isRunning)
@@ -653,6 +661,7 @@ export const UserMessage: FC<{
         }
         messageId={messageId}
         pinned={pinned}
+        rowId={transcriptRowId}
       >
         <ActionBarPrimitive.Root className="relative w-full max-w-full" data-slot="aui_user-bubble-actions">
           <div className="human-message-with-todos-wrapper flex w-full flex-col gap-0">

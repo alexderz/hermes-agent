@@ -460,6 +460,50 @@ export function searchSessions(query: string, profile?: null | string): Promise<
   })
 }
 
+export interface SessionTranscriptHit {
+  role: string
+  row_id: number
+  snippet: string
+  timestamp: number | null
+}
+
+export interface SessionTranscriptSearchResponse {
+  has_more: boolean
+  results: SessionTranscriptHit[]
+  total: number
+}
+
+/** In-thread FTS. `includeTools` is off until the Tools chip is pressed. */
+export function searchSessionTranscript(
+  id: string,
+  query: string,
+  options: { includeTools?: boolean; limit?: number; offset?: number; profile?: ProfileScope } = {}
+): Promise<SessionTranscriptSearchResponse> {
+  const sessionScope = { ...sessionScoped(options.profile), ...sessionReadOwnerPin(id, options.profile) }
+  const params = new URLSearchParams({ q: query })
+
+  if (options.includeTools) {
+    params.set('include_tools', 'true')
+  }
+
+  if (options.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+
+  if (options.offset) {
+    params.set('offset', String(options.offset))
+  }
+
+  if (sessionScope.profile) {
+    params.set('profile', sessionScope.profile)
+  }
+
+  return hermesApi<SessionTranscriptSearchResponse>({
+    ...sessionScope,
+    path: `/api/sessions/${encodeURIComponent(id)}/search?${params}`
+  })
+}
+
 // Resolves a single session row by id on one backend (the active profile, or
 // the given `profile`). The backend resolves exact ids and unique prefixes and
 // 404s when the id isn't on that profile — so a cheap by-id lookup replaces the
@@ -511,6 +555,8 @@ export function getSessionMessages(
   if (page.includeCompacted !== undefined) {
     query.set('include_compacted', String(page.includeCompacted))
   }
+
+  query.set('include_compaction_markers', 'true')
 
   const suffix = query.size ? `?${query.toString()}` : ''
 

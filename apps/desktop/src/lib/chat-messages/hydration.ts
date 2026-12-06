@@ -639,6 +639,28 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       nearestAssistant = null
     }
 
+    if (message.display_kind === 'compaction') {
+      flushPendingTools(index)
+      activeAssistantIndex = null
+      nearestAssistant = null
+      const summary = typeof message.display_content === 'string' ? message.display_content : ''
+      const rowId = message.row_id ?? (typeof message.id === 'number' ? message.id : undefined)
+      result.push({
+        id: `compaction-${rowId ?? index}`,
+        role: 'system',
+        parts: summary ? [{ type: 'text', text: summary, timestamp: message.timestamp }] : [],
+        timestamp: message.timestamp,
+        ...(rowId !== undefined ? { rowId } : {}),
+        compaction: {
+          summary,
+          compactedMessages: typeof message.compacted_messages === 'number' ? message.compacted_messages : null
+        }
+      })
+      emptyRow(message)
+
+      return
+    }
+
     if (message.role === 'tool') {
       if (isTodoToolName(message.tool_name) && !pairedTodoResult(message)) {
         pendingToolParts = [...pendingToolParts, storedToolMessagePart(message, index)]

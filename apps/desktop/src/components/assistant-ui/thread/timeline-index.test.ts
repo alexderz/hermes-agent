@@ -47,7 +47,8 @@ describe('timeline metadata index', () => {
     const result = await fetchTimelineIndex('session', 'default')
     expect(result.entries.map(e => e.rowId)).toEqual([1, 2])
     expect(result.complete).toBe(true)
-    expect(api.mock.calls[1][0].path).toContain('after_row_id=1')
+    expect(api.mock.calls[1][0].path).toContain('before_row_id=1')
+    expect(api.mock.calls[0][0].path).toContain('order=latest')
     await fetchTimelineIndex('session', 'default')
     expect(api).toHaveBeenCalledTimes(2)
   })
@@ -101,5 +102,30 @@ describe('timeline metadata index', () => {
     // stops at its per-lookup ceiling instead of walking the whole session.
     expect(await previousPromptRowId('endless', 'default', 99_999)).toBe(1)
     expect(api).toHaveBeenCalledTimes(5)
+  })
+
+  it('pages older prompts with order=latest so a session past 500 prompts has no middle gap', async () => {
+    const newest = Array.from({ length: 500 }, (_, index) => ({ row_id: 1355 - index, preview: `Prompt ${1355 - index}` }))
+    const older = Array.from({ length: 500 }, (_, index) => ({ row_id: 855 - index, preview: `Prompt ${855 - index}` }))
+    api
+      .mockResolvedValueOnce({
+        entries: newest,
+        pagination: { next_cursor: 856, has_more: true }
+      })
+      .mockResolvedValueOnce({
+        entries: older,
+        pagination: { next_cursor: 356, has_more: true }
+      })
+    const { fetchTimelineIndex, previousPromptRowId } = await import('./timeline-index')
+    await fetchTimelineIndex('long', 'default')
+    expect(api.mock.calls[0][0].path).toContain('order=latest')
+    expect(api.mock.calls[0][0].path).toContain('limit=500')
+    expect(await previousPromptRowId('long', 'default', 400)).toBe(399)
+    expect(api.mock.calls[1][0].path).toContain('before_row_id=856')
+    const { cachedTimelineIndex, timelineIndexKey } = await import('./timeline-index')
+    const index = cachedTimelineIndex(timelineIndexKey('long', 'default'))
+    expect(index?.entries.some(entry => entry.rowId === 1355)).toBe(true)
+    expect(index?.entries.some(entry => entry.rowId === 400)).toBe(true)
+    expect(index?.entries.at(-1)?.rowId).toBe(1355)
   })
 })

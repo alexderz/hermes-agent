@@ -90,6 +90,8 @@ export type ChatMessage = {
   durationS?: number
   /** Composer attachment ref strings (`@file:...`, `@image:...`) sent with this user message. */
   attachmentRefs?: string[]
+  /** Reader summary of a compaction boundary. Never a user prompt. */
+  compaction?: { compactedMessages: number | null; summary: string }
   /** Durable backend `messages.id`. Absent until the row is persisted. */
   rowId?: number
   /** The send a stored prompt row holds (`display_metadata.submission_id`); its live copy's id is `user-<it>`. */

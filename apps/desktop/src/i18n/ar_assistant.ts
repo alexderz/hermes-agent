@@ -35,6 +35,14 @@ export const arAssistant = {
     thread: {
       loadingSession: 'جار تحميل الجلسة...',
       showEarlier: 'عرض الرسائل الأقدم',
+      search: 'بحث',
+      outline: 'مخطط',
+      tools: 'أدوات',
+      contextCompacted: 'تم ضغط السياق',
+      contextCompactedCount: count => `تم ضغط السياق · ${count} رسائل`,
+      dayToday: 'اليوم',
+      dayYesterday: 'أمس',
+      loadEarlier: 'تحميل الأقدم',
       loadingResponse: 'جار تحميل الرد...',
       resumeWhenBackgroundDone: count =>
         count === 1 ? 'سيُستأنف عند انتهاء المهمة الخلفية' : `سيُستأنف عند انتهاء ${count} مهام خلفية`,

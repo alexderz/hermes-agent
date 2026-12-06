@@ -3987,6 +3987,14 @@ export interface Translations extends NoticeTranslations {
     thread: {
       loadingSession: string
       showEarlier: string
+      search: string
+      outline: string
+      tools: string
+      contextCompacted: string
+      contextCompactedCount: (count: number) => string
+      dayToday: string
+      dayYesterday: string
+      loadEarlier: string
       loadingResponse: string
       loadingLocalModel: (model: string) => string
       processingPrompt: string

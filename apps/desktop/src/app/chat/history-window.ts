@@ -45,7 +45,11 @@ export async function fetchHistoryWindow(
     ...sessionReadOwnerPin(storedId, scope)
   }
 
-  const query = new URLSearchParams({ row_id: String(rowId), limit: String(HISTORY_WINDOW_LIMIT) })
+  const query = new URLSearchParams({
+    row_id: String(rowId),
+    limit: String(HISTORY_WINDOW_LIMIT),
+    include_compaction_markers: 'true'
+  })
 
   if (route.profile) {
     query.set('profile', route.profile)

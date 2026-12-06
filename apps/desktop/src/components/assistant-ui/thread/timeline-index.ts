@@ -59,14 +59,14 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
     ...sessionReadOwnerPin(id, scope)
   }
 
-  const query = new URLSearchParams({ limit: '500' })
+  const query = new URLSearchParams({ limit: '500', order: 'latest' })
 
   if (route.profile) {
     query.set('profile', route.profile)
   }
 
   if (previous?.cursor !== undefined) {
-    query.set('after_row_id', String(previous.cursor))
+    query.set('before_row_id', String(previous.cursor))
   }
 
   const request = hermesApi<TimelinePage>({
@@ -82,7 +82,7 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
       }
 
       const value = {
-        entries: [...merged.values()],
+        entries: [...merged.values()].sort((a, b) => (a.rowId ?? 0) - (b.rowId ?? 0)),
         complete: !page.pagination.has_more,
         cursor: page.pagination.next_cursor ?? previous?.cursor,
         expires: Date.now() + TTL
@@ -146,9 +146,12 @@ export async function previousPromptRowId(
 
     previous = promptBefore(index.entries, rowId)
 
-    // A complete index that gained nothing cannot name the anchor (an unpersisted
-    // or non-prompt row); stop rather than re-read the tail page.
-    if (previous === null || marksReach(index.entries, rowId) || (index.complete && index.entries.length === known)) {
+    // Newest-first pages load high ids first. A mark at or above the anchor is
+    // not enough: the predecessor may still be on an older page. Stop only when
+    // that neighbour is loaded, or the index is complete.
+    const coversAnchor = marksReach(index.entries, rowId)
+
+    if ((coversAnchor && previous !== null) || index.complete || (index.complete && index.entries.length === known)) {
       return previous
     }
 

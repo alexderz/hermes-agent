@@ -3624,6 +3624,14 @@ export const ruOverrides = {
       errorRateLimitResetBody: (provider, time) => `Вы достигли лимита запросов ${provider}. Он сбросится в ${time}.`,
       loadingSession: 'Загрузка сеанса',
       showEarlier: 'Показать ранние сообщения',
+      search: 'Поиск',
+      outline: 'Структура',
+      tools: 'Инструменты',
+      contextCompacted: 'Контекст сжат',
+      contextCompactedCount: count => `Контекст сжат · ${count} сообщений`,
+      dayToday: 'Сегодня',
+      dayYesterday: 'Вчера',
+      loadEarlier: 'Загрузить ранее',
       loadingResponse: 'Hermes загружает ответ',
       resumeWhenBackgroundDone: count =>
         count === 1

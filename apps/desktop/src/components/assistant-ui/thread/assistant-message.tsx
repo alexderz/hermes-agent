@@ -273,6 +273,11 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
   onDismissError
 }) => {
   const messageId = useAuiState(s => s.message.id)
+  const transcriptRowId = useAuiState(s => {
+    const value = s.message.metadata?.custom?.rowId
+
+    return typeof value === 'number' ? value : undefined
+  })
   const messageRuntime = useMessageRuntime()
   const threadRuntime = useThreadRuntime()
   const responseIds = useContext(ResponseMessageIds)
@@ -354,6 +359,7 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
       data-approval-activity-only={approval && activityOnly ? '' : undefined}
       data-role="assistant"
       data-slot="aui_assistant-message-root"
+      data-transcript-row={transcriptRowId}
       // Collapsed inter-agent rows never carried the tapback listener; keeping
       // that exact truth table means gating it on the notice rather than on
       // whether the hook returned a handler.

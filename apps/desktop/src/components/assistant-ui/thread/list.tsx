@@ -21,6 +21,7 @@ import { useComposerSurfaceId } from '@/app/chat/composer/scope'
 import { usePaneLifecycle, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { $narrowViewport } from '@/components/pane-shell/tree/narrow-reveal'
 import { useI18n } from '@/i18n'
+import { calendarDayBoundary, calendarDayKey } from '@/lib/calendar-day'
 import { messagePaintWeight } from '@/lib/render-weight'
 import { $touchPointer } from '@/lib/touch-interaction'
 import { cn } from '@/lib/utils'
@@ -51,10 +52,12 @@ import { isSecondaryWindow } from '@/store/windows'
 import { MessageRenderBoundary } from '../message-render-boundary'
 import { PendingApprovalStack } from '../tool/approval'
 
+import { OutlineSheet, useOutlineOpen } from './outline-sheet'
 import { readPromptOuterTop } from './prompt-jump-geometry'
 import { PromptJumpPill } from './prompt-jump-pill'
 import { responseMessageRole, ResponseMessages } from './response-group'
 import { holdSessionSwitching } from './session-switching'
+import { CompactionDivider, DateDivider } from './thread-dividers'
 import { planPromptJumpMount, resolveShowEarlierAction, shouldAutoShowEarlier, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import {
@@ -597,6 +600,35 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // this whole-list signature, or every visible turn would remount when any
   // bubble is appended. The WEIGHT one (parts + character cost) ticks while a
   // streaming turn appends content — it feeds only the render budget.
+  const [expandedCompactions, setExpandedCompactions] = useState<Record<string, boolean>>({})
+  const outlineOpen = useOutlineOpen(sessionId ?? null)
+  const threadMessages = useAuiState(s => s.thread.messages)
+
+  const markers = useMemo(
+    () =>
+      threadMessages.map(message => {
+        const custom = (message.metadata?.custom ?? {}) as {
+          compaction?: { compactedMessages: number | null; summary: string }
+          rowId?: number
+          timelineTimestamp?: number
+        }
+
+        const timestamp = typeof custom.timelineTimestamp === 'number' ? custom.timelineTimestamp : undefined
+
+        return {
+          compaction: custom.compaction,
+          day: timestamp ? calendarDayKey(timestamp) : null,
+          rowId: typeof custom.rowId === 'number' ? custom.rowId : undefined,
+          timestamp
+        }
+      }),
+    [threadMessages]
+  )
+
+  const markerRef = useRef(markers)
+  markerRef.current = markers
+  const markerSignature = markers.map(marker => `${marker.day ?? ''}:${marker.compaction ? 1 : 0}:${marker.rowId ?? ''}`).join('|')
+
   const structuralSignature = useAuiState(s =>
     s.thread.messages.map((message, index) => `${index}:${message.id}:${responseMessageRole(message)}`).join('\n')
   )
@@ -2058,12 +2090,39 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const rows = useMemo(() => {
     const rowKeys = turnRowKeys(rowKeySignature, structuralSignature)
     const roles = structuralSignature.split('\n')
+    const labels = { today: t.assistant.thread.dayToday, yesterday: t.assistant.thread.dayYesterday }
+    const details = markerRef.current
 
-    return visibleGroups.map((group, indexInVisible) => {
+    return visibleGroups.flatMap((group, indexInVisible) => {
       const messageIndex = group.kind === 'turn' ? group.indices[0] : group.index
       const role = group.kind === 'turn' ? 'user' : structuralRowRole(roles[messageIndex])
+      const marker = details[messageIndex]
+      const previousGroup = indexInVisible > 0 ? visibleGroups[indexInVisible - 1] : null
+      const previousIndex = previousGroup ? (previousGroup.kind === 'turn' ? previousGroup.indices[0] : previousGroup.index) : -1
+      const dayLabel = calendarDayBoundary(previousIndex >= 0 ? details[previousIndex] : null, marker ?? null, new Date(), labels)
+      const nodes: ReactNode[] = []
 
-      return (
+      if (dayLabel) {
+        nodes.push(<DateDivider key={`day-${group.id}`} label={dayLabel} />)
+      }
+
+      if (marker?.compaction) {
+        const key = `compact-${marker.rowId ?? group.id}`
+        nodes.push(
+          <CompactionDivider
+            compactedMessages={marker.compaction.compactedMessages}
+            expanded={Boolean(expandedCompactions[key])}
+            key={key}
+            onToggle={() => setExpandedCompactions(current => ({ ...current, [key]: !current[key] }))}
+            rowId={marker.rowId}
+            summary={marker.compaction.summary}
+          />
+        )
+
+        return nodes
+      }
+
+      nodes.push(
         <TurnRow
           components={components}
           group={group}
@@ -2072,8 +2131,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           virtualized={indexInVisible < tailStart}
         />
       )
+
+      return nodes
     })
-  }, [visibleGroups, components, rowKeySignature, structuralSignature, tailStart, sessionKey])
+  }, [visibleGroups, components, rowKeySignature, structuralSignature, tailStart, sessionKey, markerSignature, expandedCompactions, t])
 
   useMessagesBelow({ contentRef, scrollRef, isAtBottom, paneVisible, rows, sessionKey, sessionId: scrollSessionId })
   useStickyPromptClip({ contentRef, scrollRef, paneVisible, rows, enabled: !topPillMode })
@@ -2153,6 +2214,9 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         sessionId={scrollSessionId}
         topPillMode={topPillMode}
       />
+      {scrollSessionId ? (
+        <OutlineSheet open={outlineOpen} scope={scrollProfile || 'default'} sessionId={scrollSessionId} />
+      ) : null}
     </div>
     </StickyHumanPinnedProvider>
   )

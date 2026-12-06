@@ -2,10 +2,13 @@ import { useStore } from '@nanostores/react'
 import { useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router'
 
+import { searchSessionTranscript, type SessionTranscriptHit } from '@/api/sessions'
+import { routeSessionId } from '@/app/routes'
 import { appViewForPath, isOverlayView } from '@/app/routes'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { findBarKeyAction, formatMatchLabel } from '@/lib/find-in-page'
+import { jumpToTranscriptRow } from '@/lib/transcript-jump'
 import { cn } from '@/lib/utils'
 import {
   $findInPage,
@@ -42,6 +45,13 @@ export function FindBar() {
   const [localQuery, setLocalQuery] = useState('')
   const [filesPaneRight, setFilesPaneRight] = useState<number | null>(null)
   const { pathname } = useLocation()
+  const sessionId = routeSessionId(pathname)
+  const [includeTools, setIncludeTools] = useState(false)
+  const [hits, setHits] = useState<SessionTranscriptHit[]>([])
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [serverUnavailable, setServerUnavailable] = useState(false)
+  const searchGeneration = useRef(0)
+  const serverMode = Boolean(sessionId) && !serverUnavailable
 
   // Navigating away (opening another session, a settings page, …) closes the
   // bar and clears the native highlight. Electron's findInPage selection is
@@ -176,7 +186,7 @@ export function FindBar() {
     const requestId = ++nativeSearchRequestRef.current
     const input = inputRef.current
 
-    if (!active || !localQuery) {
+    if (!active || !localQuery || serverMode) {
       if (input?.inert) {
         input.inert = false
       }
@@ -220,7 +230,78 @@ export function FindBar() {
     // Cleanup covers every exit: another keystroke, the bar closing, and
     // unmount. Nothing can fire a find after the bar is gone.
     return () => clearTimeout(id)
-  }, [active, localQuery])
+  }, [active, localQuery, serverMode])
+
+  useEffect(() => {
+    setServerUnavailable(false)
+    setHits([])
+    setActiveIndex(0)
+  }, [sessionId])
+
+  useEffect(() => {
+    if (!active || !serverMode || !sessionId) {
+      return undefined
+    }
+
+    const generation = ++searchGeneration.current
+    const query = localQuery.trim()
+
+    if (!query) {
+      setHits([])
+      setActiveIndex(0)
+
+      return undefined
+    }
+
+    const timer = window.setTimeout(() => {
+      void searchSessionTranscript(sessionId, query, { includeTools, limit: 50 })
+        .then(page => {
+          if (searchGeneration.current !== generation) {
+            return
+          }
+
+          setHits(page.results)
+          setActiveIndex(0)
+          const first = page.results[0]
+
+          if (first) {
+            void jumpToTranscriptRow(first.row_id, new AbortController().signal)
+          }
+        })
+        .catch((error: unknown) => {
+          if (searchGeneration.current !== generation) {
+            return
+          }
+
+          const status = error && typeof error === 'object' && 'status' in error ? Number((error as { status: number }).status) : 0
+
+          if (status === 404 || String(error).includes('404')) {
+            setServerUnavailable(true)
+            void setFindQuery(query)
+          } else {
+            setHits([])
+          }
+        })
+    }, 200)
+
+    return () => window.clearTimeout(timer)
+  }, [active, includeTools, localQuery, serverMode, sessionId])
+
+  const stepHit = (forward: boolean) => {
+    if (serverMode && hits.length) {
+      const next = (activeIndex + (forward ? 1 : -1) + hits.length) % hits.length
+      setActiveIndex(next)
+      void jumpToTranscriptRow(hits[next].row_id, new AbortController().signal)
+
+      return
+    }
+
+    if (forward) {
+      findNext()
+    } else {
+      findPrevious()
+    }
+  }
 
   // Global accelerators while the bar is open: Escape closes, ⌘G / ⌘⇧G step.
   // Capture-phase so they win regardless of which element inside the shell
@@ -247,16 +328,16 @@ export function FindBar() {
       if (action === 'close') {
         closeFindBar()
       } else if (action === 'next') {
-        findNext()
+        stepHit(true)
       } else {
-        findPrevious()
+        stepHit(false)
       }
     }
 
     window.addEventListener('keydown', onKeyDown, { capture: true })
 
     return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
-  }, [active])
+  }, [active, activeIndex, hits, serverMode])
 
   if (!active || isOverlayView(appViewForPath(pathname))) {
     return null
@@ -285,13 +366,17 @@ export function FindBar() {
     event.preventDefault()
 
     if (action === 'next') {
-      findNext()
+      stepHit(true)
     } else {
-      findPrevious()
+      stepHit(false)
     }
   }
 
-  const matchLabel = formatMatchLabel(query, matchOrdinal, matchCount)
+  const matchLabel = serverMode
+    ? (hits.length ? `${activeIndex + 1} / ${hits.length}` : localQuery ? '0 / 0' : '')
+    : formatMatchLabel(query, matchOrdinal, matchCount)
+
+  const activeHit = serverMode ? hits[activeIndex] : undefined
 
   const barStyle = filesPaneRight != null ? { right: `calc(${filesPaneRight}px + 0.75rem)` } : undefined
 
@@ -322,6 +407,23 @@ export function FindBar() {
         value={localQuery}
       />
 
+      {serverMode && (
+        <button
+          aria-label={t.assistant.thread.tools}
+          aria-pressed={includeTools}
+          className={cn(
+            'min-h-7 rounded-full border px-2 text-[0.6875rem]',
+            includeTools
+              ? 'border-(--ui-stroke-secondary) bg-(--ui-control-hover-background) text-(--ui-text-primary)'
+              : 'border-(--ui-stroke-tertiary) text-(--ui-text-tertiary)'
+          )}
+          onClick={() => setIncludeTools(value => !value)}
+          type="button"
+        >
+          {t.assistant.thread.tools}
+        </button>
+      )}
+
       {matchLabel && (
         <span aria-live="polite" className="min-w-[3rem] text-center text-[0.6875rem] text-(--ui-text-tertiary)">
           {matchLabel}
@@ -332,7 +434,7 @@ export function FindBar() {
         <button
           aria-label={t.findInPage.previous}
           className="flex h-7 w-7 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-          onClick={findPrevious}
+          onClick={() => stepHit(false)}
           type="button"
         >
           <svg height="14" viewBox="0 0 16 16" width="14">
@@ -345,7 +447,7 @@ export function FindBar() {
         <button
           aria-label={t.findInPage.next}
           className="flex h-7 w-7 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-          onClick={findNext}
+          onClick={() => stepHit(true)}
           type="button"
         >
           <svg height="14" viewBox="0 0 16 16" width="14">
@@ -353,6 +455,10 @@ export function FindBar() {
           </svg>
         </button>
       </Tip>
+
+      {activeHit?.snippet ? (
+        <span className="max-w-40 truncate text-[0.6875rem] text-(--ui-text-tertiary)">{activeHit.snippet}</span>
+      ) : null}
 
       <button
         aria-label={t.common.close}
