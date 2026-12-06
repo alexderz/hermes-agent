@@ -255,9 +255,14 @@ def assemble_api_request(
     # One image-stripped estimate feeds both figures; tools counted separately (50+
     # tools ≈ 20-30K tokens); total_chars is a rough proxy for logs/hooks only.
     # Charge stale thinking only when the active route replays it.
+    # A fresh usage anchor already priced this prefix: skip the whole-history rough count
+    # and use the anchored figure for approx_tokens. The rough count runs only on a miss.
     from agent.turn_context import _agent_stale_thinking_on_wire
 
-    if _agent_stale_thinking_on_wire(agent):
+    _anchored_pressure = anchored_context_tokens(messages, getattr(agent, "_usage_anchor", None))
+    if _anchored_pressure is not None:
+        approx_tokens = _anchored_pressure
+    elif _agent_stale_thinking_on_wire(agent):
         if getattr(agent, "api_mode", "") == "anthropic_messages":
             from agent.anthropic_thinking_policy import native_anthropic_preserves_prior_thinking
 
@@ -282,7 +287,6 @@ def assemble_api_request(
     )
     # Usage-anchored override: real prompt_tokens (incl. system + tool schemas) +
     # delta estimate replaces the whole-history heuristic when the anchor is fresh.
-    _anchored_pressure = anchored_context_tokens(messages, getattr(agent, "_usage_anchor", None))
     agent._request_pressure_anchored = _anchored_pressure is not None
     if _anchored_pressure is not None:
         request_pressure_tokens = _anchored_pressure + estimate_tokens_rough(_empty_retry_suffix)

@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,50 @@ def message_fingerprint(msg: Any) -> Optional[str]:
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
+# Per-list checkpoints. A cacheable message is identified by the immutable values the fingerprint
+# reads (strings cannot be mutated in place). Messages with tool_calls or structured content are
+# not cached: those containers keep their id when mutated, so they are rehashed every time.
+_PREFIX_CACHE: OrderedDict[int, dict[str, Any]] = OrderedDict()
+_PREFIX_CACHE_MAX = 8
+
+
+def _cacheable_identity(msg: Any) -> Optional[tuple]:
+    """Identity of a message whose fingerprint cannot change without this tuple changing.
+
+    None means the message must be rehashed: a tool_calls list or structured content can be
+    mutated in place without changing the dict's id.
+    """
+    if not isinstance(msg, dict):
+        return None
+    content = msg.get("content")
+    api_content = msg.get("api_content")
+    if msg.get("tool_calls") is not None:
+        return None
+    if content is not None and not isinstance(content, str):
+        return None
+    if api_content is not None and not isinstance(api_content, str):
+        return None
+    tool_call_id = msg.get("tool_call_id")
+    if tool_call_id is not None and not isinstance(tool_call_id, str):
+        return None
+    role = msg.get("role")
+    if role is not None and not isinstance(role, str):
+        return None
+    return (id(msg), role, content, tool_call_id, api_content)
+
+
+def _prefix_state(messages: list) -> dict[str, Any]:
+    state = _PREFIX_CACHE.get(id(messages))
+    if state is None:
+        state = {"keys": [], "fps": [], "combined": []}
+        _PREFIX_CACHE[id(messages)] = state
+        while len(_PREFIX_CACHE) > _PREFIX_CACHE_MAX:
+            _PREFIX_CACHE.popitem(last=False)
+    else:
+        _PREFIX_CACHE.move_to_end(id(messages))
+    return state
+
+
 def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) -> Optional[str]:
     """Stable digest of the whole provider-priced prefix.
 
@@ -50,18 +95,36 @@ def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) 
     ``base_count - 1``. A compaction can preserve that row while rewriting the
     earlier prefix, so the anchor must also bind to the full priced prefix it
     represents.
+
+    Unchanged prefix messages are not re-serialized. The checkpoint is validated against each
+    element's identity, so a middle replacement or an in-place content/tool_calls mutation
+    misses and is rehashed. Append-only growth hashes only the new tail.
     """
-    if base_count <= 0 or len(messages) < base_count:
+    if base_count <= 0 or not isinstance(messages, list) or len(messages) < base_count:
         return None
-    fps = []
-    for msg in messages[:base_count]:
+    state = _prefix_state(messages)
+    keys: list = state["keys"]
+    fps: list = state["fps"]
+    combined: list = state["combined"]
+    matched = 0
+    limit = min(len(keys), base_count)
+    while matched < limit and _cacheable_identity(messages[matched]) == keys[matched] and keys[matched] is not None:
+        matched += 1
+    if matched == base_count:
+        return combined[base_count - 1]
+    del keys[matched:]
+    del fps[matched:]
+    del combined[matched:]
+    for msg in messages[matched:base_count]:
         fp = message_fingerprint(msg)
         if not fp:
             return None
         role = msg.get("role") if isinstance(msg, dict) else None
+        keys.append(_cacheable_identity(msg))
         fps.append((role, fp))
-    raw = json.dumps(fps, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+        raw = json.dumps(fps, separators=(",", ":"), ensure_ascii=True)
+        combined.append(hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest())
+    return combined[base_count - 1]
 
 
 def capture_usage_anchor(prompt_tokens: Any, completion_tokens: Any, messages: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
