@@ -1118,6 +1118,29 @@ def trigram_source_view_is_stale(cursor: sqlite3.Cursor) -> bool:
         FTS_TRIGRAM_SQL, "VIEW", "messages_fts_trigram_src")
 
 
+def _view_sql(cursor: sqlite3.Cursor, name: str) -> str:
+    row = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = ?", (name,)
+    ).fetchone()
+    return row[0] if row and row[0] else ""
+
+
+def exclusion_upgrade_pending(cursor: sqlite3.Cursor) -> bool:
+    """A consistent v3 projection whose only drift is the v4 row exclusion.
+
+    That index still matches its own triggers, so opening it must not rebuild. Maintenance
+    swaps the views and rebuilds. A view without the tool-row prefix is not this layout.
+    """
+    base = _stored_form(_view_sql(cursor, "messages_fts_src"))
+    if not base or "_compressed_summary" in base:
+        return False
+    compact = base.replace(" ", "")
+    if "role='tool'" not in compact or "substr(" not in compact:
+        return False
+    tri = _stored_form(_view_sql(cursor, "messages_fts_trigram_src"))
+    return not tri or "_compressed_summary" not in tri
+
+
 # FTS5 shadow tables the virtual-table engine owns. `sqlite3 .recover` re-emits them
 # as ordinary tables but cannot re-emit the CREATE VIRTUAL TABLE row, so every later
 # CREATE VIRTUAL TABLE fails with "fts5: error creating shadow table <name>: table

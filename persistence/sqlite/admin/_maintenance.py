@@ -569,7 +569,10 @@ class _FtsStorageOptimizer:
         if holder.read_only:
             return {"ok": False, "reason": "read_only"}
 
-        # Heal bookkeeping BEFORE deciding whether to demote again.
+        # Heal bookkeeping BEFORE deciding whether to demote again. A recognised v3 exclusion
+        # drift is swapped here, not on open: the rebuild belongs to this maintenance entrypoint.
+        from persistence.sqlite._schema import upgrade_deferred_fts_exclusion
+        upgrade_deferred_fts_exclusion(holder)
         self._repair_optimize_bookkeeping()
         with holder._lock:
             needs_storage_upgrade = _db_needs_fts_storage_upgrade(holder._conn)

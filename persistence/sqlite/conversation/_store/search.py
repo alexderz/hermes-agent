@@ -13,7 +13,9 @@ from persistence.sqlite._state.health import note_storage_error
 from sqlite_support import routed_sessions_setting
 from storage_errors import is_fts_scoped_corruption_error, is_malformed_db_error
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import _enter_fts_fail_open, _mark_fts_detached, _present_fts_tables
+from persistence.sqlite._schema import (
+    _enter_fts_fail_open, _mark_fts_detached, _present_fts_tables, upgrade_deferred_fts_exclusion,
+)
 from persistence.sqlite._schema_ddl import (
     FTS_STALE_KEY, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_EXCLUDED_SOURCES, fts_trigram_session_sql,
 )
@@ -207,6 +209,9 @@ def _search_filter_clauses(
         where.append("(m.active = 1 OR m.compacted = 1)")
     # display_kind="hidden" rows are model-facing scaffolding the person never saw; a hit would confuse.
     where.append("COALESCE(m.display_kind, '') <> 'hidden'")
+    # Compaction summaries duplicate indexed originals. Filter them here so a v3 index that
+    # still contains them does not return them before the maintenance rebuild.
+    where.append("COALESCE(m._compressed_summary, 0) = 0")
     if source_filter is not None:
         where.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
         params.extend(source_filter)
@@ -621,6 +626,25 @@ def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[st
     return " OR ".join(compiled_groups), params, snippet_term
 
 
+def _search_excluded_dead_rows(
+    holder: StoreHolder, query: str, *, limit: int, sort: Optional[str], **filters,
+) -> list[dict[str, Any]]:
+    """LIKE scan of rows the index omits (``active = 0 AND compacted = 0``).
+
+    ``include_inactive`` still has to find a rewind. Those rows are not in the FTS index.
+    """
+    if limit <= 0:
+        return []
+    predicate, params, snippet_term = _compile_like_boolean_query(query)
+    if not predicate or snippet_term is None:
+        return []
+    where = [f"({predicate})", "m.active = 0 AND m.compacted = 0"]
+    _search_filter_clauses(where, params, **{**filters, "include_inactive": True})
+    order = "ASC" if isinstance(sort, str) and sort.strip().lower() == "oldest" else "DESC"
+    return _like_rows(holder, where, [snippet_term, *params, limit],
+                      order_by=f"ORDER BY m.timestamp {order}, m.id {order}", limit_sql="LIMIT ?")
+
+
 def _search_messages_like_fallback(
     holder: StoreHolder, query: str, *, limit: int, offset: int, sort: Optional[str], **filters) -> list[dict[str, Any]]:
     """Search canonical messages while derived FTS state is stale."""
@@ -809,6 +833,13 @@ def _search_messages_impl(
             matches = _match_rows(holder, "messages_fts", relaxed, fail_open="OR-relaxed",
                                        operational_debug="OR-relaxed FTS retry failed; keeping empty result",
                                        **route) or matches
+    if filters.get("include_inactive") and len(matches) < limit:
+        try:
+            dead = _search_excluded_dead_rows(holder, query, limit=limit - len(matches), sort=sort, **filters)
+            seen_ids = {m["id"] for m in matches}
+            matches.extend(m for m in dead if m["id"] not in seen_ids)
+        except sqlite3.OperationalError as exc:
+            logger.debug("Inactive-row search supplement skipped: %s", exc)
     if not matches and holder._fts_stale:
         # A retry detached the indexes: answer as every later request on this store will.
         return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
@@ -898,6 +929,8 @@ def rebuild_fts(holder: StoreHolder) -> int:
     and at next startup.
     """
     holder._raise_if_db_corrupt()
+    if upgrade_deferred_fts_exclusion(holder):
+        return max(1, len(_present_fts_tables(holder)))
     rebuilt = 0
     with fts_rebuild_admission(holder.db_path) as admitted:
         if not admitted:

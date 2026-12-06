@@ -39,6 +39,7 @@ from ._schema_ddl import (
     SESSIONS_LIST_REVISION_SQL,
     _ephemeral_child_sql, _sql_json_extract, base_index_recognised, base_source_view_is_stale,
     fts_layout_current, fts_layout_drift, fts_trigram_session_sql, trigram_source_view_is_stale,
+    exclusion_upgrade_pending,
 )
 
 if TYPE_CHECKING:
@@ -422,8 +423,16 @@ def _migrate_misaligned_fts_source(holder: StoreHolder, cursor: sqlite3.Cursor, 
     # indexed as a prefix, which can leave postings with no _docsize row; the index must be rebuilt.
     def needs_align() -> tuple[bool, bool]:
         """``(needed, marker_only)``; read again under the lock, where a peer may already have aligned."""
-        tri_off = trigram_source_view_is_stale(cursor) and not _db_has_trigram_tool_calls_projection(cursor)
-        layout_off = base_source_view_is_stale(cursor) or _fts_index_is_misaligned_source(cursor) or tri_off
+        tri_off = (
+            trigram_source_view_is_stale(cursor)
+            and not _db_has_trigram_tool_calls_projection(cursor)
+            and not exclusion_upgrade_pending(cursor)
+        )
+        layout_off = (
+            _fts_index_is_misaligned_source(cursor)
+            or (base_source_view_is_stale(cursor) and not exclusion_upgrade_pending(cursor))
+            or tri_off
+        )
         if layout_off:
             return True, False
         return _meta_row(cursor, "fts_tool_full_content_high_water") is not None, True
@@ -501,6 +510,53 @@ def _migrate_misaligned_fts_source(holder: StoreHolder, cursor: sqlite3.Cursor, 
     # The unlocked checks only route to admission; whether to rebuild is decided again under the lock.
     if populated() or not align_locked(admitted=False):
         _run_admitted_startup_rebuild(holder, cursor, align_admitted)
+
+
+def upgrade_deferred_fts_exclusion(holder: StoreHolder) -> bool:
+    """Swap a recognised v3 FTS projection to v4 and rebuild it. Not called from open().
+
+    One immediate transaction: a kill rolls the views, triggers and index back together, so a
+    retry starts from the intact v3 layout instead of a half-dropped index. Returns True when
+    this call performed the upgrade.
+    """
+    if not getattr(holder, "_fts_enabled", False) or getattr(holder, "read_only", False):
+        return False
+    with fts_rebuild_admission(holder.db_path) as admitted:
+        if not admitted:
+            logger.warning("Deferred FTS exclusion upgrade: another process holds the rebuild authority.")
+            return False
+        with holder._lock:
+            holder._raise_if_db_replaced()
+            if holder._conn is None:
+                holder._reopen_after_close_locked(context="write")
+            conn = holder._conn
+            if conn is None:
+                return False
+            cursor = conn.cursor()
+            if not exclusion_upgrade_pending(cursor):
+                return False
+            cursor.execute("BEGIN IMMEDIATE")
+            try:
+                for name in _FTS_TRIGGERS:
+                    cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
+                cursor.execute("DROP VIEW IF EXISTS messages_fts_src")
+                cursor.execute("DROP VIEW IF EXISTS messages_fts_trigram_src")
+                _execute_ddl_script_transactional(cursor, FTS_SQL)
+                tool_calls = _db_has_trigram_tool_calls_projection(cursor)
+                if not tool_calls:
+                    _execute_ddl_script_transactional(cursor, FTS_TRIGRAM_SQL)
+                if cursor.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None:
+                    cursor.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+                    if not tool_calls and _fts_table_probe(holder, cursor, "messages_fts_trigram"):
+                        cursor.execute(
+                            "INSERT INTO messages_fts_trigram(messages_fts_trigram) VALUES('rebuild')"
+                        )
+                holder.set_meta("fts_storage_version", str(FTS_STORAGE_VERSION), cursor=cursor)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+    return True
 
 
 def _sqlite_table_exists(cursor: sqlite3.Cursor, name: str) -> bool:
