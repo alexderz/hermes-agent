@@ -262,7 +262,8 @@ _BASE_BOUNDARY_SWEEP_SQL = (
     "INSERT INTO messages_fts(rowid, content, tool_name, tool_calls) "
     "SELECT m.id, CASE WHEN m.role = 'tool' THEN substr(COALESCE(m.content, ''), 1, ?) "
     "ELSE m.content END, m.tool_name, m.tool_calls FROM messages m WHERE m.id > ? AND m.id <= ? "
-    "AND NOT EXISTS (SELECT 1 FROM messages_fts_docsize d WHERE d.id = m.id)"
+    "AND NOT EXISTS (SELECT 1 FROM messages_fts_docsize d WHERE d.id = m.id) "
+    "AND COALESCE(m._compressed_summary, 0) = 0 AND NOT (m.active = 0 AND m.compacted = 0)"
 )
 
 
@@ -270,6 +271,7 @@ _TRIGRAM_BOUNDARY_SWEEP_SQL = (
     "INSERT INTO messages_fts_trigram(rowid, content, tool_name) "
     "SELECT m.id, m.content, m.tool_name FROM messages m JOIN sessions s ON s.id = m.session_id "
     f"WHERE m.id > ? AND m.id <= ? AND m.role <> 'tool' AND {fts_trigram_session_sql('s')} "
+    "AND COALESCE(m._compressed_summary, 0) = 0 AND NOT (m.active = 0 AND m.compacted = 0) "
     "AND NOT EXISTS (SELECT 1 FROM messages_fts_trigram_docsize d WHERE d.id = m.id)"
 )
 
@@ -278,14 +280,16 @@ _CHUNK_INSERT_SQL = (
     "INSERT INTO messages_fts(rowid, content, tool_name, tool_calls) "
     "SELECT id, CASE WHEN role = 'tool' "
     f"THEN substr(COALESCE(content, ''), 1, {FTS_TOOL_CONTENT_PREFIX_CHARS}) "
-    "ELSE content END, tool_name, tool_calls FROM messages WHERE id > ? AND id <= ?"
+    "ELSE content END, tool_name, tool_calls FROM messages WHERE id > ? AND id <= ? "
+    "AND COALESCE(_compressed_summary, 0) = 0 AND NOT (active = 0 AND compacted = 0)"
 )
 
 
 _TRIGRAM_CHUNK_INSERT_SQL = (
     "INSERT INTO messages_fts_trigram(rowid, content, tool_name) "
     "SELECT m.id, m.content, m.tool_name FROM messages m JOIN sessions s ON s.id = m.session_id "
-    f"WHERE m.id > ? AND m.id <= ? AND m.role <> 'tool' AND {fts_trigram_session_sql('s')}"
+    f"WHERE m.id > ? AND m.id <= ? AND m.role <> 'tool' AND {fts_trigram_session_sql('s')} "
+    "AND COALESCE(m._compressed_summary, 0) = 0 AND NOT (m.active = 0 AND m.compacted = 0)"
 )
 
 

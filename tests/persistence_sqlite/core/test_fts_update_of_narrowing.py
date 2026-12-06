@@ -32,11 +32,7 @@ def _assert_nonindexed_updates_bypass_missing_fts_target(
     db._conn.execute("DROP TABLE messages_fts")
     assert _trigger_sql(db._conn, "messages_fts_update") is not None
 
-    db._conn.execute(
-        "UPDATE messages SET active = 0, compacted = 1, observed = 1 "
-        "WHERE id = ?",
-        (message_id,),
-    )
+    db._conn.execute("UPDATE messages SET observed = 1 WHERE id = ?", (message_id,))
     with pytest.raises(sqlite3.OperationalError, match=r"no such table.*messages_fts"):
         db._conn.execute(
             "UPDATE messages SET content = 'changed' WHERE id = ?",

@@ -100,7 +100,10 @@ SCHEMA_VERSION = 34
 #       back EXACTLY what the triggers indexed, so the rank=1
 #       'integrity-check' probe cannot drift from the stored index (the
 #       recurring fts5 "checksum mismatch" / leaked-token failures).
-FTS_STORAGE_VERSION = 3
+#   4 = the same projection, excluding compression summaries
+#       (``_compressed_summary = 1``) and dead rows (``active = 0 AND
+#       compacted = 0``). Compacted original turns stay indexed.
+FTS_STORAGE_VERSION = 4
 
 # Tool results are often multi-megabyte machine payloads. The base FTS index
 # stores only a bounded prefix of every tool row; tool rows are skipped by
@@ -117,6 +120,20 @@ def _fts_indexed_content_sql(alias: str) -> str:
     return f"""CASE WHEN {alias}.role = 'tool'
          THEN substr(COALESCE({alias}.content, ''), 1, {FTS_TOOL_CONTENT_PREFIX_CHARS})
          ELSE {alias}.content END"""
+
+
+def fts_indexed_row_sql(alias: str = "") -> str:
+    """Rows the FTS views and triggers index: not a compression summary, not a dead row.
+
+    Compacted original turns (``active = 0 AND compacted = 1``) stay. The same predicate
+    must be used by every view, trigger, and backfill or the external-content integrity
+    check disagrees with the index.
+    """
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"COALESCE({prefix}_compressed_summary, 0) = 0 "
+        f"AND NOT ({prefix}active = 0 AND {prefix}compacted = 0)"
+    )
 
 
 _FTS_NEW_INDEXED_CONTENT_SQL = _fts_indexed_content_sql("new")
@@ -695,7 +712,8 @@ CREATE VIEW IF NOT EXISTS messages_fts_src AS
                 THEN substr(COALESCE(content, ''), 1, {FTS_TOOL_CONTENT_PREFIX_CHARS})
                 ELSE content END AS content,
            tool_name, tool_calls
-    FROM messages;
+    FROM messages
+    WHERE {fts_indexed_row_sql()};
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,
@@ -706,7 +724,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages
-WHEN (new.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+WHEN {fts_indexed_row_sql('new')}
+   AND (new.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                          WHERE key = 'fts_rebuild_high_water'), -1)
    OR new.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                           WHERE key = 'fts_rebuild_progress'), -1))
@@ -721,7 +740,8 @@ BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages
-WHEN (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+WHEN {fts_indexed_row_sql('old')}
+   AND (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                          WHERE key = 'fts_rebuild_high_water'), -1)
    OR old.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                           WHERE key = 'fts_rebuild_progress'), -1))
@@ -736,35 +756,38 @@ BEGIN
     );
 END;
 
--- UPDATE OF skips the trigger entirely for non-content column writes
--- (status/compacted/observed/etc.), which is stronger than the WHEN gate
--- alone and avoids FTS I/O saturation on large state.db (#68858 / #73639).
+-- UPDATE OF still skips status/observed writes. active/compacted/_compressed_summary are
+-- included so a row leaving or entering the index is deleted or inserted; a compaction that
+-- keeps the row indexed (active=1 -> active=0, compacted=1) does not touch FTS.
 CREATE TRIGGER IF NOT EXISTS messages_fts_update
-AFTER UPDATE OF content, tool_name, tool_calls, role ON messages
-WHEN (old.content IS NOT new.content
-    OR old.tool_name IS NOT new.tool_name
-    OR old.tool_calls IS NOT new.tool_calls
-    OR old.role IS NOT new.role)
-   AND (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+AFTER UPDATE OF content, tool_name, tool_calls, role, active, compacted, _compressed_summary ON messages
+WHEN (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                            WHERE key = 'fts_rebuild_high_water'), -1)
      OR old.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                             WHERE key = 'fts_rebuild_progress'), -1))
+   AND (
+        ({fts_indexed_row_sql('old')} AND (
+            NOT ({fts_indexed_row_sql('new')})
+            OR old.content IS NOT new.content OR old.tool_name IS NOT new.tool_name
+            OR old.tool_calls IS NOT new.tool_calls OR old.role IS NOT new.role))
+     OR ({fts_indexed_row_sql('new')} AND (
+            NOT ({fts_indexed_row_sql('old')})
+            OR old.content IS NOT new.content OR old.tool_name IS NOT new.tool_name
+            OR old.tool_calls IS NOT new.tool_calls OR old.role IS NOT new.role))
+   )
 BEGIN
     INSERT INTO messages_fts(messages_fts, rowid, content, tool_name, tool_calls)
-    VALUES (
-        'delete',
-        old.id,
-        {_FTS_OLD_INDEXED_CONTENT_SQL},
-        old.tool_name,
-        old.tool_calls
-    );
+    SELECT 'delete', old.id, {_FTS_OLD_INDEXED_CONTENT_SQL}, old.tool_name, old.tool_calls
+    WHERE {fts_indexed_row_sql('old')}
+      AND (NOT ({fts_indexed_row_sql('new')})
+        OR old.content IS NOT new.content OR old.tool_name IS NOT new.tool_name
+        OR old.tool_calls IS NOT new.tool_calls OR old.role IS NOT new.role);
     INSERT INTO messages_fts(rowid, content, tool_name, tool_calls)
-    VALUES (
-        new.id,
-        {_FTS_NEW_INDEXED_CONTENT_SQL},
-        new.tool_name,
-        new.tool_calls
-    );
+    SELECT new.id, {_FTS_NEW_INDEXED_CONTENT_SQL}, new.tool_name, new.tool_calls
+    WHERE {fts_indexed_row_sql('new')}
+      AND (NOT ({fts_indexed_row_sql('old')})
+        OR old.content IS NOT new.content OR old.tool_name IS NOT new.tool_name
+        OR old.tool_calls IS NOT new.tool_calls OR old.role IS NOT new.role);
 END;
 """
 
@@ -815,7 +838,8 @@ CREATE VIEW IF NOT EXISTS messages_fts_trigram_src AS
     SELECT m.id, m.role, m.content, m.tool_name
     FROM messages AS m
     JOIN sessions AS s ON s.id = m.session_id
-    WHERE m.role <> 'tool' AND {fts_trigram_session_sql('s')};
+    WHERE m.role <> 'tool' AND {fts_trigram_session_sql('s')}
+      AND {fts_indexed_row_sql('m')};
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_trigram USING fts5(
     content,
@@ -826,7 +850,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_trigram USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_insert AFTER INSERT ON messages
-WHEN new.role <> 'tool'
+WHEN {fts_indexed_row_sql('new')}
+   AND new.role <> 'tool'
    AND EXISTS (SELECT 1 FROM sessions
                WHERE id = new.session_id AND {FTS_TRIGRAM_SESSION_SQL})
    AND (new.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
@@ -839,7 +864,8 @@ BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_delete AFTER DELETE ON messages
-WHEN old.role <> 'tool'
+WHEN {fts_indexed_row_sql('old')}
+   AND old.role <> 'tool'
    AND EXISTS (SELECT 1 FROM sessions
                WHERE id = old.session_id AND {FTS_TRIGRAM_SESSION_SQL})
    AND (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
@@ -852,25 +878,40 @@ BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_update
-AFTER UPDATE OF content, tool_name, role ON messages
-WHEN (old.content IS NOT new.content
-    OR old.tool_name IS NOT new.tool_name
-    OR old.role IS NOT new.role)
-   AND (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+AFTER UPDATE OF content, tool_name, role, active, compacted, _compressed_summary ON messages
+WHEN (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                            WHERE key = 'fts_rebuild_high_water'), -1)
      OR old.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                             WHERE key = 'fts_rebuild_progress'), -1))
+   AND (
+        ({fts_indexed_row_sql('old')} AND old.role <> 'tool' AND (
+            NOT ({fts_indexed_row_sql('new')}) OR new.role = 'tool'
+            OR old.content IS NOT new.content OR old.tool_name IS NOT new.tool_name
+            OR old.role IS NOT new.role))
+     OR ({fts_indexed_row_sql('new')} AND new.role <> 'tool' AND (
+            NOT ({fts_indexed_row_sql('old')}) OR old.role = 'tool'
+            OR old.content IS NOT new.content OR old.tool_name IS NOT new.tool_name
+            OR old.role IS NOT new.role))
+   )
 BEGIN
     INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)
     SELECT 'delete', old.id, old.content, old.tool_name
-    WHERE old.role <> 'tool'
+    WHERE {fts_indexed_row_sql('old')}
+      AND old.role <> 'tool'
       AND EXISTS (SELECT 1 FROM sessions
-                  WHERE id = old.session_id AND {FTS_TRIGRAM_SESSION_SQL});
+                  WHERE id = old.session_id AND {FTS_TRIGRAM_SESSION_SQL})
+      AND (NOT ({fts_indexed_row_sql('new')}) OR new.role = 'tool'
+        OR old.content IS NOT new.content OR old.tool_name IS NOT new.tool_name
+        OR old.role IS NOT new.role);
     INSERT INTO messages_fts_trigram(rowid, content, tool_name)
     SELECT new.id, new.content, new.tool_name
-    WHERE new.role <> 'tool'
+    WHERE {fts_indexed_row_sql('new')}
+      AND new.role <> 'tool'
       AND EXISTS (SELECT 1 FROM sessions
-                  WHERE id = new.session_id AND {FTS_TRIGRAM_SESSION_SQL});
+                  WHERE id = new.session_id AND {FTS_TRIGRAM_SESSION_SQL})
+      AND (NOT ({fts_indexed_row_sql('old')}) OR old.role = 'tool'
+        OR old.content IS NOT new.content OR old.tool_name IS NOT new.tool_name
+        OR old.role IS NOT new.role);
 END;
 """
 
@@ -1050,7 +1091,15 @@ def fts_layout_current(cursor: sqlite3.Cursor) -> bool:
     if "messages_fts" not in stored:
         return True
     row = cursor.execute("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_src'").fetchone()
-    return row is not None and _stored_form(row[0]) == _expected_stored_sql(FTS_SQL, "VIEW", "messages_fts_src")
+    if row is None or _stored_form(row[0]) != _expected_stored_sql(FTS_SQL, "VIEW", "messages_fts_src"):
+        return False
+    if "messages_fts_trigram" not in stored:
+        return True
+    tri = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_trigram_src'"
+    ).fetchone()
+    return tri is not None and _stored_form(tri[0]) == _expected_stored_sql(
+        FTS_TRIGRAM_SQL, "VIEW", "messages_fts_trigram_src")
 
 
 def base_source_view_is_stale(cursor: sqlite3.Cursor) -> bool:
@@ -1058,6 +1107,15 @@ def base_source_view_is_stale(cursor: sqlite3.Cursor) -> bool:
     replaces it)."""
     row = cursor.execute("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_src'").fetchone()
     return row is not None and _stored_form(row[0]) != _expected_stored_sql(FTS_SQL, "VIEW", "messages_fts_src")
+
+
+def trigram_source_view_is_stale(cursor: sqlite3.Cursor) -> bool:
+    """``messages_fts_trigram_src`` exists but differs from what this code creates."""
+    row = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_trigram_src'"
+    ).fetchone()
+    return row is not None and _stored_form(row[0]) != _expected_stored_sql(
+        FTS_TRIGRAM_SQL, "VIEW", "messages_fts_trigram_src")
 
 
 # FTS5 shadow tables the virtual-table engine owns. `sqlite3 .recover` re-emits them

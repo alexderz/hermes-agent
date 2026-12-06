@@ -38,7 +38,7 @@ from ._schema_ddl import (
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
     SESSIONS_LIST_REVISION_SQL,
     _ephemeral_child_sql, _sql_json_extract, base_index_recognised, base_source_view_is_stale,
-    fts_layout_current, fts_layout_drift, fts_trigram_session_sql,
+    fts_layout_current, fts_layout_drift, fts_trigram_session_sql, trigram_source_view_is_stale,
 )
 
 if TYPE_CHECKING:
@@ -422,7 +422,8 @@ def _migrate_misaligned_fts_source(holder: StoreHolder, cursor: sqlite3.Cursor, 
     # indexed as a prefix, which can leave postings with no _docsize row; the index must be rebuilt.
     def needs_align() -> tuple[bool, bool]:
         """``(needed, marker_only)``; read again under the lock, where a peer may already have aligned."""
-        layout_off = base_source_view_is_stale(cursor) or _fts_index_is_misaligned_source(cursor)
+        tri_off = trigram_source_view_is_stale(cursor) and not _db_has_trigram_tool_calls_projection(cursor)
+        layout_off = base_source_view_is_stale(cursor) or _fts_index_is_misaligned_source(cursor) or tri_off
         if layout_off:
             return True, False
         return _meta_row(cursor, "fts_tool_full_content_high_water") is not None, True
@@ -447,8 +448,24 @@ def _migrate_misaligned_fts_source(holder: StoreHolder, cursor: sqlite3.Cursor, 
             _align(has_messages, marker_only=marker_only, stale_view=base_source_view_is_stale(cursor))
             return True
 
+    def _refresh_trigram_projection(cursor, *, has_messages: bool, drop_view: bool) -> None:
+        """Replace a stale trigram view and its triggers, then rebuild from the view."""
+        if not _fts_table_probe(holder, cursor, "messages_fts_trigram"):
+            # Missing tokenizer: leave the index detached so an open that has one rebuilds it.
+            for name in _FTS_TRIGRAM_TRIGGERS:
+                cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
+            return
+        for name in _FTS_TRIGRAM_TRIGGERS:
+            cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
+        if drop_view:
+            cursor.execute("DROP VIEW IF EXISTS messages_fts_trigram_src")
+        _execute_ddl_script_transactional(cursor, FTS_TRIGRAM_SQL)
+        if has_messages:
+            cursor.execute("INSERT INTO messages_fts_trigram(messages_fts_trigram) VALUES('rebuild')")
+
     def _align(has_messages: bool, *, marker_only: bool, stale_view: bool) -> None:
         started = time.monotonic()
+        tri_stale = trigram_source_view_is_stale(cursor)
         for name in _FTS_BASE_TRIGGERS:
             cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
         cursor.execute("DROP TABLE IF EXISTS messages_fts")
@@ -460,15 +477,16 @@ def _migrate_misaligned_fts_source(holder: StoreHolder, cursor: sqlite3.Cursor, 
             cursor.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
             # The cleared markers below are shared with the trigram backfill: finish that index too, or rows
             # an interrupted backfill had not reached stay out of it with nothing left to resume them.
-            if _meta_row(cursor, "fts_rebuild_high_water") is not None:
-                trigram = _fts_table_probe(holder, cursor, "messages_fts_trigram")
-                if trigram:
-                    cursor.execute("INSERT INTO messages_fts_trigram(messages_fts_trigram) VALUES('rebuild')")
-                elif trigram is None:
-                    # No usable tokenizer here: detach the index so the first open that has one rebuilds it
-                    # through the missing-trigger repair in _init_fts.
-                    for name in _FTS_TRIGRAM_TRIGGERS:
-                        cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
+            if (
+                not _db_has_trigram_tool_calls_projection(cursor)
+                and (_meta_row(cursor, "fts_rebuild_high_water") is not None or tri_stale)
+            ):
+                _refresh_trigram_projection(cursor, has_messages=True, drop_view=tri_stale)
+            elif _fts_table_probe(holder, cursor, "messages_fts_trigram") is None:
+                for name in _FTS_TRIGRAM_TRIGGERS:
+                    cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
+        elif tri_stale:
+            _refresh_trigram_projection(cursor, has_messages=False, drop_view=True)
         cursor.execute(_CLEAR_REBUILD_MARKERS_SQL)
         cursor.execute(_DROP_RETIRED_TOOL_HIGH_WATER_SQL)
         if marker_only and has_messages:
@@ -1048,6 +1066,7 @@ def _index_healed_rows_for_trigram(holder: StoreHolder, cursor: sqlite3.Cursor, 
         "INSERT INTO messages_fts_trigram(rowid, content, tool_name) "
         "SELECT m.id, m.content, m.tool_name FROM messages m JOIN sessions s ON s.id = m.session_id "
         f"WHERE m.session_id IN ({marks}) AND m.role <> 'tool' AND {fts_trigram_session_sql('s')} "
+        "AND COALESCE(m._compressed_summary, 0) = 0 AND NOT (m.active = 0 AND m.compacted = 0) "
         "AND (m.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta "
         "WHERE key = 'fts_rebuild_high_water'), -1) "
         "OR m.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta "
