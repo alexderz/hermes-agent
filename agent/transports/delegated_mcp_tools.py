@@ -326,6 +326,28 @@ def _secret_flagged(value: str) -> bool:
     return redact_sensitive_text(value, force=True) != value
 
 
+def _question_secret_field(args: dict[str, Any]) -> str | None:
+    """The first inline-secret field a delegated question must not carry.
+
+    ``session_question_register`` is a generic, non-secret surface. Inline
+    secret capture has its own provenance, confirmation, rate-limit, name
+    reservation, and child-shell isolation rules; letting a delegated model
+    ask the Questions pane for ``secret.capture`` through this tool would
+    bypass all of them. The schema still advertises ``secret_kind``/``secret_facts``
+    for clients that share the plugin schema, so reject them here.
+    """
+    questions = args.get("questions")
+    if not isinstance(questions, list):
+        return None
+    for index, item in enumerate(questions):
+        if not isinstance(item, dict):
+            continue
+        for field in ("secret_kind", "secret_facts"):
+            if field in item and item[field] is not None:
+                return f"questions[{index}].{field}"
+    return None
+
+
 _HARNESS_METADATA = frozenset({"toolSummary"})
 
 
@@ -359,6 +381,9 @@ def _prepare(name: str, arguments: Any) -> tuple[dict[str, Any] | None, str | No
         args = {key: value for key, value in args.items() if key in {"question_id", "source"}}
         return args, None
     if name == "session_question_register":
+        blocked = _question_secret_field(args)
+        if blocked is not None:
+            return None, tool_error(name, "invalid_arguments", key=blocked)
         if any(_secret_flagged(text) for text in _walk_strings(args)):
             return None, tool_error(name, "secret_refused")
     allowed = _ALLOWLISTS[name]
@@ -604,6 +629,11 @@ def _session_context(lease: Any, args: dict[str, Any]) -> str:
 
 
 def _question_register(args: dict[str, Any], session_id: str | None = None, **kwargs: Any) -> str:
+    # Defense in depth: ``_prepare`` already rejects inline-secret fields, but a
+    # future caller reaching this handler directly must not reopen the bypass.
+    blocked = _question_secret_field(args)
+    if blocked is not None:
+        return tool_error("session_question_register", "invalid_arguments", key=blocked)
     return _plugin("session-questions")._handle_register(args, session_id=session_id)
 
 

@@ -321,7 +321,10 @@ def _filter_secret_env(
         )
     except Exception:
         is_env_passthrough, resolve_passthrough_value = (lambda _: False), (lambda _n, fb: fb)
-        is_delegated_env_isolated = lambda _name: False
+        # Fail closed: absent the isolation module we cannot tell which names a
+        # delegated capture withheld, so refuse to forward any of them rather
+        # than leaking every secret into the child environment.
+        is_delegated_env_isolated = lambda _name: True
     plugin_strip_folded = frozenset(k.upper() for k in plugin_strip)
     registered = _registered_adapter_secret_env() | _home_declared_key_env()
     for key, value in items.items():

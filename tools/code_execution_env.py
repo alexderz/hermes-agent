@@ -72,7 +72,9 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
             scoped_passthrough_additions,
         )
     except Exception:
-        is_delegated_env_isolated = lambda _: False
+        # Fail closed: without the isolation module we cannot know which names a
+        # delegated capture withheld, so scrub everything rather than forward.
+        is_delegated_env_isolated = lambda _: True
         is_env_passthrough = lambda _: False
         resolve_passthrough_value = lambda _name, _fallback: None
         scoped_passthrough_additions = lambda _present: {}

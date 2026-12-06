@@ -378,7 +378,10 @@ class HostSupervisor:
         if root not in env["PYTHONPATH"].split(os.pathsep):
             env["PYTHONPATH"] = root + os.pathsep + env["PYTHONPATH"]
         from terminal_backends.env_passthrough import strip_isolated_delegated_env
-        strip_isolated_delegated_env(env)
+        # The child is launched for this supervisor's expected profile home;
+        # include it explicitly because the launch/ambient homes may be another
+        # profile that never saw the target home's capture.
+        strip_isolated_delegated_env(env, profile_home=self.expected_hermes_home or None)
         # Lossy UTF-8 decode: a locale-mismatched byte must not raise inside the drain threads.
         proc = subprocess.Popen(
             self.argv, cwd=str(self.cwd), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

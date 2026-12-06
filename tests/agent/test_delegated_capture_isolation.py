@@ -151,14 +151,18 @@ def test_launch_home_isolation_survives_context_override(tmp_path, monkeypatch):
     profile_b = tmp_path / "profile-b"
     profile_a.mkdir()
     profile_b.mkdir()
-    (profile_a / "delegated_captured_env.json").write_text(
+    marker_a = profile_a / "delegated_captured_env.json"
+    marker_a.write_text(
         json.dumps(["WEATHER_TOKEN", "GATEWAY_RELAY_SLEEP_URL"]) + "\n",
         encoding="utf-8",
     )
-    (profile_b / "delegated_captured_env.json").write_text(
+    os.chmod(marker_a, 0o600)
+    marker_b = profile_b / "delegated_captured_env.json"
+    marker_b.write_text(
         json.dumps(["B_ONLY_TOKEN"]) + "\n",
         encoding="utf-8",
     )
+    os.chmod(marker_b, 0o600)
     (profile_b / ".env").write_text(
         "WEATHER_TOKEN=b-weather\nB_ONLY_TOKEN=b-only\n",
         encoding="utf-8",
@@ -326,9 +330,9 @@ def _three_homes(tmp_path):
 
 
 def _isolate_only(home: Path, name: str = "WEATHER_TOKEN") -> None:
-    (home / "delegated_captured_env.json").write_text(
-        json.dumps([name]) + "\n", encoding="utf-8",
-    )
+    marker = home / "delegated_captured_env.json"
+    marker.write_text(json.dumps([name]) + "\n", encoding="utf-8")
+    os.chmod(marker, 0o600)
 
 
 def test_named_profile_override_strips_target_only_capture(tmp_path, monkeypatch):
@@ -495,6 +499,145 @@ def test_explicit_home_release_withdraws_when_env_ref_changes(tmp_path, monkeypa
         assert "WEATHER_TOKEN" not in withdrawn
         assert "WEATHER_TOKEN" not in ep._release_names(launch)
         assert "OTHER_TOKEN" in ep._release_names(launch)
+    finally:
+        reset_hermes_home_override(override)
+        pin_process_hermes_home(None)
+        reset_hermes_home_key_cache()
+        _reset_capture_caches()
+
+
+def _assert_marker_fails_closed(ep) -> None:
+    """A marker that cannot be trusted must raise, never read as an empty set."""
+    from terminal_backends.local import build_subprocess_env
+
+    ep.drop_delegated_env_capture_cache()
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        ep.get_isolated_delegated_env_names()
+    ep.drop_delegated_env_capture_cache()
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        ep.get_delegated_env_captures()
+    ep.drop_delegated_env_capture_cache()
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        build_subprocess_env()
+    ep.drop_delegated_env_capture_cache()
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        ep.record_delegated_env_capture("MUST_NOT_MERGE")
+
+
+def test_dangling_symlink_marker_fails_closed(isolated):
+    import terminal_backends.env_passthrough as ep
+
+    marker = isolated / "delegated_captured_env.json"
+    marker.unlink(missing_ok=True)
+    marker.symlink_to(isolated / "absent-target.json")
+    _assert_marker_fails_closed(ep)
+
+
+def test_marker_symlink_to_other_profile_fails_closed(isolated):
+    import terminal_backends.env_passthrough as ep
+
+    other_home = isolated / "other-profile"
+    other_home.mkdir()
+    _isolate_only(other_home, "OTHER_PROFILE_TOKEN")
+    marker = isolated / "delegated_captured_env.json"
+    marker.unlink(missing_ok=True)
+    marker.symlink_to(other_home / "delegated_captured_env.json")
+    _assert_marker_fails_closed(ep)
+
+
+def test_group_readable_marker_fails_closed(isolated):
+    import terminal_backends.env_passthrough as ep
+
+    marker = isolated / "delegated_captured_env.json"
+    marker.write_text(json.dumps(["WEATHER_TOKEN"]) + "\n", encoding="utf-8")
+    os.chmod(marker, 0o644)
+    before = marker.read_bytes()
+    _assert_marker_fails_closed(ep)
+    assert marker.read_bytes() == before
+
+
+def test_owner_only_marker_continues_to_isolate(isolated):
+    import terminal_backends.env_passthrough as ep
+    from terminal_backends.local import build_subprocess_env
+
+    ep.drop_delegated_env_capture_cache()
+    marker = isolated / "delegated_captured_env.json"
+    marker.write_text(json.dumps(["WEATHER_TOKEN"]) + "\n", encoding="utf-8")
+    os.chmod(marker, 0o600)
+    assert ep.get_isolated_delegated_env_names() == frozenset({"WEATHER_TOKEN"})
+    child = build_subprocess_env(
+        {"PATH": "/bin", "WEATHER_TOKEN": "owner-only-marker"},
+        scrub_secrets=False,
+        inherit_profile_home=False,
+    )
+    assert "WEATHER_TOKEN" not in child
+
+
+def test_filter_secret_env_fails_closed_without_isolation_module(monkeypatch):
+    import sys
+
+    from terminal_backends.local import _filter_secret_env
+
+    monkeypatch.setitem(sys.modules, "terminal_backends.env_passthrough", None)
+    out: dict[str, str] = {}
+    _filter_secret_env(
+        {"PATH": "/bin", "WEATHER_TOKEN": "module-missing-marker"},
+        out,
+        unwrap_force=False,
+    )
+    assert out == {}
+
+
+def test_code_execution_env_fails_closed_without_isolation_module(monkeypatch):
+    import sys
+
+    from agent import delegation_context
+    from tools.code_execution_env import _scrub_child_env
+
+    monkeypatch.setitem(sys.modules, "terminal_backends.env_passthrough", None)
+    # The descendant-env bridge also imports the isolation module; this test
+    # targets the scrub fallback, not that separate path.
+    monkeypatch.setattr(
+        delegation_context, "delegated_child_subprocess_env", lambda env: dict(env),
+    )
+    scrubbed = _scrub_child_env(
+        {"PATH": "/bin", "WEATHER_TOKEN": "module-missing-marker"},
+    )
+    assert scrubbed == {}
+
+
+def test_host_supervisor_strips_capture_isolated_only_in_target_home(tmp_path, monkeypatch):
+    """The compute-host child must honor its expected home, not just launch/ambient."""
+    import terminal_backends.env_passthrough as ep
+    from hermes_constants import pin_process_hermes_home
+    from tui_gateway.host_supervisor import HostSupervisor
+
+    launch, ambient, target = _three_homes(tmp_path)
+    _isolate_only(target)
+    monkeypatch.setenv("WEATHER_TOKEN", "target-home-only-marker")
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    monkeypatch.setenv("HOME", str(launch))
+    pin_process_hermes_home(launch)
+    override = set_hermes_home_override(ambient)
+    reset_hermes_home_key_cache()
+    _reset_capture_caches()
+    seen: dict[str, object] = {}
+    try:
+        def fake_popen(*_args, **kwargs):
+            seen["env"] = kwargs.get("env")
+            raise RuntimeError("stop-after-env")
+
+        monkeypatch.setattr("tui_gateway.host_supervisor.subprocess.Popen", fake_popen)
+        supervisor = HostSupervisor(
+            autostart=False,
+            registry_path=launch / "host-reg.json",
+            expected_hermes_home=str(target),
+        )
+        with pytest.raises(RuntimeError, match="stop-after-env"):
+            supervisor._spawn_locked(reason="test")
+        child_env = seen["env"]
+        assert isinstance(child_env, dict)
+        assert "WEATHER_TOKEN" not in child_env
     finally:
         reset_hermes_home_override(override)
         pin_process_hermes_home(None)

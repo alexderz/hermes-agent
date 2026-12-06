@@ -10,6 +10,7 @@ import contextlib
 import json
 import logging
 import os
+import stat
 import tempfile
 import threading
 from pathlib import Path
@@ -185,14 +186,20 @@ def _signature_from_stat(st) -> tuple[int, int, int]:
 
 
 def _capture_file_signature(path: Path | None) -> tuple[int, int, int] | None | object:
-    """``(st_mtime_ns, st_ino, st_size)``, or None when the file is absent."""
+    """``(st_mtime_ns, st_ino, st_size)``, or None when the file is absent.
+
+    ``lstat`` deliberately does not follow a symlink: a link at the marker path
+    is not a marker, even when its target exists or another profile owns it.
+    """
     if path is None:
         return None
     try:
-        st = path.stat()
+        st = os.lstat(str(path))
     except FileNotFoundError:
         return None
     except OSError:
+        return _STAT_UNREADABLE
+    if not stat.S_ISREG(st.st_mode):
         return _STAT_UNREADABLE
     return _signature_from_stat(st)
 
@@ -239,7 +246,13 @@ def _capture_process_lock(profile_home: str | Path | None = None):
         yield
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    # O_NOFOLLOW: a symlink at the lock path must not redirect the kernel lock
+    # into another profile's (or another account's) file.
+    flags = (
+        os.O_CREAT | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(str(path), flags, 0o600)
     try:
         _restrict_private(fd, path)
         if fcntl is None:
@@ -291,16 +304,38 @@ def _read_marker_fd(path: Path) -> tuple[set[str], tuple[int, int, int] | None]:
 
     A missing file is ``(set(), None)``. The signature is that fd's, not a
     later path stat that might name a replacement inode.
+
+    A symlink is never followed: ``lstat`` rejects it before ``open`` and
+    ``O_NOFOLLOW`` closes the race where the path becomes a link. On POSIX the
+    opened inode must also be a regular file owned by this euid with no group
+    or world permission bits (``0600``), so another account or profile cannot
+    substitute a marker.
     """
     try:
-        fd = os.open(str(path), os.O_RDONLY)
+        link_st = os.lstat(str(path))
     except FileNotFoundError:
         return set(), None
+    except OSError as exc:
+        raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
+    if not stat.S_ISREG(link_st.st_mode):
+        raise _MarkerUnreadable("delegated capture marker cannot be read")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError as exc:
+        # The path was present a moment ago; a disappearance is not proof of an
+        # intentional absence, so fail closed instead of caching an empty set.
+        raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
     except OSError as exc:
         raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
     try:
         try:
             st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise _MarkerUnreadable("delegated capture marker cannot be read")
+            if hasattr(os, "geteuid"):
+                if st.st_uid != os.geteuid() or (st.st_mode & 0o077) != 0:
+                    raise _MarkerUnreadable("delegated capture marker cannot be read")
             size = max(int(st.st_size), 0)
             raw = os.read(fd, size) if size else b""
             while len(raw) < size:
@@ -309,6 +344,8 @@ def _read_marker_fd(path: Path) -> tuple[set[str], tuple[int, int, int] | None]:
                     break
                 raw += more
             text = raw.decode("utf-8")
+        except _MarkerUnreadable:
+            raise
         except (OSError, UnicodeDecodeError) as exc:
             raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
         return _parse_capture_text(text), _signature_from_stat(st)
