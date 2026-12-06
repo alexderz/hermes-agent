@@ -1432,8 +1432,9 @@ export function useBackgroundSync({
 
     const run = () => {
       lastRunAt = Date.now()
+      // The sidebar page already publishes the messaging slice. A second
+      // list scan here only repeats that work on every trailing tick.
       void refreshSessions()
-      void refreshMessagingSessions()
 
       // Archived sessions use their own capped query. Reload it only while the
       // sidebar is showing that view, matching the on-demand fetch contract.
@@ -1516,7 +1517,6 @@ export function useBackgroundSync({
   }, [
     changeEventsAvailable,
     gatewayState,
-    refreshMessagingSessions,
     refreshSessions,
     requestActiveTranscriptRefresh,
     updateSessionState

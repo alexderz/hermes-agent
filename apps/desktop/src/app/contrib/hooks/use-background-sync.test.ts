@@ -1522,3 +1522,91 @@ describe('an empty persisted page over a populated runtime', () => {
     ).toContain('a newer answer')
   })
 })
+
+describe('sidebar list refresh does not rescan messaging', () => {
+  function renderListSync(
+    refreshSessions: () => Promise<void>,
+    refreshMessagingSessions: () => Promise<void>
+  ) {
+    const stable = {
+      refreshActiveTranscript: async () => undefined,
+      refreshCronJobs: vi.fn(),
+      refreshCurrentModel: vi.fn(),
+      refreshHermesConfig: vi.fn(),
+      requestGateway: vi.fn(async () => ({ sessions: [] })) as never,
+      updateSessionState: vi.fn(
+        (
+          _sessionId: string,
+          updater: (state: ReturnType<typeof createClientSessionState>) => ReturnType<typeof createClientSessionState>
+        ) => updater(createClientSessionState(ACTIVE_STORED_ID))
+      )
+    }
+
+    return renderHook(() => {
+      useBackgroundSync({
+        activeConnectionId: 'local',
+        activeGatewayProfile: 'default',
+        activeIsMessaging: false,
+        activeSessionId: null,
+        activeStoredSessionId: null,
+        freshDraftReady: false,
+        gatewayState: 'open',
+        ...stable,
+        refreshMessagingSessions,
+        refreshSessions
+      })
+    })
+  }
+
+  it('does not pair refreshMessagingSessions with the 10s sessions.changed sidebar refresh', async () => {
+    vi.useFakeTimers()
+    $changeEventsAvailable.set(true)
+    const refreshSessions = vi.fn(async () => undefined)
+    const refreshMessagingSessions = vi.fn(async () => undefined)
+
+    renderListSync(refreshSessions, refreshMessagingSessions)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    refreshSessions.mockClear()
+    refreshMessagingSessions.mockClear()
+
+    act(() => notifySessionsChanged())
+    await act(async () => {
+      await Promise.resolve()
+    })
+    refreshSessions.mockClear()
+    refreshMessagingSessions.mockClear()
+
+    act(() => notifySessionsChanged())
+    await act(async () => {
+      vi.advanceTimersByTime(10_000)
+      await Promise.resolve()
+    })
+
+    expect(refreshSessions).toHaveBeenCalledTimes(1)
+    expect(refreshMessagingSessions).not.toHaveBeenCalled()
+  })
+
+  it('still polls messaging sessions when change events are unavailable', async () => {
+    vi.useFakeTimers()
+    $changeEventsAvailable.set(false)
+    const refreshSessions = vi.fn(async () => undefined)
+    const refreshMessagingSessions = vi.fn(async () => undefined)
+
+    renderListSync(refreshSessions, refreshMessagingSessions)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    refreshSessions.mockClear()
+    refreshMessagingSessions.mockClear()
+
+    await act(async () => {
+      vi.advanceTimersByTime(10_000)
+      await Promise.resolve()
+    })
+
+    expect(refreshMessagingSessions).toHaveBeenCalled()
+    expect(refreshSessions).not.toHaveBeenCalled()
+  })
+})
