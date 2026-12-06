@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from plugins import plugin_storage
+
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 MODULE_NAME = "hermes_intercom_record_test"
@@ -466,3 +468,98 @@ class WriterTests(RecordTestBase):
             [item["id"] for item in self.record.by_target_lineage(["local-sender"])],
             ["m2"],
         )
+
+
+def _plan(conn, sql, params=()):
+    return "\n".join(str(row[-1]) for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
+
+
+class IndexTests(RecordTestBase):
+    def test_lookups_use_secondary_indexes(self):
+        self.send("m1", in_reply_to="parent", request_id="req-1", note_key="k1", wake_at=3.0)
+        self.record.update("m1", header_sha="sha-1", offered_turn="turn-1", delivered_at=2.0)
+        conn = self.record.connect()
+        try:
+            target = _plan(
+                conn,
+                "SELECT * FROM messages WHERE target_session_id = ? AND delivered_at IS NULL",
+                ("local-target",),
+            )
+            header = _plan(conn, "SELECT * FROM messages WHERE header_sha = ?", ("sha-1",))
+            reply = _plan(conn, "SELECT * FROM messages WHERE in_reply_to = ?", ("parent",))
+            offered = _plan(conn, "SELECT * FROM messages WHERE offered_turn = ?", ("turn-1",))
+            keyed = _plan(conn, "SELECT * FROM messages WHERE note_key = ?", ("k1",))
+        finally:
+            conn.close()
+        self.assertIn("USING INDEX", target)
+        self.assertNotIn("SCAN messages", target)
+        self.assertIn("USING INDEX", header)
+        self.assertIn("USING INDEX", reply)
+        self.assertIn("USING INDEX", offered)
+        self.assertIn("USING INDEX", keyed)
+
+    def test_second_open_skips_schema_and_chmod_when_modes_are_tight(self):
+        self.record.connect().close()
+        chmod_calls = []
+        executes = []
+        real_chmod = os.chmod
+
+        def wrapped_chmod(path, mode, *args, **kwargs):
+            chmod_calls.append(os.fspath(path))
+            return real_chmod(path, mode, *args, **kwargs)
+
+        real_plugin_db = plugin_storage.plugin_db
+
+        def wrapped_plugin_db(*args, **kwargs):
+            conn = real_plugin_db(*args, **kwargs)
+            conn.set_trace_callback(executes.append)
+            return conn
+
+        with mock.patch("os.chmod", side_effect=wrapped_chmod), \
+                mock.patch.object(plugin_storage, "plugin_db", side_effect=wrapped_plugin_db):
+            self.record.connect().close()
+
+        self.assertEqual(chmod_calls, [])
+        schema = [sql for sql in executes if isinstance(sql, str) and sql.lstrip().upper().startswith("CREATE ")]
+        self.assertEqual(schema, [])
+
+    def test_permission_drift_is_repaired_after_init(self):
+        self.record.connect().close()
+        directory = self.directory()
+        database = directory / "record.db"
+        os.chmod(database, 0o644)
+        os.chmod(directory, 0o755)
+        self.record.get("missing")
+        self.assertEqual(mode_of(directory), 0o700)
+        self.assertEqual(mode_of(database), 0o600)
+
+    def test_recreated_file_is_not_served_from_the_inode_cache(self):
+        self.send("m1")
+        directory = self.directory()
+        for name in ("record.db", "record.db-wal", "record.db-shm"):
+            path = directory / name
+            if path.exists() or path.is_symlink():
+                path.unlink()
+        conn = self.record.connect()
+        try:
+            names = [row[1] for row in conn.execute("PRAGMA table_info(messages)")]
+            indexes = [row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")]
+        finally:
+            conn.close()
+        self.assertIn("header_sha", names)
+        self.assertTrue(indexes)
+
+    def test_symlink_replacement_after_init_is_refused(self):
+        self.record.connect().close()
+        directory = self.directory()
+        database = directory / "record.db"
+        database.unlink()
+        outside = self.home / "outside.db"
+        outside.write_bytes(b"not the record")
+        os.symlink(outside, database)
+        with self.assertRaises(OSError) as caught:
+            self.record.connect()
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self.assertEqual(outside.read_bytes(), b"not the record")
+        self.assertTrue(database.is_symlink())

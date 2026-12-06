@@ -1,11 +1,13 @@
 """intercom record — one owner-only SQLite file for every message (README, "Trust model").
 
 ``plugins.plugin_storage.plugin_db("intercom", "record.db")``: WAL, ``busy_timeout``
-5000 ms. ``plugin-data/intercom/`` is ``0700`` on every open. Only the first open
-runs under ``umask 077``: it creates ``record.db`` ``O_EXCL`` ``0600`` and the
-schema write that makes ``-wal`` and ``-shm``. That set/restore is serialised,
-because the umask is process-wide. Later opens do not change it; they ``chmod``
-the files, and SQLite gives the sidecars the database file's mode.
+5000 ms. ``plugin-data/intercom/`` is ``0700`` and the database files are
+``0600``. Only the first open of an inode changes the process umask (see
+``_open_lock``): it creates ``record.db`` ``O_EXCL`` ``0600`` and the schema
+write that makes ``-wal`` and ``-shm``. A later open of that same regular,
+non-symlink inode, still mode ``0600`` with a ``0700`` directory, skips the
+redundant schema, index, and chmod work. A symlink, a mode drift, or a new
+inode takes the full create and tighten path again.
 
 In the ``messages`` table, ``reply_mode`` checks ``none``, ``requested``,
 ``waiting`` and ``optional``. There is no ``expect_reply`` column.
@@ -62,6 +64,25 @@ PLUGIN = "intercom"
 # The umask is process-wide. The first open's set/restore holds this lock so
 # no other record call can save and restore the umask in the middle of it.
 _open_lock = threading.Lock()
+# (path, dev, ino) of a record already created, migrated, indexed, and tightened
+# in this process. A new inode, a symlink, or a drifted mode never hits it.
+_initialized_inodes: set[tuple] = set()
+
+# Equality lookups on the base schema. Older files already have these columns;
+# they are not part of the additive migration.
+_BASE_INDEXES = (
+    ("messages_target_delivered", "target_session_id, delivered_at"),
+    ("messages_header_sha", "header_sha"),
+    ("messages_in_reply_to", "in_reply_to"),
+    ("messages_request_id", "request_id"),
+)
+# Present on a fresh file and on a migrated one. Skip when an older file has
+# not gained the column yet, so index creation cannot fail the open.
+_MIGRATED_INDEXES = (
+    ("messages_offered_turn", "offered_turn"),
+    ("messages_note_key", "note_key"),
+    ("messages_wake_at", "wake_at"),
+)
 
 REPLY_MODES = ("none", "requested", "waiting", "optional")
 # NULL is the unset state. These four are the only values a writer may store.
@@ -158,15 +179,21 @@ CREATE TABLE IF NOT EXISTS note_seen (
 def connect() -> sqlite3.Connection:
     """Open the record. The caller closes it.
 
-    The directory is ``0700`` on every open. Only the first open changes the
-    process umask (see ``_open_lock``). Later opens ``chmod`` the files.
+    The directory is ``0700`` and the files are ``0600``. Only the first open
+    of an inode changes the process umask (see ``_open_lock``). A later open
+    of that same regular inode, still tight, does not repeat the schema,
+    index, or chmod work.
     """
     from plugins.plugin_storage import plugin_data_dir, plugin_db
 
     with _open_lock:
         directory = plugin_data_dir(PLUGIN)
-        os.chmod(directory, 0o700)
         db_path = directory / DB_FILENAME
+        if _initialized_fast(db_path, directory):
+            conn = _open_initialized(plugin_db, db_path)
+            if conn is not None:
+                return conn
+        os.chmod(directory, 0o700)
         # Absent inode: this is the first open. A symlink is not absent; it is
         # refused by _create_exclusive without touching the umask.
         creating = _db_missing(db_path)
@@ -182,6 +209,7 @@ def connect() -> sqlite3.Connection:
             conn.execute(_SCHEMA)
             _migrate(conn)
             conn.execute(_NOTE_SEEN_SCHEMA)
+            _ensure_indexes(conn)
         except BaseException:
             if conn is not None:
                 conn.close()
@@ -190,6 +218,7 @@ def connect() -> sqlite3.Connection:
             if creating:
                 os.umask(old_umask)
         _tighten(db_path)
+        _remember_initialized(db_path)
         return conn
 
 
@@ -740,6 +769,95 @@ def _insert_row(conn: sqlite3.Connection, values: tuple, result) -> None:
 
 def _columns(conn: sqlite3.Connection) -> set:
     return {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+
+
+def _ensure_indexes(conn: sqlite3.Connection) -> None:
+    """Secondary indexes for the turn's lookups. ``IF NOT EXISTS`` so a second
+    full open of an already-indexed file is a no-op."""
+    for name, columns in _BASE_INDEXES:
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON messages ({columns})")
+    present = _columns(conn)
+    for name, column in _MIGRATED_INDEXES:
+        if column not in present:
+            continue
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON messages ({column})")
+
+
+def _inode_key(path, st) -> tuple:
+    return (os.fspath(path), st.st_dev, st.st_ino)
+
+
+def _tight_regular(path, mode: int):
+    """The lstat of a regular non-symlink file still at *mode*, else None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    if stat.S_IMODE(st.st_mode) != mode:
+        return None
+    return st
+
+
+def _initialized_fast(db_path, directory) -> bool:
+    """True when this process already initialized this inode and modes are still tight."""
+    db_st = _tight_regular(db_path, 0o600)
+    if db_st is None or _inode_key(db_path, db_st) not in _initialized_inodes:
+        return False
+    try:
+        dir_st = os.lstat(directory)
+    except OSError:
+        return False
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        return False
+    if stat.S_IMODE(dir_st.st_mode) != 0o700:
+        return False
+    for name in (db_path.name + "-wal", db_path.name + "-shm"):
+        # Absent sidecars are fine (a read-only open may not have them yet).
+        # A loose or non-regular sidecar must fall through so _tighten repairs it.
+        sidecar = db_path.with_name(name)
+        try:
+            st = os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return False
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            return False
+    return True
+
+
+def _remember_initialized(db_path) -> None:
+    st = _tight_regular(db_path, 0o600)
+    if st is not None:
+        _initialized_inodes.add(_inode_key(db_path, st))
+
+
+def _open_initialized(plugin_db, db_path):
+    """Open a record this process already initialized.
+
+    None when the inode was reused for an empty file: the caller runs the
+    full create path, and this key is forgotten so it is not trusted again.
+    """
+    conn = plugin_db(PLUGIN, DB_FILENAME)
+    try:
+        conn.isolation_level = None
+        conn.row_factory = sqlite3.Row
+        ready = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
+        ).fetchone()
+    except BaseException:
+        conn.close()
+        raise
+    if ready is not None:
+        return conn
+    conn.close()
+    try:
+        _initialized_inodes.discard(_inode_key(db_path, os.lstat(db_path)))
+    except OSError:
+        pass
+    return None
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
