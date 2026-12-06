@@ -480,8 +480,10 @@ describe('host matrix', () => {
     const view = renderThread([textMessage('u1', 'user', preview), textMessage('a1', 'assistant', 'Reply')])
     readInsideReply(view.container)
 
-    await waitFor(() => expect(pillOf(view.container)?.getAttribute('data-edge')).toBe('top'))
-    expect(pillOf(view.container)?.getAttribute('aria-hidden')).not.toBe('true')
+    await waitFor(() => {
+      expect(pillOf(view.container)?.getAttribute('data-edge')).toBe('top')
+      expect(pillOf(view.container)?.getAttribute('aria-hidden')).not.toBe('true')
+    })
     const root = view.container.querySelector<HTMLElement>('[data-message-id="u1"]')
     expect(root?.classList.contains('sticky')).toBe(false)
   })
@@ -1747,5 +1749,152 @@ describe('top-clamped layout land settles loading', () => {
     const message = view.container.querySelector<HTMLElement>('[data-message-id="oldest"]')
     expect(document.activeElement === message || document.activeElement === viewport).toBe(true)
     expect(document.activeElement).not.toBe(document.body)
+  })
+})
+
+function countViewportReads(viewport: HTMLElement) {
+  let reads = 0
+  const original = viewport.getBoundingClientRect.bind(viewport)
+
+  viewport.getBoundingClientRect = () => {
+    reads += 1
+
+    return original()
+  }
+
+  return () => reads
+}
+
+describe('idle layout measurement', () => {
+  const preview = 'Ship the footer label before the quota row wraps'
+
+  function idleProps(assistantText: string): JumpProps {
+    return {
+      clientHeight: 400,
+      initialScroll: 800,
+      messages: [textMessage('current', 'user', preview), textMessage('reply', 'assistant', assistantText)],
+      prompts: [{ id: 'current', contentY: 100 }]
+    }
+  }
+
+  it('does not remeasure when only streaming assistant text changes', async () => {
+    const view = renderJump(idleProps('partial'))
+
+    await waitFor(() => expect(entryOf()?.visible).toBe(true))
+    const viewport = view.container.querySelector<HTMLElement>('[data-slot="aui_thread-viewport"]')!
+    const reads = countViewportReads(viewport)
+
+    view.rerender(<JumpHarness {...idleProps('partial reply still streaming')} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect(reads()).toBe(0)
+  })
+
+  it('does not measure on wheel or touch while completely idle', async () => {
+    const view = renderJump(idleProps('A long reply'))
+
+    await waitFor(() => expect(entryOf()?.visible).toBe(true))
+    const viewport = view.container.querySelector<HTMLElement>('[data-slot="aui_thread-viewport"]')!
+    const reads = countViewportReads(viewport)
+
+    fireEvent.wheel(viewport, { deltaY: -12 })
+    fireEvent.touchStart(viewport)
+    fireEvent.touchMove(viewport)
+
+    expect(reads()).toBe(0)
+    expect(entryOf()?.phase).toBe('idle')
+  })
+
+  it('coalesces an idle scroll burst into one measurement per animation frame', async () => {
+    const frames = holdAnimationFrames()
+    const view = renderJump(idleProps('A long reply'))
+
+    await waitFor(() => expect(entryOf()?.visible).toBe(true))
+    const viewport = view.container.querySelector<HTMLElement>('[data-slot="aui_thread-viewport"]')!
+    const reads = countViewportReads(viewport)
+    const before = frames.size
+
+    for (let tick = 0; tick < 12; tick += 1) {
+      viewport.dispatchEvent(new Event('scroll'))
+    }
+
+    expect(reads()).toBe(0)
+    expect(frames.size - before).toBe(1)
+
+    act(() => {
+      runFrameBatch(frames, 16)
+    })
+
+    expect(reads()).toBe(1)
+  })
+
+  it('still aborts an in-flight hop or history load on wheel, touch, and manual scroll', async () => {
+    allowSmoothMotion()
+
+    const frames = holdAnimationFrames()
+
+    const view = renderJump({
+      clientHeight: 400,
+      initialScroll: 1100,
+      messages: [textMessage('current', 'user', preview)],
+      prompts: [{ id: 'current', contentY: 900 }],
+      scrollHeight: 5000
+    })
+
+    await waitFor(() => expect(pillOf(view.container)?.textContent).toContain('Ship the footer'))
+    const viewport = view.container.querySelector<HTMLElement>('[data-slot="aui_thread-viewport"]')!
+    fireEvent.click(pillOf(view.container)!)
+    expect([...frames.keys()].length).toBeGreaterThan(0)
+    const parked = viewport.scrollTop
+
+    fireEvent.wheel(viewport, { deltaY: -8 })
+    act(() => {
+      let now = 1000
+
+      for (let tick = 0; tick < 12 && frames.size > 0; tick += 1) {
+        now += 50
+        runFrameBatch(frames, now)
+      }
+    })
+    expect(viewport.scrollTop).toBe(parked)
+    expect(entryOf()?.phase).not.toBe('loading')
+
+    cleanup()
+    vi.restoreAllMocks()
+
+    const expandWindow = vi.fn(() => new Promise<boolean>(() => undefined))
+
+    const loading = renderJump({
+      clientHeight: 400,
+      expandWindow,
+      initialScroll: 900 - 43.68,
+      messages: [textMessage('earliest', 'user', 'First mounted prompt', 50)],
+      olderAvailable: true,
+      prompts: [{ id: 'earliest', contentY: 900 }],
+      showEarlier: true
+    })
+
+    await waitFor(() => expect(pillOf(loading.container)?.textContent).toContain('Earlier prompt'))
+    const loadingViewport = loading.container.querySelector<HTMLElement>('[data-slot="aui_thread-viewport"]')!
+    const loadingParked = loadingViewport.scrollTop
+    fireEvent.click(pillOf(loading.container)!)
+    expect(entryOf()?.phase).toBe('loading')
+
+    fireEvent.touchMove(loadingViewport)
+    expect(entryOf()?.phase).toBe('idle')
+    expect(loadingViewport.scrollTop).toBe(loadingParked)
+
+    fireEvent.click(pillOf(loading.container)!)
+    expect(entryOf()?.phase).toBe('loading')
+    fireEvent.touchStart(loadingViewport)
+    expect(entryOf()?.phase).toBe('idle')
+
+    fireEvent.click(pillOf(loading.container)!)
+    expect(entryOf()?.phase).toBe('loading')
+    loadingViewport.dispatchEvent(new Event('scroll'))
+    expect(entryOf()?.phase).toBe('idle')
+    expect(loadingViewport.scrollTop).toBe(loadingParked)
   })
 })

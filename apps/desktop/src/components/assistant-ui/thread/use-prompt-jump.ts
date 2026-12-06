@@ -280,6 +280,7 @@ export function usePromptJump({
   const generationRef = useRef(0)
   const controllerRef = useRef(new AbortController())
   const frameRef = useRef(0)
+  const measureFrameRef = useRef(0)
   const heldRef = useRef(false)
   const landingTargetRef = useRef<string | null>(null)
   const armedIntentRef = useRef<PromptJumpLandingIntent | null>(null)
@@ -570,6 +571,8 @@ export function usePromptJump({
     generationRef.current += 1
     cancelAnimationFrame(frameRef.current)
     frameRef.current = 0
+    cancelAnimationFrame(measureFrameRef.current)
+    measureFrameRef.current = 0
     controllerRef.current.abort()
     controllerRef.current = new AbortController()
     propsRef.current.clearLanding()
@@ -801,6 +804,8 @@ export function usePromptJump({
     generationRef.current += 1
     cancelAnimationFrame(frameRef.current)
     frameRef.current = 0
+    cancelAnimationFrame(measureFrameRef.current)
+    measureFrameRef.current = 0
     controllerRef.current.abort()
     controllerRef.current = new AbortController()
     propsRef.current.clearLanding()
@@ -825,6 +830,10 @@ export function usePromptJump({
       }
     }
   }, [scrollRef, sessionId])
+
+  // Prompt ids, not assistant text: a streaming flush keeps this key stable, so the
+  // layout read does not run on every token. A history commit changes ids and still settles.
+  const promptStructureKey = `${hud ? 1 : 0}|${olderAvailable ? 1 : 0}|${paneVisible ? 1 : 0}|${sessionId ?? ''}|${topPillMode ? 1 : 0}|${messageFingerprint(messages)}`
 
   useLayoutEffect(() => {
     if (phaseRef.current === 'loading') {
@@ -851,12 +860,17 @@ export function usePromptJump({
     }
 
     measureRef.current()
-  })
+    // The key is the trigger. Settlement and measurement read refs, so a fresh
+    // callback identity must not re-run this effect on every streaming render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [promptStructureKey])
 
   useEffect(() => {
     settleIfLanded()
   })
 
+  // measureFrameRef is a coalesced animation-frame id, not an atom mirror.
+  // eslint-disable-next-line no-restricted-syntax
   useEffect(() => {
     const viewport = scrollRef.current
 
@@ -875,22 +889,46 @@ export function usePromptJump({
         return
       }
 
-      measureRef.current()
+      if (measureFrameRef.current !== 0) {
+        return
+      }
+
+      const token = generationRef.current
+
+      measureFrameRef.current = requestAnimationFrame(() => {
+        measureFrameRef.current = 0
+
+        if (token !== generationRef.current || phaseRef.current === 'loading' || frameRef.current !== 0) {
+          return
+        }
+
+        measureRef.current()
+      })
     }
 
-    const onWheel = () => abortRef.current(true)
-    const onTouch = () => abortRef.current(true)
+    const onUserGesture = () => {
+      if (
+        phaseRef.current === 'loading' ||
+        frameRef.current !== 0 ||
+        landingTargetRef.current !== null ||
+        armedIntentRef.current !== null
+      ) {
+        abortRef.current(true)
+      }
+    }
 
-    viewport.addEventListener('scroll', onScroll)
-    viewport.addEventListener('wheel', onWheel, { passive: true })
-    viewport.addEventListener('touchstart', onTouch, { passive: true })
-    viewport.addEventListener('touchmove', onTouch, { passive: true })
+    viewport.addEventListener('scroll', onScroll, { passive: true })
+    viewport.addEventListener('wheel', onUserGesture, { passive: true })
+    viewport.addEventListener('touchstart', onUserGesture, { passive: true })
+    viewport.addEventListener('touchmove', onUserGesture, { passive: true })
 
     return () => {
+      cancelAnimationFrame(measureFrameRef.current)
+      measureFrameRef.current = 0
       viewport.removeEventListener('scroll', onScroll)
-      viewport.removeEventListener('wheel', onWheel)
-      viewport.removeEventListener('touchstart', onTouch)
-      viewport.removeEventListener('touchmove', onTouch)
+      viewport.removeEventListener('wheel', onUserGesture)
+      viewport.removeEventListener('touchstart', onUserGesture)
+      viewport.removeEventListener('touchmove', onUserGesture)
     }
   }, [scrollRef])
 
@@ -954,6 +992,8 @@ export function usePromptJump({
   useEffect(
     () => () => {
       cancelAnimationFrame(frameRef.current)
+      cancelAnimationFrame(measureFrameRef.current)
+      measureFrameRef.current = 0
       controllerRef.current.abort()
       clearPromptJumpScrollSuppression(scrollRef.current)
     },
