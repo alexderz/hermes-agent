@@ -329,6 +329,15 @@ def _roster_session(fields: Optional[Mapping[str, Any]]) -> Optional[RosterSessi
     return RosterSession(**{**fields, "id": SessionId(fields["id"]), "resolved_id": SessionId(fields["resolved_id"])})
 
 
+def _forget_settled_title(session_id: str) -> None:
+    """A title write, including a clear, must not keep the auto-title fast path."""
+    try:
+        from agent.title_generator import note_title_changed
+        note_title_changed(session_id)
+    except Exception:
+        return
+
+
 class SQLiteSessionRepository:
     """Session rows of the bound profile's ``state.db``."""
 
@@ -367,12 +376,18 @@ class SQLiteSessionRepository:
     def set_title(self, session_id: SessionId, title: Optional[str]) -> bool:
         holder = self._store.holder()
         with refusals(holder, session_id), _title_refusals(session_id):
-            return bool(set_session_title(holder, session_id, title))
+            changed = bool(set_session_title(holder, session_id, title))
+        if changed:
+            _forget_settled_title(session_id)
+        return changed
 
     def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource) -> bool:
         holder = self._store.holder()
         with refusals(holder, session_id), _title_refusals(session_id):
-            return bool(set_auto_title(holder, session_id, title, source=source.value))
+            changed = bool(set_auto_title(holder, session_id, title, source=source.value))
+        if changed:
+            _forget_settled_title(session_id)
+        return changed
 
     def delete(
         self,

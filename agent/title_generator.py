@@ -24,6 +24,12 @@ from session_rules.turns import flatten_message_text
 
 logger = logging.getLogger(__name__)
 
+# Past this many real user turns a placeholder title is no longer upgraded. Counting
+# stops here: a month-old transcript must not be walked to discover it is past the cap.
+_TITLE_UPGRADE_TURN_CAP = 3
+# session_id -> owners whose settled set includes it, so a title write can drop the fast path.
+_settled_owners: dict[str, weakref.WeakSet] = {}
+
 # In-flight stage-2 upgrade threads. They bill their aux usage to the session from a daemon thread,
 # so a process that reads the ledger right before exit (``-z --usage-file``) must be able to join
 # them (bounded) instead of racing the write (#112848).
@@ -859,6 +865,110 @@ def _upgrade_holding_store(hold, *args, **kwargs) -> None:
         hold.close()
 
 
+def _count_real_user_turns(history: Optional[list], *, stop_after: int) -> int:
+    """Real user turns, stopping once the count passes *stop_after*."""
+    count = 0
+    for message in history or []:
+        if _is_real_user_turn(message):
+            count += 1
+            if count > stop_after:
+                return count
+    return count
+
+
+def _title_owner(session_db, persistence):
+    return persistence if persistence is not None else session_db
+
+
+def _settled_ids(owner) -> set[str]:
+    ids = getattr(owner, "_title_settled_ids", None)
+    if isinstance(ids, set):
+        return ids
+    ids = set()
+    try:
+        owner._title_settled_ids = ids
+    except Exception:
+        logger.debug("Title settled flag could not be stored", exc_info=True)
+    return ids
+
+
+def _title_is_settled(session_db, session_id: str, *, persistence=None) -> bool:
+    return session_id in _settled_ids(_title_owner(session_db, persistence))
+
+
+def _mark_title_settled(session_db, session_id: str, *, persistence=None) -> None:
+    owner = _title_owner(session_db, persistence)
+    _settled_ids(owner).add(session_id)
+    bucket = _settled_owners.get(session_id)
+    if bucket is None:
+        bucket = weakref.WeakSet()
+        _settled_owners[session_id] = bucket
+    with suppress(TypeError):
+        bucket.add(owner)
+
+
+def note_title_changed(session_id: str) -> None:
+    """Drop the settled fast path after a title write, including a clear."""
+    if not session_id:
+        return
+    bucket = _settled_owners.pop(session_id, None)
+    if bucket is None:
+        return
+    for owner in list(bucket):
+        ids = getattr(owner, "_title_settled_ids", None)
+        if isinstance(ids, set):
+            ids.discard(session_id)
+
+
+def _title_fast_skip(session_db, session_id: str, user_msg_count: int, *, persistence=None) -> bool:
+    """True when auto-title must not run. A definitive skip is remembered as settled."""
+    if user_msg_count <= 1:
+        return False
+    try:
+        upgraded = _has_upgraded_title(session_db, session_id, persistence=persistence)
+    except Exception:
+        return True
+    if upgraded:
+        # ``_has_upgraded_title`` reports True when the read itself failed. Only a
+        # successful provenance read may settle, or a later recovery would be skipped.
+        if _upgraded_title_confirmed(session_db, session_id, persistence=persistence):
+            _mark_title_settled(session_db, session_id, persistence=persistence)
+        return True
+    if user_msg_count <= _TITLE_UPGRADE_TURN_CAP:
+        return False
+    try:
+        untitled = _session_is_untitled(session_db, session_id, persistence=persistence)
+    except Exception:
+        return True
+    if untitled:
+        return False
+    if _titled_confirmed(session_db, session_id, persistence=persistence):
+        _mark_title_settled(session_db, session_id, persistence=persistence)
+    return True
+
+
+def _upgraded_title_confirmed(session_db, session_id: str, *, persistence=None) -> bool:
+    """True only when a readable provenance is ``llm`` or ``user`` (not an unreadable store)."""
+    try:
+        if persistence is not None:
+            from persistence.conversation.sessions import TitleSource
+            return persistence.sessions.get_title_source(session_id) not in (None, TitleSource.DERIVED)
+        source_fn = getattr(session_db, "get_session_title_source", None)
+        if source_fn is not None:
+            return source_fn(session_id) not in (None, "derived")
+        return bool(session_db.get_session_title(session_id))
+    except Exception:
+        return False
+
+
+def _titled_confirmed(session_db, session_id: str, *, persistence=None) -> bool:
+    try:
+        getter = persistence.sessions.get_title if persistence is not None else getattr(session_db, "get_session_title", None)
+        return callable(getter) and bool(str(getter(session_id) or "").strip())
+    except Exception:
+        return False
+
+
 def _is_real_user_turn(message: Any) -> bool:
     """A question a person actually asked (Hermes persists machinery under ``role="user"``)."""
     if not isinstance(message, dict) or message.get("role") != "user":
@@ -919,16 +1029,15 @@ def maybe_auto_title(
     UNSTARTED for the caller to hand to ``start_title_upgrade`` once the turn's model request settled."""
     if not session_db or not session_id or not user_message:
         return None
+    if _title_is_settled(session_db, session_id, persistence=persistence):
+        return None
     # History may be pre- or post-message. Past the opening turn, skip once the session holds an
     # ``llm``/``user`` name: count alone left a machinery-opened session nameless, and a ``derived``
     # name is still a placeholder (instant slice, or the model's greeting title for a bare "hi") that
     # the first substantive turn should replace. Untitled sessions always get another shot; a
     # placeholder gets turns 2-3, so a failing title model costs at most three calls, not one per turn.
-    user_msg_count = sum(1 for m in (conversation_history or []) if _is_real_user_turn(m))
-    if user_msg_count > 1 and (
-        _has_upgraded_title(session_db, session_id, persistence=persistence)
-        or (user_msg_count > 3 and not _session_is_untitled(session_db, session_id, persistence=persistence))
-    ):
+    user_msg_count = _count_real_user_turns(conversation_history, stop_after=_TITLE_UPGRADE_TURN_CAP)
+    if _title_fast_skip(session_db, session_id, user_msg_count, persistence=persistence):
         return None
     kanban_title = _kanban_task_title()
     if kanban_title:

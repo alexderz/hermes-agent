@@ -883,6 +883,55 @@ class TestMaybeAutoTitle:
             maybe_auto_title(db, "sess-1", "hi", [], persistence=db)
         assert db.sessions.get_title("sess-1") is None
 
+    def test_long_history_stops_counting_past_the_upgrade_cap(self, tmp_path, monkeypatch):
+        """A titled session past the upgrade window must not walk every user row."""
+        from agent import title_generator
+
+        db = storage_handle(tmp_path)
+        seed_session(db, "sess-1", "cli")
+        db.sessions.set_title("sess-1", "Existing name")
+        history = [{"role": "user", "content": f"question number {n}"} for n in range(2000)]
+        seen = {"n": 0}
+        real = title_generator._is_real_user_turn
+
+        def counting(message):
+            seen["n"] += 1
+            return real(message)
+
+        monkeypatch.setattr(title_generator, "_is_real_user_turn", counting)
+        with patch("agent.title_generator.auto_title_session") as mock_auto:
+            assert maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db) is None
+        mock_auto.assert_not_called()
+        assert seen["n"] <= 5
+
+    def test_settled_title_skips_sqlite_until_the_session_or_title_changes(self, tmp_path, monkeypatch):
+        """Once a title is settled, later turns skip the store. A new session or a cleared title does not."""
+        db = storage_handle(tmp_path)
+        seed_session(db, "sess-1", "cli")
+        seed_session(db, "sess-2", "cli")
+        db.sessions.set_title("sess-1", "Existing name")
+        history = [{"role": "user", "content": f"question number {n}"} for n in range(6)]
+        reads = []
+        real_source = db.sessions.get_title_source
+
+        def counting_source(session_id):
+            reads.append(session_id)
+            return real_source(session_id)
+
+        monkeypatch.setattr(db.sessions, "get_title_source", counting_source)
+        with patch("agent.title_generator.auto_title_session"):
+            assert maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db) is None
+            settled_reads = len(reads)
+            assert settled_reads >= 1
+            assert maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db) is None
+            assert len(reads) == settled_reads
+            maybe_auto_title(db, "sess-2", "and now something else", history, persistence=db)
+            assert "sess-2" in reads
+            db.sessions.set_title("sess-1", "")
+            before_clear = len(reads)
+            maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db)
+            assert len(reads) > before_clear
+
 
 
 
