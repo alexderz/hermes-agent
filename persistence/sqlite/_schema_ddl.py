@@ -528,6 +528,10 @@ BEGIN
 END;
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
+-- Archived compaction count (active = 0 AND compacted = 1). The active index cannot answer
+-- compacted without a table lookup, and stored reads force INDEXED BY that index, so it stays.
+CREATE INDEX IF NOT EXISTS idx_messages_session_archived
+    ON messages(session_id) WHERE active = 0 AND compacted = 1;
 CREATE INDEX IF NOT EXISTS idx_messages_display_page
     ON messages(session_id, display_order, active DESC, id DESC)
     WHERE active = 1 OR compacted = 1;
