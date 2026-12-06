@@ -303,9 +303,9 @@ export function buildGroups(signature: string): MessageGroup[] {
   }
 
   const messages = signature.split('\n').map(row => {
-    const [index, id, role, weight] = row.split(':')
+    const parsed = parseStructuralRow(row)
 
-    return { id, index: Number(index), role, weight: Number(weight) || 1 }
+    return { id: parsed.id, index: parsed.index, role: parsed.role, weight: parsed.weight }
   })
 
   const groups: MessageGroup[] = []
@@ -452,7 +452,7 @@ export function transcriptRowKey(message: { id: string; metadata?: { custom?: Re
  */
 export function turnRowKeys(rowKeySignature: string, structuralSignature: string): string[] {
   const seen = new Set<string>()
-  const ids = structuralSignature.split('\n').map(row => row.split(':')[1])
+  const ids = structuralSignature.split('\n').map(row => parseStructuralRow(row).id)
 
   return rowKeySignature.split('\n').map((key, index) => {
     const unique = seen.has(key) ? (ids[index] ?? key) : key
@@ -464,6 +464,44 @@ export function turnRowKeys(rowKeySignature: string, structuralSignature: string
 
 export function turnRowResetKey(sessionKey: string | null | undefined, messageId: string, role: string): string {
   return `${sessionKey ?? ''}:${messageId}:${role}`
+}
+
+/** `index:id:role` or `index:id:role:weight`. Ids may contain colons. */
+export function parseStructuralRow(row: string): { id: string; index: number; role: string; weight: number } {
+  const first = row.indexOf(':')
+
+  if (first < 0) {
+    return { id: row, index: Number(row) || 0, role: '', weight: 1 }
+  }
+
+  const index = Number(row.slice(0, first)) || 0
+  const rest = row.slice(first + 1)
+  const last = rest.lastIndexOf(':')
+
+  if (last < 0) {
+    return { id: rest, index, role: '', weight: 1 }
+  }
+
+  const tail = rest.slice(last + 1)
+  const numericTail = tail !== '' && Number.isFinite(Number(tail)) && String(Number(tail)) === tail
+
+  if (numericTail) {
+    const body = rest.slice(0, last)
+    const roleCut = body.lastIndexOf(':')
+    const weight = Number(tail) || 1
+
+    if (roleCut < 0) {
+      return { id: body, index, role: '', weight }
+    }
+
+    return { id: body.slice(0, roleCut), index, role: body.slice(roleCut + 1), weight }
+  }
+
+  return { id: rest.slice(0, last), index, role: tail, weight: 1 }
+}
+
+export function structuralRowRole(row: string | undefined): string {
+  return row ? parseStructuralRow(row).role : ''
 }
 
 function sameTurnGroup(left: MessageGroup, right: MessageGroup): boolean {
@@ -586,6 +624,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     isAtBottom,
     scrollToBottom,
     stopScroll,
+    escapedFromLock,
     state: stickToBottomState
   } = useStickToBottom({
     initial: 'instant',
@@ -607,7 +646,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     [scrollRef, scrollToBottom]
   )
 
-  const { olderAvailable, expandWindow, isHistorical, returnToLatest, retractWindow, revealRow } = useTranscriptWindow()
+  const { olderAvailable, expandWindow, isHistorical, returnToLatest, retractWindow } = useTranscriptWindow()
 
   useEffect(() => {
     $mountedTranscriptPanes.set($mountedTranscriptPanes.get() + 1)
@@ -679,6 +718,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // True while a bottom retract is removing rows above the tail. Near-top
   // auto-expand must not treat that shrink as a request for older history.
   const retractPinRef = useRef(false)
+  const retractPinReleaseRef = useRef<(() => void) | null>(null)
   // Bumped when the settle loop parks an offset, so the grow effect below
   // re-runs with fresh state even when no other dependency changed.
   const [restoreGrowTick, setRestoreGrowTick] = useState(0)
@@ -1736,6 +1776,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       const index = groups.findIndex(group => group.id === messageId)
 
       const plan = planPromptJumpMount({
+        boundedPage: isHistorical,
         hiddenCount,
         paneBudget,
         renderBudget,
@@ -1755,7 +1796,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
       return true
     },
-    [groups, hiddenCount, paneBudget, renderBudget, scrollRef, weightedGroups]
+    [groups, hiddenCount, isHistorical, paneBudget, renderBudget, scrollRef, weightedGroups]
   )
 
   usePromptJump({
@@ -1789,12 +1830,52 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   useLayoutEffect(() => {
     const el = scrollRef.current
 
-    if (retractPinRef.current && el) {
+    if (retractPinRef.current && el && !retractPinReleaseRef.current) {
+      const previous = el.scrollTop
       const bottom = Math.max(0, el.scrollHeight - el.clientHeight)
-      el.scrollTop = bottom
-      requestAnimationFrame(() => {
+
+      // Match the shrink pin: the setter records ignoreScrollToTop, and a
+      // decreasing scrollTop must not look like a user scroll-up. Keep the
+      // pin until that clamped event is ignored, or a short fallback if the
+      // height did not change and no scroll event fires.
+      stickToBottomState.resizeDifference = Math.max(1, Math.abs(previous - bottom))
+
+      if (bottom < previous) {
+        stickToBottomState.lastScrollTop = bottom
+      }
+
+      stickToBottomState.scrollTop = bottom
+
+      if (el.scrollTop < previous) {
+        stickToBottomState.lastScrollTop = el.scrollTop
+      }
+
+      let released = false
+
+      const release = () => {
+        if (released) {
+          return
+        }
+
+        released = true
+        el.removeEventListener('scroll', onIgnoredScroll)
+        window.clearTimeout(fallback)
         retractPinRef.current = false
-      })
+        retractPinReleaseRef.current = null
+
+        if (stickToBottomState.resizeDifference) {
+          stickToBottomState.resizeDifference = 0
+        }
+      }
+
+      const onIgnoredScroll = () => {
+        window.setTimeout(release, 2)
+      }
+
+      const fallback = window.setTimeout(release, 32)
+
+      el.addEventListener('scroll', onIgnoredScroll, { passive: true })
+      retractPinReleaseRef.current = release
     }
 
     const intent = landingIntentRef.current
@@ -1829,6 +1910,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
           if (hidden || onCut || index < 0) {
             const plan = planPromptJumpMount({
+              boundedPage: isHistorical,
               hiddenCount: page.hiddenCount,
               paneBudget,
               renderBudget,
@@ -1838,11 +1920,29 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
             if (plan.kind === 'mount') {
               setRenderBudget(budget => Math.max(budget, plan.budget))
-            } else if (plan.kind === 'history') {
+            } else if (plan.kind === 'history' && isHistorical) {
+              // This page is already the bounded around-page. Mount the
+              // neighborhood that contains the target; do not fetch it again.
+              if (index >= 0) {
+                const needed = page.weightedGroups.slice(index).reduce((sum, group) => sum + group.weight, 0)
+
+                if (needed > renderBudget) {
+                  setRenderBudget(budget => Math.max(budget, needed))
+                }
+              } else {
+                landingIntentRef.current = null
+                landingBaselineRef.current = null
+                landingResultRef.current(null)
+                holdRestore = false
+              }
+            } else if (plan.kind === 'history' && index < 0) {
               const rowId = promptHumansRef.current.find(human => human.id === messageId)?.rowId
 
-              if (rowId) {
-                void revealRow(rowId, new AbortController().signal)
+              if (!rowId) {
+                landingIntentRef.current = null
+                landingBaselineRef.current = null
+                landingResultRef.current(null)
+                holdRestore = false
               }
             }
           }
@@ -1895,7 +1995,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       loadSettledRef.current = true
     }
     // renderBudget covers DOM pages; groups.length covers store-window expands.
-  }, [scrollRef, renderBudget, paneBudget, revealRow, structuralSignature, paneVisible])
+  }, [scrollRef, renderBudget, paneBudget, isHistorical, stickToBottomState, structuralSignature, paneVisible])
 
   // Regrow toward a parked reading offset through the existing paging path.
   // Keep its target intact until reachable; exhaustion releases it at the
@@ -1961,7 +2061,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
     return visibleGroups.map((group, indexInVisible) => {
       const messageIndex = group.kind === 'turn' ? group.indices[0] : group.index
-      const role = group.kind === 'turn' ? 'user' : (roles[messageIndex]?.split(':')[2] ?? '')
+      const role = group.kind === 'turn' ? 'user' : structuralRowRole(roles[messageIndex])
 
       return (
         <TurnRow
@@ -2005,6 +2105,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         className="size-full overflow-x-hidden overflow-y-auto overscroll-contain"
         data-following={isAtBottom ? 'true' : 'false'}
         data-slot="aui_thread-viewport"
+        data-stick-escaped={escapedFromLock ? 'true' : 'false'}
         ref={scrollRef as React.RefCallback<HTMLDivElement>}
         tabIndex={-1}
       >

@@ -125,4 +125,16 @@ describe('TurnRow reset key', () => {
 
     expect(rows(container)[0]?.getAttribute('data-reset-key')).not.toBe(switched)
   })
+
+  it('keeps the role when the message id contains a colon', async () => {
+    const { container } = render(
+      <Harness messages={[message('a:extra', 'assistant', 'colon id')]} sessionKey="session-a" />
+    )
+
+    await act(async () => {
+      await new Promise<void>(resolve => window.setTimeout(resolve, 0))
+    })
+
+    expect(rows(container)[0]?.getAttribute('data-reset-key')).toBe('session-a:a:extra:assistant')
+  })
 })

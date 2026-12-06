@@ -111,13 +111,14 @@ export type PromptJumpMountPlan = { kind: 'ready' } | { kind: 'mount'; budget: n
  * every row from the target to the tail.
  */
 export function planPromptJumpMount(input: {
+  boundedPage?: boolean
   hiddenCount: number
   paneBudget: number
   renderBudget: number
   targetIndex: number
   weights: readonly number[]
 }): PromptJumpMountPlan {
-  const { hiddenCount, paneBudget, renderBudget, targetIndex, weights } = input
+  const { boundedPage = false, hiddenCount, paneBudget, renderBudget, targetIndex, weights } = input
 
   if (targetIndex < 0 || targetIndex >= weights.length) {
     return { kind: 'history' }
@@ -137,12 +138,10 @@ export function planPromptJumpMount(input: {
     needed += weights[index] ?? 0
   }
 
-  if (needed <= renderBudget) {
-    return { kind: 'ready' }
-  }
-
-  if (needed <= renderBudget + Math.max(1, paneBudget)) {
-    return { kind: 'mount', budget: needed }
+  // A fetched around-page is already size-capped. Mount the neighborhood that
+  // contains the target instead of fetching that same page again.
+  if (boundedPage || needed <= renderBudget + Math.max(1, paneBudget)) {
+    return needed <= renderBudget ? { kind: 'ready' } : { kind: 'mount', budget: needed }
   }
 
   return { kind: 'history' }

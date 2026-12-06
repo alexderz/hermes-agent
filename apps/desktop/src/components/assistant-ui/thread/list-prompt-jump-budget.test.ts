@@ -29,6 +29,19 @@ describe('planPromptJumpMount', () => {
     expect(plan).toEqual({ kind: 'history' })
   })
 
+  it('mounts a heavy bounded history page instead of asking for another around-page', () => {
+    const plan = planPromptJumpMount({
+      boundedPage: true,
+      hiddenCount: 18,
+      paneBudget: 600,
+      renderBudget: 600,
+      targetIndex: 1,
+      weights: weights(20, 90)
+    })
+
+    expect(plan).toEqual({ kind: 'mount', budget: 19 * 90 })
+  })
+
   it('does not mount every hidden predecessor when the target is already on screen', () => {
     const plan = planPromptJumpMount({
       hiddenCount: 4,

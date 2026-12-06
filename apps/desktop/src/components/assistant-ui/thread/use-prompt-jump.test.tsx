@@ -69,7 +69,7 @@ interface JumpProps {
   olderAvailable?: boolean
   expandWindow?: TranscriptWindowValue['expandWindow']
   revealRow?: TranscriptWindowValue['revealRow']
-  revealHidden?: (messageId: string) => boolean
+  revealHidden?: (messageId: string) => boolean | 'history'
   showEarlier?: boolean
   prompts?: Array<{ id: string; contentY: number }>
   clientHeight?: number
@@ -1896,5 +1896,42 @@ describe('idle layout measurement', () => {
     loadingViewport.dispatchEvent(new Event('scroll'))
     expect(entryOf()?.phase).toBe('idle')
     expect(loadingViewport.scrollTop).toBe(loadingParked)
+  })
+})
+
+describe('far revealRow cancellation', () => {
+  it('aborts the revealRow signal and clears loading when the reader wheels', async () => {
+    let seen: AbortSignal | undefined
+
+    const revealRow = vi.fn((_rowId: number, signal: AbortSignal) => {
+      seen = signal
+
+      return new Promise<string | null>(() => undefined)
+    })
+
+    const view = renderJump({
+      clientHeight: 400,
+      initialScroll: 900 - 43.68,
+      messages: [
+        textMessage('far', 'user', 'Far prompt', 12),
+        textMessage('current', 'user', 'Ship the footer label', 13)
+      ],
+      olderAvailable: true,
+      prompts: [{ id: 'current', contentY: 900 }],
+      revealHidden: () => 'history',
+      revealRow
+    })
+
+    await waitFor(() => expect(pillOf(view.container)?.textContent).toContain('Far prompt'))
+    fireEvent.click(pillOf(view.container)!)
+    expect(entryOf()?.phase).toBe('loading')
+    expect(revealRow).toHaveBeenCalled()
+    expect(seen?.aborted).toBe(false)
+
+    const viewport = view.container.querySelector<HTMLElement>('[data-slot="aui_thread-viewport"]')!
+    fireEvent.wheel(viewport, { deltaY: -12 })
+
+    expect(seen?.aborted).toBe(true)
+    expect(entryOf()?.phase).toBe('idle')
   })
 })

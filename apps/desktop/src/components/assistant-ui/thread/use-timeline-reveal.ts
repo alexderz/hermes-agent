@@ -68,12 +68,22 @@ export function useTimelineReveal(options: TimelineRevealOptions) {
           return id
         }
 
-        if (
-          rowId !== undefined &&
-          !latest.current.groups.some(group => group.id === id) &&
-          latest.current.history.revealRow
-        ) {
-          const target = await latest.current.history.revealRow(rowId, controller.signal)
+        const state = latest.current
+        const inGroups = state.groups.findIndex(group => group.id === id)
+
+        const tooFarInMemory =
+          inGroups >= 0 &&
+          !state.history.isHistorical &&
+          planPromptJumpMount({
+            hiddenCount: state.hiddenCount,
+            paneBudget: state.paneBudget,
+            renderBudget: state.renderBudget,
+            targetIndex: inGroups,
+            weights: state.groups.map(group => group.weight)
+          }).kind === 'history'
+
+        if (rowId !== undefined && state.history.revealRow && (inGroups < 0 || tooFarInMemory)) {
+          const target = await state.history.revealRow(rowId, controller.signal)
 
           if (!target || !valid()) {
             return false
@@ -122,8 +132,11 @@ export function useTimelineReveal(options: TimelineRevealOptions) {
                 ? Math.max(0, state.hiddenCount - 1)
                 : state.groups.findIndex(group => group.id === id)
 
-            if (index >= 0) {
+            if (index >= 0 && id !== EARLIER_TIMELINE_ID) {
+              const bounded = Boolean(state.history.isHistorical)
+
               const plan = planPromptJumpMount({
+                boundedPage: bounded,
                 hiddenCount: state.hiddenCount,
                 paneBudget: state.paneBudget,
                 renderBudget: state.renderBudget,
@@ -133,6 +146,12 @@ export function useTimelineReveal(options: TimelineRevealOptions) {
 
               if (plan.kind === 'mount') {
                 state.revealBudget(plan.budget)
+              } else if (plan.kind === 'history' && bounded) {
+                const needed = state.groups.slice(index).reduce((sum, group) => sum + group.weight, 0)
+
+                if (needed > state.renderBudget) {
+                  state.revealBudget(needed)
+                }
               }
             }
 

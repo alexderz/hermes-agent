@@ -142,6 +142,18 @@ describe('bottom retract', () => {
     expect(viewport.scrollTop).toBe(scrollHeightNow() - CLIENT_H)
     expect(container.querySelector('[data-message-id="u-39"]')).toBeTruthy()
     expect(expanded).toBeGreaterThan(tail)
+
+    await act(async () => {
+      vi.advanceTimersByTime(20)
+    })
+    viewport.dispatchEvent(new Event('scroll'))
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+
+    expect(viewport.getAttribute('data-following')).toBe('true')
+    expect(viewport.getAttribute('data-stick-escaped')).toBe('false')
+    expect(mountedGroups(container)).toBe(tail)
   })
 
   it('cancels retraction when the reader leaves the bottom before the idle elapses', async () => {
