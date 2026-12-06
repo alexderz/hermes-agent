@@ -740,37 +740,63 @@ def _is_compression_child_row(holder: StoreHolder, child: dict[str, Any]) -> boo
     return bool(parent and parent.get("end_reason") == "compression")
 
 
+def _continuation_child_sql(alias: str) -> str:
+    """SQL for ``_is_compression_child_row``: not a tool/branch/delegate/reset fork, parent ended compression."""
+    return (
+        f"COALESCE({alias}.source, '') != 'tool'"
+        f" AND COALESCE({_sql_json_extract(alias + '.model_config', '$._branched_from')}, '') != {alias}.parent_session_id"
+        f" AND COALESCE({_sql_json_extract(alias + '.model_config', '$._delegate_from')}, '') != {alias}.parent_session_id"
+        f" AND COALESCE({_sql_json_extract(alias + '.model_config', '$._reset_from')}, '') != {alias}.parent_session_id"
+        f" AND EXISTS (SELECT 1 FROM sessions parent_ended WHERE parent_ended.id = {alias}.parent_session_id"
+        f" AND parent_ended.end_reason = 'compression')"
+    )
+
+
+# One read, root to tip, capped and cycle-safe. The up walk stops at the first non-continuation;
+# the down walk takes the earliest continuation child, matching the Python walk's started_at order.
+_LINEAGE_SQL = f"""
+WITH RECURSIVE
+up(id, n, path) AS (
+    SELECT id, 0, '/' || id || '/' FROM sessions WHERE id = ?
+    UNION ALL
+    SELECT parent.id, up.n + 1, up.path || parent.id || '/'
+    FROM up
+    JOIN sessions child ON child.id = up.id
+    JOIN sessions parent ON parent.id = child.parent_session_id
+    WHERE up.n + 1 < ?
+      AND instr(up.path, '/' || parent.id || '/') = 0
+      AND {_continuation_child_sql('child')}
+),
+reached AS (
+    SELECT id FROM up ORDER BY n DESC LIMIT 1
+),
+down(id, n, path) AS (
+    SELECT id, 0, '/' || id || '/' FROM reached
+    UNION ALL
+    SELECT child.id, down.n + 1, down.path || child.id || '/'
+    FROM down
+    JOIN sessions parent ON parent.id = down.id AND parent.end_reason = 'compression'
+    JOIN sessions child ON child.id = (
+        SELECT c.id FROM sessions c
+        WHERE c.parent_session_id = parent.id
+          AND {_continuation_child_sql('c')}
+        ORDER BY c.started_at ASC, c.id ASC
+        LIMIT 1
+    )
+    WHERE down.n + 1 < ?
+      AND instr(down.path, '/' || child.id || '/') = 0
+)
+SELECT id FROM down ORDER BY n
+"""
+
+
 def get_compression_lineage(holder: StoreHolder, session_id: str) -> list[str]:
     """Return compression ancestors through tip in chronological order."""
     from persistence.sqlite.conversation._store.sessions import get_session
     session = get_session(holder, session_id)
     if not session or _is_explicit_fork_child_row(holder, session):
         return [session_id] if session else []
-    root = session
-    ancestors = {root["id"]}
-    while _is_compression_child_row(holder, root):
-        parent = get_session(holder, root["parent_session_id"])
-        if not parent or parent["id"] in ancestors:
-            break
-        root = parent
-        ancestors.add(root["id"])
-    lineage = [root["id"]]
-    seen = {root["id"]}
-    current = root
-    while current.get("end_reason") == "compression":
-        rows = holder._read_all(
-            """
-                SELECT * FROM sessions
-                WHERE parent_session_id = ?
-                ORDER BY started_at ASC
-                """, (current["id"],))
-        next_child = next((dict(row) for row in rows if _is_compression_child_row(holder, dict(row))), None)
-        if not next_child or next_child["id"] in seen:
-            break
-        lineage.append(next_child["id"])
-        seen.add(next_child["id"])
-        current = next_child
-    # Later tips are included only when the requested session itself was compacted.
+    lineage = [row[0] for row in holder._read_all(_LINEAGE_SQL, (session_id, _CHAIN_CAP, _CHAIN_CAP))]
     return lineage if session_id in lineage else [session_id]
 
 

@@ -1491,7 +1491,7 @@ def _session_lineage_root_to_tip(holder: StoreHolder, session_id: str) -> list[s
     chain: list[str] = []
     current = session_id
     with holder._read_ctx() as conn:
-        while current and current not in chain and len(chain) < 100:
+        while current and current not in chain and len(chain) < _CHAIN_CAP:
             chain.append(current)
             row = conn.execute(
                 "SELECT parent_session_id FROM sessions WHERE id = ?", (current,),
