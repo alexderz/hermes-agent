@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -340,9 +341,11 @@ def _multiplex_profiles_enabled() -> bool:
     """True when this host's default gateway serves every profile.
 
     Same reader as the dashboard and the other CLI surfaces
-    (``default_gateway_multiplexes``): the live ``served_profiles`` record when
-    a gateway is running, else the explicit flag on the canonical root, else
-    off. An unset flag is not guessed on. The root is the active home's host
+    (``default_gateway_multiplexes``): true when a live gateway's
+    ``served_profiles`` record lists profiles, or, when no live record exists,
+    when the multiplex flag or env is explicitly set. A retired explicit false
+    counts as set. False only when that choice is unset, or when a live
+    gateway recorded an empty served set. The root is the active home's host
     root, so the read stays on that home even when process env names another.
     """
     try:
@@ -357,38 +360,104 @@ def _multiplex_profiles_enabled() -> bool:
 
 _SIBLING_READ_CAP = 256 * 1024
 _CHAIN_CAP = 1000
-# A compression continuation only. Branch, delegate, reset, and tool children
-# are not the sidebar segment for the assignment root. Same markers the store
-# walk excludes, inlined so a sibling read does not import a private module.
-_CHAIN_STEP_SQL = """
+# Compression-continuation step, inlined from the store walk so a sibling read
+# does not import a private module. Keep the predicates and the last-active
+# ordering aligned with persistence/sqlite/conversation/_store/compression.py.
+_EPOCH_WINDOW = "BETWEEN 0.0 AND 4200000000.0"
+_RESET_REASONS_SQL = (
+    "'session_reset', 'session_switch', 'idle', 'daily', 'suspended', "
+    "'resume_pending_expired'"
+)
+
+
+def _json_extract(expression: str, path: str) -> str:
+    """Non-throwing JSON marker lookup. Invalid text reads as an empty object."""
+    safe = (
+        f"(CASE WHEN json_valid({expression}) THEN {expression} "
+        f"ELSE json_object() END)"
+    )
+    return f"json_extract({safe}, '{path}')"
+
+
+def _reset_child_sql(alias: str) -> str:
+    """Reset fork: the marker, or the pre-marker same-key heuristic."""
+    marker = _json_extract(f"{alias}.model_config", "$._reset_from")
+    return (
+        f"{marker} IS NOT NULL OR EXISTS ("
+        f"SELECT 1 FROM sessions p WHERE p.id = {alias}.parent_session_id "
+        f"AND p.end_reason IN ({_RESET_REASONS_SQL}) "
+        f"AND {alias}.session_key IS NOT NULL AND {alias}.session_key != '' "
+        f"AND {alias}.session_key = p.session_key)"
+    )
+
+
+def _last_active(alias: str) -> str:
+    """Freshest of last_activity_at and the latest message time, else started_at."""
+    msg_max = (
+        f"(SELECT MAX(_act_m.timestamp) FROM messages _act_m "
+        f"INDEXED BY idx_messages_session "
+        f"WHERE _act_m.session_id = {alias}.id "
+        f"AND _act_m.timestamp {_EPOCH_WINDOW})"
+    )
+    return (
+        f"COALESCE((SELECT MAX(_act_v.v) FROM ("
+        f"SELECT {alias}.last_activity_at AS v UNION ALL SELECT {msg_max}"
+        f") _act_v WHERE _act_v.v {_EPOCH_WINDOW}), "
+        f"(SELECT _win.v FROM (SELECT {alias}.started_at AS v) _win "
+        f"WHERE _win.v {_EPOCH_WINDOW}))"
+    )
+
+
+def _chain_step_sql(*, exclude_markerless_subagents: bool) -> str:
+    """One compression-continuation step.
+
+    A chat does not continue into a child its subagent created when that child
+    has no ``_delegate_from`` marker, the parent is not itself a worker, and
+    the child was not adopted onto the chat. A store from before
+    ``created_source`` cannot express that case; the walker drops the clause.
+    """
+    worker_parent = (
+        f"((COALESCE(parent.created_source, '') = 'subagent' "
+        f"OR COALESCE(parent.source, '') = 'subagent' "
+        f"OR COALESCE({_json_extract('parent.model_config', '$._delegate_from')}, '') <> '') "
+        f"AND {_json_extract('parent.model_config', '$._chat_adopted')} IS NULL)"
+    )
+    delegate_child = (
+        f"((COALESCE({_json_extract('child.model_config', '$._delegate_from')}, '') <> '' "
+        f"OR COALESCE(child.created_source, '') = 'subagent') "
+        f"AND {_json_extract('child.model_config', '$._reset_from')} IS NULL "
+        f"AND {_json_extract('child.model_config', '$._chat_adopted')} IS NULL)"
+    )
+    subagent_clause = (
+        f"  AND NOT (NOT {worker_parent} AND {delegate_child})\n"
+        if exclude_markerless_subagents
+        else ""
+    )
+    return f"""
 SELECT child.id
-FROM sessions AS parent
-JOIN sessions AS child ON child.parent_session_id = parent.id
+FROM sessions parent
+JOIN sessions child ON child.parent_session_id = parent.id
 WHERE parent.id = ?
   AND parent.end_reason = 'compression'
+  AND {_json_extract('child.model_config', '$._branched_from')} IS NULL
+  AND {_json_extract('child.model_config', '$._delegate_from')} IS NULL
+  AND NOT ({_reset_child_sql('child')})
   AND COALESCE(child.source, '') != 'tool'
-  AND json_extract(
-        CASE WHEN json_valid(child.model_config)
-             THEN child.model_config ELSE '{}' END,
-        '$._branched_from') IS NULL
-  AND json_extract(
-        CASE WHEN json_valid(child.model_config)
-             THEN child.model_config ELSE '{}' END,
-        '$._delegate_from') IS NULL
-  AND json_extract(
-        CASE WHEN json_valid(child.model_config)
-             THEN child.model_config ELSE '{}' END,
-        '$._reset_from') IS NULL
-ORDER BY
+{subagent_clause}ORDER BY
   CASE
     WHEN child.end_reason = 'compression' THEN 0
     WHEN child.ended_at IS NULL THEN 1
     ELSE 2
   END,
+  {_last_active('child')} DESC,
   child.started_at DESC,
   child.id DESC
 LIMIT 1
 """
+
+
+_CHAIN_STEP_SQL = _chain_step_sql(exclude_markerless_subagents=True)
+_CHAIN_STEP_SQL_WITHOUT_CREATED = _chain_step_sql(exclude_markerless_subagents=False)
 
 
 def _read_regular_text(path: Path) -> str:
@@ -462,26 +531,58 @@ def _sibling_invalid_reason(roles_dir: Path, role: str) -> str | None:
     return None
 
 
-def _sibling_db_uri(path: Path) -> str:
-    """A read-only URI that does not create ``-wal`` or ``-shm``.
+def _path_kind(path: Path) -> str:
+    """``regular``, ``missing``, or ``bad`` from lstat. Never follows a symlink."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "bad"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return "bad"
+    return "regular"
 
-    ``mode=ro`` alone creates those sidecars on a checkpointed WAL database.
-    Use it only when ``-shm`` is already present, so a live writer stays
-    visible. Otherwise ``immutable=1`` reads the main file and creates nothing.
+
+def _sibling_db_uri(db_path: Path) -> str | None:
+    """Read-only URI that neither creates sidecars nor reads a stale checkpoint.
+
+    ``mode=ro`` on a paired WAL database reads the live tip and creates nothing.
+    ``immutable=1`` on a checkpointed database (no sidecars) reads the main file
+    and creates nothing. An unpaired sidecar, a symlink, or a non-regular file
+    fails closed: SQLite would otherwise create the missing half or ignore a
+    live WAL and return the checkpoint.
     """
-    uri = path.resolve(strict=False).as_uri()
-    shm = path.with_name(path.name + "-shm")
-    if not shm.is_symlink() and shm.is_file():
-        return uri + "?mode=ro"
-    return uri + "?mode=ro&immutable=1"
+    if _path_kind(db_path) != "regular":
+        return None
+    wal = _path_kind(db_path.with_name(db_path.name + "-wal"))
+    shm = _path_kind(db_path.with_name(db_path.name + "-shm"))
+    if wal == "bad" or shm == "bad":
+        return None
+    try:
+        uri = db_path.as_uri()
+    except ValueError:
+        return None
+    if wal == "regular" and shm == "regular":
+        return f"{uri}?mode=ro"
+    if wal == "missing" and shm == "missing":
+        return f"{uri}?mode=ro&immutable=1"
+    return None
 
 
 def _compression_chain(conn: sqlite3.Connection, root: str) -> list[str]:
     chain = [root] if root else []
     seen = set(chain)
     current = root
+    sql = _CHAIN_STEP_SQL
     for _ in range(_CHAIN_CAP):
-        row = conn.execute(_CHAIN_STEP_SQL, (current,)).fetchone()
+        try:
+            row = conn.execute(sql, (current,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if sql is _CHAIN_STEP_SQL_WITHOUT_CREATED or "created_source" not in str(exc):
+                raise
+            sql = _CHAIN_STEP_SQL_WITHOUT_CREATED
+            row = conn.execute(sql, (current,)).fetchone()
         child = row[0] if row else None
         if not child or child in seen:
             return chain
@@ -493,14 +594,16 @@ def _compression_chain(conn: sqlite3.Connection, root: str) -> list[str]:
 
 
 def _sibling_segments(home: Path, roots: list[str]) -> dict[str, str]:
-    """Map compression segments for *roots*. Missing ``state.db`` stays missing."""
-    db_path = home / "state.db"
-    if not roots or db_path.is_symlink() or not db_path.is_file():
+    """Map compression segments for *roots*. An unsafe database stays empty."""
+    if not roots:
+        return {}
+    uri = _sibling_db_uri(home / "state.db")
+    if uri is None:
         return {}
     mapping: dict[str, str] = {}
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(_sibling_db_uri(db_path), uri=True, timeout=1.0)
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
         for root in roots:
             try:
                 chain = _compression_chain(conn, root) or [root]
@@ -527,8 +630,9 @@ def _read_sibling_state(home: Path) -> dict[str, Any]:
     """Read one sibling profile without creating locks or a writer database.
 
     ``assignments.json`` and ``role-meta.json`` are plain reads. Role files are
-    plain reads. ``state.db`` is opened only when it already exists and there
-    is at least one assignment, and only with a URI that does not create it.
+    plain reads. ``state.db`` is opened only when it already exists, its WAL
+    sidecars are paired or both absent, and there is at least one assignment,
+    and only with a URI that does not create sidecars.
     """
     data = home / "plugin-data" / "session-roles"
     loaded = _read_json_object(data / "assignments.json")
