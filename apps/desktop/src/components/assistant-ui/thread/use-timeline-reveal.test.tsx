@@ -46,6 +46,7 @@ function List({ id }: { id: string }) {
     groups: [{ id, weight: 1 }],
     hiddenCount: 0,
     renderBudget: 600,
+    paneBudget: 600,
     olderAvailable: true,
     revealBudget: vi.fn(),
     expandWindow: vi.fn(),

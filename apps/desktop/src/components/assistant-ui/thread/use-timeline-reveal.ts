@@ -3,13 +3,14 @@ import { type RefObject, useEffect, useRef } from 'react'
 import { useSessionView } from '@/app/chat/session-view'
 
 import { EARLIER_TIMELINE_ID, TIMELINE_REVEAL_EVENT, type TimelineRevealRequest } from './timeline-data'
-import { useTranscriptWindow } from './transcript-window'
+import { planPromptJumpMount, useTranscriptWindow } from './transcript-window'
 
 interface TimelineRevealOptions {
   viewport: RefObject<HTMLElement | null>
   groups: readonly { id: string; weight: number }[]
   hiddenCount: number
   renderBudget: number
+  paneBudget: number
   olderAvailable: boolean
   revealBudget: (budget: number) => void
   expandWindow: (beforePrepend?: () => void) => void | Promise<boolean>
@@ -122,10 +123,16 @@ export function useTimelineReveal(options: TimelineRevealOptions) {
                 : state.groups.findIndex(group => group.id === id)
 
             if (index >= 0) {
-              const budget = state.groups.slice(index).reduce((sum, group) => sum + group.weight, 0) + 1
+              const plan = planPromptJumpMount({
+                hiddenCount: state.hiddenCount,
+                paneBudget: state.paneBudget,
+                renderBudget: state.renderBudget,
+                targetIndex: index,
+                weights: state.groups.map(group => group.weight)
+              })
 
-              if (budget > state.renderBudget) {
-                state.revealBudget(budget)
+              if (plan.kind === 'mount') {
+                state.revealBudget(plan.budget)
               }
             }
 

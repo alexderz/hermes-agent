@@ -76,7 +76,7 @@ export interface UsePromptJumpArgs {
   onLandingResultRef?: RefObject<(messageId: string | null) => void>
   paneVisible: boolean
   requestLanding: (intent: PromptJumpLandingIntent) => void
-  revealHidden: (messageId: string) => boolean
+  revealHidden: (messageId: string) => boolean | 'history'
   scrollRef: RefObject<HTMLElement | null>
   sessionId: string | null
   sessionKey: string | null
@@ -269,10 +269,11 @@ export function usePromptJump({
   topPillMode
 }: UsePromptJumpArgs) {
   const messages = useAuiState(state => state.thread.messages) as unknown as JumpMessage[]
-  const { expandWindow, olderAvailable } = useTranscriptWindow()
+  const { expandWindow, olderAvailable, revealRow } = useTranscriptWindow()
   const view = useSessionView()
   const messagesRef = useRef(messages)
   const expandWindowRef = useRef(expandWindow)
+  const revealRowRef = useRef(revealRow)
   const propsRef = useRef({ armLanding, clearLanding, hud, olderAvailable, paneVisible, requestLanding, revealHidden, sessionId, topPillMode })
   const onHoldChangeRef = useRef(onHoldChange)
   const storedIdRef = useRef<string | null>(null)
@@ -293,6 +294,7 @@ export function usePromptJump({
   const storedId = useStore(view.$storedId)
   messagesRef.current = messages
   expandWindowRef.current = expandWindow
+  revealRowRef.current = revealRow
   storedIdRef.current = storedId
 
   if (humansRef) {
@@ -727,12 +729,42 @@ export function usePromptJump({
       }
     }
 
-    if (targetId && !targetId.startsWith('history:') && publisher.revealHidden(targetId)) {
-      phaseRef.current = 'loading'
-      publish({ ...entry, phase: 'loading' })
-      requestLandingTracked({ kind: 'message', messageId: targetId })
+    if (targetId && !targetId.startsWith('history:')) {
+      const revealed = publisher.revealHidden(targetId)
 
-      return
+      if (revealed === true) {
+        phaseRef.current = 'loading'
+        publish({ ...entry, phase: 'loading' })
+        requestLandingTracked({ kind: 'message', messageId: targetId })
+
+        return
+      }
+
+      if (revealed === 'history') {
+        const message = messagesRef.current.find(item => item.id === targetId)
+        const rowId = message ? rowIdOf(message) : undefined
+
+        if (rowId) {
+          phaseRef.current = 'loading'
+          publish({ ...entry, phase: 'loading' })
+          void revealRowRef.current(rowId, signal).then(landedId => {
+            if (signal.aborted || token !== generationRef.current) {
+              return
+            }
+
+            if (landedId) {
+              requestLandingTracked({ kind: 'message', messageId: landedId })
+
+              return
+            }
+
+            phaseRef.current = 'idle'
+            publish({ ...entry, phase: 'idle' })
+          })
+
+          return
+        }
+      }
     }
 
     phaseRef.current = 'loading'

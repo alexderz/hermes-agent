@@ -55,7 +55,7 @@ import { readPromptOuterTop } from './prompt-jump-geometry'
 import { PromptJumpPill } from './prompt-jump-pill'
 import { responseMessageRole, ResponseMessages } from './response-group'
 import { holdSessionSwitching } from './session-switching'
-import { resolveShowEarlierAction, shouldAutoShowEarlier, useTranscriptWindow } from './transcript-window'
+import { planPromptJumpMount, resolveShowEarlierAction, shouldAutoShowEarlier, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import {
   applyPromptJumpLanding,
@@ -607,7 +607,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     [scrollRef, scrollToBottom]
   )
 
-  const { olderAvailable, expandWindow, isHistorical, returnToLatest, retractWindow } = useTranscriptWindow()
+  const { olderAvailable, expandWindow, isHistorical, returnToLatest, retractWindow, revealRow } = useTranscriptWindow()
 
   useEffect(() => {
     $mountedTranscriptPanes.set($mountedTranscriptPanes.get() + 1)
@@ -1618,6 +1618,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     groups: weightedGroups,
     hiddenCount,
     renderBudget,
+    paneBudget,
     olderAvailable,
     expandWindow,
     sessionKey,
@@ -1734,16 +1735,27 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
       const index = groups.findIndex(group => group.id === messageId)
 
-      if (index < 0 || index >= hiddenCount) {
+      const plan = planPromptJumpMount({
+        hiddenCount,
+        paneBudget,
+        renderBudget,
+        targetIndex: index,
+        weights: weightedGroups.map(group => group.weight)
+      })
+
+      if (plan.kind === 'history') {
+        return 'history'
+      }
+
+      if (plan.kind !== 'mount') {
         return false
       }
 
-      const needed = weightedGroups.slice(index).reduce((sum, group) => sum + group.weight, 0)
-      setRenderBudget(budget => Math.max(budget, needed))
+      setRenderBudget(budget => Math.max(budget, plan.budget))
 
       return true
     },
-    [groups, hiddenCount, scrollRef, weightedGroups]
+    [groups, hiddenCount, paneBudget, renderBudget, scrollRef, weightedGroups]
   )
 
   usePromptJump({
@@ -1807,19 +1819,32 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         const page = landingPageRef.current
         const index = page.groups.findIndex(group => group.id === messageId)
         const hidden = index >= 0 && index < page.hiddenCount
-        // Turns above this prompt are still virtualized. Mount them before
-        // landing, or this prompt is the first mounted human and Show earlier
-        // lengthens its band.
-        const predecessorsHidden = index > 0 && page.hiddenCount > 0 && page.hiddenCount <= index
+        // One preceding group is enough when this prompt would be the first
+        // mounted human. Mounting every hidden predecessor inflates the DOM.
+        const onCut = index > 0 && page.hiddenCount > 0 && index === page.hiddenCount
         const measurable = readPromptOuterTop(el, messageId) != null
 
-        if (hidden || predecessorsHidden || !measurable) {
+        if (hidden || onCut || !measurable) {
           holdRestore = true
 
-          if (hidden || predecessorsHidden) {
-            const from = predecessorsHidden ? 0 : index
-            const needed = page.weightedGroups.slice(from).reduce((sum, group) => sum + group.weight, 0)
-            setRenderBudget(budget => Math.max(budget, needed))
+          if (hidden || onCut || index < 0) {
+            const plan = planPromptJumpMount({
+              hiddenCount: page.hiddenCount,
+              paneBudget,
+              renderBudget,
+              targetIndex: index,
+              weights: page.weightedGroups.map(group => group.weight)
+            })
+
+            if (plan.kind === 'mount') {
+              setRenderBudget(budget => Math.max(budget, plan.budget))
+            } else if (plan.kind === 'history') {
+              const rowId = promptHumansRef.current.find(human => human.id === messageId)?.rowId
+
+              if (rowId) {
+                void revealRow(rowId, new AbortController().signal)
+              }
+            }
           }
         } else if (applyPromptJumpLanding(el, messageId)) {
           landingIntentRef.current = null
@@ -1870,7 +1895,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       loadSettledRef.current = true
     }
     // renderBudget covers DOM pages; groups.length covers store-window expands.
-  }, [scrollRef, renderBudget, structuralSignature, paneVisible])
+  }, [scrollRef, renderBudget, paneBudget, revealRow, structuralSignature, paneVisible])
 
   // Regrow toward a parked reading offset through the existing paging path.
   // Keep its target intact until reachable; exhaustion releases it at the

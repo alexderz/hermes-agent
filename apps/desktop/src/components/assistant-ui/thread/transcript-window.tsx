@@ -102,3 +102,48 @@ export function shouldAutoShowEarlier({
   // A wheel at the clamped top is intent only when it points up.
   return wheelDeltaY === undefined || wheelDeltaY < 0
 }
+
+export type PromptJumpMountPlan = { kind: 'ready' } | { kind: 'mount'; budget: number } | { kind: 'history' }
+
+/**
+ * Nearby hops may mount one extra pane. A jump whose target is farther than
+ * that belongs on a bounded history page, not a render budget that mounts
+ * every row from the target to the tail.
+ */
+export function planPromptJumpMount(input: {
+  hiddenCount: number
+  paneBudget: number
+  renderBudget: number
+  targetIndex: number
+  weights: readonly number[]
+}): PromptJumpMountPlan {
+  const { hiddenCount, paneBudget, renderBudget, targetIndex, weights } = input
+
+  if (targetIndex < 0 || targetIndex >= weights.length) {
+    return { kind: 'history' }
+  }
+
+  const hidden = targetIndex < hiddenCount
+  const needsPredecessor = hiddenCount > 0 && targetIndex === hiddenCount && targetIndex > 0
+
+  if (!hidden && !needsPredecessor) {
+    return { kind: 'ready' }
+  }
+
+  const from = hidden ? targetIndex : targetIndex - 1
+  let needed = 0
+
+  for (let index = from; index < weights.length; index += 1) {
+    needed += weights[index] ?? 0
+  }
+
+  if (needed <= renderBudget) {
+    return { kind: 'ready' }
+  }
+
+  if (needed <= renderBudget + Math.max(1, paneBudget)) {
+    return { kind: 'mount', budget: needed }
+  }
+
+  return { kind: 'history' }
+}
