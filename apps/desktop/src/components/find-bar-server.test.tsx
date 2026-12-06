@@ -74,4 +74,53 @@ describe('FindBar server search', () => {
     expect(jump).toHaveBeenCalledWith(9, expect.any(AbortSignal))
     expect(document.body.textContent).toContain('2 / 2')
   })
+
+  it('aborts an in-flight search when the bar closes and never jumps the late result', async () => {
+    let signal: AbortSignal | undefined
+    let resolveSearch: (value: unknown) => void = () => undefined
+    search.mockImplementation((_id: string, _query: string, options: { signal?: AbortSignal }) => {
+      signal = options.signal
+
+      return new Promise(resolve => {
+        resolveSearch = resolve
+      })
+    })
+    renderBar()
+    await act(async () => {
+      openFindBar()
+    })
+    fireEvent.change(document.querySelector('input')!, { target: { value: 'beacon' } })
+    await vi.advanceTimersByTimeAsync(250)
+    await waitFor(() => expect(search).toHaveBeenCalled())
+    await act(async () => {
+      closeFindBar()
+    })
+    expect(signal?.aborted).toBe(true)
+    await act(async () => {
+      resolveSearch({
+        results: [{ row_id: 4, role: 'user', snippet: 'late', timestamp: 1 }],
+        total: 1,
+        has_more: false
+      })
+    })
+    expect(jump).not.toHaveBeenCalled()
+  })
+
+  it('shows the full total when the page is shorter and stays inside a 344px screen', async () => {
+    search.mockResolvedValue({
+      results: [{ row_id: 4, role: 'user', snippet: 'a very long snippet that must not push the bar off a narrow screen', timestamp: 1 }],
+      total: 80,
+      has_more: true
+    })
+    renderBar()
+    await act(async () => {
+      openFindBar()
+    })
+    fireEvent.change(document.querySelector('input')!, { target: { value: 'beacon' } })
+    await vi.advanceTimersByTimeAsync(250)
+    await waitFor(() => expect(document.body.textContent).toContain('1 / 80'))
+    const bar = document.querySelector('[role="search"]')
+    expect(bar?.className).toContain('max-w-[calc(100vw-1.5rem)]')
+    expect(document.querySelector('[aria-label="Tools"]')?.className).toContain('min-h-8')
+  })
 })

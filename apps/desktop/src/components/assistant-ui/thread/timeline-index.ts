@@ -29,8 +29,8 @@ export const cachedTimelineIndex = (key: string) => cache.get(key)
  * One bounded metadata page per request; never fetch tool or assistant bodies.
  * A complete index is final only up to the turns that existed when it was
  * read: `beyondRowId` names a prompt the caller has seen (the live tail's
- * newest, a jump anchor), and a complete index that does not reach it pages
- * forward from its own cursor instead of answering from the cache.
+ * newest, a jump anchor). A newer anchor refreshes the latest page with no
+ * cursor. `before_row_id` walks only older than the cached minimum.
  */
 export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?: number): Promise<TimelineIndex> {
   const key = timelineIndexKey(id, scope)
@@ -65,7 +65,19 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
     query.set('profile', route.profile)
   }
 
-  if (previous?.cursor !== undefined) {
+  const cachedMax = previous?.entries.reduce((max, entry) => Math.max(max, entry.rowId ?? 0), 0) ?? 0
+  const cachedMin = previous?.entries.reduce(
+    (min, entry) => (entry.rowId !== undefined ? Math.min(min, entry.rowId) : min),
+    Number.POSITIVE_INFINITY
+  ) ?? Number.POSITIVE_INFINITY
+  const refreshHead = Boolean(previous && beyondRowId !== undefined && beyondRowId > cachedMax)
+  const walkOlder = Boolean(
+    previous?.cursor !== undefined &&
+    !refreshHead &&
+    (beyondRowId === undefined ? !previous.complete : beyondRowId < cachedMin)
+  )
+
+  if (walkOlder && previous?.cursor !== undefined) {
     query.set('before_row_id', String(previous.cursor))
   }
 
@@ -81,10 +93,12 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
         merged.set(entry.row_id, { id: `history:${entry.row_id}`, rowId: entry.row_id, preview: entry.preview })
       }
 
+      const overlap = Boolean(previous?.entries.some(entry => page.entries.some(hit => hit.row_id === entry.rowId)))
+      const keptHead = refreshHead && Boolean(previous?.complete) && overlap
       const value = {
         entries: [...merged.values()].sort((a, b) => (a.rowId ?? 0) - (b.rowId ?? 0)),
-        complete: !page.pagination.has_more,
-        cursor: page.pagination.next_cursor ?? previous?.cursor,
+        complete: keptHead || !page.pagination.has_more,
+        cursor: keptHead ? previous?.cursor : (page.pagination.next_cursor ?? previous?.cursor),
         expires: Date.now() + TTL
       }
 

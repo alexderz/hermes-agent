@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
@@ -51,6 +51,18 @@ export function PromptJumpPill({ held = false, hud, paneVisible, sessionId, topP
   const blocked = held || loading
 
   const suppressClick = useRef(false)
+
+  // eslint-disable-next-line no-restricted-syntax -- cancels a pointer timer, not an atom mirror
+  useEffect(() => {
+    return () => {
+      if (holdTimer.current != null) {
+        window.clearTimeout(holdTimer.current)
+        holdTimer.current = null
+      }
+
+      holdOrigin.current = null
+    }
+  }, [sessionId])
 
   const cancelHold = () => {
     if (holdTimer.current != null) {

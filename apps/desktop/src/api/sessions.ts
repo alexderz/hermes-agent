@@ -477,8 +477,11 @@ export interface SessionTranscriptSearchResponse {
 export function searchSessionTranscript(
   id: string,
   query: string,
-  options: { includeTools?: boolean; limit?: number; offset?: number; profile?: ProfileScope } = {}
+  options: { includeTools?: boolean; limit?: number; offset?: number; profile?: ProfileScope; signal?: AbortSignal } = {}
 ): Promise<SessionTranscriptSearchResponse> {
+  if (options.signal?.aborted) {
+    return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'))
+  }
   const sessionScope = { ...sessionScoped(options.profile), ...sessionReadOwnerPin(id, options.profile) }
   const params = new URLSearchParams({ q: query })
 

@@ -6,6 +6,7 @@ import { cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { triggerHaptic } from '@/lib/haptics'
+import { $outlineSessionId } from '@/store/outline-sheet'
 import { $promptJumpBySession, onPromptJumpRequest, type PromptJumpEntry } from '@/store/prompt-jump'
 import { $hideThreadTimeline } from '@/store/thread-timeline'
 
@@ -149,6 +150,25 @@ describe('PromptJumpPill', () => {
     view.rerender(<PromptJumpPill hud={false} paneVisible sessionId="session-1" topPillMode />)
     expect(button()?.textContent).toContain('Check the clamp')
     expect(button()?.getAttribute('aria-label')).toBe('Jump up to prompt: Check the clamp')
+  })
+
+  it('cancels a long-press when the session changes or the pill unmounts', () => {
+    vi.useFakeTimers()
+    $outlineSessionId.set(null)
+    const view = renderPill()
+    const button = view.container.querySelector<HTMLButtonElement>('[data-edge="top"]')!
+
+    fireEvent.pointerDown(button, { clientX: 4, clientY: 4 })
+    view.rerender(<PromptJumpPill hud={false} paneVisible sessionId="session-2" topPillMode />)
+    vi.advanceTimersByTime(500)
+    expect($outlineSessionId.get()).toBeNull()
+
+    view.rerender(<PromptJumpPill hud={false} paneVisible sessionId="session-1" topPillMode />)
+    fireEvent.pointerDown(view.container.querySelector<HTMLButtonElement>('[data-edge="top"]')!, { clientX: 4, clientY: 4 })
+    view.unmount()
+    vi.advanceTimersByTime(500)
+    expect($outlineSessionId.get()).toBeNull()
+    vi.useRealTimers()
   })
 
   it('ships Variant B caps and top-edge motion only when the reader allows motion', () => {

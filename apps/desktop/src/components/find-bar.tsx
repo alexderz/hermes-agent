@@ -48,9 +48,11 @@ export function FindBar() {
   const sessionId = routeSessionId(pathname)
   const [includeTools, setIncludeTools] = useState(false)
   const [hits, setHits] = useState<SessionTranscriptHit[]>([])
+  const [hitTotal, setHitTotal] = useState(0)
   const [activeIndex, setActiveIndex] = useState(0)
   const [serverUnavailable, setServerUnavailable] = useState(false)
   const searchGeneration = useRef(0)
+  const flight = useRef<AbortController | null>(null)
   const serverMode = Boolean(sessionId) && !serverUnavailable
 
   // Navigating away (opening another session, a settings page, …) closes the
@@ -238,38 +240,47 @@ export function FindBar() {
     setActiveIndex(0)
   }, [sessionId])
 
+  // eslint-disable-next-line no-restricted-syntax -- abort the in-flight transcript search, not an atom mirror
   useEffect(() => {
     if (!active || !serverMode || !sessionId) {
       return undefined
     }
 
     const generation = ++searchGeneration.current
+    const controller = new AbortController()
+    flight.current?.abort()
+    flight.current = controller
     const query = localQuery.trim()
 
     if (!query) {
       setHits([])
+      setHitTotal(0)
       setActiveIndex(0)
 
-      return undefined
+      return () => {
+        controller.abort()
+        searchGeneration.current += 1
+      }
     }
 
     const timer = window.setTimeout(() => {
-      void searchSessionTranscript(sessionId, query, { includeTools, limit: 50 })
+      void searchSessionTranscript(sessionId, query, { includeTools, limit: 50, signal: controller.signal })
         .then(page => {
-          if (searchGeneration.current !== generation) {
+          if (controller.signal.aborted || searchGeneration.current !== generation) {
             return
           }
 
           setHits(page.results)
+          setHitTotal(page.total)
           setActiveIndex(0)
           const first = page.results[0]
 
           if (first) {
-            void jumpToTranscriptRow(first.row_id, new AbortController().signal)
+            void jumpToTranscriptRow(first.row_id, controller.signal)
           }
         })
         .catch((error: unknown) => {
-          if (searchGeneration.current !== generation) {
+          if (controller.signal.aborted || searchGeneration.current !== generation) {
             return
           }
 
@@ -284,14 +295,21 @@ export function FindBar() {
         })
     }, 200)
 
-    return () => window.clearTimeout(timer)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+      searchGeneration.current += 1
+    }
   }, [active, includeTools, localQuery, serverMode, sessionId])
 
   const stepHit = (forward: boolean) => {
     if (serverMode && hits.length) {
       const next = (activeIndex + (forward ? 1 : -1) + hits.length) % hits.length
       setActiveIndex(next)
-      void jumpToTranscriptRow(hits[next].row_id, new AbortController().signal)
+      flight.current?.abort()
+      const controller = new AbortController()
+      flight.current = controller
+      void jumpToTranscriptRow(hits[next].row_id, controller.signal)
 
       return
     }
@@ -373,7 +391,7 @@ export function FindBar() {
   }
 
   const matchLabel = serverMode
-    ? (hits.length ? `${activeIndex + 1} / ${hits.length}` : localQuery ? '0 / 0' : '')
+    ? (hits.length ? `${activeIndex + 1} / ${hitTotal > hits.length ? hitTotal : hits.length}` : localQuery ? '0 / 0' : '')
     : formatMatchLabel(query, matchOrdinal, matchCount)
 
   const activeHit = serverMode ? hits[activeIndex] : undefined
@@ -389,8 +407,8 @@ export function FindBar() {
         // floating-hud.ts / notifications.tsx) — a 0px fallback parks the bar
         // inside the titlebar strip, underneath the native min/max/close
         // window-controls overlay on Windows/Linux.
-        'pointer-events-auto fixed right-4 top-[calc(var(--titlebar-height,34px)+0.5rem)] z-50',
-        'flex items-center gap-2 rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-surface-background) px-2 py-1.5 shadow-md'
+        'pointer-events-auto fixed right-3 top-[calc(var(--titlebar-height,34px)+0.5rem)] z-50',
+        'flex max-w-[calc(100vw-1.5rem)] flex-wrap items-center gap-2 overflow-hidden rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-surface-background) px-2 py-1.5 shadow-md'
       )}
       role="search"
       style={barStyle}
@@ -398,7 +416,7 @@ export function FindBar() {
       <input
         aria-label={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
         autoComplete="off"
-        className="h-6 w-40 bg-transparent text-xs text-(--ui-text-primary) placeholder:text-(--ui-text-tertiary) focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        className="h-6 w-40 max-w-full min-w-0 bg-transparent text-xs text-(--ui-text-primary) placeholder:text-(--ui-text-tertiary) focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         onChange={onInput}
         onKeyDown={onKeyDown}
         placeholder={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
@@ -412,7 +430,7 @@ export function FindBar() {
           aria-label={t.assistant.thread.tools}
           aria-pressed={includeTools}
           className={cn(
-            'min-h-7 rounded-full border px-2 text-[0.6875rem]',
+            'min-h-8 rounded-full border px-2.5 text-[0.6875rem]',
             includeTools
               ? 'border-(--ui-stroke-secondary) bg-(--ui-control-hover-background) text-(--ui-text-primary)'
               : 'border-(--ui-stroke-tertiary) text-(--ui-text-tertiary)'
@@ -457,7 +475,7 @@ export function FindBar() {
       </Tip>
 
       {activeHit?.snippet ? (
-        <span className="max-w-40 truncate text-[0.6875rem] text-(--ui-text-tertiary)">{activeHit.snippet}</span>
+        <span className="basis-full truncate text-[0.6875rem] text-(--ui-text-tertiary)">{activeHit.snippet}</span>
       ) : null}
 
       <button

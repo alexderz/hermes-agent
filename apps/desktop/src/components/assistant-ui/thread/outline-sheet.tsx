@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { capabilityScoped, hermesApi, type ProfileScope, sessionReadOwnerPin } from '@/api/client'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -116,11 +116,18 @@ export function OutlineSheet({
   const { t } = useI18n()
   const [pages, setPages] = useState<OutlinePage[]>([])
   const [loading, setLoading] = useState(false)
+  const generation = useRef(0)
+  const flight = useRef<AbortController | null>(null)
   const labels = { today: t.assistant.thread.dayToday, yesterday: t.assistant.thread.dayYesterday }
   const merged = useMemo(() => mergeOutline(pages), [pages])
   const groups = useMemo(() => groupOutlineByDay(merged.entries, new Date(), labels), [labels, merged.entries])
 
   const load = useCallback(async (before?: number) => {
+    flight.current?.abort()
+    const controller = new AbortController()
+    flight.current = controller
+    const gen = ++generation.current
+    const requested = sessionId
     setLoading(true)
 
     const route = {
@@ -138,19 +145,40 @@ export function OutlineSheet({
         path: `/api/sessions/${encodeURIComponent(sessionId)}/timeline?${query}${route.profile ? `&profile=${encodeURIComponent(route.profile)}` : ''}`
       })
 
+      if (controller.signal.aborted || gen !== generation.current || requested !== sessionId) {
+        return
+      }
+
       setPages(current => before ? [...current, page] : [page])
     } finally {
-      setLoading(false)
+      if (gen === generation.current) {
+        setLoading(false)
+      }
     }
   }, [scope, sessionId])
 
+  // eslint-disable-next-line no-restricted-syntax -- request generation, not an atom mirror
+  useEffect(() => {
+    setPages([])
+    generation.current += 1
+    flight.current?.abort()
+  }, [sessionId])
+
+  // eslint-disable-next-line no-restricted-syntax -- abort the in-flight outline read on close
   useEffect(() => {
     if (!open) {
-      return
+      generation.current += 1
+      flight.current?.abort()
+
+      return undefined
     }
 
-    setPages([])
     void load()
+
+    return () => {
+      generation.current += 1
+      flight.current?.abort()
+    }
   }, [load, open])
 
   const jump = (rowId: number) => {

@@ -128,4 +128,28 @@ describe('timeline metadata index', () => {
     expect(index?.entries.some(entry => entry.rowId === 400)).toBe(true)
     expect(index?.entries.at(-1)?.rowId).toBe(1355)
   })
+
+  it('refreshes the newest page when a live prompt is newer than the cached head', async () => {
+    api
+      .mockResolvedValueOnce({
+        entries: [
+          { row_id: 20, preview: 'Prompt 20' },
+          { row_id: 10, preview: 'Prompt 10' }
+        ],
+        pagination: { next_cursor: 10, has_more: true }
+      })
+      .mockResolvedValueOnce({
+        entries: [
+          { row_id: 30, preview: 'Prompt 30' },
+          { row_id: 20, preview: 'Prompt 20' }
+        ],
+        pagination: { next_cursor: 20, has_more: true }
+      })
+    const { fetchTimelineIndex } = await import('./timeline-index')
+    await fetchTimelineIndex('growing', 'default')
+    const refreshed = await fetchTimelineIndex('growing', 'default', 30)
+    expect(api.mock.calls[1][0].path).toContain('order=latest')
+    expect(api.mock.calls[1][0].path).not.toContain('before_row_id')
+    expect(refreshed.entries.map(entry => entry.rowId)).toEqual([10, 20, 30])
+  })
 })

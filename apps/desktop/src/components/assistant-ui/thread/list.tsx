@@ -325,7 +325,7 @@ export function buildGroups(signature: string): MessageGroup[] {
     const indices = [message.index]
     let weight = message.weight
 
-    while (i + 1 < messages.length && messages[i + 1].role !== 'user') {
+    while (i + 1 < messages.length && messages[i + 1].role !== 'user' && messages[i + 1].role !== 'compaction') {
       weight += messages[++i].weight
       indices.push(messages[i].index)
     }
@@ -630,7 +630,13 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const markerSignature = markers.map(marker => `${marker.day ?? ''}:${marker.compaction ? 1 : 0}:${marker.rowId ?? ''}`).join('|')
 
   const structuralSignature = useAuiState(s =>
-    s.thread.messages.map((message, index) => `${index}:${message.id}:${responseMessageRole(message)}`).join('\n')
+    s.thread.messages
+      .map((message, index) => {
+        const role = message.metadata?.custom?.compaction ? 'compaction' : responseMessageRole(message)
+
+        return `${index}:${message.id}:${role}`
+      })
+      .join('\n')
   )
 
   const weightSignature = useAuiState(s =>

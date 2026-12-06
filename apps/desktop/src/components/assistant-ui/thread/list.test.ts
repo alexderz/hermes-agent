@@ -176,6 +176,24 @@ describe('buildGroups', () => {
     ])
   })
 
+  it('breaks a turn before a compaction marker so the marker is its own row', () => {
+    const groups = buildGroups(
+      signature([
+        ['u1', 'user', 1],
+        ['a1', 'assistant', 2],
+        ['c1', 'compaction', 1],
+        ['u2', 'user', 1],
+        ['a2', 'assistant', 2]
+      ])
+    )
+
+    expect(groups).toEqual([
+      { id: 'u1', indices: [0, 1], kind: 'turn', weight: 3 },
+      { id: 'c1', index: 2, kind: 'standalone', weight: 1 },
+      { id: 'u2', indices: [3, 4], kind: 'turn', weight: 3 }
+    ])
+  })
+
   it('defaults a missing/zero weight to 1', () => {
     const groups = buildGroups('0:a:assistant:0')
 
