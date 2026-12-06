@@ -946,7 +946,8 @@ async def get_session_messages_around(
 
     def _read(store):
         sid = _timeline_session_id(store, session_id, owner)
-        page = store.messages.read_prompt_page(sid, row_id, limit=limit)
+        page = store.messages.read_prompt_page(
+            sid, row_id, limit=limit, include_compaction_markers=include_compaction_markers)
         if page is None:
             raise HTTPException(status_code=404, detail="Prompt not found")
         return {"session_id": sid, "profile": owner,

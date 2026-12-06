@@ -113,3 +113,36 @@ def test_include_compactions_and_message_markers_are_opt_in(timeline_client):
     assert any(row.get("display_kind") == "compaction" or row.get("display_content") == "live ask" for row in around["messages"])
     untouched = client.get(f"/api/sessions/{sid}/messages/around", params={"row_id": anchor}).json()
     assert not any(row.get("display_kind") == "compaction" for row in untouched["messages"])
+
+
+def test_around_accepts_a_compaction_anchor_only_when_markers_are_requested(timeline_client):
+    from agent.context_compressor import SUMMARY_PREFIX, _LEAN_RECOVERY_HEADING, _LEAN_USER_MESSAGES_HEADING
+
+    db, client = timeline_client
+    sid = "long"
+    _append(db, sid, [
+        {"role": "user", "content": "old ask", "timestamp": 10},
+        {"role": "assistant", "content": "old answer", "timestamp": 11},
+    ])
+    summary = (
+        SUMMARY_PREFIX + "reader summary of the beacon\n\n"
+        + _LEAN_USER_MESSAGES_HEADING + "\n> old ask\n\n"
+        + _LEAN_RECOVERY_HEADING + "\nThe 2 compacted message(s) remain fully preserved in session history."
+    )
+    _compact(db, sid, [{"role": "user", "content": summary, "_compressed_summary": True, "timestamp": 12}])
+    marked = client.get(
+        f"/api/sessions/{sid}/timeline", params={"include_compactions": True, "order": "latest"}
+    ).json()
+    boundary = next(mark for mark in marked["compactions"] if "reader summary" in mark["preview"])
+
+    hidden = client.get(f"/api/sessions/{sid}/messages/around", params={"row_id": boundary["row_id"]})
+    assert hidden.status_code == 404
+
+    shown = client.get(f"/api/sessions/{sid}/messages/around", params={
+        "row_id": boundary["row_id"], "include_compaction_markers": True,
+    })
+    assert shown.status_code == 200
+    markers = [row for row in shown.json()["messages"] if row.get("display_kind") == "compaction"]
+    assert markers
+    assert markers[0]["id"] == boundary["row_id"]
+    assert "reader summary" in markers[0]["display_content"]

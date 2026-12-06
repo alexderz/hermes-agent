@@ -101,7 +101,19 @@ def _register_functions(db, conn):
                          deterministic=True)
 
 
-def get_session_messages_around(db, session_id, row_id, *, limit=120):
+def _is_compaction_anchor(content, display_kind, summary, display_metadata) -> bool:
+    from session_rules.turns import is_compaction_summary_message
+
+    return is_compaction_summary_message({
+        "role": "user",
+        "content": _decode_content(content),
+        "display_kind": display_kind,
+        "_compressed_summary": bool(summary),
+        "display_metadata": _decode_display_metadata(display_metadata),
+    })
+
+
+def get_session_messages_around(db, session_id, row_id, *, limit=120, include_compaction_markers=False):
     """Read at most *limit* display rows starting at an exact human prompt.
 
     Existence probes/counts contain ids only. Full payloads are fetched only for
@@ -114,7 +126,10 @@ def get_session_messages_around(db, session_id, row_id, *, limit=120):
             "WHERE session_id = ? AND id = ? AND role = 'user' AND (active = 1 OR compacted = 1)",
             (session_id, row_id),
         ).fetchone()
-        if anchor is None or not _prompt_preview(db, *anchor):
+        if anchor is None or not (
+            _prompt_preview(db, *anchor)
+            or (include_compaction_markers and _is_compaction_anchor(*anchor))
+        ):
             return None
         sql = _display_rows_sql(conn, session_id)
         params = {"sid": session_id, "row_id": row_id, "limit": limit}

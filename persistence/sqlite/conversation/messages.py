@@ -601,10 +601,12 @@ class SQLiteMessageRepository:
                 holder, session_id, limit=limit, after_row_id=after_row_id, order=order,
                 before_row_id=before_row_id, include_compactions=include_compactions)
 
-    def read_prompt_page(self, session_id: SessionId, row_id: MessageId, *, limit: int = 120) -> Optional[PromptPage]:
+    def read_prompt_page(self, session_id: SessionId, row_id: MessageId, *, limit: int = 120,
+                         include_compaction_markers: bool = False) -> Optional[PromptPage]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            result = timeline.get_session_messages_around(holder, session_id, row_id, limit=limit)
+            result = timeline.get_session_messages_around(
+                holder, session_id, row_id, limit=limit, include_compaction_markers=include_compaction_markers)
         if result is None:
             return None
         page = result["pagination"]
