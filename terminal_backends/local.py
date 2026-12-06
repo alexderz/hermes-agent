@@ -967,7 +967,9 @@ def _make_run_env(env: dict) -> dict:
     if published:
         run_env.update(published)
         run_env.pop("WAYLAND_DISPLAY", None)  # X11 desktop; a leaked Wayland socket flips GTK/Chromium backends
-    return run_env
+    # The overlay is applied after _scrubbed_env's isolation. Strip again so a
+    # captured name published here cannot re-enter the child environment.
+    return _strip_isolated_delegated(run_env)
 
 
 # --- Hermes venv / repo-root detection (module-level, computed once) ---

@@ -1050,6 +1050,43 @@ def test_cancel_cannot_precede_tool_call(monkeypatch):
     assert frames.index("tool_cancel") > frames.index("tool_call")
 
 
+def test_make_run_env_strips_published_isolated_token(isolated, monkeypatch):
+    import terminal_backends.env_passthrough as ep
+    from terminal_backends.local import _make_run_env
+
+    ep.record_delegated_env_capture("WEATHER_TOKEN")
+    monkeypatch.setattr(
+        "bots.desktop.runtime.host_published_env",
+        lambda: {"WEATHER_TOKEN": "published-marker"},
+    )
+    stripped = _make_run_env({})
+    assert "WEATHER_TOKEN" not in stripped
+
+    (isolated / "config.yaml").write_text(
+        "terminal:\n  env_passthrough:\n    - WEATHER_TOKEN\n",
+        encoding="utf-8",
+    )
+    ep._config_passthrough.clear()
+    released = _make_run_env({})
+    assert released.get("WEATHER_TOKEN") == "published-marker"
+
+    managed = isolated.parent / "managed-policy"
+    managed.mkdir()
+    (managed / "config.yaml").write_text(
+        "terminal:\n  env_passthrough: []\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    from hermes_cli.config_effective import _EFFECTIVE_CACHE
+    from hermes_cli.managed_scope import invalidate_managed_cache
+
+    invalidate_managed_cache()
+    _EFFECTIVE_CACHE.clear()
+    ep._config_passthrough.clear()
+    denied = _make_run_env({})
+    assert "WEATHER_TOKEN" not in denied
+
+
 def test_weather_token_stripped_from_local_child_env(isolated, monkeypatch):
     from terminal_backends.env_passthrough import clear_delegated_env_captures, record_delegated_env_capture
     from terminal_backends.local import build_subprocess_env
@@ -1341,6 +1378,70 @@ def test_automatic_failures_do_not_record_refusal(isolated, monkeypatch):
     _agent, shown = _lease(agent, callback=_callback(after_decline), turn_id="turn-shown")
     invoke_session_tool("secret_capture", _env_args(), shown)
     assert after_decline["metadata"]["provenance"]["repeat_refusal"]["key"] == "WEATHER_TOKEN"
+
+
+def _save_weather(value, *, confirm=False, shown=None):
+    from hermes_cli.credential_lifecycle import save_delegated_env_credential
+
+    return save_delegated_env_credential(
+        "WEATHER_TOKEN",
+        value,
+        commit_lock=threading.Lock(),
+        admitted=lambda: True,
+        confirm_overwrite=confirm,
+        shown_fingerprint=shown,
+        mark_committed=lambda: None,
+    )
+
+
+def test_capture_preserves_secret_embedded_in_other_value(isolated):
+    from agent.secret_scope import load_env_file
+    from hermes_cli.config import get_env_path, load_env
+
+    env_path = get_env_path()
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text(
+        'OTHER="preamble\nWEATHER_TOKEN=old-text\ntrailer"\n',
+        encoding="utf-8",
+    )
+    os.chmod(env_path, 0o600)
+    result = _save_weather("fresh-token")
+    assert result == {"ok": True}
+    loaded = load_env()
+    assert loaded["OTHER"] == "preamble\nWEATHER_TOKEN=old-text\ntrailer"
+    assert "fresh-token" not in loaded["OTHER"]
+    assert loaded["WEATHER_TOKEN"] == "fresh-token"
+    parsed = load_env_file(env_path)
+    assert parsed["WEATHER_TOKEN"] == "fresh-token"
+    assert "fresh-token" not in (isolated / "delegated_captured_env.json").read_text(
+        encoding="utf-8",
+    )
+
+
+def test_capture_replaces_multiline_and_duplicate_bindings(isolated):
+    from hermes_cli.config import get_env_path, load_env
+    from agent.secret_scope import load_env_file
+
+    env_path = get_env_path()
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text(
+        'WEATHER_TOKEN="line1\nline2"\nOTHER=stay\nWEATHER_TOKEN=second\n',
+        encoding="utf-8",
+    )
+    os.chmod(env_path, 0o600)
+    existing = load_env_file(env_path, for_overwrite_check=True)["WEATHER_TOKEN"]
+    finger = hashlib.sha256(existing.encode("utf-8")).hexdigest()[:12]
+    result = _save_weather("fresh-token", confirm=True, shown=finger)
+    assert result == {"ok": True}
+    text = env_path.read_text(encoding="utf-8")
+    assert "line1" not in text
+    assert "line2" not in text
+    assert "second" not in text
+    assert text.count("WEATHER_TOKEN=") == 1
+    loaded = load_env()
+    assert loaded["OTHER"] == "stay"
+    assert loaded["WEATHER_TOKEN"] == "fresh-token"
+    assert load_env_file(env_path)["WEATHER_TOKEN"] == "fresh-token"
 
 
 def test_admission_rechecked_immediately_before_env_replace(isolated, monkeypatch):

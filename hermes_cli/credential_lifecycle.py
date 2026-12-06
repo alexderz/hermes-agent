@@ -309,22 +309,65 @@ class _IsolationNotPersisted(Exception):
     """The isolation marker could not be written. ``.env`` must not change."""
 
 
+def _binding_is_target(binding_key, key, defines) -> bool:
+    """True when the dotenv parser's key is the assignment being replaced."""
+    if not isinstance(binding_key, str) or not binding_key:
+        return False
+    if binding_key == key:
+        return True
+    return bool(defines(f"{binding_key}=", key))
+
+
+def _bindings_with_replacement(env_path, key, new_binding, defines) -> list[str]:
+    """Parser bindings with every ``key`` assignment replaced by one single-line binding.
+
+    Unrelated bindings are copied from ``binding.original.string``, so a quoted
+    value that merely contains the name is left byte-for-byte. Duplicate and
+    multiline target bindings are dropped. A new key is appended.
+    """
+    import io
+
+    from dotenv.parser import parse_stream
+
+    raw = env_path.read_bytes().removeprefix(b"\xef\xbb\xbf")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    parts: list[str] = []
+    placed = False
+    for binding in parse_stream(io.StringIO(text)):
+        if _binding_is_target(binding.key, key, defines):
+            if not placed:
+                parts.append(new_binding)
+                placed = True
+            continue
+        parts.append(binding.original.string)
+    if not placed:
+        if parts and not parts[-1].endswith(("\n", "\r")):
+            parts.append("\n")
+        parts.append(new_binding)
+    return parts
+
+
 def _replace_env_key_locked(
     env_path, key, value, read_lines, quote, defines, write_lines, *,
     admitted=None, before_replace=None,
 ) -> bool:
-    """Caller holds ``_env_write_lock``. False means admission refused the replace."""
-    lines = read_lines(env_path) if env_path.exists() else []
-    serialized = quote(value)
-    idx = next((i for i, line in enumerate(lines) if defines(line, key)), None)
-    if idx is not None:
-        lines[idx] = f"{key}={serialized}\n"
-    else:
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] += "\n"
-        lines.append(f"{key}={serialized}\n")
+    """Caller holds ``_env_write_lock``. False means admission refused the replace.
+
+    ``read_lines`` still runs so a reread hook can refuse admission before the
+    replace. The bytes written are parser bindings, not physical lines.
+    """
+    if env_path.exists():
+        read_lines(env_path)
+    new_binding = f"{key}={quote(value)}\n"
+    lines = (
+        _bindings_with_replacement(env_path, key, new_binding, defines)
+        if env_path.exists() else [new_binding]
+    )
     return write_lines(
-        env_path, lines, preserve_mode=env_path.exists(),
+        env_path, lines, preserve_mode=env_path.exists(), newline="",
         admitted=admitted, before_replace=before_replace,
     )
 

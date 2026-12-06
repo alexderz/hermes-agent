@@ -401,8 +401,13 @@ def _profile_action_environment(
     the historical environment, less the deployment's stamps unless the action is ``update``.
     """
     profile = _named_profile_from_action(subcommand)
+    # The final strip must see this action's target, not only launch and ambient homes.
+    # A host-gateway verb targets the default root even when the dashboard is another profile.
+    target_home = None
     if _is_host_gateway_spawn(subcommand):
+        from hermes_constants import get_default_hermes_root
         from terminal_backends.local import host_gateway_child_env
+        target_home = get_default_hermes_root()
         action_env = host_gateway_child_env()
     elif profile is None:
         action_env = dict(os.environ)
@@ -460,7 +465,7 @@ def _profile_action_environment(
     if env_overrides:
         action_env.update(env_overrides)
     from terminal_backends.env_passthrough import strip_isolated_delegated_env
-    strip_isolated_delegated_env(action_env)
+    strip_isolated_delegated_env(action_env, profile_home=target_home)
     return action_env
 
 

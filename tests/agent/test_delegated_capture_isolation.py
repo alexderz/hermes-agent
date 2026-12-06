@@ -315,3 +315,107 @@ def test_kernel_lock_blocks_child_merge_until_released(isolated):
     text = marker.read_text(encoding="utf-8")
     assert "PARENT_LOCK_TOKEN" in text
     assert "CHILD_LOCK_TOKEN" in text
+
+
+def _three_homes(tmp_path):
+    launch = tmp_path / "launch-a"
+    ambient = tmp_path / "ambient-b"
+    target = tmp_path / "target-c"
+    for home in (launch, ambient, target):
+        home.mkdir()
+    return launch, ambient, target
+
+
+def _isolate_only(home: Path, name: str = "WEATHER_TOKEN") -> None:
+    (home / "delegated_captured_env.json").write_text(
+        json.dumps([name]) + "\n", encoding="utf-8",
+    )
+
+
+def test_named_profile_override_strips_target_only_capture(tmp_path, monkeypatch):
+    """env_overrides must not keep a name isolated only in the named target."""
+    _assert_target_override_stripped(tmp_path, monkeypatch, named=True)
+
+
+def test_host_gateway_override_strips_default_root_capture(tmp_path, monkeypatch):
+    """env_overrides must not keep a name isolated only in the default-root target."""
+    _assert_target_override_stripped(tmp_path, monkeypatch, named=False)
+
+
+def _assert_target_override_stripped(tmp_path, monkeypatch, *, named: bool) -> None:
+    from hermes_cli.web_server_gateway import _profile_action_environment
+    from hermes_constants import pin_process_hermes_home
+
+    launch, ambient, target = _three_homes(tmp_path)
+    monkeypatch.setenv("HOME", str(launch))
+    pin_process_hermes_home(launch)
+    override = set_hermes_home_override(ambient)
+    reset_hermes_home_key_cache()
+    _reset_capture_caches()
+    try:
+        import hermes_constants
+        monkeypatch.setattr(hermes_constants, "_default_hermes_root_memo", None)
+        if named:
+            coder = tmp_path / "root" / "profiles" / "coder"
+            coder.mkdir(parents=True)
+            (coder / "config.yaml").write_text("{}\n", encoding="utf-8")
+            _isolate_only(coder)
+            monkeypatch.setenv("HERMES_HOME", str(tmp_path / "root"))
+            monkeypatch.setattr(
+                "hermes_cli.web_server_profiles._resolve_profile_dir",
+                lambda _name: coder,
+            )
+            action = ["-p", "coder", "status"]
+        else:
+            _isolate_only(target)
+            monkeypatch.setenv("HERMES_HOME", str(target))
+            action = ["gateway", "restart"]
+        child = _profile_action_environment(
+            action, env_overrides={"WEATHER_TOKEN": "from-override"},
+        )
+        assert launch.resolve() != ambient.resolve()
+        assert "WEATHER_TOKEN" not in child
+    finally:
+        reset_hermes_home_override(override)
+        pin_process_hermes_home(None)
+        reset_hermes_home_key_cache()
+        _reset_capture_caches()
+
+
+def test_explicit_home_release_honors_managed_passthrough(tmp_path, monkeypatch):
+    """A raw release list must not outlive a managed terminal.env_passthrough override."""
+    import terminal_backends.env_passthrough as ep
+    from hermes_constants import pin_process_hermes_home
+
+    launch, ambient, _target = _three_homes(tmp_path)
+    _isolate_only(launch)
+    (launch / "config.yaml").write_text(
+        "terminal:\n  env_passthrough:\n    - WEATHER_TOKEN\n",
+        encoding="utf-8",
+    )
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    monkeypatch.setenv("HOME", str(launch))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    pin_process_hermes_home(None)
+    override = set_hermes_home_override(ambient)
+    reset_hermes_home_key_cache()
+    _reset_capture_caches()
+    try:
+        released = {"PATH": "/usr/bin", "WEATHER_TOKEN": "release-marker"}
+        ep.strip_isolated_delegated_env(released)
+        assert released.get("WEATHER_TOKEN") == "release-marker"
+
+        (managed / "config.yaml").write_text(
+            "terminal:\n  env_passthrough: []\n",
+            encoding="utf-8",
+        )
+        denied = {"PATH": "/usr/bin", "WEATHER_TOKEN": "release-marker"}
+        ep.strip_isolated_delegated_env(denied)
+        assert "WEATHER_TOKEN" not in denied
+    finally:
+        reset_hermes_home_override(override)
+        pin_process_hermes_home(None)
+        reset_hermes_home_key_cache()
+        _reset_capture_caches()

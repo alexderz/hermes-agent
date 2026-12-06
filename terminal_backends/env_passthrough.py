@@ -24,9 +24,8 @@ try:
 except ImportError:
     msvcrt = None
 
-import hermes_yaml as yaml
-
-from hermes_cli.config import cfg_get
+from hermes_cli.config import _load_config_cache_sig, cfg_get
+from hermes_cli.config_effective import load_user_config_effective
 from hermes_constants import (
     get_hermes_home,
     get_routing_process_hermes_home,
@@ -416,15 +415,8 @@ def _merge_and_persist_locked(mutate) -> None:
 _explicit_release_cache: dict[str, tuple[object, frozenset[str]]] = {}
 
 
-def _release_names_from_file(path: Path) -> frozenset[str]:
-    """``terminal.env_passthrough`` from one profile's config.yaml. Unreadable means no release."""
-    if not path.is_file():
-        return frozenset()
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except Exception:
-        logger.debug("delegated capture release config unreadable", exc_info=True)
-        return frozenset()
+def _release_names_from_mapping(data: object) -> frozenset[str]:
+    """``terminal.env_passthrough`` names from an already-merged config mapping."""
     if not isinstance(data, dict):
         return frozenset()
     passthrough = cfg_get(data, "terminal", "env_passthrough")
@@ -435,18 +427,37 @@ def _release_names_from_file(path: Path) -> frozenset[str]:
     ))
 
 
+def _explicit_release_signature(profile_home: str | Path):
+    """User config.yaml plus managed config.yaml. Either change must miss the cache."""
+    _user_sig, cache_sig = _load_config_cache_sig(Path(profile_home) / "config.yaml")
+    return cache_sig
+
+
 def _release_names(profile_home: str | Path | None = None) -> frozenset[str]:
-    """Operator release list. ``None`` is the ambient profile; a path is that profile's file."""
+    """Operator release list. ``None`` is the ambient profile's effective config.
+
+    An explicit home uses that home's effective config, including managed
+    overrides. Unreadable user config releases nothing. The cache key covers
+    both the user file and the managed file, so a managed-only edit is not skipped.
+    """
     if profile_home is None:
         return get_config_passthrough()
     key = _profile_key(profile_home)
     path = Path(profile_home) / "config.yaml"
-    signature = _capture_file_signature(path)
+    signature = _explicit_release_signature(profile_home)
     cached = _explicit_release_cache.get(key)
-    if cached is not None and cached[0] == signature:
+    if cached is not None and signature is not None and cached[0] == signature:
         return cached[1]
-    names = _release_names_from_file(path)
-    _explicit_release_cache[key] = (signature, names)
+    try:
+        data = load_user_config_effective(path, fail_closed=True)
+    except Exception:
+        logger.debug("delegated capture release config unreadable", exc_info=True)
+        return frozenset()
+    names = _release_names_from_mapping(data)
+    if signature is not None:
+        _explicit_release_cache[key] = (signature, names)
+    else:
+        _explicit_release_cache.pop(key, None)
     return names
 
 
