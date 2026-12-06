@@ -591,6 +591,16 @@ class SQLiteMessageRepository:
             limit=page["limit"], after_row_id=page["after_row_id"], returned=page["returned"], total=page["total"],
             has_more=page["has_more"], next_cursor=page["next_cursor"])
 
+    def read_timeline_page(self, session_id: SessionId, *, limit: int = 500, after_row_id: int = 0,
+                           order: str = "oldest", before_row_id: int | None = None,
+                           include_compactions: bool = False) -> dict:
+        """Prompt page plus optional compaction marks. ``order='oldest'`` matches ``read_session_timeline``."""
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return timeline.get_session_timeline(
+                holder, session_id, limit=limit, after_row_id=after_row_id, order=order,
+                before_row_id=before_row_id, include_compactions=include_compactions)
+
     def read_prompt_page(self, session_id: SessionId, row_id: MessageId, *, limit: int = 120) -> Optional[PromptPage]:
         holder = self._store.holder()
         with _refusals(holder, session_id):

@@ -726,7 +726,8 @@ def _is_untyped_scaffold_notice(message) -> bool:
     return isinstance(content, str) and content.lstrip().startswith("[System:")
 
 
-def _project_for_display(messages: list, *, home=None, inline_images: bool = True) -> list:
+def _project_for_display(messages: list, *, home=None, inline_images: bool = True,
+                         include_compaction_markers: bool = False) -> list:
     """Replace compaction summaries with their display-only projection and hide untyped
     gateway-scaffold notices.
 
@@ -789,7 +790,15 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
         display_view = project_compaction_message_for_display(message)
         projected = message.copy()
         if display_view is None:
-            if not projected.get("display_kind"):
+            if include_compaction_markers:
+                from agent.compaction_display import compaction_summary
+                reader = compaction_summary(message) or {}
+                projected["display_kind"] = "compaction"
+                projected["display_content"] = reader.get("summary") or ""
+                count = reader.get("compacted_messages")
+                if isinstance(count, int):
+                    projected["compacted_messages"] = count
+            elif not projected.get("display_kind"):
                 projected["display_kind"] = "hidden"
         else:
             # Keep the physical content for inspection/export compatibility;
@@ -808,7 +817,8 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
 async def get_session_messages(
     session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
     offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
-    include_compacted: bool = Query(False), inline_images: bool = Query(True)):
+    include_compacted: bool = Query(False), inline_images: bool = Query(True),
+    include_compaction_markers: bool = Query(False)):
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
 
@@ -839,7 +849,7 @@ async def get_session_messages(
     sid, _limit, messages = result
     projected_messages = await asyncio.to_thread(
         _project_for_display, messages, home=_history_profile_home(profile),
-        inline_images=inline_images)
+        inline_images=inline_images, include_compaction_markers=include_compaction_markers)
     return {
         "session_id": sid,
         # The same stamp list rows carry, so the Desktop keys a page under the
@@ -871,23 +881,57 @@ def _timeline_session_id(store, session_id: str, owner: str) -> str:
 async def get_session_timeline(
     session_id: str, profile: Optional[str] = None,
     limit: int = Query(500, ge=1, le=500), after_row_id: int = Query(0, ge=0),
+    order: str = Query("oldest"), before_row_id: Optional[int] = Query(None, ge=1),
+    include_compactions: bool = Query(False),
 ):
     """Prompt metadata only, including compacted display history (never rewind rows).
 
-    ``next_cursor`` is a stable logical first-row id; pass it as ``after_row_id``.
-    Entry ``row_id`` addresses the current representative for /messages/around.
+    ``order=oldest`` (default) is unchanged: ``next_cursor`` is passed back as
+    ``after_row_id``. ``order=latest`` returns the newest page first;
+    ``next_cursor`` is the oldest returned sort id and is passed as
+    ``before_row_id``. ``include_compactions`` adds boundary marks for that
+    page without changing ``entries``.
     """
+    if order not in ("oldest", "latest"):
+        raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
     owner = _serving_profile(profile)
 
     def _read(store):
         sid = _timeline_session_id(store, session_id, owner)
-        timeline = store.messages.read_session_timeline(sid, limit=limit, after_row_id=after_row_id)
-        return {"session_id": sid, "profile": owner,
-                "entries": [{"row_id": e.row_id, "preview": e.preview, "timestamp": e.timestamp}
-                            for e in timeline.entries],
-                "pagination": {"limit": timeline.limit, "after_row_id": timeline.after_row_id,
-                               "returned": timeline.returned, "total": timeline.total,
-                               "has_more": timeline.has_more, "next_cursor": timeline.next_cursor}}
+        page = store.messages.read_timeline_page(
+            sid, limit=limit, after_row_id=after_row_id, order=order,
+            before_row_id=before_row_id, include_compactions=include_compactions)
+        payload = {"session_id": sid, "profile": owner, "entries": page["entries"],
+                   "pagination": page["pagination"]}
+        if include_compactions:
+            payload["compactions"] = page.get("compactions") or []
+        return payload
+
+    return await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+
+
+@manage_router.get("/api/sessions/{session_id}/search")
+async def search_session_messages(
+    session_id: str, q: str = "", include_tools: bool = Query(False),
+    limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+    profile: Optional[str] = None,
+):
+    """Newest-first FTS hits inside one session's compression lineage.
+
+    User and assistant rows by default; ``include_tools`` adds tool rows.
+    Compaction summaries (flagged and legacy prefixes) never match, so a hit
+    is the original turn. An empty query is an empty page, not an error.
+    """
+    text = (q or "").strip()
+    owner = _serving_profile(profile)
+
+    def _read(store):
+        sid = _timeline_session_id(store, session_id, owner)
+        if not text:
+            return {"results": [], "total": 0, "has_more": False}
+        lineage = tuple(store.lineage.resume_lineage_ids(sid)) or (sid,)
+        return store.search.search_in_session(
+            lineage, text, include_tools=include_tools, limit=limit, offset=offset)
 
     return await asyncio.to_thread(_with_db, profile, _read, read_only=True)
 
@@ -895,7 +939,7 @@ async def get_session_timeline(
 @manage_router.get("/api/sessions/{session_id}/messages/around")
 async def get_session_messages_around(
     session_id: str, row_id: int = Query(..., ge=1), profile: Optional[str] = None,
-    limit: int = Query(120, ge=1, le=120),
+    limit: int = Query(120, ge=1, le=120), include_compaction_markers: bool = Query(False),
 ):
     """Bounded display page starting at a timeline prompt; no intervening payloads."""
     owner = _serving_profile(profile)
@@ -913,7 +957,8 @@ async def get_session_messages_around(
 
     result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
     result["messages"] = await asyncio.to_thread(
-        _project_for_display, result["messages"], home=_history_profile_home(profile))
+        _project_for_display, result["messages"], home=_history_profile_home(profile),
+        include_compaction_markers=include_compaction_markers)
     return result
 
 

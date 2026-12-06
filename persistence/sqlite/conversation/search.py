@@ -11,7 +11,7 @@ from persistence.conversation.search import SearchContext, SearchHit, SearchInde
 
 from .._backend import SQLiteStore, register_repository
 from .._schema import retry_deferred_fts_recovery
-from ._store.search import _or_relaxed_query, _sanitize_fts5_query, fts_rebuild_status, rebuild_fts, search_messages
+from ._store.search import _or_relaxed_query, _sanitize_fts5_query, fts_rebuild_status, rebuild_fts, search_messages, search_session_transcript
 from ._errors import refusals
 
 __all__ = ["SQLiteSessionSearch"]
@@ -77,6 +77,16 @@ class SQLiteSessionSearch:
                 include_inactive=include_inactive, fields=fields, after_ts=after_ts, before_ts=before_ts,
                 session_ids=_optional_list(session_ids), compacted_in_session=compacted_in_session)
         return tuple(_hit(match) for match in matches)
+
+    def search_in_session(
+        self, session_ids: Sequence[str], query: str, *, include_tools: bool = False, limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Newest-first plain-text hits inside ``session_ids``, excluding compaction summaries."""
+        holder = self._store.holder()
+        with refusals(holder):
+            return search_session_transcript(
+                holder, list(session_ids), query, include_tools=include_tools, limit=limit, offset=offset)
 
     def any_term_query(self, query: str) -> Optional[str]:
         return _or_relaxed_query(_sanitize_fts5_query(query or ""))

@@ -194,7 +194,8 @@ def _search_filter_clauses(
     where: list[str], params: list, *, include_inactive: bool, source_filter: Optional[list[str]],
     exclude_sources: Optional[list[str]], role_filter: Optional[list[str]],
     after_ts: Optional[int] = None, before_ts: Optional[int] = None,
-    session_ids: Optional[list[str]] = None, compacted_in_session: Optional[str] = None) -> None:
+    session_ids: Optional[list[str]] = None, compacted_in_session: Optional[str] = None,
+    exclude_compaction_summaries: bool = False) -> None:
     """Append the visibility/source/role/session-start predicates every search route shares. Live
     rows (active=1) AND compaction-archived rows (compacted=1) are discoverable; only
     rewind/undo rows (active=0, compacted=0) are hidden. ``after_ts``/``before_ts`` bound
@@ -212,6 +213,9 @@ def _search_filter_clauses(
     # Compaction summaries duplicate indexed originals. Filter them here so a v3 index that
     # still contains them does not return them before the maintenance rebuild.
     where.append("COALESCE(m._compressed_summary, 0) = 0")
+    if exclude_compaction_summaries:
+        where.append("ltrim(COALESCE(m.content, '')) NOT LIKE '[CONTEXT COMPACTION%'")
+        where.append("ltrim(COALESCE(m.content, '')) NOT LIKE '[CONTEXT SUMMARY]%'")
     if source_filter is not None:
         where.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
         params.extend(source_filter)
@@ -705,9 +709,9 @@ def search_messages(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None,
+    compacted_in_session: Optional[str] = None, exclude_compaction_summaries: bool = False,
 ) -> list[dict[str, Any]]:
-    """:meth:`_search_messages_impl` plus one log line per slow search with the routing
+    """meth:`_search_messages_impl` plus one log line per slow search with the routing
     path taken. Threshold HERMES_SEARCH_SLOW_MS (default 1000; 0 logs every call)."""
     started = time.time()
     rows = None
@@ -716,7 +720,7 @@ def search_messages(
             query, source_filter=source_filter, exclude_sources=exclude_sources, role_filter=role_filter,
             limit=limit, offset=offset, sort=sort, include_inactive=include_inactive, fields=fields,
             after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
-            compacted_in_session=compacted_in_session)
+            compacted_in_session=compacted_in_session, exclude_compaction_summaries=exclude_compaction_summaries)
         return rows
     finally:
         elapsed_ms = (time.time() - started) * 1000.0
@@ -743,7 +747,7 @@ def _search_messages_impl(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None,
+    compacted_in_session: Optional[str] = None, exclude_compaction_summaries: bool = False,
 ) -> list[dict[str, Any]]:
     """FTS5 search across session messages (keywords, ``"phrases"``, AND/OR/NOT, ``prefix*``).
     Returns snippet + session metadata + 1-message context per hit; ``fields`` selects a
@@ -762,7 +766,8 @@ def _search_messages_impl(
     filters = dict(include_inactive=include_inactive, source_filter=source_filter,
                    exclude_sources=exclude_sources, role_filter=role_filter,
                    after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
-                   compacted_in_session=compacted_in_session)
+                   compacted_in_session=compacted_in_session,
+                   exclude_compaction_summaries=exclude_compaction_summaries)
     # New oversized tool results index only a bounded prefix; an explicit tool-role search is the
     # opt-in full-body path and scans canonical rows via LIKE.
     if role_filter and "tool" in role_filter:
@@ -861,7 +866,8 @@ def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, rou
     like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]
     like_where = [f"({' OR '.join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))})"]
     filters = {k: route[k] for k in ("include_inactive", "source_filter", "exclude_sources", "role_filter",
-                                     "after_ts", "before_ts", "session_ids", "compacted_in_session")}
+                                     "after_ts", "before_ts", "session_ids", "compacted_in_session",
+                                     "exclude_compaction_summaries")}
     _search_filter_clauses(like_where, like_params, **filters)
     # instr() for the snippet uses the first search token.
     return _like_rows(holder, like_where, [non_op_tokens[0], *like_params, route["limit"], route["offset"]],
@@ -956,3 +962,96 @@ def rebuild_fts(holder: StoreHolder) -> int:
                     else:
                         logger.warning("FTS rebuild failed for %s: %s", tbl, exc)
     return rebuilt
+
+
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+
+
+def _plain_snippet(value: Any) -> str:
+    """FTS markers and tags out: the find bar renders this as text, never HTML."""
+    text = value if isinstance(value, str) else ""
+    text = text.replace(">>>", "").replace("<<<", "")
+    return " ".join(_HTML_TAG_RE.sub("", text).split())
+
+
+def _filtered_count(holder: StoreHolder, from_sql: str, where: list[str], params: list) -> int:
+    sql = (
+        f"SELECT COUNT(*) FROM {from_sql} JOIN sessions s ON s.id = m.session_id "
+        f"WHERE {' AND '.join(where)}"
+    )
+    row = holder._read_one(sql, params)
+    return int(row[0]) if row else 0
+
+
+def _fts_hit_count(holder: StoreHolder, table: str, match_query: str, **filters) -> int:
+    where = [f"{table} MATCH ?"]
+    params: list = [match_query]
+    _search_filter_clauses(where, params, **filters)
+    return _filtered_count(holder, f"{table}\n            JOIN messages m ON m.id = {table}.rowid", where, params)
+
+
+def _like_hit_count(holder: StoreHolder, query: str, **filters) -> int:
+    predicate, params, snippet_term = _compile_like_boolean_query(query)
+    if not predicate or snippet_term is None:
+        return 0
+    where = [f"({predicate})"]
+    _search_filter_clauses(where, params, **filters)
+    return _filtered_count(holder, "messages m", where, params)
+
+
+def _session_hit_count(holder: StoreHolder, query: str, *, role_filter: list[str], session_ids: list[str]) -> int:
+    filters = dict(
+        include_inactive=False, source_filter=None, exclude_sources=None, role_filter=role_filter,
+        after_ts=None, before_ts=None, session_ids=session_ids, compacted_in_session=None,
+        exclude_compaction_summaries=True)
+    sanitized = _sanitize_fts5_query(query)
+    if not sanitized:
+        return 0
+    if (role_filter and "tool" in role_filter) or holder._fts_stale or not holder._fts_enabled:
+        return _like_hit_count(holder, sanitized, **filters)
+    try:
+        count = _fts_hit_count(holder, "messages_fts", sanitized, **filters)
+    except sqlite3.OperationalError:
+        return 0
+    except sqlite3.DatabaseError:
+        return _like_hit_count(holder, sanitized, **filters)
+    return count or _like_hit_count(holder, sanitized, **filters)
+
+
+def search_session_transcript(
+    holder: StoreHolder, session_ids: list[str], query: str, *, include_tools: bool = False,
+    limit: int = 50, offset: int = 0,
+) -> dict[str, Any]:
+    """Newest-first hits inside one compression lineage, never compaction summaries.
+
+    ``active=1 OR compacted=1`` rows only (rewind rows stay hidden). Compaction
+    handoffs (``_compressed_summary`` and the legacy summary prefixes) are always
+    excluded so a hit lands on the original turn. Snippets are plain text.
+    """
+    text = (query or "").strip()
+    if not text or not session_ids:
+        return {"results": [], "total": 0, "has_more": False}
+    role_filter = ["user", "assistant", "tool"] if include_tools else ["user", "assistant"]
+    try:
+        hits = search_messages(
+            holder, text, role_filter=role_filter, session_ids=list(session_ids), limit=limit + 1,
+            offset=offset, sort="newest", exclude_compaction_summaries=True,
+            fields=("id", "role", "snippet", "timestamp"))
+    except sqlite3.OperationalError:
+        return {"results": [], "total": 0, "has_more": False}
+    has_more = len(hits) > limit
+    page = hits[:limit]
+    total = len(page) if offset == 0 and not has_more else _session_hit_count(
+        holder, text, role_filter=role_filter, session_ids=list(session_ids))
+    if total < offset + len(page):
+        total = offset + len(page) + (1 if has_more else 0)
+    results = []
+    for hit in page:
+        timestamp = hit.get("timestamp")
+        results.append({
+            "row_id": int(hit["id"]),
+            "role": str(hit.get("role") or ""),
+            "snippet": _plain_snippet(hit.get("snippet")),
+            "timestamp": float(timestamp) if isinstance(timestamp, (int, float)) else None,
+        })
+    return {"results": results, "total": int(total), "has_more": has_more}

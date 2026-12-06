@@ -141,8 +141,17 @@ def get_session_messages_around(db, session_id, row_id, *, limit=120):
     }}
 
 
-def get_session_timeline(db, session_id, *, limit=500, after_row_id=0):
-    """Chronological prompts. Cursor is the first physical row id of a logical turn."""
+def get_session_timeline(db, session_id, *, limit=500, after_row_id=0, order="oldest",
+                         before_row_id=None, include_compactions=False):
+    """Prompt pages. ``oldest`` (default) walks forward from ``after_row_id``.
+
+    ``latest`` returns the newest ``limit`` prompts (``sort_id < before_row_id``
+    when that cursor is set), newest-first. ``next_cursor`` is the oldest
+    returned ``sort_id`` so the next page is strictly older. Compaction
+    boundaries are included only when requested, and only inside this page's
+    id window.
+    """
+    latest = order == "latest"
     with _snapshot(db) as conn:
         _register_functions(db, conn)
         sql = _display_rows_sql(conn, session_id, users_only=True) + """,
@@ -152,19 +161,83 @@ def get_session_timeline(db, session_id, *, limit=500, after_row_id=0):
                 FROM display_rows JOIN messages m ON m.id = row_id
             ), eligible AS MATERIALIZED (SELECT * FROM prompts WHERE preview <> '')
         """
-        params = {"sid": session_id, "after": after_row_id, "limit": limit + 1}
-        rows = conn.execute(sql + """
-            SELECT row_id, sort_id, timestamp, preview, (SELECT COUNT(*) FROM eligible) AS total
-            FROM eligible WHERE sort_id > :after ORDER BY sort_id LIMIT :limit
-        """, params).fetchall()
+        params = {"sid": session_id, "after": after_row_id, "before": before_row_id, "limit": limit + 1}
+        if latest:
+            rows = conn.execute(sql + """
+                SELECT row_id, sort_id, timestamp, preview, (SELECT COUNT(*) FROM eligible) AS total
+                FROM eligible WHERE (:before IS NULL OR sort_id < :before)
+                ORDER BY sort_id DESC LIMIT :limit
+            """, params).fetchall()
+        else:
+            rows = conn.execute(sql + """
+                SELECT row_id, sort_id, timestamp, preview, (SELECT COUNT(*) FROM eligible) AS total
+                FROM eligible WHERE sort_id > :after ORDER BY sort_id LIMIT :limit
+            """, params).fetchall()
         total = rows[0]["total"] if rows else conn.execute(
             sql + "SELECT COUNT(*) FROM eligible", params).fetchone()[0]
+        compactions = _compaction_marks(db, conn, session_id, rows, limit, latest, before_row_id) if include_compactions else None
     has_more = len(rows) > limit
     page = rows[:limit]
-    return {
+    payload = {
         "entries": [{"row_id": row["row_id"], "preview": row["preview"], "timestamp": row["timestamp"]}
                     for row in page],
         "pagination": {"limit": limit, "after_row_id": after_row_id, "returned": len(page),
                        "total": total, "has_more": has_more,
-                       "next_cursor": page[-1]["sort_id"] if has_more else None},
+                       "next_cursor": (page[-1]["sort_id"] if has_more else None),
+                       "order": "latest" if latest else "oldest"},
     }
+    if include_compactions:
+        payload["compactions"] = compactions or []
+    return payload
+
+
+def _compaction_marks(db, conn, session_id, rows, limit, latest, before_row_id):
+    """Compaction boundaries whose ids sit in this prompt page's window."""
+    page = rows[:limit]
+    if not page and before_row_id:
+        return []
+    lower = page[-1]["sort_id"] if page and len(rows) > limit else 0
+    upper = before_row_id if latest else (page[-1]["sort_id"] + 1 if page else None)
+    if not latest and page:
+        lower = page[0]["sort_id"]
+    bounds = "AND id >= ?" if lower else ""
+    params = [session_id]
+    if lower:
+        params.append(lower)
+    if upper is not None:
+        bounds += " AND id < ?"
+        params.append(upper)
+    found = conn.execute(
+        "SELECT id, timestamp, content, display_kind, display_metadata, _compressed_summary "
+        "FROM messages WHERE session_id = ? AND (active = 1 OR compacted = 1) "
+        "AND COALESCE(_compressed_summary, 0) = 1 "
+        f"{bounds} ORDER BY id DESC",
+        params,
+    ).fetchall()
+    marks = []
+    for row in found:
+        preview, count = _compaction_preview(db, row)
+        marks.append({
+            "row_id": row["id"], "timestamp": row["timestamp"],
+            "compacted_messages": count, "preview": preview,
+        })
+    return marks
+
+
+def _compaction_preview(db, row):
+    from agent.compaction_display import compaction_summary
+
+    message = {
+        "role": "user", "content": _decode_content(row["content"]),
+        "display_kind": row["display_kind"], "_compressed_summary": bool(row["_compressed_summary"]),
+        "display_metadata": _decode_display_metadata(row["display_metadata"]),
+    }
+    reader = compaction_summary(message) or {}
+    text = reader.get("summary") or ""
+    if not text:
+        text = _prompt_preview(db, row["content"], row["display_kind"], row["_compressed_summary"], row["display_metadata"])
+    text = " ".join(str(text).split())
+    if len(text) > 120:
+        text = text[:119].rstrip() + "…"
+    count = reader.get("compacted_messages")
+    return text, count if isinstance(count, int) else None

@@ -152,6 +152,7 @@ async def test_restart_wait_serves_only_the_reads_that_open_the_parked_session()
 
     reads = ['/api/profiles/sessions/sidebar', '/api/profiles/sessions', '/api/sessions/s1',
              '/api/sessions/s1/messages', '/api/sessions/s1/messages/around', '/api/sessions/s1/timeline',
+             '/api/sessions/s1/search',
              '/api/health', '/api/status']
     assert [await status('GET', path) for path in reads] == [200] * len(reads)
     refused = [('PATCH', '/api/sessions/s1'), ('DELETE', '/api/sessions/s1'), ('POST', '/api/sessions'),
