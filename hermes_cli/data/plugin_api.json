@@ -428,6 +428,12 @@
         "hermes_cli.config_effective:load_root_config",
         "hermes_cli.config_effective:RootConfigUnavailable"
       ]
+    },
+    {
+      "source": "plugins/index.md § Ask whether the host gateway multiplexes",
+      "entries": [
+        "hermes_cli.gateway_multiplex_mode:default_gateway_multiplexes"
+      ]
     }
   ]
 }

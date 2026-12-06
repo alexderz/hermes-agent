@@ -10,7 +10,6 @@ from __future__ import annotations
 import pytest
 
 from hermes_constants import (
-    get_hermes_home,
     reset_hermes_home_override,
     set_hermes_home_override,
 )
@@ -192,14 +191,14 @@ def test_broken_sibling_does_not_hide_a_healthy_one(hermes_home, monkeypatch):
         '{"schema_version": 1, "assignments": {}}\n',
         encoding="utf-8",
     )
-    real = service._build_single_home_state
+    real = service._read_sibling_state
 
-    def flaky():
-        if get_hermes_home().name == "broken":
+    def flaky(home):
+        if home.name == "broken":
             raise RuntimeError("unreadable profile")
-        return real()
+        return real(home)
 
-    monkeypatch.setattr(service, "_build_single_home_state", flaky)
+    monkeypatch.setattr(service, "_read_sibling_state", flaky)
 
     state = service.build_state()
 
@@ -321,3 +320,58 @@ def test_named_active_home_wins_a_colliding_sibling_assignment(hermes_home):
     assert roles["chief"]["icon"]["color"] == "teal"
     assert "scout" in roles
     assert set(roles) == {"chief", "scout"}
+
+
+def _snapshot(root):
+    return {path.relative_to(root).as_posix() for path in root.rglob("*")}
+
+
+def _created_sidecar(names) -> bool:
+    for name in names:
+        base = name.rsplit("/", 1)[-1]
+        if (
+            base in {"state.db", "state.db-wal", "state.db-shm"}
+            or base.endswith(".lock")
+            or base.endswith("-wal")
+            or base.endswith("-shm")
+        ):
+            return True
+    return False
+
+
+def test_sibling_read_creates_no_files(hermes_home):
+    _enable(hermes_home)
+    _seed_chief("amethyst", "launch-chat")
+    peer = hermes_home / "profiles" / "peer"
+    peer.mkdir(parents=True)
+    _mark_live(peer)
+    data = peer / "plugin-data" / "session-roles"
+    (data / "roles").mkdir(parents=True)
+    (data / "assignments.json").write_text(
+        '{"schema_version": 1, "assignments": {'
+        '"quiet-chat": {"role": "chief", "source": "explicit"}}}\n',
+        encoding="utf-8",
+    )
+    (data / "roles" / "chief.md").write_text("Lead the work.\n", encoding="utf-8")
+    (data / "role-meta.json").write_text(
+        '{"schema_version": 1, "icons": {"chief": {"paths": ["'
+        + HOUSE
+        + '"], "circles": [], "color": "teal"}}}\n',
+        encoding="utf-8",
+    )
+    before = _snapshot(peer)
+    assert not _created_sidecar(before)
+
+    state = service.build_state()
+
+    after = _snapshot(peer)
+    assert after == before
+    assert not _created_sidecar(after - before)
+    quiet = state["assignments"]["quiet-chat"]
+    assert quiet["role"] == "chief"
+    assert quiet["profile"] == "peer"
+    assert quiet["icon"]["color"] == "teal"
+    assert quiet["icon"]["source"] == "custom"
+    assert quiet["invalid_reason"] is None
+    assert "quiet-chat" not in state["active_segment_to_root"]
+    assert {item["name"] for item in state["roles"]} == {"chief"}

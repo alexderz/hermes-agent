@@ -2539,6 +2539,17 @@ from hermes_cli.config_effective import load_root_config
 callback_url = cfg_get(load_root_config(), "myplugin", "callback_url", default="")
 ```
 
+### Ask whether the host gateway multiplexes
+
+A plugin that shows or aggregates other profiles on this machine should do that only when the default gateway is actually serving them. `hermes_cli.gateway_multiplex_mode.default_gateway_multiplexes(default_home=None)` is the same reader the dashboard and the other CLI surfaces use. It returns the live gateway's `served_profiles` record when one is running, otherwise the explicit `gateway.multiplex_profiles` flag on that home, otherwise false. An unset flag is not guessed on. Pass the host root when the caller is running under a named profile; omit it to use the process default root. The call does not start a gateway and does not create profile files.
+
+```python
+from hermes_cli.gateway_multiplex_mode import default_gateway_multiplexes
+
+if default_gateway_multiplexes(root):
+    ...
+```
+
 ### Schedule a job once and read where cron delivers it
 
 `cron.plugin_api` is for plugin code that works with cron jobs directly, including code with no `ctx` (a dashboard route, a standalone process). Both functions call the code cron itself runs.

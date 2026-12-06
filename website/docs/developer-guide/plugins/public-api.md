@@ -265,6 +265,7 @@ with a name allows that one name only.
 | `gateway.session_finite` | `finite_turn_required` | gateway finite-turn flag (gateway/session_finite.py) |
 | `hermes_cli.config_effective` | `load_root_config` | plugins/index.md § Read the root Hermes home's config |
 | `hermes_cli.config_effective` | `RootConfigUnavailable` | plugins/index.md § Read the root Hermes home's config |
+| `hermes_cli.gateway_multiplex_mode` | `default_gateway_multiplexes` | plugins/index.md § Ask whether the host gateway multiplexes |
 
 ## Attaching to the profile's owner
 

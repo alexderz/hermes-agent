@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -10,13 +12,14 @@ from hermes_constants import (
     PROFILE_ID_RE,
     get_hermes_home,
     named_profile_is_live,
-    reset_hermes_home_override,
-    set_hermes_home_override,
 )
 
 from .events import emit_assignments, emit_roles
 from .icons import (
     BUILTIN_ROLES,
+    BUILTIN_SPECS,
+    HEXAGON,
+    IconSpecError,
     generate_icon,
     get_icon,
     public_icon,
@@ -31,10 +34,12 @@ from .store import (
     delete_assignment,
     display_roles_dir,
     explicit_entry,
+    inspect_role_body,
     list_roles,
     put_assignment,
     read_role,
     require_valid_role,
+    RoleValidationError,
     roles_dir,
     validate_role_body,
     validate_role_name,
@@ -350,13 +355,225 @@ def _multiplex_profiles_enabled() -> bool:
         return False
 
 
+_SIBLING_READ_CAP = 256 * 1024
+_CHAIN_CAP = 1000
+# A compression continuation only. Branch, delegate, reset, and tool children
+# are not the sidebar segment for the assignment root. Same markers the store
+# walk excludes, inlined so a sibling read does not import a private module.
+_CHAIN_STEP_SQL = """
+SELECT child.id
+FROM sessions AS parent
+JOIN sessions AS child ON child.parent_session_id = parent.id
+WHERE parent.id = ?
+  AND parent.end_reason = 'compression'
+  AND COALESCE(child.source, '') != 'tool'
+  AND json_extract(
+        CASE WHEN json_valid(child.model_config)
+             THEN child.model_config ELSE '{}' END,
+        '$._branched_from') IS NULL
+  AND json_extract(
+        CASE WHEN json_valid(child.model_config)
+             THEN child.model_config ELSE '{}' END,
+        '$._delegate_from') IS NULL
+  AND json_extract(
+        CASE WHEN json_valid(child.model_config)
+             THEN child.model_config ELSE '{}' END,
+        '$._reset_from') IS NULL
+ORDER BY
+  CASE
+    WHEN child.end_reason = 'compression' THEN 0
+    WHEN child.ended_at IS NULL THEN 1
+    ELSE 2
+  END,
+  child.started_at DESC,
+  child.id DESC
+LIMIT 1
+"""
+
+
+def _read_regular_text(path: Path) -> str:
+    """Read a regular file. A symlink or a missing path is an error, not a create."""
+    if path.is_symlink() or not path.is_file():
+        raise OSError("not a regular file")
+    if path.stat().st_size > _SIBLING_READ_CAP:
+        raise OSError("file exceeds the read cap")
+    return path.read_text(encoding="utf-8")
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        loaded = json.loads(_read_regular_text(path))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    return loaded
+
+
+def _resolve_sibling_icon(meta_icons: dict[str, Any], role: str) -> dict[str, Any]:
+    """Builtin, custom, or fallback icon from an already-loaded meta map.
+
+    Does not call ``get_icon`` or ``public_icon``: those load ``role-meta.json``
+    through ``locked_file``, which creates a lock file.
+    """
+    spec = meta_icons.get(role)
+    if isinstance(spec, dict):
+        try:
+            clean = validate_icon_spec(spec)
+        except IconSpecError:
+            clean = None
+        if clean is not None:
+            return {**clean, "source": "custom"}
+    builtin = BUILTIN_SPECS.get(role)
+    if builtin is not None:
+        return {
+            "paths": list(builtin["paths"]),
+            "circles": [dict(item) for item in builtin["circles"]],
+            "color": builtin["color"],
+            "source": "builtin",
+        }
+    return {
+        "paths": list(HEXAGON["paths"]),
+        "circles": [],
+        "color": HEXAGON["color"],
+        "source": "fallback",
+    }
+
+
+def _sibling_invalid_reason(roles_dir: Path, role: str) -> str | None:
+    try:
+        clean = validate_role_name(role)
+    except RoleValidationError as exc:
+        return str(exc)
+    path = roles_dir / f"{clean}.md"
+    if path.parent != roles_dir or path.is_symlink():
+        return "role file is not a regular file"
+    if not path.is_file():
+        return "role file is missing"
+    try:
+        text = _read_regular_text(path)
+    except OSError as exc:
+        if "cap" in str(exc):
+            return "role file exceeds the read cap"
+        return "role file is not a regular file"
+    inspection = inspect_role_body(clean, text)
+    if not inspection.valid:
+        return inspection.invalid_reason
+    return None
+
+
+def _sibling_db_uri(path: Path) -> str:
+    """A read-only URI that does not create ``-wal`` or ``-shm``.
+
+    ``mode=ro`` alone creates those sidecars on a checkpointed WAL database.
+    Use it only when ``-shm`` is already present, so a live writer stays
+    visible. Otherwise ``immutable=1`` reads the main file and creates nothing.
+    """
+    uri = path.resolve(strict=False).as_uri()
+    shm = path.with_name(path.name + "-shm")
+    if not shm.is_symlink() and shm.is_file():
+        return uri + "?mode=ro"
+    return uri + "?mode=ro&immutable=1"
+
+
+def _compression_chain(conn: sqlite3.Connection, root: str) -> list[str]:
+    chain = [root] if root else []
+    seen = set(chain)
+    current = root
+    for _ in range(_CHAIN_CAP):
+        row = conn.execute(_CHAIN_STEP_SQL, (current,)).fetchone()
+        child = row[0] if row else None
+        if not child or child in seen:
+            return chain
+        child = str(child)
+        seen.add(child)
+        chain.append(child)
+        current = child
+    return chain
+
+
+def _sibling_segments(home: Path, roots: list[str]) -> dict[str, str]:
+    """Map compression segments for *roots*. Missing ``state.db`` stays missing."""
+    db_path = home / "state.db"
+    if not roots or db_path.is_symlink() or not db_path.is_file():
+        return {}
+    mapping: dict[str, str] = {}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(_sibling_db_uri(db_path), uri=True, timeout=1.0)
+        for root in roots:
+            try:
+                chain = _compression_chain(conn, root) or [root]
+            except sqlite3.Error:
+                logger.debug(
+                    "session-roles sibling segment chain failed for %s",
+                    root,
+                    exc_info=True,
+                )
+                chain = [root]
+            for sid in chain:
+                mapping[str(sid)] = str(root)
+            mapping[str(root)] = str(root)
+    except sqlite3.Error:
+        logger.debug("session-roles sibling state.db unreadable", exc_info=True)
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+    return mapping
+
+
+def _read_sibling_state(home: Path) -> dict[str, Any]:
+    """Read one sibling profile without creating locks or a writer database.
+
+    ``assignments.json`` and ``role-meta.json`` are plain reads. Role files are
+    plain reads. ``state.db`` is opened only when it already exists and there
+    is at least one assignment, and only with a URI that does not create it.
+    """
+    data = home / "plugin-data" / "session-roles"
+    loaded = _read_json_object(data / "assignments.json")
+    raw = loaded.get("assignments") if loaded else None
+    if not isinstance(raw, dict) or not raw:
+        return {"assignments": {}, "roles": [], "active_segment_to_root": {}}
+    meta = _read_json_object(data / "role-meta.json")
+    meta_icons = meta.get("icons") if meta else None
+    if not isinstance(meta_icons, dict):
+        meta_icons = {}
+    roles_dir = data / "roles"
+    assignments: dict[str, Any] = {}
+    roles: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for cid, entry in raw.items():
+        if not isinstance(cid, str) or not isinstance(entry, dict):
+            continue
+        role = entry.get("role")
+        reason = None
+        if isinstance(role, str) and role:
+            reason = _sibling_invalid_reason(roles_dir, role)
+            if role not in seen:
+                seen.add(role)
+                roles.append(
+                    {"name": role, "icon": _resolve_sibling_icon(meta_icons, role)}
+                )
+        assignments[cid] = {
+            "role": role,
+            "source": entry.get("source"),
+            "invalid_reason": reason,
+        }
+    return {
+        "assignments": assignments,
+        "roles": roles,
+        "active_segment_to_root": _sibling_segments(home, list(assignments)),
+    }
+
+
 def _sibling_icon(sib_icons: dict[str, Any], role: Any) -> Any:
     if not isinstance(role, str) or not role:
         return None
     icon = sib_icons.get(role)
     if icon:
         return icon
-    return public_icon(role)
+    return _resolve_sibling_icon({}, role)
 
 
 def _absorb_sibling(
@@ -408,7 +625,7 @@ def _merge_home(
 ) -> None:
     marker = home / "plugin-data" / "session-roles" / "assignments.json"
     try:
-        if not marker.is_file():
+        if marker.is_symlink() or not marker.is_file():
             return
     except OSError:
         logger.debug(
@@ -418,12 +635,8 @@ def _merge_home(
         )
         return
     try:
-        token = set_hermes_home_override(str(home))
-        try:
-            sibling = _build_single_home_state()
-            _absorb_sibling(assignments, segments, profile_name, sibling)
-        finally:
-            reset_hermes_home_override(token)
+        sibling = _read_sibling_state(home)
+        _absorb_sibling(assignments, segments, profile_name, sibling)
     except Exception:
         logger.debug(
             "session-roles sibling profile skipped: %s",
@@ -469,8 +682,10 @@ def _merge_sibling_profile_states(state: dict[str, Any]) -> None:
     """Copy sibling assignments into ``state`` without touching this home's roles.
 
     Each copied row keeps the sibling profile's resolved icon, so a shared role
-    name cannot pick up the launch profile's color. The active home's rows and
-    ``state["roles"]`` stay as ``_build_single_home_state`` wrote them.
+    name cannot pick up the launch profile's color. Sibling files are read
+    only: no lock file, no layout directory, and no ``state.db`` is created.
+    The active home's rows and ``state["roles"]`` stay as
+    ``_build_single_home_state`` wrote them.
     """
     if not _multiplex_profiles_enabled():
         return
