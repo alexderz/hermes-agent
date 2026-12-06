@@ -841,6 +841,17 @@ class TestHydrateTodoStore:
             1,
         )
 
+    def test_unhashable_tool_call_id_is_unpaired(self, agent):
+        """A malformed tool_call_id must not raise while hydration looks it up."""
+        history = [
+            self._assistant_todo_call("c1"),
+            {"role": "tool", "tool_call_id": ["not", "a", "string"], "content": json.dumps({"todos": [{"id": "x", "content": "X", "status": "pending"}], "revision": 2})},
+        ]
+        with patch("run_agent._set_interrupt"), patch("agent.interrupt_control._set_interrupt"):
+            agent._hydrate_todo_store(history)
+        assert not agent._todo_store.has_items()
+        assert agent._tool_response_matches_todo_call(history, 1) is False
+
     def test_long_history_hydrates_in_one_pass(self, agent):
         """A few thousand unpaired tool rows must not rescan a copied prefix per row."""
         wanted = [{"id": "kept", "content": "Keep", "status": "pending"}]

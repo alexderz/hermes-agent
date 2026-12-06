@@ -932,6 +932,106 @@ class TestMaybeAutoTitle:
             maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db)
             assert len(reads) > before_clear
 
+    def test_sidebar_clear_drops_the_settled_flag(self, tmp_path, monkeypatch):
+        """A gateway rename/clear does not go through SessionRepository.set_title."""
+        from persistence.authority import runtime as rt
+
+        db = storage_handle(tmp_path)
+        seed_session(db, "sess-1", "cli")
+        db.sessions.set_title("sess-1", "Existing name")
+        history = [{"role": "user", "content": f"question number {n}"} for n in range(4)]
+        reads = []
+        real_source = db.sessions.get_title_source
+
+        def counting_source(session_id):
+            reads.append(session_id)
+            return real_source(session_id)
+
+        monkeypatch.setattr(db.sessions, "get_title_source", counting_source)
+        with patch("agent.title_generator.auto_title_session"):
+            assert maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db) is None
+            settled = len(reads)
+            epoch = db.runtime.begin_epoch(instance_id="owner")
+            db.runtime.mutate(
+                epoch, principal_id="human", session_id="sess-1", request_id="clear-1",
+                expected_revision=db.sessions.get("sess-1").runtime_revision,
+                command=rt.Sidebar(title=""), owner=None,
+            )
+            maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db)
+            assert len(reads) > settled
+
+    def test_freed_conflict_title_drops_the_other_sessions_settled_flag(self, tmp_path, monkeypatch):
+        db = storage_handle(tmp_path)
+        seed_session(db, "ghost", "cli")
+        db.sessions.set_title("ghost", "Taken Name")
+        db.sessions.end("ghost", "user")
+        seed_session(db, "sess-2", "cli")
+        history = [{"role": "user", "content": f"question number {n}"} for n in range(4)]
+        reads = []
+        real_source = db.sessions.get_title_source
+
+        def counting_source(session_id):
+            reads.append(session_id)
+            return real_source(session_id)
+
+        monkeypatch.setattr(db.sessions, "get_title_source", counting_source)
+        with patch("agent.title_generator.auto_title_session"):
+            assert maybe_auto_title(db, "ghost", "and now something else", history, persistence=db) is None
+            settled = len(reads)
+            db.sessions.set_title("sess-2", "Taken Name")
+            maybe_auto_title(db, "ghost", "and now something else", history, persistence=db)
+            assert "ghost" in reads[settled:]
+
+    def test_title_change_during_the_provenance_read_does_not_settle(self, tmp_path, monkeypatch):
+        from agent.title_generator import note_title_changed
+
+        db = storage_handle(tmp_path)
+        seed_session(db, "sess-1", "cli")
+        db.sessions.set_title("sess-1", "Existing name")
+        history = [{"role": "user", "content": f"question number {n}"} for n in range(4)]
+        reads = []
+        real_source = db.sessions.get_title_source
+
+        def racing(session_id):
+            reads.append(session_id)
+            value = real_source(session_id)
+            note_title_changed(session_id)
+            return value
+
+        monkeypatch.setattr(db.sessions, "get_title_source", racing)
+        with patch("agent.title_generator.auto_title_session"):
+            maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db)
+            after_race = len(reads)
+            maybe_auto_title(db, "sess-1", "and now something else", history, persistence=db)
+            assert len(reads) > after_race
+
+    def test_settled_cache_drops_the_oldest_session(self, tmp_path, monkeypatch):
+        from agent import title_generator
+
+        monkeypatch.setattr(title_generator, "_SETTLED_SESSION_CAP", 2)
+        db = storage_handle(tmp_path)
+        history = [{"role": "user", "content": f"question number {n}"} for n in range(4)]
+        for index in range(3):
+            sid = f"sess-{index}"
+            seed_session(db, sid, "cli")
+            db.sessions.set_title(sid, f"Name {index}")
+        reads = []
+        real_source = db.sessions.get_title_source
+
+        def counting_source(session_id):
+            reads.append(session_id)
+            return real_source(session_id)
+
+        monkeypatch.setattr(db.sessions, "get_title_source", counting_source)
+        with patch("agent.title_generator.auto_title_session"):
+            for index in range(3):
+                maybe_auto_title(db, f"sess-{index}", "and now something else", history, persistence=db)
+            before = len(reads)
+            maybe_auto_title(db, "sess-0", "and now something else", history, persistence=db)
+            assert "sess-0" in reads[before:]
+            ids = getattr(db, "_title_settled_ids", {})
+            assert len(ids) <= 2
+
 
 
 

@@ -33,6 +33,15 @@ _TITLE_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 _TITLE_INVISIBLE_RE = re.compile(r'[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufffc\ufff9-\ufffb]')
 
 
+def _forget_settled_titles(session_ids) -> None:
+    """A title or provenance write must not leave those sessions on the auto-title fast path."""
+    try:
+        from agent.title_generator import note_titles_changed
+    except Exception:
+        return
+    note_titles_changed(session_ids)
+
+
 def sanitize_title(title: Optional[str]) -> Optional[str]:
     """Strip control/zero-width/bidi chars (and lone surrogates sqlite3 cannot bind),
     collapse whitespace, normalize empty to None. ValueError past MAX_TITLE_LENGTH."""
@@ -115,7 +124,10 @@ def _set_session_title_in_transaction(holder: StoreHolder, conn, session_id: str
         "UPDATE sessions SET title = ?, title_source = ? WHERE id = ? AND title IS ? AND title_source IS ?",
         (title, source if title else None, session_id, current["title"], current["title_source"]),
     ).rowcount
-    return [*affected, session_id] if changed else affected
+    changed_ids = [*affected, session_id] if changed else list(affected)
+    if changed_ids:
+        _forget_settled_titles(changed_ids)
+    return changed_ids
 
 
 def _resolve_title_conflict(holder: StoreHolder, conn, session_id: str, title: str) -> Optional[str]:
@@ -186,9 +198,12 @@ def set_session_title_source(holder: StoreHolder, session_id: str, source: str) 
     compression rotation keeps the original's authority)."""
     if source not in _TITLE_SOURCE_RANK:
         raise ValueError(f"invalid title source: {source!r}")
-    return holder._write_rowcount(
+    changed = holder._write_rowcount(
         "UPDATE sessions SET title_source = ? WHERE id = ? AND title IS NOT NULL", (source, session_id)
     ) > 0
+    if changed:
+        _forget_settled_titles([session_id])
+    return changed
 
 
 def _retire_canonical_bot_chat_in_transaction(holder: StoreHolder, conn, session_id: str) -> list[str]:
@@ -217,6 +232,7 @@ def _retire_canonical_bot_chat_in_transaction(holder: StoreHolder, conn, session
         "WHERE id IN (SELECT id FROM lineage)", lineage)
     conn.executemany("UPDATE sessions SET title = NULL, title_source = NULL WHERE id = ?",
                      [(sid,) for sid in held])
+    _forget_settled_titles(held)
     return held
 
 

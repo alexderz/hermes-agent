@@ -667,6 +667,7 @@ def _merge_profile_tree(
 
 
 _TREE_CACHE_MAX_ENTRIES = 32
+_TREE_CACHE_MAX_AGE_SECONDS = 60.0
 _TREE_CACHE = OrderedDict()
 _TREE_CACHE_LOCK = threading.Lock()
 _TREE_REFRESH_LOCK = threading.Lock()
@@ -696,16 +697,21 @@ def _projects_tree_cache_key(profile, preview_limit, session_limit, targets):
 
 
 def _projects_tree_cache_get(key):
+    now = time.monotonic()
     with _TREE_CACHE_LOCK:
-        value = _TREE_CACHE.get(key)
-        if value is None:
+        item = _TREE_CACHE.get(key)
+        if item is None:
+            return None
+        stored_at, value = item
+        if now - stored_at >= _TREE_CACHE_MAX_AGE_SECONDS:
+            _TREE_CACHE.pop(key, None)
             return None
         _TREE_CACHE.move_to_end(key)
         return copy.deepcopy(value)
 
 
 def _projects_tree_cache_put(key, value):
-    snapshot = copy.deepcopy(value)
+    snapshot = (time.monotonic(), copy.deepcopy(value))
     with _TREE_CACHE_LOCK:
         _TREE_CACHE[key] = snapshot
         _TREE_CACHE.move_to_end(key)
@@ -749,13 +755,20 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
         if cached is not None:
             return cached
         body = _build_profiles_projects_tree(preview_limit, session_limit, targets)
-        if not (isinstance(body, dict) and body.get("errors")):
-            # The scan can touch a WAL. Store the fingerprint from after the scan,
-            # which is what the next unchanged poll will observe.
+        if isinstance(body, dict) and not body.get("errors"):
             post_key = _projects_tree_cache_key(profile, preview_limit, session_limit, targets)
-            _projects_tree_cache_put(post_key, body)
-            if post_key != key:
+            if post_key == key:
                 _projects_tree_cache_put(key, body)
+            else:
+                # The scan moved the fingerprint. Never store this body under the
+                # new key: a commit during the scan would stay stale until the next
+                # write. Retry once. Cache only when that retry is stable AND the
+                # tree did not change, which is a WAL touch, not a concurrent write.
+                retry = _build_profiles_projects_tree(preview_limit, session_limit, targets)
+                retry_post = _projects_tree_cache_key(profile, preview_limit, session_limit, targets)
+                if (isinstance(retry, dict) and not retry.get("errors")
+                        and retry_post == post_key and retry == body):
+                    _projects_tree_cache_put(post_key, retry)
         return body
 
 

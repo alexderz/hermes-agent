@@ -87,9 +87,13 @@ def worker_title(holder, conn, session_id, payload):
 def worker_title_source(holder, conn, session_id, payload):
     if set(payload) != {'source'} or payload['source'] not in ('user', 'derived', 'llm'):
         raise AuthorityRefusal('invalid_params')
-    return {'value': conn.execute(
+    changed = conn.execute(
         'UPDATE sessions SET title_source=? WHERE id=? AND title IS NOT NULL',
-        (payload['source'], session_id)).rowcount > 0}
+        (payload['source'], session_id)).rowcount > 0
+    if changed:
+        from ..conversation._store.titles import _forget_settled_titles
+        _forget_settled_titles([session_id])
+    return {'value': changed}
 
 
 def worker_next_title(holder, conn, session_id, payload):

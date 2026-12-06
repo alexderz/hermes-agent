@@ -1139,14 +1139,14 @@ class AIAgent(
                 if isinstance(tool_calls, list):
                     for tc in tool_calls:
                         call_id = self._get_tool_call_id_static(tc)
-                        if call_id:
+                        if isinstance(call_id, str) and call_id:
                             open_calls[call_id] = open_calls.get(call_id, False) or is_todo_tool_call(tc)
                 continue
             if role != "tool" or not have_assistant:
                 continue
             content = msg.get("content", "")
             call_id = msg.get("tool_call_id")
-            if not call_id or not open_calls.get(call_id) or not isinstance(content, str):
+            if not isinstance(call_id, str) or not call_id or not open_calls.get(call_id) or not isinstance(content, str):
                 continue
             if len(content) > MAX_TODO_RESULT_CHARS:
                 logger.warning("Skipping oversized todo tool response during hydration: "
@@ -1168,7 +1168,7 @@ class AIAgent(
         ``tool_call`` bridge canonicalized) with this ``tool_call_id``; a ``user``/``system`` boundary or
         missing id means unpaired → must not hydrate."""
         tool_call_id = history[tool_index].get("tool_call_id") if 0 <= tool_index < len(history) else None
-        if not tool_call_id:
+        if not isinstance(tool_call_id, str) or not tool_call_id:
             return False
         for prior_index in range(tool_index - 1, -1, -1):
             prior = history[prior_index]

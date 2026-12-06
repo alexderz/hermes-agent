@@ -563,3 +563,14 @@ class IndexTests(RecordTestBase):
         self.assertEqual(caught.exception.errno, errno.ELOOP)
         self.assertEqual(outside.read_bytes(), b"not the record")
         self.assertTrue(database.is_symlink())
+
+    def test_initialized_inode_cache_is_bounded(self):
+        self.record.connect().close()
+        self.record._INITIALIZED_INODE_CAP = 2
+        directory = self.directory()
+        for index in range(3):
+            path = directory / f"extra-{index}.db"
+            path.write_bytes(b"x")
+            os.chmod(path, 0o600)
+            self.record._remember_initialized(path)
+        self.assertLessEqual(len(self.record._initialized_inodes), 2)

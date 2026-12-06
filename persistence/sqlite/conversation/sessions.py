@@ -526,7 +526,10 @@ class SQLiteSessionRepository:
             return conn.execute("UPDATE sessions SET title=?, title_source=?, hidden=0 WHERE id=? AND title='Bot Chat'",
                                 (title, TITLE_SOURCE_USER, session_id)).rowcount
         with refusals(holder, session_id):
-            return bool(holder._execute_write(write))
+            changed = bool(holder._execute_write(write))
+        if changed:
+            _forget_settled_title(session_id)
+        return changed
 
     def replace_session_config(self, session_id: SessionId, command: ReplaceSessionConfig) -> None:
         holder = self._store.holder()

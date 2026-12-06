@@ -974,20 +974,43 @@ _ANCHOR_NOISE = frozenset({
 })
 
 
+def _column0_headings(summary: str) -> set[str]:
+    """``## `` headings at column 0 that are not inside a fenced code block."""
+    found: set[str] = set()
+    if not summary:
+        return found
+    fenced = False
+    for line in summary.splitlines():
+        body = line.rstrip("\r\n")
+        if body.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced or not body.startswith("## "):
+            continue
+        found.add(body.strip())
+    return found
+
+
 def _strip_lean_mechanical_sections(summary: str) -> str:
     """Drop lean mechanical sections so the next compaction does not see them.
 
-    A section starts at a markdown heading line (``## ...`` at column 0) that is
-    one of the three mechanical headings, and ends at the next ``## `` heading
-    or the end of the text. Prose headings and inline mentions are kept.
+    A section starts at a column-0 ``## `` heading (not inside a fence) that is
+    one of the three mechanical headings, and ends at the next such heading or
+    the end of the text. Prose headings, inline mentions, and fenced copies are kept.
     """
     if not summary or not any(heading in summary for heading in _LEAN_MECHANICAL_HEADINGS):
         return summary
     kept: list[str] = []
     skipping = False
+    fenced = False
     for line in summary.splitlines(keepends=True):
         body = line.rstrip("\r\n")
-        if body.startswith("## "):
+        if body.lstrip().startswith("```"):
+            fenced = not fenced
+            if not skipping:
+                kept.append(line)
+            continue
+        if not fenced and body.startswith("## "):
             if body.strip() in _LEAN_MECHANICAL_HEADINGS:
                 skipping = True
                 continue
@@ -3426,7 +3449,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             (_LEAN_USER_MESSAGES_HEADING, lambda: _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize))),
             (_LEAN_RECOVERY_HEADING, lambda: _build_recovery_footer(getattr(self, "_session_id", "") or "", len(turns_to_summarize))),
         ):
-            if heading not in summary:
+            if heading not in _column0_headings(summary):
                 summary += build()
         return summary
 
@@ -4694,8 +4717,9 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         summary_idx, summary_body = summary_hits[-1]
         if not self._previous_summary:
-            joined = "\n\n".join(body for _, body in summary_hits if body)
-            self._previous_summary = _strip_lean_mechanical_sections(joined) if joined else self._previous_summary
+            parts = [_strip_lean_mechanical_sections(body) for _, body in summary_hits if body]
+            joined = "\n\n".join(parts)
+            self._previous_summary = joined or self._previous_summary
         # Zero-user provenance (#64650) rides on the newest handoff hit.
         provenance = messages[summary_idx].get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY)
         if real_user_present:

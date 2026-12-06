@@ -56,6 +56,7 @@ import sqlite3
 import stat
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 
 DB_FILENAME = "record.db"
@@ -65,8 +66,9 @@ PLUGIN = "intercom"
 # no other record call can save and restore the umask in the middle of it.
 _open_lock = threading.Lock()
 # (path, dev, ino) of a record already created, migrated, indexed, and tightened
-# in this process. A new inode, a symlink, or a drifted mode never hits it.
-_initialized_inodes: set[tuple] = set()
+# in this process. Capped so temporary databases cannot grow it without bound.
+_INITIALIZED_INODE_CAP = 128
+_initialized_inodes: OrderedDict[tuple, None] = OrderedDict()
 
 # Equality lookups on the base schema. Older files already have these columns;
 # they are not part of the additive migration.
@@ -830,8 +832,13 @@ def _initialized_fast(db_path, directory) -> bool:
 
 def _remember_initialized(db_path) -> None:
     st = _tight_regular(db_path, 0o600)
-    if st is not None:
-        _initialized_inodes.add(_inode_key(db_path, st))
+    if st is None:
+        return
+    key = _inode_key(db_path, st)
+    _initialized_inodes[key] = None
+    _initialized_inodes.move_to_end(key)
+    while len(_initialized_inodes) > _INITIALIZED_INODE_CAP:
+        _initialized_inodes.popitem(last=False)
 
 
 def _open_initialized(plugin_db, db_path):
@@ -854,7 +861,7 @@ def _open_initialized(plugin_db, db_path):
         return conn
     conn.close()
     try:
-        _initialized_inodes.discard(_inode_key(db_path, os.lstat(db_path)))
+        _initialized_inodes.pop(_inode_key(db_path, os.lstat(db_path)), None)
     except OSError:
         pass
     return None

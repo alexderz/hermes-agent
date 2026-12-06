@@ -552,14 +552,17 @@ class SQLiteHostedRoomRepository:
         def label(conn: sqlite3.Connection) -> None:
             _epoch(conn, epoch)
             try:
-                conn.execute('UPDATE sessions SET title=?, hidden=1 WHERE id=?',
-                             (title, session_id))
+                changed = conn.execute('UPDATE sessions SET title=?, hidden=1 WHERE id=?',
+                                       (title, session_id)).rowcount
             except sqlite3.IntegrityError as exc:
                 # The unique title index refused the update: report the session that holds the title.
                 holder = conn.execute('SELECT id FROM sessions WHERE title=? AND id!=?', (title, session_id)).fetchone()
                 if holder is None:
                     raise
                 raise TitleConflict(title, SessionId(holder[0])) from exc
+            if changed:
+                from ..conversation._store.titles import _forget_settled_titles
+                _forget_settled_titles([session_id])
         with translated():
             self._store.holder()._execute_write(label)
 

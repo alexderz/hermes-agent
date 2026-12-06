@@ -14,6 +14,7 @@ import threading
 import time
 import unicodedata
 import weakref
+from collections import OrderedDict
 from contextlib import suppress
 from typing import Any, Callable, Optional
 
@@ -27,8 +28,14 @@ logger = logging.getLogger(__name__)
 # Past this many real user turns a placeholder title is no longer upgraded. Counting
 # stops here: a month-old transcript must not be walked to discover it is past the cap.
 _TITLE_UPGRADE_TURN_CAP = 3
-# session_id -> owners whose settled set includes it, so a title write can drop the fast path.
-_settled_owners: dict[str, weakref.WeakSet] = {}
+# Settled-title cache. A title write bumps that session's generation so a mark
+# started before the write cannot stick, and each owner keeps a bounded LRU.
+_SETTLED_LOCK = threading.Lock()
+_SETTLED_SESSION_CAP = 2048
+_SETTLED_OWNER_CAP = 256
+_session_generation: OrderedDict[str, int] = OrderedDict()
+_generation_clock = 0
+_owner_index: OrderedDict[int, weakref.ref] = OrderedDict()
 
 # In-flight stage-2 upgrade threads. They bill their aux usage to the session from a daemon thread,
 # so a process that reads the ledger right before exit (``-z --usage-file``) must be able to join
@@ -880,11 +887,11 @@ def _title_owner(session_db, persistence):
     return persistence if persistence is not None else session_db
 
 
-def _settled_ids(owner) -> set[str]:
+def _settled_ids(owner) -> OrderedDict:
     ids = getattr(owner, "_title_settled_ids", None)
-    if isinstance(ids, set):
+    if isinstance(ids, OrderedDict):
         return ids
-    ids = set()
+    ids = OrderedDict()
     try:
         owner._title_settled_ids = ids
     except Exception:
@@ -892,47 +899,100 @@ def _settled_ids(owner) -> set[str]:
     return ids
 
 
+def _bump_title_generation_locked(session_id: str) -> None:
+    global _generation_clock
+    _generation_clock += 1
+    _session_generation[session_id] = _generation_clock
+    _session_generation.move_to_end(session_id)
+    while len(_session_generation) > _SETTLED_SESSION_CAP * 4:
+        _session_generation.popitem(last=False)
+    for owner_id, ref in list(_owner_index.items()):
+        owner = ref()
+        if owner is None:
+            _owner_index.pop(owner_id, None)
+            continue
+        ids = getattr(owner, "_title_settled_ids", None)
+        if isinstance(ids, OrderedDict):
+            ids.pop(session_id, None)
+
+
+def _title_generation(session_id: str) -> int:
+    with _SETTLED_LOCK:
+        return _session_generation.get(session_id, 0)
+
+
+def _remember_owner_locked(owner) -> None:
+    owner_id = id(owner)
+    _owner_index[owner_id] = weakref.ref(owner)
+    _owner_index.move_to_end(owner_id)
+    while len(_owner_index) > _SETTLED_OWNER_CAP:
+        _dropped_id, ref = _owner_index.popitem(last=False)
+        dropped = ref()
+        if dropped is None:
+            continue
+        ids = getattr(dropped, "_title_settled_ids", None)
+        if isinstance(ids, OrderedDict):
+            ids.clear()
+
+
 def _title_is_settled(session_db, session_id: str, *, persistence=None) -> bool:
-    return session_id in _settled_ids(_title_owner(session_db, persistence))
-
-
-def _mark_title_settled(session_db, session_id: str, *, persistence=None) -> None:
     owner = _title_owner(session_db, persistence)
-    _settled_ids(owner).add(session_id)
-    bucket = _settled_owners.get(session_id)
-    if bucket is None:
-        bucket = weakref.WeakSet()
-        _settled_owners[session_id] = bucket
-    with suppress(TypeError):
-        bucket.add(owner)
+    with _SETTLED_LOCK:
+        ids = getattr(owner, "_title_settled_ids", None)
+        if not isinstance(ids, OrderedDict) or session_id not in ids:
+            return False
+        if _session_generation.get(session_id, 0) != ids[session_id]:
+            ids.pop(session_id, None)
+            return False
+        ids.move_to_end(session_id)
+        return True
+
+
+def _mark_title_settled(session_db, session_id: str, *, persistence=None, generation: int) -> None:
+    owner = _title_owner(session_db, persistence)
+    with _SETTLED_LOCK:
+        if _session_generation.get(session_id, 0) != generation:
+            return
+        ids = _settled_ids(owner)
+        ids[session_id] = generation
+        ids.move_to_end(session_id)
+        while len(ids) > _SETTLED_SESSION_CAP:
+            ids.popitem(last=False)
+        with suppress(TypeError):
+            _remember_owner_locked(owner)
 
 
 def note_title_changed(session_id: str) -> None:
-    """Drop the settled fast path after a title write, including a clear."""
+    """Drop the settled fast path after a title or provenance write, including a clear."""
     if not session_id:
         return
-    bucket = _settled_owners.pop(session_id, None)
-    if bucket is None:
-        return
-    for owner in list(bucket):
-        ids = getattr(owner, "_title_settled_ids", None)
-        if isinstance(ids, set):
-            ids.discard(session_id)
+    with _SETTLED_LOCK:
+        _bump_title_generation_locked(str(session_id))
+
+
+def note_titles_changed(session_ids) -> None:
+    """``note_title_changed`` for every id a single write actually changed."""
+    with _SETTLED_LOCK:
+        for session_id in session_ids:
+            if session_id:
+                _bump_title_generation_locked(str(session_id))
 
 
 def _title_fast_skip(session_db, session_id: str, user_msg_count: int, *, persistence=None) -> bool:
     """True when auto-title must not run. A definitive skip is remembered as settled."""
     if user_msg_count <= 1:
         return False
+    generation = _title_generation(session_id)
     try:
         upgraded = _has_upgraded_title(session_db, session_id, persistence=persistence)
     except Exception:
         return True
     if upgraded:
         # ``_has_upgraded_title`` reports True when the read itself failed. Only a
-        # successful provenance read may settle, or a later recovery would be skipped.
+        # successful provenance read may settle, and only if no title write landed
+        # after that read started.
         if _upgraded_title_confirmed(session_db, session_id, persistence=persistence):
-            _mark_title_settled(session_db, session_id, persistence=persistence)
+            _mark_title_settled(session_db, session_id, persistence=persistence, generation=generation)
         return True
     if user_msg_count <= _TITLE_UPGRADE_TURN_CAP:
         return False
@@ -943,7 +1003,7 @@ def _title_fast_skip(session_db, session_id: str, user_msg_count: int, *, persis
     if untitled:
         return False
     if _titled_confirmed(session_db, session_id, persistence=persistence):
-        _mark_title_settled(session_db, session_id, persistence=persistence)
+        _mark_title_settled(session_db, session_id, persistence=persistence, generation=generation)
     return True
 
 

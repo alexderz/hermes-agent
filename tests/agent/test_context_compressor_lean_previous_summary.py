@@ -133,3 +133,63 @@ def test_resumed_handoff_does_not_seed_mechanical_sections():
     assert "Resumed prose." in stored
     assert "Still relevant." in stored
     assert _LEAN_USER_MESSAGES_HEADING not in _heading_lines(stored)
+
+
+def _column0_headings(text: str) -> list[str]:
+    """``## `` headings at column 0 that are not inside a fenced block."""
+    found = []
+    fenced = False
+    for line in (text or "").splitlines():
+        body = line.rstrip("\r\n")
+        stripped = body.lstrip()
+        if stripped.startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced or not body.startswith("## "):
+            continue
+        found.append(body.strip())
+    return found
+
+
+def test_inline_and_fenced_mentions_do_not_suppress_fresh_anchor_section():
+    compressor = _compressor()
+    echoed = (
+        "## Goal\nShip the widget.\n\n"
+        "See the ## Anchor Index (mechanically extracted, exact) note inline.\n\n"
+        "```\n"
+        "## Anchor Index (mechanically extracted, exact)\n"
+        "files: stale.py\n"
+        "```\n\n"
+        "## Decisions\nKeep the cache.\n"
+    )
+
+    def fake_summary(_messages, _started):
+        return echoed
+
+    with patch.object(compressor, "_call_summary_llm", side_effect=fake_summary):
+        transcript = compressor._generate_summary(_turns())
+
+    assert _LEAN_ANCHOR_HEADING in _column0_headings(transcript)
+    assert "src/agent/context_compressor.py" in transcript
+    stored = compressor._previous_summary or ""
+    assert "See the ## Anchor Index" in stored
+    assert "files: stale.py" in stored
+    assert _LEAN_ANCHOR_HEADING not in _column0_headings(stored)
+
+
+def test_resume_strips_each_handoff_body_before_joining():
+    compressor = _compressor()
+    body1 = "## Goal\nfirst prose\n\n" + _LEAN_ANCHOR_HEADING + "\nstale anchors"
+    body2 = "second prose that must survive\n\n## Decisions\nkeep this"
+    messages = [
+        {"role": "system", "content": "helper"},
+        {"role": "user", "content": f"{SUMMARY_PREFIX}\n{body1}"},
+        {"role": "user", "content": f"{SUMMARY_PREFIX}\n{body2}"},
+        {"role": "user", "content": "Continue."},
+    ]
+    compressor._scan_window_handoffs(messages, 1, len(messages), messages[1:])
+    stored = compressor._previous_summary or ""
+    assert "first prose" in stored
+    assert "second prose that must survive" in stored
+    assert "keep this" in stored
+    assert _LEAN_ANCHOR_HEADING not in _heading_lines(stored)

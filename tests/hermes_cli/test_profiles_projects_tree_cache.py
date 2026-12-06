@@ -113,3 +113,59 @@ def test_profile_and_preview_limit_do_not_share_a_cache_entry(tree_client, monke
     after_worker = calls["n"]
     client.get("/api/profiles/projects/tree", params={"profile": "worker"}).json()
     assert calls["n"] == after_worker
+
+
+def _session_ids(payload):
+    found = set()
+    for project in payload["projects"]:
+        for session in project.get("previewSessions") or []:
+            found.add(session["id"])
+        for repo in project.get("repos") or []:
+            for group in repo.get("groups") or []:
+                for session in group.get("sessions") or []:
+                    found.add(session["id"])
+    return found
+
+
+def test_mid_scan_write_is_not_served_as_the_next_cached_tree(tree_client, monkeypatch):
+    from hermes_cli.web_routers import profiles as profiles_routes
+
+    client = tree_client["client"]
+    homes = tree_client["homes"]
+    calls = _list_sessions_counter(monkeypatch)
+    _seed_session(homes["default"], "chat-1", source="cli")
+    injected = {"done": False}
+    real_build = profiles_routes._build_profiles_projects_tree
+
+    def build_then_write(*args, **kwargs):
+        body = real_build(*args, **kwargs)
+        if not injected["done"]:
+            injected["done"] = True
+            _seed_session(homes["default"], "late-chat", source="cli")
+        return body
+
+    monkeypatch.setattr(profiles_routes, "_build_profiles_projects_tree", build_then_write)
+    first = client.get("/api/profiles/projects/tree").json()
+    assert "late-chat" not in _session_ids(first)
+    after_first = calls["n"]
+    second = client.get("/api/profiles/projects/tree").json()
+    assert "late-chat" in _session_ids(second)
+    assert calls["n"] > after_first
+
+
+def test_tree_cache_expires_when_the_fingerprint_is_unchanged(tree_client, monkeypatch):
+    from hermes_cli.web_routers import profiles as profiles_routes
+
+    client = tree_client["client"]
+    homes = tree_client["homes"]
+    calls = _list_sessions_counter(monkeypatch)
+    _seed_session(homes["default"], "chat-1", source="cli")
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(profiles_routes.time, "monotonic", lambda: clock["now"])
+    client.get("/api/profiles/projects/tree").json()
+    after_first = calls["n"]
+    client.get("/api/profiles/projects/tree").json()
+    assert calls["n"] == after_first
+    clock["now"] += 61
+    client.get("/api/profiles/projects/tree").json()
+    assert calls["n"] > after_first

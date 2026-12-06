@@ -92,3 +92,5 @@ def _title_follows_head(conn, owner, head):
         return
     conn.execute('UPDATE sessions SET title=NULL WHERE id IN (?,?)', (owner, head))
     conn.execute('UPDATE sessions SET title=?, title_source=?, hidden=? WHERE id=?', (*row, head))
+    from ..conversation._store.titles import _forget_settled_titles
+    _forget_settled_titles([owner, head])
