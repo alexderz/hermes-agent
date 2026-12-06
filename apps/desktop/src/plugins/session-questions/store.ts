@@ -7,7 +7,8 @@
  *
  * Secret values never enter this module's state. `captureSecret` passes the
  * caller's value straight to the native RPC and stores only the projected safe
- * receipt. A failure reason is stripped of that value before it is returned.
+ * receipt. A failure is a closed status code. Exception text, including a
+ * gateway `detail`, is never read into a return value or any atom.
  */
 
 import { randomUuid } from '@hermes/plugin-sdk'
@@ -1223,61 +1224,67 @@ export async function stageReceipt(
   return false
 }
 
-function isUnsupportedCapture(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
+/** JSON-RPC method-not-found. Only this numeric code counts — never the message. */
+const JSON_RPC_METHOD_NOT_FOUND = -32601
 
-  return /not available|unsupported|unknown method|method not found|gateway unavailable/i.test(message)
-}
+/** Closed `error.data.reason` codes. Any other string, including echoed secret text, is ignored. */
+const REFUSED_REASONS = new Set(['invalid_params', 'permission_denied', 'secret_capture_refused'])
+const UNAVAILABLE_REASONS = new Set(['authority_unavailable', 'storage_unavailable'])
 
-const CAPTURE_REASON_LIMIT = 160
-
-function captureText(value: unknown): string {
-  return typeof value === 'string' ? value : ''
-}
-
-function sanitizeCaptureText(text: string, secret: string): string {
-  let cleaned = ''
-
-  for (const char of text) {
-    const code = char.codePointAt(0) ?? 0
-
-    cleaned += code < 0x20 || code === 0x7f ? ' ' : char
+function captureCode(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object' || !('code' in error)) {
+    return undefined
   }
 
-  if (secret) {
-    cleaned = cleaned.split(secret).join('')
-  }
+  const code = (error as { code?: unknown }).code
 
-  return cleaned.replace(/\s+/g, ' ').trim()
+  return typeof code === 'number' && Number.isInteger(code) ? code : undefined
 }
 
-/** Gateway text safe to show. The typed value is removed before this returns. */
-function safeCaptureReason(error: unknown, secret: string): string {
-  const data =
-    error && typeof error === 'object' && 'data' in error ? (error as { data?: unknown }).data : undefined
+/** Structured reason code only. `detail` and `message` are never read. */
+function captureReasonCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object' || !('data' in error)) {
+    return undefined
+  }
 
-  const record = data && typeof data === 'object' ? (data as { detail?: unknown; reason?: unknown }) : {}
+  const data = (error as { data?: unknown }).data
 
-  const message = error instanceof Error ? error.message : ''
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !('reason' in data)) {
+    return undefined
+  }
 
-  const cleaned =
-    sanitizeCaptureText(captureText(record.detail), secret) ||
-    sanitizeCaptureText(captureText(record.reason), secret) ||
-    sanitizeCaptureText(message, secret)
+  const reason = (data as { reason?: unknown }).reason
 
-  return cleaned.slice(0, CAPTURE_REASON_LIMIT)
+  return typeof reason === 'string' ? reason : undefined
+}
+
+function captureStatusFromError(error: unknown): Exclude<SecretCaptureStatus, 'staged'> {
+  if (captureCode(error) === JSON_RPC_METHOD_NOT_FOUND) {
+    return 'unavailable'
+  }
+
+  const reason = captureReasonCode(error)
+
+  if (reason && UNAVAILABLE_REASONS.has(reason)) {
+    return 'unavailable'
+  }
+
+  if (reason && REFUSED_REASONS.has(reason)) {
+    return 'refused'
+  }
+
+  return 'cancelled'
 }
 
 export type SecretCaptureStatus = 'cancelled' | 'refused' | 'staged' | 'unavailable'
 
+/** Closed outcome. No free-text field: callers map `status` to fixed copy. */
 export interface SecretCaptureOutcome {
-  /** Safe non-secret text. Never the typed value. Omitted on success. */
-  reason?: string
   status: SecretCaptureStatus
 }
 
-function captureFailure(status: Exclude<SecretCaptureStatus, 'staged'>, reason = ''): SecretCaptureOutcome {
-  return reason ? { reason, status } : { status }
+function captureFailure(status: Exclude<SecretCaptureStatus, 'staged'>): SecretCaptureOutcome {
+  return { status }
 }
 
 /** One protected capture: the value goes to the native method only; the plugin
@@ -1300,13 +1307,13 @@ export async function captureSecret(row: QuestionRow, value: string): Promise<Se
       return captureFailure('cancelled')
     }
 
-    if (isUnsupportedCapture(error)) {
-      $canCapture.set(false)
+    const status = captureStatusFromError(error)
 
-      return captureFailure('unavailable', safeCaptureReason(error, value))
+    if (status === 'unavailable' && captureCode(error) === JSON_RPC_METHOD_NOT_FOUND) {
+      $canCapture.set(false)
     }
 
-    return captureFailure('cancelled', safeCaptureReason(error, value))
+    return captureFailure(status)
   }
 
   if (epoch !== storeEpoch) {

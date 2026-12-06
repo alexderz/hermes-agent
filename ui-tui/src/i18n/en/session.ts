@@ -27,6 +27,9 @@ export const sessionEn = {
       secretInputNeeded: 'secret input needed',
       // {0}=absolute path the gateway will write; the card is answered on a surface that shows it
       secretFileElsewhere: (path: string) => `secret for ${path}: enter it in the Hermes Webapp or desktop app`,
+      // Delegated capture: no path or model text — those belong on the surface that draws provenance.
+      secretProvenanceElsewhere:
+        'secret request shows who asked and where it is stored: enter it in the Hermes Webapp or desktop app',
       unlockVault: (displayName: string) => `unlock ${displayName}`,
       saveLogin: (site: string) => `save login for ${site}`,
       verificationCode: (site: string) => `verification code for ${site}`

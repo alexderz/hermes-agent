@@ -15,6 +15,31 @@ import {
 } from './store'
 
 const VALUE = 'hunter2-do-not-leak'
+const MULTILINE = 'alpha-secret-line\nbeta-secret-line'
+const NORMALIZED = 'alpha-secret-line beta-secret-line'
+
+function echoedError(data: { reason: string }): Error {
+  return Object.assign(new Error(`capture failed:\n${MULTILINE}`), {
+    data: { detail: NORMALIZED, reason: data.reason }
+  })
+}
+
+function expectNoEcho(alert: HTMLElement): void {
+  const rendered = `${alert.textContent ?? ''}\n${screen.getByTestId('questions-secret').textContent ?? ''}`
+
+  expect(rendered).not.toContain(MULTILINE)
+  expect(rendered).not.toContain(NORMALIZED)
+  expect(rendered).not.toContain('alpha-secret-line')
+  expect(rendered).not.toContain('beta-secret-line')
+  expect(rendered).not.toContain('Existing file was not overwritten')
+}
+
+async function submitEcho(): Promise<void> {
+  fireEvent.click(screen.getByRole('button', { name: 'Enter via native protected prompt' }))
+  fireEvent.change(screen.getByLabelText('Value'), { target: { value: MULTILINE } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy())
+}
 
 function secretQuestion(overrides: Partial<QuestionRow> = {}): QuestionRow {
   return {
@@ -155,7 +180,10 @@ describe('protected entry', () => {
 
   it('shows No protected entry here when the method is unavailable', async () => {
     captureSecret = vi.fn(async () => {
-      throw new Error('secret.capture is not available')
+      throw Object.assign(new Error(`secret.capture is not available\n${MULTILINE}`), {
+        code: -32601,
+        data: { detail: NORMALIZED, reason: NORMALIZED }
+      })
     })
     bindQuestionsApi({ ...api, captureSecret })
 
@@ -163,12 +191,17 @@ describe('protected entry', () => {
     render(<QuestionDetail />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Enter via native protected prompt' }))
-    fireEvent.change(screen.getByLabelText('Value'), { target: { value: VALUE } })
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: MULTILINE } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
-    await waitFor(() => expect($canCapture.get()).toBe(false))
+    const alert = await screen.findByRole('alert')
+
+    expect(alert.textContent).toBe('Protected entry is unavailable right now.')
+    expectNoEcho(alert)
     expect(screen.getAllByText('No protected entry here').length).toBeGreaterThan(0)
+    expect(screen.queryByLabelText('Value')).toBeNull()
     expect(stageReceipt).not.toHaveBeenCalled()
+    expect($canCapture.get()).toBe(false)
     expect($sessions.get().s.rows[0].state).toBe('open')
   })
 
@@ -192,31 +225,69 @@ describe('protected entry', () => {
 
     fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'x' } })
     expect(screen.queryByRole('alert')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByLabelText('Value')).toBeNull()
   })
 
-  it('shows an inline error when capture is cancelled and strips the secret from the reason', async () => {
+  it('maps a thrown refusal to the fixed message and never paints echoed secret text', async () => {
     captureSecret = vi.fn(async () => {
-      throw Object.assign(new Error(`capture failed: ${VALUE}`), {
-        data: { detail: 'Existing file was not overwritten', reason: 'secret_capture_refused' }
-      })
+      throw echoedError({ reason: 'secret_capture_refused' })
     })
     bindQuestionsApi({ ...api, captureSecret })
     mount(secretQuestion())
     render(<QuestionDetail />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Enter via native protected prompt' }))
-    fireEvent.change(screen.getByLabelText('Value'), { target: { value: VALUE } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await submitEcho()
 
     const alert = await screen.findByRole('alert')
 
-    expect(alert.textContent).toBe('Existing file was not overwritten')
-    expect(alert.textContent).not.toContain(VALUE)
+    expect(alert.textContent).toBe('The protected value was not saved.')
+    expectNoEcho(alert)
     expect((screen.getByLabelText('Value') as HTMLInputElement).value).toBe('')
-    expect(screen.getByTestId('questions-secret').textContent).not.toContain(VALUE)
+
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'x' } })
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('maps a thrown cancellation to the fixed message and never paints echoed secret text', async () => {
+    captureSecret = vi.fn(async () => {
+      throw echoedError({ reason: NORMALIZED })
+    })
+    bindQuestionsApi({ ...api, captureSecret })
+    mount(secretQuestion())
+    render(<QuestionDetail />)
+
+    await submitEcho()
+
+    const alert = await screen.findByRole('alert')
+
+    expect(alert.textContent).toBe('The protected entry was cancelled. Nothing was saved.')
+    expectNoEcho(alert)
+    expect((screen.getByLabelText('Value') as HTMLInputElement).value).toBe('')
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.queryByLabelText('Value')).toBeNull()
+  })
+
+  it('maps a structured unavailable reason to the fixed message and clears the alert on retype', async () => {
+    captureSecret = vi.fn(async () => {
+      throw echoedError({ reason: 'storage_unavailable' })
+    })
+    bindQuestionsApi({ ...api, captureSecret })
+    mount(secretQuestion())
+    render(<QuestionDetail />)
+
+    await submitEcho()
+
+    const alert = await screen.findByRole('alert')
+
+    expect(alert.textContent).toBe('Protected entry is unavailable right now.')
+    expectNoEcho(alert)
+    expect(screen.queryByLabelText('Value')).toBeNull()
+    expect($canCapture.get()).toBe(true)
+    expect(screen.queryByDisplayValue(MULTILINE)).toBeNull()
   })
 })

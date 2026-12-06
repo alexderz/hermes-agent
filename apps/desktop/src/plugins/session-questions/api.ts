@@ -280,7 +280,8 @@ export function createApi(rest: RestFn, request?: RequestFn): QuestionsApi {
     canCaptureSecret: () => typeof request === 'function',
     captureSecret: async (sessionId, questionId, value) => {
       if (!request) {
-        throw new Error('secret.capture is not available')
+        // Code only. The store classifies method-not-found from this number and never reads the message.
+        throw Object.assign(new Error('secret.capture is not available'), { code: -32601 })
       }
 
       return request<SecretCaptureResult>('secret.capture', {

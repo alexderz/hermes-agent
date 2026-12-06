@@ -87,22 +87,17 @@ export function SecretPanel({ row }: { row: QuestionRow }) {
     setPanelOpen(false)
   }
 
-  const failureText = (status: 'cancelled' | 'refused' | 'unavailable', reason: string): string => {
-    const safe = reason.trim()
+  const failureText = (status: 'cancelled' | 'refused' | 'unavailable'): string => {
+    switch (status) {
+      case 'refused':
+        return text.secret.captureRefused
 
-    if (safe) {
-      return safe
+      case 'cancelled':
+        return text.secret.captureCancelled
+
+      case 'unavailable':
+        return text.secret.captureUnavailable
     }
-
-    if (status === 'refused') {
-      return text.secret.captureRefused
-    }
-
-    if (status === 'cancelled') {
-      return text.secret.captureCancelled
-    }
-
-    return text.secret.captureUnavailable
   }
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -131,7 +126,7 @@ export function SecretPanel({ row }: { row: QuestionRow }) {
         return
       }
 
-      setError(failureText(result.status, result.reason ?? ''))
+      setError(failureText(result.status))
 
       if (result.status === 'unavailable') {
         setPanelOpen(false)

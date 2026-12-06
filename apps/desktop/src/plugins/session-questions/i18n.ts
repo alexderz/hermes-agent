@@ -99,6 +99,8 @@ export const text = {
     reenter: 'Re-enter via native protected prompt',
     save: 'Save',
     cancel: 'Cancel',
+    // Closed capture-failure copy. SecretPanel selects one of these by status code.
+    // Never interpolate a gateway message, detail, or exception string into them.
     captureRefused: 'The protected value was not saved.',
     captureCancelled: 'The protected entry was cancelled. Nothing was saved.',
     captureUnavailable: 'Protected entry is unavailable right now.',

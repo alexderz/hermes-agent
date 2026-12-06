@@ -34,6 +34,22 @@ const secretFilePath = (metadata: unknown): null | string => {
   return dest && dest.kind === 'file' ? str(dest.path) || '(unknown path)' : null
 }
 
+/**
+ * A delegated model request carries provenance (who asked, where it is stored, overwrite confirmation)
+ * as a plain object. Arrays, null, and strings are not that object. The masked prompt cannot show it.
+ */
+const hasSecretProvenance = (metadata: unknown): boolean => {
+  const provenance = (metadata as { provenance?: unknown } | null | undefined)?.provenance
+
+  if (provenance === null || typeof provenance !== 'object' || Array.isArray(provenance)) {
+    return false
+  }
+
+  const proto = Object.getPrototypeOf(provenance)
+
+  return proto === Object.prototype || proto === null
+}
+
 const strList = (v: unknown): null | string[] =>
   Array.isArray(v) && v.length > 0 ? v.filter((c): c is string => typeof c === 'string') : null
 
@@ -133,8 +149,17 @@ export function createServerRequestHandler(ctx: ServerRequestHandlerContext): (r
         open(request, t('session.status.sudoPasswordNeeded'))
 
         return true
-
       case 'secret': {
+        // A delegated request carries provenance this masked prompt cannot show. It is not answered either:
+        // the gateway sends it to every viewer and the first answer (even a skip) settles it for all, so
+        // the Webapp or desktop app, which draw provenance and confirm overwrites, answer it; otherwise it
+        // ends at its own timeout. A response frame here would save the value with that defense discarded.
+        if (hasSecretProvenance(p.metadata)) {
+          setStatus(t('session.status.secretProvenanceElsewhere'))
+
+          return true
+        }
+
         // A `clarify(secret_file=...)` card: this masked prompt shows only the agent's text, not the file's
         // destination, so it never opens here. It is not answered either: the gateway sends it to every
         // viewer and the first answer (even a skip) settles it for all, so the Webapp or desktop app,
