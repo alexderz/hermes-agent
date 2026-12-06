@@ -342,8 +342,9 @@ def display_rows(store, target):
     The display-count resume guard does not apply here: the byte budget already bounds the payload."""
     live_rows = _live_rows(store, target)
     live = {row['_row_id'] for row in live_rows}
-    kept, truncated = _fit_archive(live_rows, _bounded_display(store, target, live_rows))
-    return live, kept, truncated
+    display, omitted = _bounded_display(store, target, live_rows)
+    kept, truncated = _fit_archive(live_rows, display)
+    return live, kept, truncated or omitted
 
 
 _ARCHIVE_PAGE_ROWS = 64
@@ -366,17 +367,25 @@ def _bounded_display(store, target, live_rows):
     if holder is None:
         from persistence.conversation.messages import ConversationRequest, TranscriptView
         return [row.as_openai_message() for row in store.messages.read_conversation(
-            target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))]
+            target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))], False
     from persistence.sqlite.conversation._store.core import _CONVERSATION_ROW_COLUMNS
     from persistence.sqlite.conversation._store.messages import (
         _dedupe_display_generations, _resume_lineage_ids, _rows_to_conversation, _with_removed_identities,
     )
     session_ids = [sid for sid in _resume_lineage_ids(holder, target) if sid]
     if not session_ids:
-        return list(live_rows)
+        return list(live_rows), False
     marks = ",".join("?" * len(session_ids))
     columns = f"session_id, compacted, display_order, {_CONVERSATION_ROW_COLUMNS}"
     remaining = RESUME_HISTORY_BYTES - sum(len(json.dumps(row, default=str)) for row in live_rows)
+    if remaining < 0:
+        # The live tail already fills the reply. Do not load the archive; one indexed probe
+        # tells the client that older archived rows were left out.
+        probe = holder._read_one(
+            f"SELECT 1 FROM messages WHERE session_id IN ({marks}) AND active = 0 AND compacted = 1 LIMIT 1",
+            tuple(session_ids),
+        )
+        return list(live_rows), probe is not None
     chosen, used, before = [], 0, 2**62
     while used <= remaining:
         page = holder._read_all(
@@ -408,7 +417,7 @@ def _bounded_display(store, target, live_rows):
         drop_removed=True)
     return _rows_to_conversation(
         holder, rows, session_id=target, include_ancestors=len(session_ids) > 1,
-        repair_alternation=False, include_row_ids=True)
+        repair_alternation=False, include_row_ids=True), False
 
 
 def _fit_archive(live_rows, display):
