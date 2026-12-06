@@ -666,8 +666,59 @@ def _merge_profile_tree(
         existing["previewSessions"] = previews[:preview_limit]
 
 
+_TREE_CACHE_MAX_ENTRIES = 32
+_TREE_CACHE = OrderedDict()
+_TREE_CACHE_LOCK = threading.Lock()
+_TREE_REFRESH_LOCK = threading.Lock()
+
+
+def _projects_db_path(home) -> Path:
+    return Path(home) / "projects.db"
+
+
+def _projects_tree_fingerprint(home) -> tuple:
+    """Identity of the two stores a tree read depends on, including their WAL sidecars."""
+    state_db = _profile_state_db(home)
+    return (
+        _sidebar_db_fingerprint(state_db) if state_db is not None else None,
+        _sidebar_db_fingerprint(_projects_db_path(home)),
+    )
+
+
+def _projects_tree_cache_key(profile, preview_limit, session_limit, targets):
+    scope = (profile or "").strip() or None
+    return (
+        scope,
+        int(preview_limit),
+        int(session_limit),
+        tuple((name, str(home), _projects_tree_fingerprint(home)) for name, home in targets),
+    )
+
+
+def _projects_tree_cache_get(key):
+    with _TREE_CACHE_LOCK:
+        value = _TREE_CACHE.get(key)
+        if value is None:
+            return None
+        _TREE_CACHE.move_to_end(key)
+        return copy.deepcopy(value)
+
+
+def _projects_tree_cache_put(key, value):
+    snapshot = copy.deepcopy(value)
+    with _TREE_CACHE_LOCK:
+        _TREE_CACHE[key] = snapshot
+        _TREE_CACHE.move_to_end(key)
+        while len(_TREE_CACHE) > _TREE_CACHE_MAX_ENTRIES:
+            _TREE_CACHE.popitem(last=False)
+
+
+def _projects_tree_cache_clear():
+    with _TREE_CACHE_LOCK:
+        _TREE_CACHE.clear()
+
+
 @sessions_router.get("/api/profiles/projects/tree")
-@_sidebar_singleflight_cache
 def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
     """Project tree for every profile at once, for the all-profiles sidebar.
 
@@ -680,13 +731,41 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
 
     ``profile`` limits the scan to that one profile: a native grant may read only its own, so
     the Desktop merges one such read per profile by each project's ``mergeKey``.
+
+    Repeated polls reuse the last tree while each scoped profile's ``state.db`` and
+    ``projects.db`` (and their WAL sidecars) are unchanged. A commit to either file, or a
+    different profile / limit, misses. Cached payloads are copied so a caller cannot mutate
+    the entry the next poll returns.
     """
+    targets = tuple(_scoped_profile_targets("GET /api/profiles/projects/tree", profile))
+    key = _projects_tree_cache_key(profile, preview_limit, session_limit, targets)
+    cached = _projects_tree_cache_get(key)
+    if cached is not None:
+        return cached
+
+    # One scan at a time: overlapping polls otherwise open every profile database together.
+    with _TREE_REFRESH_LOCK:
+        cached = _projects_tree_cache_get(key)
+        if cached is not None:
+            return cached
+        body = _build_profiles_projects_tree(preview_limit, session_limit, targets)
+        if not (isinstance(body, dict) and body.get("errors")):
+            # The scan can touch a WAL. Store the fingerprint from after the scan,
+            # which is what the next unchanged poll will observe.
+            post_key = _projects_tree_cache_key(profile, preview_limit, session_limit, targets)
+            _projects_tree_cache_put(post_key, body)
+            if post_key != key:
+                _projects_tree_cache_put(key, body)
+        return body
+
+
+def _build_profiles_projects_tree(preview_limit: int, session_limit: int, targets) -> dict[str, Any]:
     from tui_gateway import server as gateway_server
     merged: dict[str, dict[str, Any]] = {}
     scoped_session_ids: list[str] = []
     errors: list[dict[str, str]] = []
 
-    for name, home in _scoped_profile_targets("GET /api/profiles/projects/tree", profile):
+    for name, home in targets:
         def _read(store, name=name, home=home):
             with _hermes_home_scope(home):
                 tree, _active_id = gateway_server._build_project_tree(
