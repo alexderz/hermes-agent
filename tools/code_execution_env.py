@@ -228,10 +228,14 @@ def _probe_python(python_path: str, code: str, *, text: bool = False):
     """Run ``python_path -c code``; None if missing, unspawnable, or past the 5s timeout."""
     try:
         from agent.delegation_context import delegated_child_subprocess_env
+        from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
+            strip_isolated_delegated_env,
+        )
+        sanitized = strip_isolated_delegated_env(dict(os.environ))
         return subprocess.run(
             [python_path, "-c", code], timeout=5, capture_output=True, text=text,
             creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
-            stdin=subprocess.DEVNULL, env=delegated_child_subprocess_env(),
+            stdin=subprocess.DEVNULL, env=delegated_child_subprocess_env(sanitized),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):

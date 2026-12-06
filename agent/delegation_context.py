@@ -180,8 +180,24 @@ def delegated_child_subprocess_env(
 
     Location and credentials are untouched; callers retain their existing secret policy.
     Dispatcher workers and supervised tool transports grant their own explicit scope.
+    An isolated delegated capture is never returned: a bare call materializes a sanitized
+    copy instead of ``None`` when one is present, and an explicit mapping is stripped.
     """
-    if not (is_delegated_child_process_context() or os.environ.get("HERMES_KANBAN_TASK")
-            or (env and (env.get("HERMES_KANBAN_TASK") or env.get(DELEGATED_CHILD_ENV_MARKER)))):
-        return None if env is None else dict(env)
-    return scrub_kanban_env(os.environ if env is None else env)
+    delegated = (
+        is_delegated_child_process_context()
+        or os.environ.get("HERMES_KANBAN_TASK")
+        or (env and (env.get("HERMES_KANBAN_TASK") or env.get(DELEGATED_CHILD_ENV_MARKER)))
+    )
+    if delegated:
+        base: Mapping[str, str] = scrub_kanban_env(os.environ if env is None else env)
+    elif env is None:
+        from terminal_backends.env_passthrough import get_isolated_delegated_env_names
+
+        if not get_isolated_delegated_env_names():
+            return None
+        base = dict(os.environ)
+    else:
+        base = env
+    from terminal_backends.env_passthrough import strip_isolated_delegated_env
+
+    return strip_isolated_delegated_env(dict(base))

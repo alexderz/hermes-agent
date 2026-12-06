@@ -393,7 +393,10 @@ function secretFileDestination(metadata: unknown): SecretFileDestination | undef
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
 
-const provenString = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+const provenString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim() ? value : undefined
+
+const blankProvenanceString = (value: unknown): boolean => typeof value === 'string' && !value.trim()
 
 const provenMinutes = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
@@ -435,6 +438,11 @@ function secretProvenance(metadata: unknown): SecretProvenance | undefined {
 
     const provenance: SecretProvenance = { callerKind, destinationSummary, requestedBy, runtime, sessionId }
     const repeat = asRecord(raw.repeat_refusal)
+
+    if (repeat && blankProvenanceString(repeat.key)) {
+      return undefined
+    }
+
     const repeatKey = provenString(repeat?.key)
     const minutesAgo = provenMinutes(repeat?.minutes_ago)
 
@@ -443,6 +451,11 @@ function secretProvenance(metadata: unknown): SecretProvenance | undefined {
     }
 
     const finger = asRecord(raw.existing_key_fingerprint)
+
+    if (finger && (blankProvenanceString(finger.algorithm) || blankProvenanceString(finger.prefix))) {
+      return undefined
+    }
+
     const algorithm = provenString(finger?.algorithm)
     const prefix = provenString(finger?.prefix)
 

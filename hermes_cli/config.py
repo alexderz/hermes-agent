@@ -43,7 +43,7 @@ from hermes_constants import (
     apply_secure_dir_policy, get_managed_system)
 # Re-export from hermes_constants — canonical definition lives there.
 from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_only_env_key, get_process_hermes_home
-from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
+from utils import fast_safe_load, file_cache_version, file_signature, mkstemp_beside, publish_admitted_replace
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
 from hermes_cli.config_credential_values import (
@@ -2432,9 +2432,9 @@ def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool, newlin
             handle.writelines(lines)
             handle.flush()
             os.fsync(handle.fileno())
-        if (admitted is None or admitted()) and (before_replace is None or before_replace() is None) and (admitted is None or admitted()):
-            atomic_replace(tmp_path, env_path)
-            replaced = True
+        replaced = publish_admitted_replace(
+            tmp_path, env_path, admitted=admitted, before_replace=before_replace,
+        )
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp_path)

@@ -331,6 +331,56 @@ describe('delegated secret provenance', () => {
     })
   })
 
+  it('leaves blank or whitespace-only mandatory provenance unanswered', () => {
+    const respond = vi.fn()
+    const fields = ['requested_by', 'session_id', 'runtime', 'caller_kind', 'destination_summary'] as const
+
+    for (const blank of ['', '   ', '\n\t ']) {
+      for (const field of fields) {
+        clearSecretRequest()
+        resetServerRequestsForTests()
+        respond.mockClear()
+        handleServerRequest(
+          {
+            connectionId: 'conn-a',
+            fail: vi.fn(),
+            id: 'r-blank',
+            method: 'secret',
+            params: {
+              env_var: 'WEATHER_TOKEN',
+              metadata: { provenance: { ...provenance, [field]: blank } },
+              prompt: 'Enter the token',
+              session_id: 's1'
+            },
+            profile: 'default',
+            respond
+          },
+          deps,
+          's1'
+        )
+        expect($secretRequest.get()).toBeFalsy()
+        expect(hasOpenServerRequest('r-blank')).toBe(false)
+        expect(respond).not.toHaveBeenCalled()
+      }
+    }
+
+    clearSecretRequest()
+    resetServerRequestsForTests()
+    openFromWire({
+      provenance: { ...provenance, repeat_refusal: { key: '  ', minutes_ago: 1 } }
+    })
+    expect($secretRequest.get()).toBeFalsy()
+    expect(hasOpenServerRequest('r-prov')).toBe(false)
+
+    clearSecretRequest()
+    resetServerRequestsForTests()
+    openFromWire({
+      provenance: { ...provenance, existing_key_fingerprint: { algorithm: ' ', prefix: 'abc' } }
+    })
+    expect($secretRequest.get()).toBeFalsy()
+    expect(hasOpenServerRequest('r-prov')).toBe(false)
+  })
+
   it('leaves malformed provenance unanswered instead of opening a card', () => {
     const respond = vi.fn()
 

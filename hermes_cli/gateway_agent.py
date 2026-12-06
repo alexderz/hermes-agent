@@ -1255,7 +1255,7 @@ class GatewayAgent:
         agent's text, not the file's destination, and every viewer gets the request, so even a skip from
         this terminal would settle it for the Webapp or desktop app, which draw the destination."""
         metadata = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
-        if metadata.get("provenance"):
+        if isinstance(metadata, dict) and "provenance" in metadata and metadata["provenance"] is not None:
             from hermes_cli.banner import cprint
             cprint("\n  Secret request shows who asked and where it is stored. "
                    "Enter it in the Hermes Webapp or desktop app.")

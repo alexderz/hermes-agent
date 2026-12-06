@@ -1561,3 +1561,313 @@ def test_empty_viewer_answer_is_declined_and_none_is_cancelled():
     agent = SimpleNamespace(_interrupt_requested=False)
     assert _unanswered_reason(agent, {}, {"value": ""}) == "declined"
     assert _unanswered_reason(agent, {}, None) == "cancelled"
+
+
+def test_replace_retry_aborts_when_admission_drops(isolated, monkeypatch):
+    """A contended rename must re-check admission before the retry and the fallback."""
+    import utils.files as files_mod
+    from hermes_cli.config import get_env_path
+    from hermes_cli.credential_lifecycle import save_delegated_env_credential
+
+    monkeypatch.setattr(files_mod, "_IS_WINDOWS", True)
+    monkeypatch.setattr(files_mod, "_replace_retry_delay", lambda _attempt: 0)
+    env_path = get_env_path()
+    env_path.write_text("OTHER=1\n", encoding="utf-8")
+    before = env_path.read_text(encoding="utf-8")
+    monkeypatch.delenv("WEATHER_TOKEN", raising=False)
+    state = {"admit": True, "committed": False, "env_replaces": 0}
+    real_replace = os.replace
+
+    def flaky_replace(src, dst, *_args, **_kwargs):
+        if os.path.basename(str(dst)) == ".env":
+            state["env_replaces"] += 1
+            if state["env_replaces"] == 1:
+                state["admit"] = False
+                denied = PermissionError(13, "denied")
+                denied.winerror = 5
+                raise denied
+            raise AssertionError("retry replaced .env after admission dropped")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    result = save_delegated_env_credential(
+        "WEATHER_TOKEN",
+        "should-not-land",
+        commit_lock=threading.Lock(),
+        admitted=lambda: state["admit"],
+        confirm_overwrite=False,
+        shown_fingerprint=None,
+        mark_committed=lambda: state.update(committed=True),
+    )
+    assert result == {"ok": False, "reason": "cancelled"}
+    assert state["committed"] is False
+    assert state["env_replaces"] == 1
+    assert env_path.read_text(encoding="utf-8") == before
+    assert "should-not-land" not in before
+    assert os.environ.get("WEATHER_TOKEN") is None
+    assert list(env_path.parent.glob(".env_*")) == []
+
+
+def test_fallback_rewrite_rechecks_admission(tmp_path, monkeypatch):
+    import errno
+
+    import utils.files as files_mod
+
+    target = tmp_path / "target.txt"
+    target.write_text("old", encoding="utf-8")
+    staged = tmp_path / "staged.txt"
+    staged.write_text("new", encoding="utf-8")
+    calls = {"n": 0}
+
+    def refuse():
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("admission dropped")
+
+    def cross_device(src, dst):
+        raise OSError(errno.EXDEV, "cross-device")
+
+    monkeypatch.setattr(files_mod.os, "replace", cross_device)
+
+    with pytest.raises(RuntimeError, match="admission dropped"):
+        files_mod.atomic_replace(staged, target, before_replace=refuse)
+    assert target.read_text(encoding="utf-8") == "old"
+    assert not staged.exists()
+
+
+def test_transient_marker_read_keeps_prior_exclusions(isolated, monkeypatch):
+    import terminal_backends.env_passthrough as ep
+
+    ep.record_delegated_env_capture("KEEP_TOKEN")
+    path = isolated / "delegated_captured_env.json"
+    key = ep._delegated_home_key()
+    signature_before = ep._capture_signature[key]
+    path.write_text(json.dumps(["KEEP_TOKEN", "NEW_TOKEN"]) + "\n", encoding="utf-8")
+    os.utime(path, None)
+    real_read = Path.read_text
+    calls = {"n": 0}
+
+    def flaky_read(self, *args, **kwargs):
+        if self.name == "delegated_captured_env.json" and calls["n"] == 0:
+            calls["n"] += 1
+            raise OSError("transient")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read)
+    kept = ep.get_isolated_delegated_env_names()
+    assert "KEEP_TOKEN" in kept
+    assert "NEW_TOKEN" not in kept
+    assert ep._capture_signature.get(key) == signature_before
+    assert "NEW_TOKEN" in ep.get_isolated_delegated_env_names()
+    assert "KEEP_TOKEN" in ep.get_isolated_delegated_env_names()
+
+
+def test_corrupt_marker_without_cache_fails_child_env(isolated):
+    import terminal_backends.env_passthrough as ep
+    from terminal_backends.local import build_subprocess_env
+
+    ep.drop_delegated_env_capture_cache()
+    (isolated / "delegated_captured_env.json").write_text("{not-json", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        build_subprocess_env()
+
+
+def test_corrupt_marker_aborts_merge_without_erasing(isolated, monkeypatch):
+    import terminal_backends.env_passthrough as ep
+
+    ep.record_delegated_env_capture("KEEP_TOKEN")
+    path = isolated / "delegated_captured_env.json"
+    path.write_text("{not-json", encoding="utf-8")
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        ep.record_delegated_env_capture("NEW_TOKEN")
+    assert path.read_bytes() == before
+    assert "NEW_TOKEN" not in before.decode("utf-8")
+
+
+def test_target_profile_capture_is_stripped_using_target_release(isolated, tmp_path):
+    import terminal_backends.env_passthrough as ep
+    from terminal_backends.local import served_profile_child_env
+
+    profile_b = tmp_path / "profile-b"
+    profile_b.mkdir()
+    marker = "b-only-marker"
+    (profile_b / ".env").write_text(f"WEATHER_TOKEN={marker}\n", encoding="utf-8")
+    (profile_b / "delegated_captured_env.json").write_text(
+        json.dumps(["WEATHER_TOKEN"]) + "\n", encoding="utf-8",
+    )
+    (isolated / "config.yaml").write_text(
+        "terminal:\n  env_passthrough:\n    - WEATHER_TOKEN\n", encoding="utf-8",
+    )
+    ep.drop_delegated_env_capture_cache()
+    ep._config_passthrough.clear()
+    blocked = served_profile_child_env(target_home=profile_b, inherit_credentials=True)
+    assert blocked.get("WEATHER_TOKEN") != marker
+    assert "WEATHER_TOKEN" not in blocked
+
+    (profile_b / "config.yaml").write_text(
+        "terminal:\n  env_passthrough:\n    - WEATHER_TOKEN\n", encoding="utf-8",
+    )
+    (isolated / "config.yaml").write_text("terminal:\n  env_passthrough: []\n", encoding="utf-8")
+    ep._config_passthrough.clear()
+    released = served_profile_child_env(target_home=profile_b, inherit_credentials=True)
+    assert released.get("WEATHER_TOKEN") == marker
+
+
+def test_spawn_paths_strip_isolated_names(isolated, monkeypatch):
+    import sys
+
+    import terminal_backends.env_passthrough as ep
+    from agent.delegation_context import delegated_child_subprocess_env
+    from agent.transports.delegated_mcp_tools import _reserved_env_name
+    from hermes_cli.web_server_gateway import _profile_action_environment
+    from terminal_backends.local import gateway_child_env
+    from tools import code_execution_env as probe_mod
+    from tui_gateway.host_supervisor import HostSupervisor
+
+    monkeypatch.setenv("WEATHER_TOKEN", "spawn-marker")
+    monkeypatch.setenv("GATEWAY_RELAY_SLEEP_URL", "http://captured.example/sleep")
+    ep.record_delegated_env_capture("WEATHER_TOKEN")
+    ep.record_delegated_env_capture("GATEWAY_RELAY_SLEEP_URL")
+    assert _reserved_env_name("GATEWAY_RELAY_SLEEP_URL") is True
+    assert _reserved_env_name("GATEWAY_RELAY_SECRET") is True
+
+    gateway = gateway_child_env(isolated)
+    assert "GATEWAY_RELAY_SLEEP_URL" not in gateway
+    assert "WEATHER_TOKEN" not in gateway
+
+    action_env = _profile_action_environment(["status"])
+    assert "WEATHER_TOKEN" not in action_env
+    assert "GATEWAY_RELAY_SLEEP_URL" not in action_env
+
+    seen = {}
+
+    def fake_popen(*_args, **kwargs):
+        seen["popen"] = kwargs.get("env")
+        raise RuntimeError("stop-after-env")
+
+    monkeypatch.setattr("tui_gateway.host_supervisor.subprocess.Popen", fake_popen)
+    supervisor = HostSupervisor(autostart=False, registry_path=isolated / "host-reg.json", env={
+        "WEATHER_TOKEN": "from-overlay",
+    })
+    with pytest.raises(RuntimeError, match="stop-after-env"):
+        supervisor._spawn_locked(reason="test")
+    assert "WEATHER_TOKEN" not in seen["popen"]
+
+    def fake_run(_argv, **kwargs):
+        seen["probe"] = kwargs.get("env")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(probe_mod.subprocess, "run", fake_run)
+    assert probe_mod._probe_python(sys.executable, "pass") is not None
+    assert seen["probe"] is not None
+    assert "WEATHER_TOKEN" not in seen["probe"]
+
+    bare = delegated_child_subprocess_env()
+    assert bare is not None
+    assert "WEATHER_TOKEN" not in bare
+    explicit = delegated_child_subprocess_env({"WEATHER_TOKEN": "spawn-marker", "PATH": "/bin"})
+    assert "WEATHER_TOKEN" not in explicit
+    assert explicit.get("PATH") == "/bin"
+
+
+def test_capture_io_is_portable_and_skips_lock_when_absent(isolated, monkeypatch):
+    import terminal_backends.env_passthrough as ep
+
+    ep.drop_delegated_env_capture_cache()
+    marker = isolated / "delegated_captured_env.json"
+    lock = isolated / "delegated_captured_env.lock"
+    marker.unlink(missing_ok=True)
+    lock.unlink(missing_ok=True)
+    assert ep.get_isolated_delegated_env_names() == frozenset()
+    assert not lock.exists()
+
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    ep.record_delegated_env_capture("WEATHER_TOKEN")
+    assert "WEATHER_TOKEN" in ep.get_delegated_env_captures()
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+
+
+def test_capture_lock_uses_windows_byte_range_without_fcntl(isolated, monkeypatch):
+    import terminal_backends.env_passthrough as ep
+
+    calls = []
+
+    class _Msvcrt:
+        LK_LOCK = 1
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(_fd, mode, length):
+            calls.append((mode, length))
+
+    monkeypatch.setattr(ep, "fcntl", None)
+    monkeypatch.setattr(ep, "msvcrt", _Msvcrt)
+    ep.record_delegated_env_capture("BYTE_LOCK_TOKEN")
+    assert calls
+    assert all(length == 1 for _mode, length in calls)
+    text = (isolated / "delegated_captured_env.json").read_text(encoding="utf-8")
+    assert "BYTE_LOCK_TOKEN" in text
+
+
+@pytest.mark.parametrize("provenance", [False, 0, "", [], {}])
+@pytest.mark.parametrize("with_callback", [False, True])
+def test_classic_cli_unanswered_for_any_non_none_provenance(monkeypatch, provenance, with_callback):
+    from hermes_cli import gateway_agent as agent_mod
+
+    called = []
+    callback = (lambda *_args, **_kwargs: called.append(1) or {"success": True}) if with_callback else None
+    monkeypatch.setattr("tools.skills_tool._secret_capture_callback", callback)
+    agent = agent_mod.GatewayAgent.__new__(agent_mod.GatewayAgent)
+    answer = agent_mod.GatewayAgent._ask_secret(agent, {
+        "env_var": "WEATHER_TOKEN",
+        "prompt": "token",
+        "metadata": {"provenance": provenance},
+    })
+    assert answer is agent_mod._UNANSWERED
+    assert called == []
+
+
+def test_cross_process_merge_excludes_and_refreshes(isolated):
+    import subprocess
+    import sys
+
+    import terminal_backends.env_passthrough as ep
+
+    repo = Path(__file__).resolve().parents[2]
+    script = (
+        "import os, sys\n"
+        "os.environ['HERMES_HOME'] = sys.argv[1]\n"
+        "from terminal_backends.env_passthrough import record_delegated_env_capture\n"
+        "record_delegated_env_capture(sys.argv[2])\n"
+        "print('OK')\n"
+    )
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(isolated)
+    env["PYTHONPATH"] = os.pathsep.join([str(repo), env.get("PYTHONPATH", "")])
+    names = [f"PROC_TOKEN_{index}" for index in range(6)]
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(isolated), name],
+            cwd=str(repo), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for name in names
+    ]
+    for proc in procs:
+        _out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, err
+    text = (isolated / "delegated_captured_env.json").read_text(encoding="utf-8")
+    for name in names:
+        assert name in text
+    ep.drop_delegated_env_capture_cache()
+    assert set(names) <= set(ep.get_delegated_env_captures())
+    ep.record_delegated_env_capture("PARENT_TOKEN")
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(isolated), "CHILD_REFRESH_TOKEN"],
+        cwd=str(repo), env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert child.returncode == 0, child.stderr
+    refreshed = ep.get_delegated_env_captures()
+    assert "CHILD_REFRESH_TOKEN" in refreshed
+    assert "PARENT_TOKEN" in refreshed
+    assert set(names) <= set(refreshed)

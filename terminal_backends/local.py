@@ -416,12 +416,12 @@ def hermes_subprocess_env(
     return _strip_isolated_delegated(_finalize_child_env(env))
 
 
-def _strip_isolated_delegated(env: dict) -> dict:
+def _strip_isolated_delegated(env: dict, profile_home: str | Path | None = None) -> dict:
     """Drop isolated delegated captures after overlays and before a spawn."""
     from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
         strip_isolated_delegated_env,
     )
-    return strip_isolated_delegated_env(env)
+    return strip_isolated_delegated_env(env, profile_home=profile_home)
 
 
 def _scrub_credentials(env: dict, *, inherit_credentials: bool) -> dict:
@@ -548,7 +548,10 @@ def _profile_child_env(
         if not (routed if target else secrets is not None):
             _restore_bootstrap_tokens(env, os.environ if base is None else base)
     _carry_bridge_markers(env, base if base is not None else os.environ, own_profile=not routed)
-    return _strip_isolated_delegated(env)
+    _strip_isolated_delegated(env)
+    if target:
+        _strip_isolated_delegated(env, profile_home=target)
+    return env
 
 
 def keep_deployment_stamps(env: dict, source: Mapping[str, str] | None = None) -> dict:
@@ -589,7 +592,11 @@ def _restore_bootstrap_tokens(env: dict[str, str], source: Mapping[str, str]) ->
 def gateway_child_env(target_home: str | Path, base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Child env for a gateway this process starts on *target_home*: that profile's environment,
     with each launch stamp it lacks filled from *base* (``keep_deployment_stamps``)."""
-    return keep_deployment_stamps(_profile_child_env(base, target_home, True), os.environ if base is None else base)
+    source = os.environ if base is None else base
+    env = keep_deployment_stamps(_profile_child_env(base, target_home, True), source)
+    _strip_isolated_delegated(env)
+    _strip_isolated_delegated(env, profile_home=target_home)
+    return env
 
 
 def host_gateway_child_env(

@@ -459,6 +459,8 @@ def _profile_action_environment(
     action_env.pop("_HERMES_GATEWAY", None)
     if env_overrides:
         action_env.update(env_overrides)
+    from terminal_backends.env_passthrough import strip_isolated_delegated_env
+    strip_isolated_delegated_env(action_env)
     return action_env
 
 

@@ -14,7 +14,7 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import hermes_yaml as yaml
 
@@ -222,7 +222,12 @@ def _copy_fallback(tmp_str: str, real_path: str) -> None:
     os.unlink(tmp_str)
 
 
-def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
+def atomic_replace(
+    tmp_path: str | Path,
+    target: str | Path,
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> str:
     """Atomically move *tmp_path* onto *target*, preserving symlinks.
 
     Resolves a symlink first so ``os.replace`` writes the real file in place and the symlink
@@ -230,12 +235,32 @@ def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
     (cross-device, bind-mount, busy file: copy/fsync/unlink immediately — these never clear on
     retry) or a Windows rename contended by another open handle (winerror 5/32/33: bounded retry,
     then in-place rewrite).
+
+    ``before_replace`` runs immediately before every rename and before a fallback rewrite. If it
+    raises, the staged file is removed and *target* is left untouched.
     """
     target_str = str(target)
     real_path = _publish_path(target_str)
     tmp_str = str(tmp_path)
-    try:
+
+    def _gate() -> None:
+        if before_replace is not None:
+            before_replace()
+
+    def _abort_staged() -> None:
+        with suppress(OSError):
+            os.unlink(tmp_str)
+
+    def _gated_replace() -> None:
+        try:
+            _gate()
+        except BaseException:
+            _abort_staged()
+            raise
         os.replace(tmp_str, real_path)
+
+    try:
+        _gated_replace()
         return real_path
     except OSError as exc:
         contended = _is_contended_windows_replace_error(exc)
@@ -245,7 +270,7 @@ def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
             for attempt in range(1, _REPLACE_RETRY_ATTEMPTS + 1):
                 time.sleep(_replace_retry_delay(attempt))
                 try:
-                    os.replace(tmp_str, real_path)
+                    _gated_replace()
                     return real_path
                 except OSError as retry_exc:
                     exc = retry_exc
@@ -257,9 +282,46 @@ def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
         logger.debug("atomic_replace: %s -> %s failed with %s; falling back to %s", tmp_str, real_path,
                      getattr(exc, "winerror", None) or errno.errorcode.get(exc.errno or 0, exc.errno),
                      "in-place rewrite" if contended else "copy")
+        try:
+            _gate()
+        except BaseException:
+            _abort_staged()
+            raise
         # The rewrite re-raises its own error, so an ACL denial is reported as such, not as contention.
         (_rewrite_in_place if contended else _copy_fallback)(tmp_str, real_path)
     return real_path
+
+
+class EnvPublishRefused(Exception):
+    """Admission refused a publish. The staged file is removed and the target stays."""
+
+
+def publish_admitted_replace(
+    tmp_path: str | Path,
+    target: str | Path,
+    *,
+    admitted: Callable[[], bool] | None = None,
+    before_replace: Callable[[], None] | None = None,
+) -> bool:
+    """Replace *target* only while *admitted* stays true, including every retry.
+
+    False means admission refused. Any other ``before_replace`` error propagates
+    after the staged file is removed.
+    """
+    def _gate() -> None:
+        if admitted is not None and not admitted():
+            raise EnvPublishRefused()
+        if before_replace is not None and before_replace() is not None:
+            raise EnvPublishRefused()
+        if admitted is not None and not admitted():
+            raise EnvPublishRefused()
+
+    gate = _gate if admitted is not None or before_replace is not None else None
+    try:
+        atomic_replace(tmp_path, target, before_replace=gate)
+    except EnvPublishRefused:
+        return False
+    return True
 
 
 def _publish_path(target_str: str) -> str:

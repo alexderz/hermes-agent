@@ -19,6 +19,12 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+import hermes_yaml as yaml
 
 from hermes_cli.config import cfg_get
 from hermes_constants import get_hermes_home, hermes_home_key
@@ -103,36 +109,62 @@ def _delegated_home() -> Path | None:
         return None
 
 
-def _capture_path() -> Path | None:
-    home = _delegated_home()
+def _profile_home(profile_home: str | Path | None) -> Path | None:
+    if profile_home is not None:
+        return Path(profile_home)
+    return _delegated_home()
+
+
+def _profile_key(profile_home: str | Path | None) -> str:
+    if profile_home is None:
+        return _delegated_home_key()
+    try:
+        return hermes_home_key(profile_home)
+    except (RuntimeError, OSError):
+        return str(profile_home)
+
+
+def _capture_path_for(profile_home: str | Path | None = None) -> Path | None:
+    home = _profile_home(profile_home)
     if home is None:
         return None
     return home / _CAPTURE_FILE
 
 
+def _capture_path() -> Path | None:
+    return _capture_path_for(None)
+
+
+def _lock_path_for(profile_home: str | Path | None = None) -> Path | None:
+    path = _capture_path_for(profile_home)
+    if path is None:
+        return None
+    return path.with_name(_LOCK_FILE)
+
+
+def _lock_path() -> Path | None:
+    return _lock_path_for(None)
+
+
+class _MarkerUnreadable(Exception):
+    """The marker file exists but cannot be trusted. A missing file is not this."""
+
+
 def _read_capture_names(path: Path) -> set[str]:
+    """Names in *path*. A missing file is an empty set; anything else unreadable raises."""
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return set()
-    except OSError:
-        logger.debug("delegated capture list unreadable", exc_info=True)
-        return set()
+    except OSError as exc:
+        raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.debug("delegated capture list is not a name list")
-        return set()
-    if not isinstance(data, list):
-        return set()
-    return {item.strip() for item in data if isinstance(item, str) and item.strip()}
-
-
-def _lock_path() -> Path | None:
-    path = _capture_path()
-    if path is None:
-        return None
-    return path.with_name(_LOCK_FILE)
+    except ValueError as exc:
+        raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
+    if not isinstance(data, list) or any(not isinstance(item, str) for item in data):
+        raise _MarkerUnreadable("delegated capture marker cannot be read")
+    return {item.strip() for item in data if item.strip()}
 
 
 def _capture_file_signature(path: Path | None) -> tuple[int, int, int] | None | object:
@@ -149,44 +181,128 @@ def _capture_file_signature(path: Path | None) -> tuple[int, int, int] | None | 
     return (int(mtime_ns), int(st.st_ino), int(st.st_size))
 
 
+def _restrict_private(fd: int, path: Path) -> None:
+    """Mode 0600 without requiring ``os.fchmod`` (absent on Windows before 3.13)."""
+    if hasattr(os, "fchmod"):
+        try:
+            os.fchmod(fd, 0o600)
+            return
+        except OSError:
+            if os.name == "nt":
+                return
+            raise
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        if os.name != "nt":
+            raise
+
+
+def _kernel_lock(fd: int, acquire: bool) -> None:
+    """Exclusive POSIX flock, or a 1-byte Windows lock when ``fcntl`` is unavailable."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX if acquire else fcntl.LOCK_UN)
+        return
+    if msvcrt is None:
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    mode = getattr(msvcrt, "LK_LOCK" if acquire else "LK_UNLCK")
+    msvcrt.locking(fd, mode, 1)
+
+
 @contextlib.contextmanager
-def _capture_process_lock():
+def _capture_process_lock(profile_home: str | Path | None = None):
     """Cross-process exclusive lock on the sibling lock file, mode 0600.
 
     Caller holds ``_delegated_capture_lock``. The lock file is never unlinked:
-    another process may be waiting on it.
+    another process may be waiting on it. Pure reads of an absent marker do not
+    enter this helper, so they do not create a lock file.
     """
-    path = _lock_path()
+    path = _lock_path_for(profile_home)
     if path is None:
         yield
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        os.fchmod(fd, 0o600)
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        _restrict_private(fd, path)
+        if fcntl is None:
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b" ")
+            except OSError:
+                pass
+        _kernel_lock(fd, True)
         try:
             yield
         finally:
-            if fcntl is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
+            try:
+                _kernel_lock(fd, False)
+            except OSError:
+                pass
     finally:
         os.close(fd)
 
 
-def _remember_cache(names: set[str], path: Path | None) -> None:
+def _remember_cache(names: set[str], path: Path | None, profile_home: str | Path | None = None) -> None:
     """Publish *names* only after the matching on-disk state is durable."""
-    key = _delegated_home_key()
+    key = _profile_key(profile_home)
     _delegated_captured_by_home[key] = set(names)
     signature = _capture_file_signature(path)
     if signature is _STAT_UNREADABLE:
         _capture_signature.pop(key, None)
         return
     _capture_signature[key] = signature
+
+
+def _retain_or_fail(key: str, cached: set[str] | None) -> set[str]:
+    """Keep a trustworthy cache. Never publish a signature for a failed read."""
+    if key in _delegated_captured_by_home and cached is not None:
+        return set(cached)
+    raise RuntimeError("delegated capture marker cannot be read")
+
+
+def _load_names_for_signature(path: Path, signature) -> set[str]:
+    if signature is None:
+        return set()
+    if signature is _STAT_UNREADABLE:
+        raise _MarkerUnreadable("delegated capture marker cannot be read")
+    return _read_capture_names(path)
+
+
+def _captured_names_locked(profile_home: str | Path | None = None) -> set[str]:
+    """Caller holds the thread lock. Reloads when the on-disk signature changed.
+
+    A missing marker is an empty set and does not create the lock file. An
+    unreadable or invalid marker keeps the previous trustworthy set and leaves
+    its signature stale so the next read retries. With no trustworthy set, child
+    construction fails closed instead of treating isolation as empty.
+    """
+    key = _profile_key(profile_home)
+    path = _capture_path_for(profile_home)
+    cached = _delegated_captured_by_home.get(key)
+    signature = _capture_file_signature(path)
+    previous = _capture_signature.get(key, _UNLOADED)
+    if signature is _STAT_UNREADABLE:
+        return _retain_or_fail(key, cached)
+    if path is None or signature is None:
+        if cached is not None and previous is None:
+            return set(cached)
+        _remember_cache(set(), path, profile_home)
+        return set()
+    if cached is not None and previous == signature:
+        return set(cached)
+    with _capture_process_lock(profile_home):
+        signature = _capture_file_signature(path)
+        try:
+            names = _load_names_for_signature(path, signature)
+            after = _capture_file_signature(path)
+            if after != signature:
+                names = _load_names_for_signature(path, after)
+        except _MarkerUnreadable:
+            return _retain_or_fail(key, cached)
+        _remember_cache(names, path, profile_home)
+        return set(_delegated_captured_by_home[key])
 
 
 def _atomic_write_names(path: Path, names: set[str]) -> None:
@@ -198,7 +314,7 @@ def _atomic_write_names(path: Path, names: set[str]) -> None:
     )
     tmp_name = tmp.name
     try:
-        os.fchmod(tmp.fileno(), 0o600)
+        _restrict_private(tmp.fileno(), Path(tmp_name))
         tmp.write(payload)
         tmp.flush()
         os.fsync(tmp.fileno())
@@ -212,30 +328,6 @@ def _atomic_write_names(path: Path, names: set[str]) -> None:
         os.chmod(path, 0o600)
 
 
-def _captured_names_locked() -> set[str]:
-    """Caller holds the thread lock. Reloads when the on-disk signature changed."""
-    key = _delegated_home_key()
-    path = _capture_path()
-    cached = _delegated_captured_by_home.get(key)
-    signature = _capture_file_signature(path)
-    if signature is _STAT_UNREADABLE:
-        return cached if cached is not None else set()
-    previous = _capture_signature.get(key, _UNLOADED)
-    if cached is not None and previous == signature:
-        return cached
-    with _capture_process_lock():
-        signature = _capture_file_signature(path)
-        present = signature is not None and signature is not _STAT_UNREADABLE
-        names = _read_capture_names(path) if path is not None and present else set()
-        after = _capture_file_signature(path)
-        if after != signature:
-            signature = after
-            present = signature is not None and signature is not _STAT_UNREADABLE
-            names = _read_capture_names(path) if path is not None and present else set()
-        _remember_cache(names, path)
-        return _delegated_captured_by_home[key]
-
-
 def _merge_and_persist_locked(mutate) -> None:
     """Reread, mutate, and replace the name list under the process lock.
 
@@ -246,7 +338,10 @@ def _merge_and_persist_locked(mutate) -> None:
     if path is None:
         raise OSError("delegated capture has no profile home")
     with _capture_process_lock():
-        disk = _read_capture_names(path)
+        try:
+            disk = _read_capture_names(path)
+        except _MarkerUnreadable as exc:
+            raise RuntimeError("delegated capture marker cannot be read") from exc
         merged = set(disk)
         if mutate(merged) is False:
             _remember_cache(disk, path)
@@ -255,10 +350,47 @@ def _merge_and_persist_locked(mutate) -> None:
         _remember_cache(merged, path)
 
 
-def _delegated_blocks(name: str) -> bool:
+_explicit_release_cache: dict[str, tuple[object, frozenset[str]]] = {}
+
+
+def _release_names_from_file(path: Path) -> frozenset[str]:
+    """``terminal.env_passthrough`` from one profile's config.yaml. Unreadable means no release."""
+    if not path.is_file():
+        return frozenset()
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        logger.debug("delegated capture release config unreadable", exc_info=True)
+        return frozenset()
+    if not isinstance(data, dict):
+        return frozenset()
+    passthrough = cfg_get(data, "terminal", "env_passthrough")
+    items = passthrough if isinstance(passthrough, list) else ()
+    return frozenset(_accepted(
+        (item.strip() for item in items if isinstance(item, str)),
+        "env passthrough: refusing captured release of Hermes provider credential %r",
+    ))
+
+
+def _release_names(profile_home: str | Path | None = None) -> frozenset[str]:
+    """Operator release list. ``None`` is the ambient profile; a path is that profile's file."""
+    if profile_home is None:
+        return get_config_passthrough()
+    key = _profile_key(profile_home)
+    path = Path(profile_home) / "config.yaml"
+    signature = _capture_file_signature(path)
+    cached = _explicit_release_cache.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    names = _release_names_from_file(path)
+    _explicit_release_cache[key] = (signature, names)
+    return names
+
+
+def _delegated_blocks(name: str, profile_home: str | Path | None = None) -> bool:
     folded = name.casefold()
     with _delegated_capture_lock:
-        names = _captured_names_locked()
+        names = _captured_names_locked(profile_home)
         return any(item.casefold() == folded for item in names)
 
 
@@ -316,36 +448,41 @@ def get_config_passthrough() -> frozenset[str]:
     return _load_config_passthrough()
 
 
-def is_delegated_env_isolated(name: str) -> bool:
+def is_delegated_env_isolated(name: str, profile_home: str | Path | None = None) -> bool:
     """True when a delegated capture must stay out of every child environment.
 
     An explicit ``terminal.env_passthrough`` entry is the only release. Skill
-    registration does not release a captured name.
+    registration does not release a captured name. ``profile_home`` reads that
+    profile's marker and release list instead of the ambient profile.
     """
     if not isinstance(name, str) or not name.strip():
         return False
-    if not _delegated_blocks(name):
+    if not _delegated_blocks(name, profile_home):
         return False
-    return name not in get_config_passthrough()
+    return name not in _release_names(profile_home)
 
 
-def get_isolated_delegated_env_names() -> frozenset[str]:
+def get_isolated_delegated_env_names(profile_home: str | Path | None = None) -> frozenset[str]:
     """Captured names that are not released by ``terminal.env_passthrough``."""
-    released = get_config_passthrough()
+    released = _release_names(profile_home)
     with _delegated_capture_lock:
-        names = set(_captured_names_locked())
+        names = set(_captured_names_locked(profile_home))
     return frozenset(name for name in names if name not in released)
 
 
-def strip_isolated_delegated_env(env: dict[str, str]) -> dict[str, str]:
+def strip_isolated_delegated_env(
+    env: dict[str, str],
+    profile_home: str | Path | None = None,
+) -> dict[str, str]:
     """Remove isolated delegated captures from *env* in place and return it.
 
     Case-folded so a Windows env block cannot keep the value under another
     spelling. An operator ``terminal.env_passthrough`` release is left in place.
+    ``profile_home`` selects that profile's marker and release list.
     """
     if not isinstance(env, dict) or not env:
         return env
-    isolated = get_isolated_delegated_env_names()
+    isolated = get_isolated_delegated_env_names(profile_home)
     if not isolated:
         return env
     folded = {name.casefold() for name in isolated}
