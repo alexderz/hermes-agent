@@ -134,7 +134,6 @@ def _reset_capture_caches():
 
     ep.drop_delegated_env_capture_cache()
     ep._config_passthrough.clear()
-    ep._explicit_release_cache.clear()
 
 
 def test_launch_home_isolation_survives_context_override(tmp_path, monkeypatch):
@@ -414,6 +413,88 @@ def test_explicit_home_release_honors_managed_passthrough(tmp_path, monkeypatch)
         denied = {"PATH": "/usr/bin", "WEATHER_TOKEN": "release-marker"}
         ep.strip_isolated_delegated_env(denied)
         assert "WEATHER_TOKEN" not in denied
+    finally:
+        reset_hermes_home_override(override)
+        pin_process_hermes_home(None)
+        reset_hermes_home_key_cache()
+        _reset_capture_caches()
+
+
+def _release_ref_config(home: Path) -> None:
+    (home / "config.yaml").write_text(
+        'terminal:\n  env_passthrough: ["${RELEASE_NAME}"]\n',
+        encoding="utf-8",
+    )
+
+
+def test_explicit_home_release_expands_against_its_own_scope(tmp_path, monkeypatch):
+    """A caller's scope must not expand another home's release reference."""
+    import terminal_backends.env_passthrough as ep
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    from hermes_constants import pin_process_hermes_home
+
+    launch, ambient, _target = _three_homes(tmp_path)
+    _isolate_only(launch)
+    _release_ref_config(launch)
+    (launch / ".env").write_text("RELEASE_NAME=OTHER_TOKEN\n", encoding="utf-8")
+    (ambient / ".env").write_text("RELEASE_NAME=WEATHER_TOKEN\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    monkeypatch.setenv("HOME", str(launch))
+    monkeypatch.delenv("RELEASE_NAME", raising=False)
+
+    def _forbid_hydrate(*_args, **_kwargs):
+        raise AssertionError("release read must not hydrate external secret sources")
+
+    monkeypatch.setattr("hermes_cli.env_loader.hydrate_profile_secret_sources", _forbid_hydrate)
+    pin_process_hermes_home(launch)
+    override = set_hermes_home_override(ambient)
+    reset_hermes_home_key_cache()
+    _reset_capture_caches()
+    scope = set_secret_scope({"RELEASE_NAME": "WEATHER_TOKEN"}, profile_home=str(ambient))
+    try:
+        child = {"PATH": "/usr/bin", "WEATHER_TOKEN": "release-marker"}
+        ep.strip_isolated_delegated_env(child)
+        assert "WEATHER_TOKEN" not in child
+        assert "WEATHER_TOKEN" not in ep._release_names(launch)
+        assert "OTHER_TOKEN" in ep._release_names(launch)
+    finally:
+        reset_secret_scope(scope)
+        reset_hermes_home_override(override)
+        pin_process_hermes_home(None)
+        reset_hermes_home_key_cache()
+        _reset_capture_caches()
+
+
+def test_explicit_home_release_withdraws_when_env_ref_changes(tmp_path, monkeypatch):
+    """A release reference withdraws when its env value changes, without a config edit."""
+    import terminal_backends.env_passthrough as ep
+    from hermes_constants import pin_process_hermes_home
+
+    launch, ambient, _target = _three_homes(tmp_path)
+    _isolate_only(launch)
+    _release_ref_config(launch)
+    env_file = launch / ".env"
+    env_file.write_text("RELEASE_NAME=WEATHER_TOKEN\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    monkeypatch.setenv("HOME", str(launch))
+    monkeypatch.setenv("RELEASE_NAME", "WEATHER_TOKEN")
+    pin_process_hermes_home(launch)
+    override = set_hermes_home_override(ambient)
+    reset_hermes_home_key_cache()
+    _reset_capture_caches()
+    try:
+        released = {"PATH": "/usr/bin", "WEATHER_TOKEN": "release-marker"}
+        ep.strip_isolated_delegated_env(released)
+        assert released.get("WEATHER_TOKEN") == "release-marker"
+        assert "WEATHER_TOKEN" in ep._release_names(launch)
+
+        env_file.write_text("RELEASE_NAME=OTHER_TOKEN\n", encoding="utf-8")
+        monkeypatch.setenv("RELEASE_NAME", "OTHER_TOKEN")
+        withdrawn = {"PATH": "/usr/bin", "WEATHER_TOKEN": "release-marker"}
+        ep.strip_isolated_delegated_env(withdrawn)
+        assert "WEATHER_TOKEN" not in withdrawn
+        assert "WEATHER_TOKEN" not in ep._release_names(launch)
+        assert "OTHER_TOKEN" in ep._release_names(launch)
     finally:
         reset_hermes_home_override(override)
         pin_process_hermes_home(None)

@@ -24,10 +24,14 @@ try:
 except ImportError:
     msvcrt = None
 
-from hermes_cli.config import _load_config_cache_sig, cfg_get
+from agent.runtime_scope import bind_profile_scope
+from agent.secret_scope import current_secret_scope, current_secret_scope_home
+from hermes_cli.config import cfg_get
+from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.config_effective import load_user_config_effective
 from hermes_constants import (
     get_hermes_home,
+    get_hermes_home_override,
     get_routing_process_hermes_home,
     hermes_home_key,
 )
@@ -412,9 +416,6 @@ def _merge_and_persist_locked(mutate) -> None:
         _remember_cache(merged, _fd_signature(path))
 
 
-_explicit_release_cache: dict[str, tuple[object, frozenset[str]]] = {}
-
-
 def _release_names_from_mapping(data: object) -> frozenset[str]:
     """``terminal.env_passthrough`` names from an already-merged config mapping."""
     if not isinstance(data, dict):
@@ -427,38 +428,60 @@ def _release_names_from_mapping(data: object) -> frozenset[str]:
     ))
 
 
-def _explicit_release_signature(profile_home: str | Path):
-    """User config.yaml plus managed config.yaml. Either change must miss the cache."""
-    _user_sig, cache_sig = _load_config_cache_sig(Path(profile_home) / "config.yaml")
-    return cache_sig
+def _release_scope_already_owns(profile_home: str | Path) -> bool:
+    """True when the bound secret scope and home override already name *profile_home*.
+
+    An unstamped scope is the process home. A scope bound for another home, or
+    no scope at all, must not expand this home's ``${VAR}`` references.
+    """
+    if current_secret_scope() is None:
+        return False
+    try:
+        scope_home = current_secret_scope_home() or get_routing_process_hermes_home()
+        override = get_hermes_home_override()
+        override_home = override if override is not None else get_routing_process_hermes_home()
+    except (RuntimeError, OSError):
+        return False
+    return _same_home(scope_home, profile_home) and _same_home(override_home, profile_home)
+
+
+@contextlib.contextmanager
+def _explicit_release_scope(profile_home: str | Path):
+    """Bind *profile_home*'s home override and its own non-hydrating secret scope.
+
+    ``load_user_config_effective`` expands ``${VAR}`` through the bound scope.
+    ``hydrate_secrets=False`` is required: a release-list read must not spawn
+    external secret sources. A scope already bound for this home is kept.
+    """
+    if _release_scope_already_owns(profile_home):
+        yield
+        return
+    with bind_profile_scope(profile_home, hydrate_secrets=False):
+        yield
 
 
 def _release_names(profile_home: str | Path | None = None) -> frozenset[str]:
     """Operator release list. ``None`` is the ambient profile's effective config.
 
     An explicit home uses that home's effective config, including managed
-    overrides. Unreadable user config releases nothing. The cache key covers
-    both the user file and the managed file, so a managed-only edit is not skipped.
+    overrides, expanded against that home's own secrets. Unreadable user
+    config releases nothing. The effective loader caches the result and
+    invalidates it when a referenced env value changes, so this path does not
+    keep a second file-signature cache.
     """
     if profile_home is None:
         return get_config_passthrough()
-    key = _profile_key(profile_home)
     path = Path(profile_home) / "config.yaml"
-    signature = _explicit_release_signature(profile_home)
-    cached = _explicit_release_cache.get(key)
-    if cached is not None and signature is not None and cached[0] == signature:
-        return cached[1]
     try:
-        data = load_user_config_effective(path, fail_closed=True)
+        with _explicit_release_scope(profile_home):
+            data = load_user_config_effective(path, fail_closed=True)
+    except ConfigBackendUnavailable:
+        logger.debug("delegated capture release config unavailable", exc_info=True)
+        return frozenset()
     except Exception:
         logger.debug("delegated capture release config unreadable", exc_info=True)
         return frozenset()
-    names = _release_names_from_mapping(data)
-    if signature is not None:
-        _explicit_release_cache[key] = (signature, names)
-    else:
-        _explicit_release_cache.pop(key, None)
-    return names
+    return _release_names_from_mapping(data)
 
 
 def _delegated_blocks(name: str, profile_home: str | Path | None = None) -> bool:
