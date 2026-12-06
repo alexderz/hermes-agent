@@ -30,7 +30,7 @@ export const cachedTimelineIndex = (key: string) => cache.get(key)
  * A complete index is final only up to the turns that existed when it was
  * read: `beyondRowId` names a prompt the caller has seen (the live tail's
  * newest, a jump anchor). A newer anchor refreshes the latest page with no
- * cursor. `before_row_id` walks only older than the cached minimum.
+ * cursor. `before_row_id` walks at or older than the cached minimum.
  */
 export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?: number): Promise<TimelineIndex> {
   const key = timelineIndexKey(id, scope)
@@ -74,7 +74,7 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
   const walkOlder = Boolean(
     previous?.cursor !== undefined &&
     !refreshHead &&
-    (beyondRowId === undefined ? !previous.complete : beyondRowId < cachedMin)
+    (beyondRowId === undefined ? !previous.complete : beyondRowId <= cachedMin)
   )
 
   if (walkOlder && previous?.cursor !== undefined) {
