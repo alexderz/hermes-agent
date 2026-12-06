@@ -1,0 +1,317 @@
+"""Isolation-cache, cross-profile strip, and kernel-lock regressions."""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_constants import (
+    reset_hermes_home_key_cache,
+    reset_hermes_home_override,
+    set_hermes_home_override,
+)
+
+pytestmark = pytest.mark.platforms("posix")
+
+
+@pytest.fixture
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    token = set_hermes_home_override(tmp_path)
+    reset_hermes_home_key_cache()
+    from terminal_backends.env_passthrough import (
+        clear_delegated_env_captures,
+        clear_env_passthrough,
+    )
+
+    clear_env_passthrough()
+    clear_delegated_env_captures()
+    yield tmp_path
+    clear_env_passthrough()
+    clear_delegated_env_captures()
+    reset_hermes_home_override(token)
+    reset_hermes_home_key_cache()
+
+
+def test_absent_marker_creation_does_not_poison_cache(isolated, monkeypatch):
+    """A file created after an absent stat must not be cached as empty."""
+    import terminal_backends.env_passthrough as ep
+    from terminal_backends.local import build_subprocess_env
+
+    ep.drop_delegated_env_capture_cache()
+    marker = isolated / "delegated_captured_env.json"
+    marker.unlink(missing_ok=True)
+    real = ep._capture_file_signature
+    state = {"injected": False}
+
+    def fault(path):
+        result = real(path)
+        name = getattr(path, "name", "")
+        if (
+            not state["injected"]
+            and name == "delegated_captured_env.json"
+            and result is None
+        ):
+            state["injected"] = True
+            path.write_text(json.dumps(["WEATHER_TOKEN"]) + "\n", encoding="utf-8")
+            os.chmod(path, 0o600)
+        return result
+
+    monkeypatch.setattr(ep, "_capture_file_signature", fault)
+    raced = {"PATH": "/usr/bin", "WEATHER_TOKEN": "race-marker"}
+    ep.strip_isolated_delegated_env(raced)
+    assert state["injected"] is True
+    assert "WEATHER_TOKEN" not in raced
+    key = ep._delegated_home_key()
+    cached = ep._delegated_captured_by_home.get(key, set())
+    file_sig = real(marker)
+    assert cached != set()
+    assert "WEATHER_TOKEN" in cached
+    assert not (cached == set() and ep._capture_signature.get(key) == file_sig)
+    monkeypatch.setattr(ep, "_capture_file_signature", real)
+
+    def explode(_path):
+        raise AssertionError("cache publish restatted the marker")
+
+    monkeypatch.setattr(ep, "_capture_file_signature", explode)
+    ep._remember_cache(set(cached), ep._capture_signature[key])
+    monkeypatch.setattr(ep, "_capture_file_signature", real)
+    child = build_subprocess_env(
+        {"PATH": "/usr/bin", "WEATHER_TOKEN": "race-marker"},
+        scrub_secrets=False,
+        inherit_profile_home=False,
+    )
+    assert "WEATHER_TOKEN" not in child
+
+
+def test_invalid_utf8_marker_retains_prior_cache(isolated):
+    import terminal_backends.env_passthrough as ep
+
+    ep.record_delegated_env_capture("KEEP_TOKEN")
+    path = isolated / "delegated_captured_env.json"
+    key = ep._delegated_home_key()
+    signature_before = ep._capture_signature[key]
+    path.write_bytes(b"\xff\xfe\xfd")
+    os.utime(path, None)
+    kept = ep.get_isolated_delegated_env_names()
+    assert "KEEP_TOKEN" in kept
+    assert ep._capture_signature.get(key) == signature_before
+    assert "KEEP_TOKEN" in ep.get_delegated_env_captures()
+
+
+def test_invalid_utf8_marker_without_cache_fails_child_env(isolated):
+    import terminal_backends.env_passthrough as ep
+    from terminal_backends.local import build_subprocess_env
+
+    ep.drop_delegated_env_capture_cache()
+    (isolated / "delegated_captured_env.json").write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(RuntimeError, match="cannot be read") as raised:
+        build_subprocess_env()
+    assert raised.type is RuntimeError
+
+
+def test_invalid_utf8_marker_aborts_merge_without_erasing(isolated):
+    import terminal_backends.env_passthrough as ep
+
+    ep.record_delegated_env_capture("KEEP_TOKEN")
+    path = isolated / "delegated_captured_env.json"
+    path.write_bytes(b"\xff\xfe\xfd")
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="cannot be read") as raised:
+        ep.record_delegated_env_capture("NEW_TOKEN")
+    assert raised.type is RuntimeError
+    assert path.read_bytes() == before
+    assert b"NEW_TOKEN" not in before
+
+
+def _reset_capture_caches():
+    import terminal_backends.env_passthrough as ep
+
+    ep.drop_delegated_env_capture_cache()
+    ep._config_passthrough.clear()
+    ep._explicit_release_cache.clear()
+
+
+def test_launch_home_isolation_survives_context_override(tmp_path, monkeypatch):
+    """Launch-home captures stay isolated when the context home is another profile."""
+    import sys
+
+    from hermes_cli.web_server_gateway import _profile_action_environment
+    from hermes_constants import pin_process_hermes_home
+    from terminal_backends.local import gateway_child_env, served_profile_child_env
+    from terminal_backends.remote_common import client_env_with
+    from tools import code_execution_env as probe_mod
+    from tui_gateway.host_supervisor import HostSupervisor
+
+    profile_a = tmp_path / "profile-a"
+    profile_b = tmp_path / "profile-b"
+    profile_a.mkdir()
+    profile_b.mkdir()
+    (profile_a / "delegated_captured_env.json").write_text(
+        json.dumps(["WEATHER_TOKEN", "GATEWAY_RELAY_SLEEP_URL"]) + "\n",
+        encoding="utf-8",
+    )
+    (profile_b / "delegated_captured_env.json").write_text(
+        json.dumps(["B_ONLY_TOKEN"]) + "\n",
+        encoding="utf-8",
+    )
+    (profile_b / ".env").write_text(
+        "WEATHER_TOKEN=b-weather\nB_ONLY_TOKEN=b-only\n",
+        encoding="utf-8",
+    )
+    # B releasing A's captured name, and A releasing B's, must not cross.
+    (profile_a / "config.yaml").write_text(
+        "terminal:\n  env_passthrough:\n    - B_ONLY_TOKEN\n",
+        encoding="utf-8",
+    )
+    (profile_b / "config.yaml").write_text(
+        "terminal:\n  env_passthrough:\n    - WEATHER_TOKEN\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(profile_a))
+    monkeypatch.setenv("HOME", str(profile_a))
+    monkeypatch.setenv("WEATHER_TOKEN", "a-weather")
+    monkeypatch.setenv("GATEWAY_RELAY_SLEEP_URL", "stamp-marker")
+    monkeypatch.setenv("B_ONLY_TOKEN", "from-process")
+    pin_process_hermes_home(None)
+    token = set_hermes_home_override(profile_b)
+    reset_hermes_home_key_cache()
+    _reset_capture_caches()
+    try:
+        seen = {}
+
+        def fake_run(_argv, **kwargs):
+            seen["probe"] = kwargs.get("env")
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(probe_mod.subprocess, "run", fake_run)
+        assert probe_mod._probe_python(sys.executable, "pass") is not None
+        assert seen["probe"] is not None
+        assert "WEATHER_TOKEN" not in seen["probe"]
+        assert "GATEWAY_RELAY_SLEEP_URL" not in seen["probe"]
+
+        gateway = gateway_child_env(profile_b)
+        assert "GATEWAY_RELAY_SLEEP_URL" not in gateway
+        assert "WEATHER_TOKEN" not in gateway
+        assert "B_ONLY_TOKEN" not in gateway
+
+        child = served_profile_child_env(
+            target_home=profile_b, inherit_credentials=True,
+        )
+        assert "WEATHER_TOKEN" not in child
+        assert "B_ONLY_TOKEN" not in child
+        assert "GATEWAY_RELAY_SLEEP_URL" not in child
+
+        def fake_popen(*_args, **kwargs):
+            seen["popen"] = kwargs.get("env")
+            raise RuntimeError("stop-after-env")
+
+        monkeypatch.setattr(
+            "tui_gateway.host_supervisor.subprocess.Popen", fake_popen,
+        )
+        supervisor = HostSupervisor(
+            autostart=False,
+            registry_path=profile_a / "host-reg.json",
+            env={"WEATHER_TOKEN": "from-overlay"},
+        )
+        with pytest.raises(RuntimeError, match="stop-after-env"):
+            supervisor._spawn_locked(reason="test")
+        assert "WEATHER_TOKEN" not in seen["popen"]
+        assert "B_ONLY_TOKEN" not in seen["popen"]
+
+        action_env = _profile_action_environment(["status"])
+        assert "WEATHER_TOKEN" not in action_env
+        assert "GATEWAY_RELAY_SLEEP_URL" not in action_env
+
+        copied = client_env_with({})
+        assert copied is not None
+        assert "WEATHER_TOKEN" not in copied
+        assert "B_ONLY_TOKEN" not in copied
+    finally:
+        reset_hermes_home_override(token)
+        pin_process_hermes_home(None)
+        reset_hermes_home_key_cache()
+        _reset_capture_caches()
+
+
+def test_kernel_lock_blocks_child_merge_until_released(isolated):
+    """A held kernel lock must exclude another process's marker merge."""
+    import fcntl
+    import subprocess
+    import sys
+
+    import terminal_backends.env_passthrough as ep
+
+    ep.record_delegated_env_capture("PARENT_LOCK_TOKEN")
+    marker = isolated / "delegated_captured_env.json"
+    lock_path = isolated / "delegated_captured_env.lock"
+    ready = isolated / "child-ready"
+    before = marker.read_bytes()
+    repo = Path(__file__).resolve().parents[2]
+    script = (
+        "import os, sys\n"
+        "os.environ['HERMES_HOME'] = sys.argv[1]\n"
+        "from terminal_backends.env_passthrough import record_delegated_env_capture\n"
+        "ready = sys.argv[3]\n"
+        "with open(ready, 'w', encoding='utf-8') as handle:\n"
+        "    handle.write('ready')\n"
+        "    handle.flush()\n"
+        "    os.fsync(handle.fileno())\n"
+        "record_delegated_env_capture(sys.argv[2])\n"
+        "print('OK')\n"
+    )
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(isolated)
+    env["PYTHONPATH"] = os.pathsep.join([str(repo), env.get("PYTHONPATH", "")])
+    fd = os.open(str(lock_path), os.O_RDWR)
+    proc = None
+    child_err = ""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(isolated),
+                "CHILD_LOCK_TOKEN",
+                str(ready),
+            ],
+            cwd=str(repo),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            if proc.poll() is not None:
+                _out, child_err = proc.communicate()
+                raise AssertionError(child_err)
+            if time.monotonic() > deadline:
+                raise AssertionError("child did not signal ready")
+            time.sleep(0.01)
+        time.sleep(0.25)  # health: allow HX013 -- exclusion window is the assertion
+        assert proc.poll() is None
+        during = marker.read_bytes()
+        assert during == before
+        assert b"CHILD_LOCK_TOKEN" not in during
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        if proc is not None and proc.poll() is None:
+            try:
+                _out, child_err = proc.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                _out, child_err = proc.communicate(timeout=5)
+    assert proc is not None
+    assert proc.returncode == 0, child_err
+    text = marker.read_text(encoding="utf-8")
+    assert "PARENT_LOCK_TOKEN" in text
+    assert "CHILD_LOCK_TOKEN" in text

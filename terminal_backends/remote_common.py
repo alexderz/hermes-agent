@@ -36,11 +36,10 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
     resolve_passthrough_value = None
     multiplex_active = False
     is_global_env = lambda _name: False
-    is_delegated_env_isolated = lambda _name: False
-    get_isolated_delegated_env_names = lambda: frozenset()
+    get_isolated_delegated_env_names = lambda *_args, **_kwargs: frozenset()
     try:
         from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
-            get_all_passthrough, get_isolated_delegated_env_names, is_delegated_env_isolated,
+            get_all_passthrough, get_isolated_delegated_env_names,
             resolve_passthrough_value,
         )
         from agent.secret_scope import _is_global_env as is_global_env, is_multiplex_active
@@ -49,9 +48,18 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
     except Exception:
         pass
     implicit_forward = {k for k in passthrough_keys if not _is_hermes_internal_secret(k)}
+    isolated_names = get_isolated_delegated_env_names(include_process_home=True)
+    isolated_folded = {
+        name.casefold() for name in isolated_names if isinstance(name, str)
+    }
     forward_keys = {
-        k for k in set(explicit_forward) | {k for k in implicit_forward if not _is_provider_env_blocklisted(k)}
-        if not is_delegated_env_isolated(k)
+        k for k in set(explicit_forward) | {
+            k for k in implicit_forward if not _is_provider_env_blocklisted(k)
+        }
+        if not (
+            isinstance(k, str)
+            and (k in isolated_names or k.casefold() in isolated_folded)
+        )
     }
     hermes_env = hermes_env_loader() if forward_keys else {}
     exec_env: dict[str, str] = {}
@@ -64,7 +72,7 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
             exec_env[key] = value
         elif multiplex_active and not is_global_env(key) and _SHELL_ENV_NAME_RE.fullmatch(key):
             unset_names.add(key)
-    for name in get_isolated_delegated_env_names():
+    for name in isolated_names:
         if isinstance(name, str) and _SHELL_ENV_NAME_RE.fullmatch(name):
             unset_names.add(name)
     return exec_env, unset_names
@@ -90,7 +98,7 @@ def client_env_with(values: dict[str, str]) -> dict[str, str] | None:
         get_isolated_delegated_env_names,
         strip_isolated_delegated_env,
     )
-    isolated = get_isolated_delegated_env_names()
+    isolated = get_isolated_delegated_env_names(include_process_home=True)
     if not values and not isolated:
         return None
     return strip_isolated_delegated_env({**os.environ, **(values or {})})

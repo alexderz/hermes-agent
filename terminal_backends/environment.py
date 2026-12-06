@@ -434,7 +434,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 get_isolated_delegated_env_names,
             )
             isolated = [
-                name for name in get_isolated_delegated_env_names()
+                name
+                for name in get_isolated_delegated_env_names(include_process_home=True)
                 if isinstance(name, str) and _SHELL_ENV_NAME_RE.fullmatch(name)
             ]
             self._snapshot_passthrough_names.update(isolated)

@@ -417,7 +417,12 @@ def hermes_subprocess_env(
 
 
 def _strip_isolated_delegated(env: dict, profile_home: str | Path | None = None) -> dict:
-    """Drop isolated delegated captures after overlays and before a spawn."""
+    """Drop isolated delegated captures after overlays and before a spawn.
+
+    Covers the launch home that owns ``os.environ``, the ambient context home,
+    and ``profile_home`` when the caller has a target. Each home uses its own
+    marker and release list.
+    """
     from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
         strip_isolated_delegated_env,
     )
@@ -1467,7 +1472,9 @@ class LocalEnvironment(BaseEnvironment):
                     get_isolated_delegated_env_names,
                 )
                 skip = set(self._snapshot_excluded_passthrough_names())
-                skip.update(get_isolated_delegated_env_names())
+                skip.update(
+                    get_isolated_delegated_env_names(include_process_home=True)
+                )
                 source_fd, restore_fd = handoff.open_source(self._shell_state_paths(), skip=skip)
                 cmd_string = (cmd_string.replace(_secret_src_token(session_id), str(source_fd))
                               .replace(_secret_restore_token(session_id), str(restore_fd)))

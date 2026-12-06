@@ -1644,16 +1644,20 @@ def test_transient_marker_read_keeps_prior_exclusions(isolated, monkeypatch):
     signature_before = ep._capture_signature[key]
     path.write_text(json.dumps(["KEEP_TOKEN", "NEW_TOKEN"]) + "\n", encoding="utf-8")
     os.utime(path, None)
-    real_read = Path.read_text
+    real_read = os.read
     calls = {"n": 0}
 
-    def flaky_read(self, *args, **kwargs):
-        if self.name == "delegated_captured_env.json" and calls["n"] == 0:
+    def flaky_read(fd, size):
+        try:
+            target = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            target = ""
+        if target.endswith("delegated_captured_env.json") and calls["n"] == 0:
             calls["n"] += 1
             raise OSError("transient")
-        return real_read(self, *args, **kwargs)
+        return real_read(fd, size)
 
-    monkeypatch.setattr(Path, "read_text", flaky_read)
+    monkeypatch.setattr(os, "read", flaky_read)
     kept = ep.get_isolated_delegated_env_names()
     assert "KEEP_TOKEN" in kept
     assert "NEW_TOKEN" not in kept

@@ -193,7 +193,7 @@ def delegated_child_subprocess_env(
     elif env is None:
         from terminal_backends.env_passthrough import get_isolated_delegated_env_names
 
-        if not get_isolated_delegated_env_names():
+        if not get_isolated_delegated_env_names(include_process_home=True):
             return None
         base = dict(os.environ)
     else:
