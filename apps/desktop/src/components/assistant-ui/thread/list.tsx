@@ -458,6 +458,22 @@ export function turnRowKeys(rowKeySignature: string, structuralSignature: string
   })
 }
 
+export function turnRowResetKey(sessionKey: string | null | undefined, messageId: string, role: string): string {
+  return `${sessionKey ?? ''}:${messageId}:${role}`
+}
+
+function sameTurnGroup(left: MessageGroup, right: MessageGroup): boolean {
+  if (left.id !== right.id || left.kind !== right.kind) {
+    return false
+  }
+
+  if (left.kind === 'turn' && right.kind === 'turn') {
+    return left.indices.length === right.indices.length && left.indices.every((index, at) => index === right.indices[at])
+  }
+
+  return left.kind === 'standalone' && right.kind === 'standalone' && left.index === right.index
+}
+
 interface TurnRowProps {
   components: ThreadMessageComponents
   group: MessageGroup
@@ -499,6 +515,7 @@ const TurnRow = memo(function TurnRow({ components, group, resetKey, virtualized
         'flex min-w-0 flex-col gap-(--conversation-turn-gap) pb-(--conversation-turn-gap) [contain-intrinsic-size:auto_37.5rem]',
         virtualized && '[content-visibility:auto]'
       )}
+      data-reset-key={resetKey}
       data-slot="aui_message-group"
     >
       <MessageRenderBoundary resetKey={resetKey}>
@@ -515,7 +532,12 @@ const TurnRow = memo(function TurnRow({ components, group, resetKey, virtualized
       </MessageRenderBoundary>
     </div>
   )
-})
+}, (prev, next) =>
+  prev.components === next.components &&
+  prev.resetKey === next.resetKey &&
+  prev.virtualized === next.virtualized &&
+  sameTurnGroup(prev.group, next.group)
+)
 
 const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   clampToComposer,
@@ -528,13 +550,11 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   sessionLoading = false
 }) => {
   // TWO signatures, deliberately split. The STRUCTURAL one (ids/roles/count)
-  // changes only when messages are added/removed/swapped — it keys the error
-  // boundaries and the row identity. The WEIGHT one (parts + character cost)
-  // ticks while a streaming turn appends content — it feeds only the render
-  // budget. Folding weights into the structural key handed every boundary a
-  // new resetKey per appended part, which reconciled every turn's subtree on
-  // every tick (measured: 540 wasted Block renders per explain() sample with
-  // two threads streaming).
+  // changes only when messages are added/removed/swapped — it rebuilds row
+  // identity. Each TurnRow's error boundary uses a row-local reset key, not
+  // this whole-list signature, or every visible turn would remount when any
+  // bubble is appended. The WEIGHT one (parts + character cost) ticks while a
+  // streaming turn appends content — it feeds only the render budget.
   const structuralSignature = useAuiState(s =>
     s.thread.messages.map((message, index) => `${index}:${message.id}:${responseMessageRole(message)}`).join('\n')
   )
@@ -1848,17 +1868,23 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // bails out on element identity and a scroll flip re-renders nothing below.
   const rows = useMemo(() => {
     const rowKeys = turnRowKeys(rowKeySignature, structuralSignature)
+    const roles = structuralSignature.split('\n')
 
-    return visibleGroups.map((group, indexInVisible) => (
-      <TurnRow
-        components={components}
-        group={group}
-        key={rowKeys[group.kind === 'turn' ? group.indices[0] : group.index] ?? group.id}
-        resetKey={structuralSignature}
-        virtualized={indexInVisible < tailStart}
-      />
-    ))
-  }, [visibleGroups, components, rowKeySignature, structuralSignature, tailStart])
+    return visibleGroups.map((group, indexInVisible) => {
+      const messageIndex = group.kind === 'turn' ? group.indices[0] : group.index
+      const role = group.kind === 'turn' ? 'user' : (roles[messageIndex]?.split(':')[2] ?? '')
+
+      return (
+        <TurnRow
+          components={components}
+          group={group}
+          key={rowKeys[messageIndex] ?? group.id}
+          resetKey={turnRowResetKey(sessionKey, group.id, role)}
+          virtualized={indexInVisible < tailStart}
+        />
+      )
+    })
+  }, [visibleGroups, components, rowKeySignature, structuralSignature, tailStart, sessionKey])
 
   useMessagesBelow({ contentRef, scrollRef, isAtBottom, paneVisible, rows, sessionKey, sessionId: scrollSessionId })
   useStickyPromptClip({ contentRef, scrollRef, paneVisible, rows, enabled: !topPillMode })
