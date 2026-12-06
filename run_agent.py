@@ -1115,13 +1115,38 @@ class AIAgent(
         _set_interrupt(False)
 
     def _latest_todo_response(self, history: list[dict[str, Any]]) -> Optional[tuple]:
-        """Walk history backwards for the newest paired, size-bounded todo result → ``(todos, revision)``."""
-        from tools.todo_tool import MAX_TODO_RESULT_CHARS
+        """The newest paired, size-bounded todo result → ``(todos, revision)``.
 
-        for idx in range(len(history) - 1, -1, -1):
-            msg = history[idx]
+        One forward pass records the assistant calls still open (the nearest
+        assistant before a user/system boundary). Each tool row is then an O(1)
+        lookup, so a long transcript does not rescan a copied prefix per row.
+        """
+        from tools.todo_tool import MAX_TODO_RESULT_CHARS, is_todo_tool_call
+
+        open_calls: dict[str, bool] = {}
+        have_assistant = False
+        found = None
+        for msg in history:
+            role = msg.get("role")
+            if role in {"user", "system"}:
+                open_calls = {}
+                have_assistant = False
+                continue
+            if role == "assistant":
+                open_calls = {}
+                have_assistant = True
+                tool_calls = msg.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for tc in tool_calls:
+                        call_id = self._get_tool_call_id_static(tc)
+                        if call_id:
+                            open_calls[call_id] = open_calls.get(call_id, False) or is_todo_tool_call(tc)
+                continue
+            if role != "tool" or not have_assistant:
+                continue
             content = msg.get("content", "")
-            if msg.get("role") != "tool" or not isinstance(content, str) or not self._tool_response_matches_todo_call(history, idx):
+            call_id = msg.get("tool_call_id")
+            if not call_id or not open_calls.get(call_id) or not isinstance(content, str):
                 continue
             if len(content) > MAX_TODO_RESULT_CHARS:
                 logger.warning("Skipping oversized todo tool response during hydration: "
@@ -1134,8 +1159,8 @@ class AIAgent(
             except (json.JSONDecodeError, TypeError):
                 continue
             if "todos" in data and isinstance(data["todos"], list):
-                return data["todos"], data.get("revision", 1)
-        return None
+                found = (data["todos"], data.get("revision", 1))
+        return found
 
     @classmethod
     def _tool_response_matches_todo_call(cls, history: list[dict[str, Any]], tool_index: int) -> bool:
@@ -1145,7 +1170,8 @@ class AIAgent(
         tool_call_id = history[tool_index].get("tool_call_id") if 0 <= tool_index < len(history) else None
         if not tool_call_id:
             return False
-        for prior in reversed(history[:tool_index]):
+        for prior_index in range(tool_index - 1, -1, -1):
+            prior = history[prior_index]
             role = prior.get("role")
             if role == "assistant":
                 return cls._assistant_has_todo_tool_call(prior, tool_call_id)

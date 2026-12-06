@@ -817,6 +817,59 @@ class TestHydrateTodoStore:
         assert agent._todo_store.snapshot()["revision"] == 2
         assert agent._todo_store.read()[0]["id"] == "new"
 
+    def test_tool_response_matcher_keeps_pairing_rules(self, agent):
+        """Direct callers still see the nearest-assistant rule, including the unpaired cases."""
+        todo = self._assistant_todo_call("c1")
+        other = self._assistant_todo_call("c2", name="terminal")
+        assert agent._tool_response_matches_todo_call(
+            [todo, {"role": "tool", "tool_call_id": "c1", "content": "{}"}], 1,
+        )
+        assert not agent._tool_response_matches_todo_call(
+            [todo, {"role": "user", "content": "next"}, {"role": "tool", "tool_call_id": "c1", "content": "{}"}],
+            2,
+        )
+        assert not agent._tool_response_matches_todo_call(
+            [todo, other, {"role": "tool", "tool_call_id": "c1", "content": "{}"}],
+            2,
+        )
+        assert not agent._tool_response_matches_todo_call(
+            [todo, {"role": "tool", "content": "{}"}],
+            1,
+        )
+        assert not agent._tool_response_matches_todo_call(
+            [{"role": "assistant", "tool_calls": "nope"}, {"role": "tool", "tool_call_id": "c1", "content": "{}"}],
+            1,
+        )
+
+    def test_long_history_hydrates_in_one_pass(self, agent):
+        """A few thousand unpaired tool rows must not rescan a copied prefix per row."""
+        wanted = [{"id": "kept", "content": "Keep", "status": "pending"}]
+        history = SliceCountingList([
+            self._assistant_todo_call("keep"),
+            {"role": "tool", "tool_call_id": "keep", "content": json.dumps({"todos": wanted, "revision": 4})},
+        ])
+        history.extend(
+            {"role": "tool", "tool_call_id": f"noise-{index}", "content": "{\"todos\": []}"}
+            for index in range(3000)
+        )
+
+        with patch("run_agent._set_interrupt"), patch("agent.interrupt_control._set_interrupt"):
+            agent._hydrate_todo_store(history)
+
+        assert agent._todo_store.snapshot() == {"todos": wanted, "revision": 4}
+        assert history.slices == 0
+
+
+class SliceCountingList(list):
+    def __init__(self, items):
+        super().__init__(items)
+        self.slices = 0
+
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            self.slices += 1
+        return list.__getitem__(self, item)
+
 
 class TestBuildSystemPrompt:
     def test_always_has_identity(self, agent):
