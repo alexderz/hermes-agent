@@ -337,19 +337,78 @@ def display_rows(store, target):
     """``(live row ids, display rows, truncated)`` of physical *target*, the live ids read first
     (``local_history``'s fence). The display rows are the compression lineage as main's resume and the
     REST transcript show it: every live row, and the newest compaction-archived rows that fit what the
-    live rows leave of ``RESUME_HISTORY_BYTES`` (``truncated`` when older ones were left out). A lineage
-    over the resume cap shows only the live rows."""
-    from persistence.conversation.messages import ConversationRequest, ResumeTooLarge, TranscriptView
-    from storage_limits import resolved_max_resume_messages
+    live rows leave of ``RESUME_HISTORY_BYTES`` (``truncated`` when older ones were left out). Archived
+    bodies are read newest-first in pages, so a long archive is not loaded whole before the byte cut.
+    The display-count resume guard does not apply here: the byte budget already bounds the payload."""
     live_rows = _live_rows(store, target)
     live = {row['_row_id'] for row in live_rows}
-    try:
-        store.messages.assert_resume_safe(target, max_messages=resolved_max_resume_messages())
-    except ResumeTooLarge:
-        return live, [], False
-    kept, truncated = _fit_archive(live_rows, [row.as_openai_message() for row in store.messages.read_conversation(
-        target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))])
+    kept, truncated = _fit_archive(live_rows, _bounded_display(store, target, live_rows))
     return live, kept, truncated
+
+
+_ARCHIVE_PAGE_ROWS = 64
+
+
+def _persistence_holder(store):
+    """The SQLite holder behind a storage handle, or None when the handle has no holder."""
+    from persistence.sqlite._holder import StoreHolder
+    bound = store._bound_store() if callable(getattr(store, "_bound_store", None)) else store
+    opener = getattr(bound, "holder", None)
+    opened = opener() if callable(opener) else None
+    return opened if isinstance(opened, StoreHolder) else None
+
+
+def _bounded_display(store, target, live_rows):
+    """Display messages for ``_fit_archive``: every lineage live row, and newest archived rows until the
+    byte budget is crossed (one overflow row so the cut is visible). Falls back to the full display read
+    only when the handle has no holder to page."""
+    holder = _persistence_holder(store)
+    if holder is None:
+        from persistence.conversation.messages import ConversationRequest, TranscriptView
+        return [row.as_openai_message() for row in store.messages.read_conversation(
+            target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))]
+    from persistence.sqlite.conversation._store.core import _CONVERSATION_ROW_COLUMNS
+    from persistence.sqlite.conversation._store.messages import (
+        _dedupe_display_generations, _resume_lineage_ids, _rows_to_conversation, _with_removed_identities,
+    )
+    session_ids = [sid for sid in _resume_lineage_ids(holder, target) if sid]
+    if not session_ids:
+        return list(live_rows)
+    marks = ",".join("?" * len(session_ids))
+    columns = f"session_id, compacted, display_order, {_CONVERSATION_ROW_COLUMNS}"
+    remaining = RESUME_HISTORY_BYTES - sum(len(json.dumps(row, default=str)) for row in live_rows)
+    chosen, used, before = [], 0, 2**62
+    while used <= remaining:
+        page = holder._read_all(
+            f"SELECT id, length(COALESCE(content, '')) AS n FROM messages "
+            f"WHERE session_id IN ({marks}) AND active = 0 AND compacted = 1 AND id < ? "
+            "ORDER BY id DESC LIMIT ?",
+            (*session_ids, before, _ARCHIVE_PAGE_ROWS),
+        )
+        if not page:
+            break
+        for row in page:
+            chosen.append(int(row["id"]))
+            used += int(row["n"] or 0) + 96
+            if used > remaining:
+                break
+        before = min(int(row["id"]) for row in page)
+        if used > remaining or len(page) < _ARCHIVE_PAGE_ROWS:
+            break
+    active = holder._read_all(
+        f"SELECT {columns} FROM messages WHERE session_id IN ({marks}) AND active = 1 ORDER BY id",
+        tuple(session_ids),
+    )
+    archived = holder._read_all(
+        f"SELECT {columns} FROM messages WHERE id IN ({','.join('?' * len(chosen))})",
+        tuple(chosen),
+    ) if chosen else []
+    rows = _dedupe_display_generations(
+        holder, _with_removed_identities(holder, sorted([*active, *archived], key=lambda row: row["id"]), session_ids),
+        drop_removed=True)
+    return _rows_to_conversation(
+        holder, rows, session_id=target, include_ancestors=len(session_ids) > 1,
+        repair_alternation=False, include_row_ids=True)
 
 
 def _fit_archive(live_rows, display):
