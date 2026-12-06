@@ -37,9 +37,11 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
     multiplex_active = False
     is_global_env = lambda _name: False
     is_delegated_env_isolated = lambda _name: False
+    get_isolated_delegated_env_names = lambda: frozenset()
     try:
         from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
-            get_all_passthrough, is_delegated_env_isolated, resolve_passthrough_value,
+            get_all_passthrough, get_isolated_delegated_env_names, is_delegated_env_isolated,
+            resolve_passthrough_value,
         )
         from agent.secret_scope import _is_global_env as is_global_env, is_multiplex_active
         multiplex_active = is_multiplex_active()
@@ -62,6 +64,9 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
             exec_env[key] = value
         elif multiplex_active and not is_global_env(key) and _SHELL_ENV_NAME_RE.fullmatch(key):
             unset_names.add(key)
+    for name in get_isolated_delegated_env_names():
+        if isinstance(name, str) and _SHELL_ENV_NAME_RE.fullmatch(name):
+            unset_names.add(name)
     return exec_env, unset_names
 
 
@@ -74,9 +79,21 @@ def prepend_unset(cmd_string: str, names: Iterable[str]) -> str:
 
 
 def client_env_with(values: dict[str, str]) -> dict[str, str] | None:
-    """Env for the docker/ssh CLIENT subprocess: forwarded values travel here (owner-readable
-    /proc/*/environ) while the argv carries names only; ``None`` = inherit when nothing to add."""
-    return {**os.environ, **values} if values else None
+    """Env for the docker/ssh CLIENT subprocess.
+
+    Forwarded values travel here (owner-readable /proc/*/environ) while the argv
+    carries names only. ``None`` inherits the process env only when nothing is
+    added and no isolated delegated capture would ride along. Isolated names are
+    stripped from a copied environment instead of being inherited.
+    """
+    from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
+        get_isolated_delegated_env_names,
+        strip_isolated_delegated_env,
+    )
+    isolated = get_isolated_delegated_env_names()
+    if not values and not isolated:
+        return None
+    return strip_isolated_delegated_env({**os.environ, **(values or {})})
 
 
 def run_capture(cmd: list[str], *, timeout: float, check: bool = False, env: dict | None = None,

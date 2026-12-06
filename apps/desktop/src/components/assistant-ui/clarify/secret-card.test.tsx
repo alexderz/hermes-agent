@@ -331,12 +331,40 @@ describe('delegated secret provenance', () => {
     })
   })
 
-  it('drops malformed provenance and invalid optional fields without throwing', () => {
-    expect(() => openFromWire({ provenance: 'spoofed' })).not.toThrow()
-    expect($secretRequest.get()?.provenance).toBeUndefined()
-    expect($secretRequest.get()?.envVar).toBe('WEATHER_TOKEN')
+  it('leaves malformed provenance unanswered instead of opening a card', () => {
+    const respond = vi.fn()
+
+    handleServerRequest(
+      {
+        connectionId: 'conn-a',
+        fail: vi.fn(),
+        id: 'r-prov',
+        method: 'secret',
+        params: {
+          env_var: 'WEATHER_TOKEN',
+          metadata: { provenance: 'spoofed' },
+          prompt: 'Enter the token',
+          session_id: 's1'
+        },
+        profile: 'default',
+        respond
+      },
+      deps,
+      's1'
+    )
+
+    expect($secretRequest.get()).toBeFalsy()
+    expect(hasOpenServerRequest('r-prov')).toBe(false)
+    expect(respond).not.toHaveBeenCalled()
 
     clearSecretRequest()
+    resetServerRequestsForTests()
+    openFromWire({ provenance: { requested_by: 1, session_id: null } })
+    expect($secretRequest.get()).toBeFalsy()
+    expect(hasOpenServerRequest('r-prov')).toBe(false)
+  })
+
+  it('keeps a renderable panel when only optional provenance fields are invalid', () => {
     openFromWire({
       provenance: {
         ...provenance,
@@ -352,10 +380,7 @@ describe('delegated secret provenance', () => {
       runtime: 'codex',
       sessionId: 'sess-prov'
     })
-
-    clearSecretRequest()
-    openFromWire({ provenance: { requested_by: 1, session_id: null } })
-    expect($secretRequest.get()?.provenance).toBeUndefined()
+    expect(hasOpenServerRequest('r-prov')).toBe(true)
   })
 
   it('renders requested-by-model facts apart from the model prompt', () => {

@@ -398,7 +398,17 @@ const provenString = (value: unknown): string | undefined => (typeof value === '
 const provenMinutes = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
 
-/** Machine-supplied `metadata.provenance`. Malformed metadata yields undefined — never throws. */
+/** True when metadata carries a provenance value this card cannot fully render. */
+function provenanceUnrenderable(metadata: unknown): boolean {
+  const record = asRecord(metadata)
+
+  if (!record || !Object.prototype.hasOwnProperty.call(record, 'provenance') || record.provenance == null) {
+    return false
+  }
+
+  return secretProvenance(metadata) === undefined
+}
+
 function secretProvenance(metadata: unknown): SecretProvenance | undefined {
   try {
     const raw = asRecord(asRecord(metadata)?.provenance)
@@ -448,6 +458,12 @@ function secretProvenance(metadata: unknown): SecretProvenance | undefined {
 
 const secret: Handler = ctx => {
   const p = ctx.request.params
+
+  // Present but incomplete provenance must not become an ordinary answerable card.
+  if (provenanceUnrenderable(p.metadata)) {
+    return
+  }
+
   const envVar = str(p.env_var)
   const promptText = str(p.prompt)
   const provenance = secretProvenance(p.metadata)

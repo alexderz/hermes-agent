@@ -25,7 +25,7 @@ import tempfile
 import threading
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Dict, Any, Literal, Optional, List, Tuple, Set
+from typing import Callable, Dict, Any, Literal, Optional, List, Tuple, Set
 
 import hermes_yaml as yaml
 
@@ -2421,34 +2421,34 @@ def _env_write_lock(env_path: Path):
         yield
 
 
-def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool, newline: Optional[str] = None) -> None:
-    """Atomically replace ``.env`` (tmp + fsync + rename); ``newline=""`` keeps the lines' own endings. ``preserve_mode``
-    keeps the file's mode (0640 for Docker mounts) over ``_secure_file``'s 0600; a new file is always secured."""
+def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool, newline: Optional[str] = None, admitted: Optional[Callable[[], bool]] = None, before_replace: Optional[Callable[[], None]] = None) -> bool:
     original_mode = None
-    try:
+    with suppress(OSError):
         original_mode = stat.S_IMODE(env_path.stat().st_mode) if preserve_mode else None
-    except OSError:
-        pass
     fd, tmp_path = mkstemp_beside(env_path, suffix=".tmp", prefix=".env_")
+    replaced = False
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
-            f.writelines(lines)
-            f.flush()
-            os.fsync(f.fileno())
-        atomic_replace(tmp_path, env_path)
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
+            handle.writelines(lines)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if (admitted is None or admitted()) and (before_replace is None or before_replace() is None) and (admitted is None or admitted()):
+            atomic_replace(tmp_path, env_path)
+            replaced = True
     except BaseException:
-        try:
+        with suppress(OSError):
             os.unlink(tmp_path)
-        except OSError:
-            pass
         raise
-    if original_mode is not None:
-        try:
+    finally:
+        if not replaced:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+    if replaced and original_mode is not None:
+        with suppress(OSError):
             os.chmod(env_path, original_mode)
-        except OSError:
-            pass
-    else:
+    elif replaced:
         _secure_file(env_path)
+    return replaced
 
 
 def _quote_env_value(value: str) -> str:

@@ -73,19 +73,24 @@ it('leaves a provenance-bearing secret unanswered, even for secret_env without a
   )
 })
 
-it('still leaves an empty provenance object unanswered and does not treat a string as provenance', () => {
-  const empty = secretRequest({ provenance: {} })
+it('leaves malformed provenance unanswered and does not open an ordinary prompt', () => {
+  const spoofed = secretRequest({ provenance: 'model' })
+  const setStatus = vi.fn()
 
-  expect(createServerRequestHandler({ ringPromptBell: vi.fn(), setStatus: vi.fn() })(empty as never)).toBe(true)
+  expect(createServerRequestHandler({ ringPromptBell: vi.fn(), setStatus })(spoofed as never)).toBe(true)
+
   expect($overlayState.get().secret).toBeFalsy()
-  expect(empty.respond).not.toHaveBeenCalled()
-  expect(empty.fail).not.toHaveBeenCalled()
+  expect(spoofed.respond).not.toHaveBeenCalled()
+  expect(spoofed.fail).not.toHaveBeenCalled()
+  expect(hasOpenServerRequest('secret-1')).toBe(false)
+  expect(setStatus).toHaveBeenCalledExactlyOnceWith(
+    'secret request shows who asked and where it is stored: enter it in the Hermes Webapp or desktop app'
+  )
 
   resetOverlayState()
-  const spoofed = secretRequest({ provenance: 'model' })
+  const numbered = secretRequest({ provenance: 1 })
 
-  createServerRequestHandler({ ringPromptBell: vi.fn(), setStatus: vi.fn() })(spoofed as never)
-
-  expect($overlayState.get().secret).toMatchObject({ envVar: 'XYZ API key', requestId: 'secret-1' })
-  expect(spoofed.respond).not.toHaveBeenCalled()
+  expect(createServerRequestHandler({ ringPromptBell: vi.fn(), setStatus: vi.fn() })(numbered as never)).toBe(true)
+  expect($overlayState.get().secret).toBeFalsy()
+  expect(numbered.respond).not.toHaveBeenCalled()
 })

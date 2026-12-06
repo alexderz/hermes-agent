@@ -117,12 +117,19 @@ def admission_block_reason(agent, metadata) -> str | None:
     return "cancelled"
 
 
+def _operator_declined(result) -> bool:
+    """An explicit empty viewer answer, not a transport or system cancel."""
+    return result == {"value": ""}
+
+
 def _unanswered_reason(agent, metadata, result) -> str:
+    if _operator_declined(result):
+        return "declined"
     blocked = admission_block_reason(agent, metadata)
     if blocked:
         return blocked
     if result is None:
-        return "timed_out"
+        return "cancelled"
     return "cancelled"
 
 
@@ -183,18 +190,10 @@ def _ascii_env_value(value: str) -> str | None:
 
 
 def _save_delegated_env(agent, var_name, value, result, meta) -> dict:
-    """Record isolation, then save under ``commit_lock`` then ``_env_write_lock``."""
+    """Save under ``commit_lock`` then ``_env_write_lock``. Isolation is recorded there."""
     from hermes_cli.credential_lifecycle import save_delegated_env_credential
-    from terminal_backends.env_passthrough import (
-        forget_delegated_env_capture,
-        is_delegated_env_captured,
-        record_delegated_env_capture,
-    )
 
-    was_marked = is_delegated_env_captured(var_name)
-    record_delegated_env_capture(var_name)
     lock = _lock_of(meta)
-    state = meta.get("call_state") if isinstance(meta.get("call_state"), dict) else {}
 
     def _admitted() -> bool:
         return commit_admitted(agent, meta)
@@ -202,8 +201,7 @@ def _save_delegated_env(agent, var_name, value, result, meta) -> dict:
     def _committed() -> None:
         _mark_committed(meta)
 
-    try:
-        outcome = save_delegated_env_credential(
+    outcome = save_delegated_env_credential(
             var_name,
             value,
             commit_lock=lock,
@@ -212,13 +210,7 @@ def _save_delegated_env(agent, var_name, value, result, meta) -> dict:
             shown_fingerprint=_shown_fingerprint(meta),
             mark_committed=_committed,
         )
-    except Exception:
-        if not was_marked and not state.get("committed"):
-            forget_delegated_env_capture(var_name)
-        raise
     if not outcome.get("ok"):
-        if not was_marked and not state.get("committed"):
-            forget_delegated_env_capture(var_name)
         reason = str(outcome.get("reason") or "rejected")
         if reason == "cancelled":
             reason = admission_block_reason(agent, meta) or "cancelled"

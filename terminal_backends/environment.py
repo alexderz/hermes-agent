@@ -422,20 +422,32 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     def _snapshot_excluded_passthrough_names(self) -> tuple[str, ...]:
         """Profile-scoped names that must not persist in the snapshot. Monotonic for the
         environment lifetime: an allowlist can be cleared after a value was captured, and
-        retaining the exclusion keeps that old value from leaking to a later profile."""
-        if not self._profile_scoped_passthrough:
-            return ()
+        retaining the exclusion keeps that old value from leaking to a later profile.
+
+        Isolated delegated captures are excluded even when profile multiplexing is off,
+        so a single-profile snapshot or secret handoff cannot restore them.
+        """
         try:
-            from agent.secret_scope import is_multiplex_active
-            if is_multiplex_active():
-                from terminal_backends.env_passthrough import get_all_passthrough, get_delegated_env_captures  # health: allow PLC0415 -- env_passthrough import cycle
-                names = (
-                    *get_all_passthrough(),
-                    *get_delegated_env_captures(),
-                    *self._additional_profile_scoped_passthrough_names(),
-                )
-                self._snapshot_passthrough_names.update(
-                    name for name in names if isinstance(name, str) and _SHELL_ENV_NAME_RE.fullmatch(name))
+            from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
+                get_all_passthrough,
+                get_delegated_env_captures,
+                get_isolated_delegated_env_names,
+            )
+            isolated = [
+                name for name in get_isolated_delegated_env_names()
+                if isinstance(name, str) and _SHELL_ENV_NAME_RE.fullmatch(name)
+            ]
+            self._snapshot_passthrough_names.update(isolated)
+            if self._profile_scoped_passthrough:
+                from agent.secret_scope import is_multiplex_active
+                if is_multiplex_active():
+                    names = (
+                        *get_all_passthrough(),
+                        *get_delegated_env_captures(),
+                        *self._additional_profile_scoped_passthrough_names(),
+                    )
+                    self._snapshot_passthrough_names.update(
+                        name for name in names if isinstance(name, str) and _SHELL_ENV_NAME_RE.fullmatch(name))
         except Exception:
             logger.debug("Could not refresh profile-scoped snapshot exclusions", exc_info=True)
         return tuple(sorted(self._snapshot_passthrough_names))

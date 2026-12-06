@@ -6,12 +6,19 @@ forwarded values resolve through the profile's secret scope, not the process env
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import tempfile
 import threading
 from pathlib import Path
 from typing import Iterable
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from hermes_cli.config import cfg_get
 from hermes_constants import get_hermes_home, hermes_home_key
@@ -39,8 +46,14 @@ _allowed_env_vars: set[str] = set()
 # Names captured by a delegated masked prompt, keyed by profile home. Values are
 # never stored. An operator ``terminal.env_passthrough`` entry still forwards.
 _CAPTURE_FILE = "delegated_captured_env.json"
+_LOCK_FILE = "delegated_captured_env.lock"
 _delegated_capture_lock = threading.Lock()
 _delegated_captured_by_home: dict[str, set[str]] = {}
+# (st_mtime_ns, st_ino, st_size) of the file the cache was loaded from.
+# None means the file was absent. A missing key means the cache was never loaded.
+_capture_signature: dict[str, tuple[int, int, int] | None | object] = {}
+_UNLOADED = object()
+_STAT_UNREADABLE = object()
 
 
 def _get_allowed() -> set[str]:
@@ -115,40 +128,131 @@ def _read_capture_names(path: Path) -> set[str]:
     return {item.strip() for item in data if isinstance(item, str) and item.strip()}
 
 
-def _write_capture_names(path: Path, names: set[str]) -> None:
-    """Persist names only, mode 0600. Never writes a value."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = (json.dumps(sorted(names)) + "\n").encode("utf-8")
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def _lock_path() -> Path | None:
+    path = _capture_path()
+    if path is None:
+        return None
+    return path.with_name(_LOCK_FILE)
+
+
+def _capture_file_signature(path: Path | None) -> tuple[int, int, int] | None | object:
+    """``(st_mtime_ns, st_ino, st_size)``, or None when the file is absent."""
+    if path is None:
+        return None
     try:
-        os.write(fd, payload)
-        os.fsync(fd)
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _STAT_UNREADABLE
+    mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+    return (int(mtime_ns), int(st.st_ino), int(st.st_size))
+
+
+@contextlib.contextmanager
+def _capture_process_lock():
+    """Cross-process exclusive lock on the sibling lock file, mode 0600.
+
+    Caller holds ``_delegated_capture_lock``. The lock file is never unlinked:
+    another process may be waiting on it.
+    """
+    path = _lock_path()
+    if path is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
     finally:
         os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+
+
+def _remember_cache(names: set[str], path: Path | None) -> None:
+    """Publish *names* only after the matching on-disk state is durable."""
+    key = _delegated_home_key()
+    _delegated_captured_by_home[key] = set(names)
+    signature = _capture_file_signature(path)
+    if signature is _STAT_UNREADABLE:
+        _capture_signature.pop(key, None)
+        return
+    _capture_signature[key] = signature
+
+
+def _atomic_write_names(path: Path, names: set[str]) -> None:
+    """Replace the name list atomically. Raises on failure; never updates the cache."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(sorted(names)) + "\n").encode("utf-8")
+    tmp = tempfile.NamedTemporaryFile(
+        dir=str(path.parent), prefix=".delegated_captured_env.", delete=False,
+    )
+    tmp_name = tmp.name
     try:
+        os.fchmod(tmp.fileno(), 0o600)
+        tmp.write(payload)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        tmp.close()
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
-    except OSError:
-        pass
 
 
 def _captured_names_locked() -> set[str]:
+    """Caller holds the thread lock. Reloads when the on-disk signature changed."""
     key = _delegated_home_key()
+    path = _capture_path()
     cached = _delegated_captured_by_home.get(key)
-    if cached is not None:
+    signature = _capture_file_signature(path)
+    if signature is _STAT_UNREADABLE:
+        return cached if cached is not None else set()
+    previous = _capture_signature.get(key, _UNLOADED)
+    if cached is not None and previous == signature:
         return cached
-    path = _capture_path()
-    names = _read_capture_names(path) if path is not None else set()
-    _delegated_captured_by_home[key] = names
-    return names
+    with _capture_process_lock():
+        signature = _capture_file_signature(path)
+        present = signature is not None and signature is not _STAT_UNREADABLE
+        names = _read_capture_names(path) if path is not None and present else set()
+        after = _capture_file_signature(path)
+        if after != signature:
+            signature = after
+            present = signature is not None and signature is not _STAT_UNREADABLE
+            names = _read_capture_names(path) if path is not None and present else set()
+        _remember_cache(names, path)
+        return _delegated_captured_by_home[key]
 
 
-def _persist_names_locked(names: set[str]) -> None:
+def _merge_and_persist_locked(mutate) -> None:
+    """Reread, mutate, and replace the name list under the process lock.
+
+    The in-memory cache is updated only after ``os.replace`` succeeds. A raised
+    persist leaves the cache unchanged so a retry writes again.
+    """
     path = _capture_path()
-    if path is not None:
-        _write_capture_names(path, names)
+    if path is None:
+        raise OSError("delegated capture has no profile home")
+    with _capture_process_lock():
+        disk = _read_capture_names(path)
+        merged = set(disk)
+        if mutate(merged) is False:
+            _remember_cache(disk, path)
+            return
+        _atomic_write_names(path, merged)
+        _remember_cache(merged, path)
 
 
 def _delegated_blocks(name: str) -> bool:
@@ -161,35 +265,46 @@ def _delegated_blocks(name: str) -> bool:
 def record_delegated_env_capture(name: str) -> None:
     """Remember a delegated masked-capture name so it is not auto-forwarded.
 
-    The profile file stores names only. Isolation survives a process restart and
-    is keyed by profile home so multiplexed profiles do not share the set.
+    The profile file stores names only. Updates take the thread lock and a
+    cross-process flock, reread the on-disk set, and merge. The in-memory cache
+    changes only after the atomic replace succeeds, so a failed write is retried.
     """
     cleaned = name.strip() if isinstance(name, str) else ""
     if not cleaned:
         return
+    folded = cleaned.casefold()
+
+    def _add(disk: set[str]) -> bool:
+        if any(item.casefold() == folded for item in disk):
+            return False
+        disk.add(cleaned)
+        return True
+
     with _delegated_capture_lock:
-        names = _captured_names_locked()
-        folded = cleaned.casefold()
-        if any(item.casefold() == folded for item in names):
-            return
-        names.add(cleaned)
-        _persist_names_locked(names)
+        _merge_and_persist_locked(_add)
 
 
 def forget_delegated_env_capture(name: str) -> None:
-    """Drop one name. Used when a delegated save refuses and the name was new."""
+    """Drop one name from this profile's list. Does not remove names it did not own.
+
+    Prefer not to call this after a failed save: a concurrent capture of the same
+    name must keep its marker. The write still merges under the process lock.
+    """
     cleaned = name.strip() if isinstance(name, str) else ""
     if not cleaned:
         return
+    folded = cleaned.casefold()
+
+    def _drop(disk: set[str]) -> bool:
+        kept = {item for item in disk if item.casefold() != folded}
+        if len(kept) == len(disk):
+            return False
+        disk.clear()
+        disk.update(kept)
+        return True
+
     with _delegated_capture_lock:
-        names = _captured_names_locked()
-        folded = cleaned.casefold()
-        kept = {item for item in names if item.casefold() != folded}
-        if len(kept) == len(names):
-            return
-        names.clear()
-        names.update(kept)
-        _persist_names_locked(names)
+        _merge_and_persist_locked(_drop)
 
 
 def is_delegated_env_captured(name: str) -> bool:
@@ -214,6 +329,32 @@ def is_delegated_env_isolated(name: str) -> bool:
     return name not in get_config_passthrough()
 
 
+def get_isolated_delegated_env_names() -> frozenset[str]:
+    """Captured names that are not released by ``terminal.env_passthrough``."""
+    released = get_config_passthrough()
+    with _delegated_capture_lock:
+        names = set(_captured_names_locked())
+    return frozenset(name for name in names if name not in released)
+
+
+def strip_isolated_delegated_env(env: dict[str, str]) -> dict[str, str]:
+    """Remove isolated delegated captures from *env* in place and return it.
+
+    Case-folded so a Windows env block cannot keep the value under another
+    spelling. An operator ``terminal.env_passthrough`` release is left in place.
+    """
+    if not isinstance(env, dict) or not env:
+        return env
+    isolated = get_isolated_delegated_env_names()
+    if not isolated:
+        return env
+    folded = {name.casefold() for name in isolated}
+    for key in list(env):
+        if isinstance(key, str) and (key in isolated or key.casefold() in folded):
+            env.pop(key, None)
+    return env
+
+
 def get_delegated_env_captures() -> frozenset[str]:
     with _delegated_capture_lock:
         return frozenset(_captured_names_locked())
@@ -223,18 +364,22 @@ def drop_delegated_env_capture_cache() -> None:
     """Forget the in-memory cache. The next read reloads the profile file."""
     with _delegated_capture_lock:
         _delegated_captured_by_home.clear()
+        _capture_signature.clear()
 
 
 def clear_delegated_env_captures() -> None:
     with _delegated_capture_lock:
         _delegated_captured_by_home.clear()
+        _capture_signature.clear()
         path = _capture_path()
         if path is None:
             return
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        with _capture_process_lock():
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _remember_cache(set(), path)
 
 
 def get_env_exposure_map() -> dict[str, list[str]]:

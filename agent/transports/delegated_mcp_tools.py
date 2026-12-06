@@ -1492,7 +1492,7 @@ def _invoke_secret_capture(arguments: Any, lease: Any, call_controls: Any = None
         if reason == "overwrite_unconfirmed" or stored.get("error") == "overwrite_unconfirmed":
             return tool_error("secret_capture", "overwrite_unconfirmed", key=target_key)
         if not (stored.get("success") and not stored.get("skipped")):
-            if reason == "cancelled":
+            if reason == "declined" or stored.get("operator_declined") is True:
                 _record_secret_refusal(home_key, lease.session_id, target_key)
             outcome = "timed_out" if reason in {"timeout", "timed_out"} else "cancelled"
             return json.dumps(

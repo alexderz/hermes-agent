@@ -35,19 +35,19 @@ const secretFilePath = (metadata: unknown): null | string => {
 }
 
 /**
- * A delegated model request carries provenance (who asked, where it is stored, overwrite confirmation)
- * as a plain object. Arrays, null, and strings are not that object. The masked prompt cannot show it.
+ * A delegated model request carries provenance. Any non-null value, even a string or a
+ * malformed object, means this masked prompt must not answer: it cannot show who asked.
  */
-const hasSecretProvenance = (metadata: unknown): boolean => {
-  const provenance = (metadata as { provenance?: unknown } | null | undefined)?.provenance
-
-  if (provenance === null || typeof provenance !== 'object' || Array.isArray(provenance)) {
+const provenanceDeclared = (metadata: unknown): boolean => {
+  if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) {
     return false
   }
 
-  const proto = Object.getPrototypeOf(provenance)
+  if (!Object.prototype.hasOwnProperty.call(metadata, 'provenance')) {
+    return false
+  }
 
-  return proto === Object.prototype || proto === null
+  return (metadata as { provenance?: unknown }).provenance != null
 }
 
 const strList = (v: unknown): null | string[] =>
@@ -154,7 +154,7 @@ export function createServerRequestHandler(ctx: ServerRequestHandlerContext): (r
         // the gateway sends it to every viewer and the first answer (even a skip) settles it for all, so
         // the Webapp or desktop app, which draw provenance and confirm overwrites, answer it; otherwise it
         // ends at its own timeout. A response frame here would save the value with that defense discarded.
-        if (hasSecretProvenance(p.metadata)) {
+        if (provenanceDeclared(p.metadata)) {
           setStatus(t('session.status.secretProvenanceElsewhere'))
 
           return true

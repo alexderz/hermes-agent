@@ -264,8 +264,26 @@ def save_delegated_env_credential(
             if not admitted():
                 return {"ok": False, "reason": "cancelled"}
             previous = existing or None
-            _replace_env_key_locked(env_path, env_var, value, _read_env_lines, _quote_env_value,
-                                    _env_line_defines_key, _write_env_lines)
+
+            def _persist_isolation() -> None:
+                from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
+                    record_delegated_env_capture,
+                )
+                try:
+                    record_delegated_env_capture(env_var)
+                except Exception as exc:
+                    raise _IsolationNotPersisted from exc
+
+            try:
+                replaced = _replace_env_key_locked(
+                    env_path, env_var, value, _read_env_lines, _quote_env_value,
+                    _env_line_defines_key, _write_env_lines,
+                    admitted=admitted, before_replace=_persist_isolation,
+                )
+            except _IsolationNotPersisted:
+                return {"ok": False, "reason": "cancelled"}
+            if not replaced:
+                return {"ok": False, "reason": "cancelled"}
         mark_committed()
     _publish_env_value(env_var, value)
     invalidate_env_cache()
@@ -287,8 +305,15 @@ def _shown_fingerprint_matches(existing, confirm_overwrite, shown_fingerprint) -
     return digest == shown_fingerprint
 
 
-def _replace_env_key_locked(env_path, key, value, read_lines, quote, defines, write_lines) -> None:
-    """Caller holds ``_env_write_lock``."""
+class _IsolationNotPersisted(Exception):
+    """The isolation marker could not be written. ``.env`` must not change."""
+
+
+def _replace_env_key_locked(
+    env_path, key, value, read_lines, quote, defines, write_lines, *,
+    admitted=None, before_replace=None,
+) -> bool:
+    """Caller holds ``_env_write_lock``. False means admission refused the replace."""
     lines = read_lines(env_path) if env_path.exists() else []
     serialized = quote(value)
     idx = next((i for i, line in enumerate(lines) if defines(line, key)), None)
@@ -298,7 +323,10 @@ def _replace_env_key_locked(env_path, key, value, read_lines, quote, defines, wr
         if lines and not lines[-1].endswith("\n"):
             lines[-1] += "\n"
         lines.append(f"{key}={serialized}\n")
-    write_lines(env_path, lines, preserve_mode=env_path.exists())
+    return write_lines(
+        env_path, lines, preserve_mode=env_path.exists(),
+        admitted=admitted, before_replace=before_replace,
+    )
 
 
 def remove_provider_env_credential(env_var: str) -> dict[str, Any]:

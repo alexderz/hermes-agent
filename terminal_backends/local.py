@@ -413,7 +413,15 @@ def hermes_subprocess_env(
     env = dict(base_env) if base_env is not None else os.environ.copy()
     env = _scrub_credentials(env, inherit_credentials=inherit_credentials)
     env.setdefault("PYTHONUTF8", "1")  # Windows UTF-8 safety for spawned processes
-    return _finalize_child_env(env)
+    return _strip_isolated_delegated(_finalize_child_env(env))
+
+
+def _strip_isolated_delegated(env: dict) -> dict:
+    """Drop isolated delegated captures after overlays and before a spawn."""
+    from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
+        strip_isolated_delegated_env,
+    )
+    return strip_isolated_delegated_env(env)
 
 
 def _scrub_credentials(env: dict, *, inherit_credentials: bool) -> dict:
@@ -430,6 +438,7 @@ def _scrub_credentials(env: dict, *, inherit_credentials: bool) -> dict:
                 or key.startswith(_HERMES_PROVIDER_ENV_FORCE_PREFIX)
                 or _is_hermes_internal_secret(key)):
             del env[key]
+    _strip_isolated_delegated(env)
     return env
 
 
@@ -461,14 +470,14 @@ def build_subprocess_env(
             # exactly as they do in the launch process (``_apply_managed_env`` applies them last).
             restore_managed_env(env)
     if scrub_secrets:
-        return _sanitize_subprocess_env(env, dict(extra) if extra else None)
+        return _strip_isolated_delegated(_sanitize_subprocess_env(env, dict(extra) if extra else None))
     if inherit_profile_home:
         _apply_profile_home(env)
     if extra:
         env.update(extra)
     strip_supervised_process_identity(env)
     from agent.delegation_context import delegated_child_subprocess_env
-    return delegated_child_subprocess_env(env)
+    return _strip_isolated_delegated(delegated_child_subprocess_env(env))
 
 
 def served_profile_child_env(
@@ -539,7 +548,7 @@ def _profile_child_env(
         if not (routed if target else secrets is not None):
             _restore_bootstrap_tokens(env, os.environ if base is None else base)
     _carry_bridge_markers(env, base if base is not None else os.environ, own_profile=not routed)
-    return env
+    return _strip_isolated_delegated(env)
 
 
 def keep_deployment_stamps(env: dict, source: Mapping[str, str] | None = None) -> dict:
@@ -1447,8 +1456,12 @@ class LocalEnvironment(BaseEnvironment):
             # wrapper save/restores (declared key holders, profile passthrough) take the run env's
             # value, exactly as when the snapshot carried them, so a scrubbed key stays scrubbed.
             if not login:
-                source_fd, restore_fd = handoff.open_source(
-                    self._shell_state_paths(), skip=self._snapshot_excluded_passthrough_names())
+                from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
+                    get_isolated_delegated_env_names,
+                )
+                skip = set(self._snapshot_excluded_passthrough_names())
+                skip.update(get_isolated_delegated_env_names())
+                source_fd, restore_fd = handoff.open_source(self._shell_state_paths(), skip=skip)
                 cmd_string = (cmd_string.replace(_secret_src_token(session_id), str(source_fd))
                               .replace(_secret_restore_token(session_id), str(restore_fd)))
             generation = handoff.new_generation()
