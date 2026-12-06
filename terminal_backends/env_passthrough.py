@@ -7,6 +7,7 @@ forwarded values resolve through the profile's secret scope, not the process env
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -168,6 +169,23 @@ class _MarkerUntrusted(RuntimeError):
     Not recoverable: no cached set may stand in for a file another account or
     profile controls, so this is fatal even when a warm cache exists.
     """
+
+
+# ``open`` failures that mean the path stopped being our private regular file
+# between ``lstat`` and ``open``: a symlink ``O_NOFOLLOW`` refused (``ELOOP``,
+# or ``EMLINK`` on FreeBSD), a directory (``EISDIR``), or a FIFO/device that
+# cannot back a regular file (``ENXIO``). The descriptor's mode check catches
+# the rest, but these errnos must fail closed instead of looking transient.
+_MARKER_OPEN_TRUST_ERRNOS = frozenset(
+    value
+    for value in (
+        errno.ELOOP,
+        errno.EISDIR,
+        getattr(errno, "EMLINK", None),
+        getattr(errno, "ENXIO", None),
+    )
+    if value is not None
+)
 
 
 def _parse_capture_text(text: str) -> set[str]:
@@ -367,7 +385,14 @@ def _read_marker_fd(
         raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
     if not _signature_is_private(link_st):
         raise _MarkerUntrusted("delegated capture marker cannot be read")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        # A FIFO substituted after ``lstat`` must not block this open: with
+        # O_NONBLOCK it returns at once and the fstat mode check rejects it.
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(str(path), flags)
     except FileNotFoundError as exc:
@@ -375,6 +400,11 @@ def _read_marker_fd(
         # intentional absence, so fail closed instead of caching an empty set.
         raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
     except OSError as exc:
+        if exc.errno in _MARKER_OPEN_TRUST_ERRNOS:
+            # The path changed type between lstat and open: a symlink, a
+            # directory, or a FIFO/device. That is a trust violation, not a
+            # transient read error, so it must never fall back to a cache.
+            raise _MarkerUntrusted("delegated capture marker cannot be read") from exc
         raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
     try:
         try:

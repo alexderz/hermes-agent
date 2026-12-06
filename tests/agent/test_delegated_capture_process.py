@@ -1,8 +1,10 @@
 """Delegated capture marker IO, kernel lock, and cross-process merge regressions."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -239,3 +241,109 @@ def test_warm_cache_wrong_owner_is_fatal(isolated, monkeypatch):
     monkeypatch.setattr(ep.os, "lstat", owner_changed)
     assert owner_changed(marker).st_size == real_lstat(marker).st_size
     _assert_trust_violation_is_fatal(ep)
+
+
+# --- lstat-to-open races ---------------------------------------------------------
+#
+# ``lstat`` sees a private regular file and the path is replaced before
+# ``open``. The swap happens inside the module's ``os.open`` call, which is the
+# only way to hit that window deterministically: replacing the marker earlier
+# would be caught by ``lstat`` and would not exercise the open-failure path.
+
+
+def _swap_marker_at_open(ep, monkeypatch, marker: Path, replace) -> dict:
+    """Replace *marker* inside the marker ``open`` that follows ``lstat``."""
+    real_open = ep.os.open
+    state = {"swapped": False}
+
+    def swapping_open(path, flags, *args, **kwargs):
+        if not state["swapped"] and Path(path) == marker:
+            state["swapped"] = True
+            marker.unlink(missing_ok=True)
+            replace(marker)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(ep.os, "open", swapping_open)
+    return state
+
+
+@contextlib.contextmanager
+def _deadline(seconds: float):
+    """Fail instead of hanging when a blocking open never returns."""
+
+    def _timed_out(_signum, _frame):
+        raise TimeoutError("delegated capture marker open blocked")
+
+    previous = signal.signal(signal.SIGALRM, _timed_out)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _warm_empty_cache(ep, marker: Path) -> None:
+    ep.drop_delegated_env_capture_cache()
+    marker.unlink(missing_ok=True)
+    assert ep.get_isolated_delegated_env_names() == frozenset()
+    assert ep._delegated_captured_by_home.get(ep._delegated_home_key()) == set()
+    marker.write_text(json.dumps(["WEATHER_TOKEN"]) + "\n", encoding="utf-8")
+    os.chmod(marker, 0o600)
+
+
+def _warm_nonempty_cache(ep, marker: Path) -> None:
+    ep.drop_delegated_env_capture_cache()
+    ep.record_delegated_env_capture("WEATHER_TOKEN")
+    assert ep.get_isolated_delegated_env_names() == frozenset({"WEATHER_TOKEN"})
+    # A changed size/mtime makes the cache signature stale, so the read path
+    # runs instead of answering from cache before the race window.
+    marker.write_text(
+        json.dumps(["WEATHER_TOKEN", "MAIL_TOKEN"]) + "\n", encoding="utf-8",
+    )
+    os.chmod(marker, 0o600)
+
+
+@pytest.mark.parametrize(
+    "warm", [_warm_empty_cache, _warm_nonempty_cache], ids=["empty-cache", "warm-cache"],
+)
+def test_warm_cache_symlink_after_lstat_is_fatal(isolated, monkeypatch, warm):
+    """A symlink swapped in after lstat (O_NOFOLLOW -> ELOOP) must be fatal."""
+    import terminal_backends.env_passthrough as ep
+
+    marker = _marker_for(isolated)
+    warm(ep, marker)
+    key = ep._delegated_home_key()
+    cached = set(ep._delegated_captured_by_home[key])
+    signature = ep._capture_signature.get(key)
+
+    state = _swap_marker_at_open(
+        ep, monkeypatch, marker,
+        lambda path: path.symlink_to(isolated / "absent-target.json"),
+    )
+    _assert_trust_violation_is_fatal(ep)
+
+    assert state["swapped"] is True
+    assert marker.is_symlink()
+    assert ep._delegated_captured_by_home.get(key) == cached
+    assert ep._capture_signature.get(key) == signature
+
+
+def test_warm_cache_fifo_after_lstat_fails_fast(isolated, monkeypatch):
+    """A FIFO swapped in after lstat must be rejected, not block the open."""
+    import terminal_backends.env_passthrough as ep
+
+    marker = _marker_for(isolated)
+    _warm_nonempty_cache(ep, marker)
+    key = ep._delegated_home_key()
+    cached = set(ep._delegated_captured_by_home[key])
+
+    state = _swap_marker_at_open(
+        ep, monkeypatch, marker, lambda path: os.mkfifo(path, 0o600),
+    )
+    with _deadline(10):
+        _assert_trust_violation_is_fatal(ep)
+
+    assert state["swapped"] is True
+    assert stat.S_ISFIFO(os.lstat(marker).st_mode)
+    assert ep._delegated_captured_by_home.get(key) == cached
