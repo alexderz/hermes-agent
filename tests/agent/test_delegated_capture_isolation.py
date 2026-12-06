@@ -109,7 +109,9 @@ def test_invalid_utf8_marker_without_cache_fails_child_env(isolated):
     from terminal_backends.local import build_subprocess_env
 
     ep.drop_delegated_env_capture_cache()
-    (isolated / "delegated_captured_env.json").write_bytes(b"\xff\xfe\xfd")
+    marker = isolated / "delegated_captured_env.json"
+    marker.write_bytes(b"\xff\xfe\xfd")
+    os.chmod(marker, 0o600)
     with pytest.raises(RuntimeError, match="cannot be read") as raised:
         build_subprocess_env()
     assert raised.type is RuntimeError
@@ -121,6 +123,7 @@ def test_invalid_utf8_marker_aborts_merge_without_erasing(isolated):
     ep.record_delegated_env_capture("KEEP_TOKEN")
     path = isolated / "delegated_captured_env.json"
     path.write_bytes(b"\xff\xfe\xfd")
+    os.chmod(path, 0o600)
     before = path.read_bytes()
     with pytest.raises(RuntimeError, match="cannot be read") as raised:
         ep.record_delegated_env_capture("NEW_TOKEN")

@@ -1,9 +1,11 @@
 """Delegated capture marker IO, kernel lock, and cross-process merge regressions."""
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -118,3 +120,122 @@ def test_cross_process_merge_excludes_and_refreshes(isolated):
     assert "CHILD_REFRESH_TOKEN" in refreshed
     assert "PARENT_TOKEN" in refreshed
     assert set(names) <= set(refreshed)
+
+
+# --- warm-cache trust violations -------------------------------------------------
+#
+# A cache entry must never stand in for a marker whose trust changed. These
+# tests deliberately keep the cache warm: clearing it before asserting would
+# hide exactly the fail-open bug they cover.
+
+
+def _marker_for(home: Path) -> Path:
+    return home / "delegated_captured_env.json"
+
+
+def _assert_trust_violation_is_fatal(ep) -> None:
+    """Both entry points must raise, and the child env must stay untouched."""
+    assert issubclass(ep._MarkerUntrusted, RuntimeError)
+    assert not issubclass(ep._MarkerUntrusted, ep._MarkerUnreadable)
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        ep.get_isolated_delegated_env_names()
+    env = {"PATH": "/bin", "WEATHER_TOKEN": "marker-value"}
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        ep.strip_isolated_delegated_env(env)
+    assert env["WEATHER_TOKEN"] == "marker-value"
+
+
+def _dangling_symlink(marker: Path, home: Path) -> None:
+    marker.symlink_to(home / "absent-target.json")
+
+
+def _cross_profile_symlink(marker: Path, home: Path) -> None:
+    other = home / "other-profile"
+    other.mkdir()
+    target = other / "delegated_captured_env.json"
+    target.write_text(json.dumps(["OTHER_PROFILE_TOKEN"]) + "\n", encoding="utf-8")
+    os.chmod(target, 0o600)
+    marker.symlink_to(target)
+
+
+def _directory(marker: Path, _home: Path) -> None:
+    marker.mkdir()
+
+
+def _fifo(marker: Path, _home: Path) -> None:
+    os.mkfifo(marker, 0o600)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [_dangling_symlink, _cross_profile_symlink, _directory, _fifo],
+    ids=["dangling-symlink", "cross-profile-symlink", "directory", "fifo"],
+)
+def test_absent_cache_then_untrusted_marker_is_fatal(isolated, make):
+    """Caching an absence must not swallow a later symlink/dir/fifo marker."""
+    import terminal_backends.env_passthrough as ep
+
+    ep.drop_delegated_env_capture_cache()
+    marker = _marker_for(isolated)
+    marker.unlink(missing_ok=True)
+    assert ep.get_isolated_delegated_env_names() == frozenset()
+    key = ep._delegated_home_key()
+    assert ep._delegated_captured_by_home.get(key) == set()
+    assert ep._capture_signature.get(key) is None
+
+    make(marker, isolated)
+    assert ep._delegated_captured_by_home.get(key) == set()
+    _assert_trust_violation_is_fatal(ep)
+
+
+def test_warm_cache_mode_widening_is_fatal(isolated):
+    """chmod 0644 with unchanged mtime/inode/size must not serve cached names."""
+    import terminal_backends.env_passthrough as ep
+
+    ep.record_delegated_env_capture("WEATHER_TOKEN")
+    marker = _marker_for(isolated)
+    before = os.lstat(marker)
+    assert ep.get_isolated_delegated_env_names() == frozenset({"WEATHER_TOKEN"})
+    key = ep._delegated_home_key()
+    assert ep._capture_signature.get(key) == ep._capture_file_signature(marker)
+
+    os.chmod(marker, 0o644)
+    os.utime(marker, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.lstat(marker)
+    assert (after.st_mtime_ns, after.st_ino, after.st_size) == (
+        before.st_mtime_ns, before.st_ino, before.st_size
+    )
+    assert stat.S_IMODE(after.st_mode) == 0o644
+    _assert_trust_violation_is_fatal(ep)
+
+
+def test_warm_cache_wrong_owner_is_fatal(isolated, monkeypatch):
+    """A foreign uid with identical mtime/inode/size must not serve cached names."""
+    import terminal_backends.env_passthrough as ep
+
+    ep.record_delegated_env_capture("WEATHER_TOKEN")
+    marker = _marker_for(isolated)
+    assert ep.get_isolated_delegated_env_names() == frozenset({"WEATHER_TOKEN"})
+    key = ep._delegated_home_key()
+    assert ep._capture_signature.get(key) == ep._capture_file_signature(marker)
+
+    real_lstat = os.lstat
+    foreign_uid = os.geteuid() + 1
+
+    def owner_changed(path):
+        found = real_lstat(path)
+        if Path(path) == marker:
+            return SimpleNamespace(
+                st_mode=found.st_mode,
+                st_uid=foreign_uid,
+                st_nlink=found.st_nlink,
+                st_ino=found.st_ino,
+                st_size=found.st_size,
+                st_mtime_ns=found.st_mtime_ns,
+                st_mtime=found.st_mtime,
+            )
+        return found
+
+    monkeypatch.setattr(ep.os, "lstat", owner_changed)
+    assert owner_changed(marker).st_size == real_lstat(marker).st_size
+    _assert_trust_violation_is_fatal(ep)

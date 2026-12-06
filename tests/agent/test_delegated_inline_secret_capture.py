@@ -1772,7 +1772,9 @@ def test_corrupt_marker_without_cache_fails_child_env(isolated):
     from terminal_backends.local import build_subprocess_env
 
     ep.drop_delegated_env_capture_cache()
-    (isolated / "delegated_captured_env.json").write_text("{not-json", encoding="utf-8")
+    marker = isolated / "delegated_captured_env.json"
+    marker.write_text("{not-json", encoding="utf-8")
+    os.chmod(marker, 0o600)
     with pytest.raises(RuntimeError, match="cannot be read"):
         build_subprocess_env()
 

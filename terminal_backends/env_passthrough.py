@@ -63,11 +63,15 @@ _CAPTURE_FILE = "delegated_captured_env.json"
 _LOCK_FILE = "delegated_captured_env.lock"
 _delegated_capture_lock = threading.Lock()
 _delegated_captured_by_home: dict[str, set[str]] = {}
-# (st_mtime_ns, st_ino, st_size) of the file the cache was loaded from.
-# None means the file was absent. A missing key means the cache was never loaded.
-_capture_signature: dict[str, tuple[int, int, int] | None | object] = {}
+# (st_mtime_ns, st_ino, st_size, st_uid, permission bits) of the file the cache
+# was loaded from. None means the file was absent. A missing key means the
+# cache was never loaded.
+_capture_signature: dict[str, tuple[int, int, int, int, int] | None | object] = {}
 _UNLOADED = object()
+# A stat that failed transiently: a warm cache may still be trustworthy.
 _STAT_UNREADABLE = object()
+# A stat that showed the path is not our private regular file. Never cached.
+_STAT_UNTRUSTED = object()
 
 
 def _get_allowed() -> set[str]:
@@ -155,7 +159,15 @@ def _lock_path() -> Path | None:
 
 
 class _MarkerUnreadable(Exception):
-    """The marker file exists but cannot be trusted. A missing file is not this."""
+    """The marker exists but its bytes could not be read. Often transient."""
+
+
+class _MarkerUntrusted(RuntimeError):
+    """The marker path is not a private regular file owned by this account.
+
+    Not recoverable: no cached set may stand in for a file another account or
+    profile controls, so this is fatal even when a warm cache exists.
+    """
 
 
 def _parse_capture_text(text: str) -> set[str]:
@@ -180,16 +192,42 @@ def _read_capture_names(path: Path) -> set[str]:
     return _parse_capture_text(text)
 
 
-def _signature_from_stat(st) -> tuple[int, int, int]:
+def _signature_from_stat(st) -> tuple[int, int, int, int, int]:
+    """Cache identity of the inode *st* describes.
+
+    Owner and permission bits are part of the identity: tightening or widening
+    the mode, or a changed owner, must invalidate a cached set even when mtime,
+    inode and size are untouched.
+    """
     mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
-    return (int(mtime_ns), int(st.st_ino), int(st.st_size))
+    return (
+        int(mtime_ns),
+        int(st.st_ino),
+        int(st.st_size),
+        int(getattr(st, "st_uid", 0)),
+        int(stat.S_IMODE(st.st_mode)),
+    )
 
 
-def _capture_file_signature(path: Path | None) -> tuple[int, int, int] | None | object:
-    """``(st_mtime_ns, st_ino, st_size)``, or None when the file is absent.
+def _signature_is_private(st) -> bool:
+    """True when *st* is a regular file this euid owns with no group/world bits."""
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if hasattr(os, "geteuid"):
+        if st.st_uid != os.geteuid() or (st.st_mode & 0o077) != 0:
+            return False
+    return True
+
+
+def _capture_file_signature(
+    path: Path | None,
+) -> tuple[int, int, int, int, int] | None | object:
+    """``_signature_from_stat`` of *path*, or None when the file is absent.
 
     ``lstat`` deliberately does not follow a symlink: a link at the marker path
     is not a marker, even when its target exists or another profile owns it.
+    Trust violations return ``_STAT_UNTRUSTED`` so the caller fails closed
+    instead of serving a cached set built from different metadata.
     """
     if path is None:
         return None
@@ -199,8 +237,8 @@ def _capture_file_signature(path: Path | None) -> tuple[int, int, int] | None | 
         return None
     except OSError:
         return _STAT_UNREADABLE
-    if not stat.S_ISREG(st.st_mode):
-        return _STAT_UNREADABLE
+    if not _signature_is_private(st):
+        return _STAT_UNTRUSTED
     return _signature_from_stat(st)
 
 
@@ -275,31 +313,40 @@ def _capture_process_lock(profile_home: str | Path | None = None):
 
 def _remember_cache(
     names: set[str],
-    signature: tuple[int, int, int] | None | object,
+    signature: tuple[int, int, int, int, int] | None | object,
     profile_home: str | Path | None = None,
 ) -> None:
     """Publish *names* with the signature of the state that was actually read.
 
     ``None`` means that read observed an absent marker. This helper must not
     stat: a fresh stat can see a file created after an absence read and bind
-    the empty set to it.
+    the empty set to it. An untrusted or unreadable signature is never
+    published, so the next read re-validates instead of trusting these names.
     """
     key = _profile_key(profile_home)
     _delegated_captured_by_home[key] = set(names)
-    if signature is _STAT_UNREADABLE:
+    if signature is _STAT_UNREADABLE or signature is _STAT_UNTRUSTED:
         _capture_signature.pop(key, None)
         return
     _capture_signature[key] = signature
 
 
 def _retain_or_fail(key: str, cached: set[str] | None) -> set[str]:
-    """Keep a trustworthy cache. Never publish a signature for a failed read."""
+    """Keep a trustworthy cache after a recoverable content-read failure.
+
+    Only for ``_MarkerUnreadable`` (a transient read error, corrupt JSON, or a
+    bad UTF-8 byte on a trusted private file). A trust violation never reaches
+    here: it raises instead of falling back to a cached set. Never publishes a
+    signature for a failed read.
+    """
     if key in _delegated_captured_by_home and cached is not None:
         return set(cached)
     raise RuntimeError("delegated capture marker cannot be read")
 
 
-def _read_marker_fd(path: Path) -> tuple[set[str], tuple[int, int, int] | None]:
+def _read_marker_fd(
+    path: Path,
+) -> tuple[set[str], tuple[int, int, int, int, int] | None]:
     """Names plus ``os.fstat`` of the descriptor that supplied them.
 
     A missing file is ``(set(), None)``. The signature is that fd's, not a
@@ -309,7 +356,8 @@ def _read_marker_fd(path: Path) -> tuple[set[str], tuple[int, int, int] | None]:
     ``O_NOFOLLOW`` closes the race where the path becomes a link. On POSIX the
     opened inode must also be a regular file owned by this euid with no group
     or world permission bits (``0600``), so another account or profile cannot
-    substitute a marker.
+    substitute a marker. Those are trust violations, not read errors: they
+    raise ``_MarkerUntrusted`` so no cached set can mask them.
     """
     try:
         link_st = os.lstat(str(path))
@@ -317,8 +365,8 @@ def _read_marker_fd(path: Path) -> tuple[set[str], tuple[int, int, int] | None]:
         return set(), None
     except OSError as exc:
         raise _MarkerUnreadable("delegated capture marker cannot be read") from exc
-    if not stat.S_ISREG(link_st.st_mode):
-        raise _MarkerUnreadable("delegated capture marker cannot be read")
+    if not _signature_is_private(link_st):
+        raise _MarkerUntrusted("delegated capture marker cannot be read")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(str(path), flags)
@@ -331,11 +379,8 @@ def _read_marker_fd(path: Path) -> tuple[set[str], tuple[int, int, int] | None]:
     try:
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise _MarkerUnreadable("delegated capture marker cannot be read")
-            if hasattr(os, "geteuid"):
-                if st.st_uid != os.geteuid() or (st.st_mode & 0o077) != 0:
-                    raise _MarkerUnreadable("delegated capture marker cannot be read")
+            if not _signature_is_private(st):
+                raise _MarkerUntrusted("delegated capture marker cannot be read")
             size = max(int(st.st_size), 0)
             raw = os.read(fd, size) if size else b""
             while len(raw) < size:
@@ -353,7 +398,9 @@ def _read_marker_fd(path: Path) -> tuple[set[str], tuple[int, int, int] | None]:
         os.close(fd)
 
 
-def _fd_signature(path: Path) -> tuple[int, int, int] | None | object:
+def _fd_signature(
+    path: Path,
+) -> tuple[int, int, int, int, int] | None | object:
     """``os.fstat`` of the inode currently at *path*, without reading its bytes."""
     try:
         fd = os.open(str(path), os.O_RDONLY)
@@ -375,15 +422,19 @@ def _captured_names_locked(profile_home: str | Path | None = None) -> set[str]:
     A missing marker is an empty set and does not create the lock file. The
     published absence signature is the ``None`` from that observation, never a
     stat taken later. If a file appears between the absent check and the
-    publish, the locked read path loads it. An unreadable or invalid marker
-    keeps the previous trustworthy set and leaves its signature stale so the
-    next read retries. With no trustworthy set, child construction fails closed.
+    publish, the locked read path loads it. An unreadable marker keeps the
+    previous trustworthy set and leaves its signature stale so the next read
+    retries. A marker that is not this account's private regular file is a
+    trust violation: it raises immediately, cached or not. With no trustworthy
+    set, child construction fails closed.
     """
     key = _profile_key(profile_home)
     path = _capture_path_for(profile_home)
     cached = _delegated_captured_by_home.get(key)
     signature = _capture_file_signature(path)
     previous = _capture_signature.get(key, _UNLOADED)
+    if signature is _STAT_UNTRUSTED:
+        raise _MarkerUntrusted("delegated capture marker cannot be read")
     if signature is _STAT_UNREADABLE:
         return _retain_or_fail(key, cached)
     if path is None or signature is None:
@@ -392,6 +443,8 @@ def _captured_names_locked(profile_home: str | Path | None = None) -> set[str]:
         if path is not None:
             # Creation after the absent stat must not be cached as empty.
             signature = _capture_file_signature(path)
+        if signature is _STAT_UNTRUSTED:
+            raise _MarkerUntrusted("delegated capture marker cannot be read")
         if path is None or signature is None:
             _remember_cache(set(), None, profile_home)
             return set()
@@ -402,6 +455,8 @@ def _captured_names_locked(profile_home: str | Path | None = None) -> set[str]:
     with _capture_process_lock(profile_home):
         try:
             names, read_sig = _read_marker_fd(path)
+        except _MarkerUntrusted:
+            raise
         except _MarkerUnreadable:
             return _retain_or_fail(key, cached)
         _remember_cache(names, read_sig, profile_home)
@@ -443,6 +498,8 @@ def _merge_and_persist_locked(mutate) -> None:
     with _capture_process_lock():
         try:
             disk, signature = _read_marker_fd(path)
+        except _MarkerUntrusted:
+            raise
         except _MarkerUnreadable as exc:
             raise RuntimeError("delegated capture marker cannot be read") from exc
         merged = set(disk)
