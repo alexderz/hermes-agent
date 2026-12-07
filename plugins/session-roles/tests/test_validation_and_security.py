@@ -35,6 +35,9 @@ def test_names_are_canonical_and_reserved():
     assert validate_role_name(" FOO ") == "foo"
     with pytest.raises(RoleValidationError, match="reserved"):
         validate_role_name("icon")
+    for reserved in ("remove", "clear", "none"):
+        with pytest.raises(RoleValidationError, match="reserved"):
+            validate_role_name(reserved)
     with pytest.raises(RoleValidationError, match="invalid"):
         validate_role_name("../etc/passwd")
     with pytest.raises(RoleValidationError):

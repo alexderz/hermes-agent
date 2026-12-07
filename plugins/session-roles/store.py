@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 ROLE_NAME_RE_TEXT = r"^[a-z0-9][a-z0-9_-]{0,47}$"
 RESERVED_ROLE_NAMES = frozenset(
-    {"off", "none", "clear", "show", "list", "help", "icon"}
+    {"off", "none", "clear", "remove", "show", "list", "help", "icon"}
 )
 MAX_RENDERED_CHARS = 4000
 MAX_READ_BYTES = 256 * 1024

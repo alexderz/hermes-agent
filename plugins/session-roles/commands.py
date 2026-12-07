@@ -42,7 +42,7 @@ HELP = """\
 /role — session behavioral roles
 
 /role <name>                 Assign a role to this chat
-/role off                    Clear this chat's role
+/role off                    Clear this chat's role (aliases: clear, none, remove)
 /role show                   Show the current role and character budget
 /role list                   List roles in this profile
 /role icon <name>            Generate a sidebar icon from the role text
@@ -52,6 +52,8 @@ HELP = """\
 /role icon <name> reset      Remove a custom icon
 /role help                   Show this help
 """
+
+_CLEAR_ALIASES = frozenset({"off", "clear", "none", "remove"})
 
 
 def current_ctx() -> Any:
@@ -175,15 +177,16 @@ def handle_icon(rest: str) -> str:
     if inspection.missing:
         return str(UnknownRoleError(clean, list_role_names()))
     tail = tail.strip()
+    lower_tail = tail.lower()
     try:
-        if tail == "reset":
+        if lower_tail == "reset":
             clear_icon(clean)
             emit_roles(clean)
             return f"Cleared the custom icon for {clean!r}."
         if tail.startswith("{"):
             return _save_explicit(clean, validate_icon_spec(json.loads(tail)))
-        if tail == "path" or tail.startswith("path "):
-            raw = tail[4:].strip() if tail.startswith("path") else ""
+        if lower_tail == "path" or lower_tail.startswith("path "):
+            raw = tail[4:].strip() if lower_tail.startswith("path") else ""
             return _save_explicit(clean, parse_path_spec(raw))
     except (IconSpecError, json.JSONDecodeError, RoleError) as exc:
         return f"Icon for {clean!r} was not saved: {exc}"
@@ -203,13 +206,14 @@ def handle_role_command(
     **kwargs: Any,
 ) -> str:
     text = (raw_args or "").strip()
-    if not text or text == "show":
+    lower = text.lower()
+    if not lower or lower == "show":
         return show_current(session_id)
-    if text == "list":
+    if lower == "list":
         return format_list(session_id)
-    if text == "help":
+    if lower == "help":
         return HELP
-    if text == "off":
+    if lower in _CLEAR_ALIASES:
         if not session_id:
             return UNINITIALIZED
         try:
@@ -217,11 +221,14 @@ def handle_role_command(
         except RoleError as exc:
             return str(exc)
     head, _, rest = text.partition(" ")
-    if head == "icon":
+    if head.lower() == "icon":
         return handle_icon(rest)
     if rest:
         listed = ", ".join(list_role_names()) or "(none)"
-        return f"Unknown role {text!r}. Available roles: {listed}. Run /role list to inspect."
+        return (
+            f"Unknown role {text!r}. Available roles: {listed}. "
+            "Use /role off to clear, or /role list to inspect."
+        )
     try:
         clean = validate_role_name(head)
     except RoleError as exc:
@@ -230,6 +237,12 @@ def handle_role_command(
         return UNINITIALIZED
     try:
         return str(assign_role(session_id, clean)["message"])
+    except UnknownRoleError as exc:
+        listed = ", ".join(exc.available) or "(none)"
+        return (
+            f"Unknown role {exc.name!r}. Available roles: {listed}. "
+            "Use /role off to clear, or /role list to inspect."
+        )
     except RoleError as exc:
         return str(exc)
 

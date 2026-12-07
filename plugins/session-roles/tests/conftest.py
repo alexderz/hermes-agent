@@ -39,6 +39,26 @@ def _load_plugin() -> types.ModuleType:
 
 PLUGIN = _load_plugin()
 
+# The canonical plugin modules as conftest loaded them. A test that drives the
+# core plugin manager (discovery) evicts ``hermes_plugins.session_roles*`` from
+# ``sys.modules`` on teardown, so later modules would re-import a second copy of
+# the plugin and compare classes across two module objects. Snapshot here and
+# restore after every test.
+_CANONICAL_MODULES = {
+    name: module
+    for name, module in sys.modules.items()
+    if name == "hermes_plugins" or name.startswith("hermes_plugins.")
+}
+
+
+def _restore_plugin_modules() -> None:
+    for name in list(sys.modules):
+        if (name == "hermes_plugins" or name.startswith("hermes_plugins.")) and (
+            name not in _CANONICAL_MODULES
+        ):
+            del sys.modules[name]
+    sys.modules.update(_CANONICAL_MODULES)
+
 
 @pytest.fixture(autouse=True)
 def hermes_home(tmp_path, monkeypatch):
@@ -60,6 +80,7 @@ def hermes_home(tmp_path, monkeypatch):
     finally:
         install(None)
         reset_hermes_home_override(token)
+        _restore_plugin_modules()
 
 
 @pytest.fixture

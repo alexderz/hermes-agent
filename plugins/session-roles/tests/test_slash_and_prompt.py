@@ -23,7 +23,8 @@ def test_empty_profile_list_and_unknown_role(db):
     )
     unknown = handle_role_command("nonexistent", session_id=session_id)
     assert unknown == (
-        "Unknown role 'nonexistent'. Available roles: (none). Run /role list to inspect."
+        "Unknown role 'nonexistent'. Available roles: (none). "
+        "Use /role off to clear, or /role list to inspect."
     )
 
 
@@ -57,14 +58,56 @@ def test_assign_show_off_and_turn_wording(db):
 
 def test_uninitialized_reserved_and_help():
     assert handle_role_command("owner", session_id="") == UNINITIALIZED
-    assert handle_role_command("off", session_id="") == UNINITIALIZED
+    for alias in ("off", "clear", "none", "remove"):
+        assert handle_role_command(alias, session_id="") == UNINITIALIZED
     missing_icon = handle_role_command("icon extra", session_id="chat")
     assert missing_icon.startswith("Unknown role 'extra'.")
-    assert "icon" in handle_role_command("help")
-    assert (
-        handle_role_command("none", session_id="chat")
-        == "Role name 'none' is reserved."
+    help_text = handle_role_command("help")
+    assert "icon" in help_text
+    assert "aliases: clear, none, remove" in help_text
+
+
+def test_clear_aliases_are_case_insensitive(db):
+    seed_starter_roles()
+    session_id = create_session(db, "chat")
+    aliases = ("off", "clear", "none", "remove", "Off", "Clear", "None", "Remove")
+    for alias in aliases:
+        assert (
+            handle_role_command("owner", session_id=session_id)
+            == "Role set to owner (explicit; active on Turn 1)."
+        )
+        assert (
+            handle_role_command(alias, session_id=session_id)
+            == "Role cleared (explicit; active on Turn 1)."
+        )
+
+
+def test_subcommands_are_case_insensitive(db):
+    from hermes_plugins.session_roles.icons import public_icon
+
+    seed_starter_roles()
+    session_id = create_session(db, "chat")
+    assert handle_role_command("HELP") == handle_role_command("help")
+    assert "owner  3,511 body" in handle_role_command("List", session_id=session_id)
+    assert handle_role_command("Show", session_id=session_id) == (
+        "No role assigned to this session."
     )
+    assert (
+        handle_role_command("OWNER", session_id=session_id)
+        == "Role set to owner (explicit; active on Turn 1)."
+    )
+    assert handle_role_command("Icon owner path M2 2L14 14") == (
+        "Saved a custom icon for 'owner' (sapphire)."
+    )
+    assert public_icon("owner")["paths"] == ["M2 2L14 14"]
+    assert handle_role_command("Icon OWNER PATH M2 2L14 14") == (
+        "Saved a custom icon for 'owner' (sapphire)."
+    )
+    assert public_icon("owner")["paths"] == ["M2 2L14 14"]
+    assert (
+        handle_role_command("Icon owner RESET") == "Cleared the custom icon for 'owner'."
+    )
+    assert public_icon("owner")["source"] == "builtin"
 
 
 def test_unknown_lists_seeded_roles(db):
@@ -73,10 +116,13 @@ def test_unknown_lists_seeded_roles(db):
     text = handle_role_command("missing", session_id=session_id)
     assert text == (
         "Unknown role 'missing'. Available roles: chief, manager, owner, worker. "
-        "Run /role list to inspect."
+        "Use /role off to clear, or /role list to inspect."
     )
     extra = handle_role_command("owner extra", session_id=session_id)
-    assert extra.startswith("Unknown role 'owner extra'.")
+    assert extra == (
+        "Unknown role 'owner extra'. Available roles: chief, manager, owner, worker. "
+        "Use /role off to clear, or /role list to inspect."
+    )
 
 
 def test_prompt_callback_hops_off_a_running_loop(db):
