@@ -32,12 +32,14 @@ from agent.context_compressor import (
     _TIERED_SOFT_CHARS,
     _TIERED_USER_MESSAGES_FLOOR_CHARS,
     _block_heading_body,
+    _clamp_milestone_dates,
     _column0_headings,
     _extract_lean_sections,
     _guard_summary_size,
     _merge_milestone_lines,
     _milestone_lines,
     _split_lean_sections,
+    _split_milestone_section,
     _summary_size_caps,
     _user_quote_blocks,
 )
@@ -532,7 +534,8 @@ def test_prepared_summary_adoption_merges_the_ledger_monotonically() -> None:
 # ── pure ledger helpers ─────────────────────────────────────────────────────
 
 
-def test_merge_dedupes_on_the_full_line_and_the_date_prefix_key() -> None:
+def test_merge_dedupes_on_the_whole_description_within_one_date() -> None:
+    """Identity is the whole anchor-free description, not a truncated prefix: shared openings stay distinct."""
     prior = ["- 2026-12-06 · release · cut the tag · [v1]"]
     fresh = [
         "- 2026-12-06 · release · cut the tag · [v1]",          # exact repeat
@@ -858,3 +861,269 @@ def test_generate_summary_bounds_a_runaway_body_under_the_tiered_hard_cap(reply:
     assert _HISTORICAL_TASK_SECTION_RE.search(summary) is not None
     assert ContextCompressor.classify_summary_content(summary) is not None
     assert _LEAN_RECOVERY_HEADING in summary
+
+
+# ── trim order: the retrieval map gives way, never the ledger ───────────────
+
+# A realistic retrieval map, most-important category first, each filled to a character share.
+_ANCHOR_SAMPLES = {
+    "PRs/issues": lambda n: f"#{1200 + n}",
+    "commits": lambda n: f"{n:04x}9f2c1ab",
+    "branches": lambda n: f"feat/parser-cleanup-{n:02d}",
+    "files": lambda n: f"src/pkg/module_{n:02d}.py",
+    "errors": lambda n: f"ValueError: bad state token {n}",
+    "handles": lambda n: f"@reviewer-{n:02d}",
+    "urls": lambda n: f"https://example.test/doc/{n:03d}",
+}
+_ANCHOR_SHARES = {
+    "PRs/issues": 700, "commits": 800, "branches": 900, "files": 1_900,
+    "errors": 1_300, "handles": 700, "urls": 700,
+}
+
+
+def _anchor_body(shares: dict[str, int]) -> str:
+    """An anchor-index body with each category filled to its share, in the renderer's own order."""
+    lines = []
+    for label, share in shares.items():
+        values: list[str] = []
+        while len(f"{label}: " + ", ".join(values)) < share:
+            values.append(_ANCHOR_SAMPLES[label](len(values)))
+        lines.append(f"{label}: " + ", ".join(values))
+    return "\n".join(lines)
+
+
+def _tier3_heavy_tiered_document() -> str:
+    """A ~46 KB tiered summary: Tier 3 far over its floors, the ledger inside its own 12 KB budget.
+
+    Composition: ~2 KB prefix, ~7 KB Working State, ~6 KB constraints, a 9 KB ledger (50 entries), a ~7 KB
+    anchor index, ~15 KB of verbatim user quotes and the recovery footer.
+    """
+    ledger = "\n".join(
+        f"- 2026-11-{20 + (n % 8):02d} · arc {n:02d} · outcome " + "l" * 150 for n in range(50)
+    )
+    users = "\n\n".join("> ask-" + str(n) + " " + "u" * 2_900 for n in range(5))
+    active_state = "\n".join("- live state " + "s" * 130 for _ in range(52))
+    constraints = "\n".join("- open question " + "q" * 128 for _ in range(46))
+    return (
+        f"{SUMMARY_PREFIX}\n"
+        f"{TASK_HEADING}\nKeep the tiered snapshot.\n\n"
+        "## Goal\nShip the tiered summary.\n\n"
+        "## Active State\n"
+        f"{active_state}\n\n"
+        "## Open Decisions & Constraints\n"
+        f"{constraints}\n\n"
+        f"{_TIERED_MILESTONE_HEADING}\n{ledger}\n\n"
+        f"{_LEAN_ANCHOR_HEADING}\n{_anchor_body(_ANCHOR_SHARES)}{_ANCHOR_NOTE}\n\n"
+        f"{_LEAN_USER_MESSAGES_HEADING}\n{users}{_USER_MESSAGES_NOTE}\n\n"
+        f"{_LEAN_RECOVERY_HEADING}\nThe 400 compacted message(s) remain fully preserved in session history."
+    )
+
+
+def test_guard_spends_tier3_before_it_touches_the_milestone_ledger() -> None:
+    """The A/B regression: a fat quote section must never cost the ledger a single entry.
+
+    Trimming ``## Milestone Ledger`` before the retrieval map deleted 59 of 99 emitted milestones on real
+    sessions and dropped strict needle recall from 85% to 30%. User quotes and anchors go to their 4 KB floors
+    first; the ledger is only touched if that is still not enough.
+    """
+    summary = _tier3_heavy_tiered_document()
+    ledger_before = _ledger(summary)
+    assert len(ledger_before) == 50
+    assert 45_000 < len(summary) < 48_000
+    assert len(summary) > _TIERED_SOFT_CHARS
+
+    guarded = _guard_summary_size(summary, 10_000, tiered=True)
+
+    assert len(guarded) <= _TIERED_SOFT_CHARS
+    assert _ledger(guarded) == ledger_before, "not one of the 50 ledger entries was elided"
+    sections = _extract_lean_sections(guarded, EXTRA)
+    assert "elided by the summary size guard" not in sections[_TIERED_MILESTONE_HEADING]
+    # Both retrieval-map sections gave way first, and both still carry real content.
+    quotes = _user_quote_blocks(sections[_LEAN_USER_MESSAGES_HEADING])
+    assert quotes, "at least one verbatim user quote survives"
+    assert sum(len(quote) for quote in quotes) < 6_000
+    anchor_body = sections[_LEAN_ANCHOR_HEADING]
+    assert len(anchor_body) <= _TIERED_ANCHOR_FLOOR_CHARS + len(_ANCHOR_NOTE) + 96
+    categories = [line.split(": ", 1)[0] for line in anchor_body.splitlines() if ": " in line]
+    assert categories, "the anchor index keeps at least one category"
+    # Whole categories are dropped from the tail, so the highest-priority ones are the ones kept.
+    assert "urls" not in categories and "handles" not in categories
+    assert categories[0] == "PRs/issues"
+    assert _HISTORICAL_TASK_SECTION_RE.search(guarded) is not None
+    assert _LEAN_RECOVERY_HEADING in guarded
+
+
+def test_a_single_oversized_anchor_category_still_gives_way_to_the_ledger() -> None:
+    """One ``files:`` line past the floor is still trimmable, so it cannot starve the ledger either."""
+    ledger = "\n".join(
+        f"- 2026-11-{20 + (n % 8):02d} · arc {n:02d} · outcome " + "l" * 150 for n in range(50)
+    )
+    files = "files: " + ", ".join(f"src/pkg/module_{n:03d}.py" for n in range(400))
+    active_state = "\n".join("- live state " + "s" * 130 for _ in range(80))
+    users = "\n\n".join("> ask-" + str(n) + " " + "u" * 2_900 for n in range(5))
+    summary = (
+        f"{SUMMARY_PREFIX}\n"
+        f"{TASK_HEADING}\nKeep the tiered snapshot.\n\n"
+        "## Active State\n"
+        f"{active_state}\n\n"
+        f"{_TIERED_MILESTONE_HEADING}\n{ledger}\n\n"
+        f"{_LEAN_ANCHOR_HEADING}\n{files}{_ANCHOR_NOTE}\n\n"
+        f"{_LEAN_USER_MESSAGES_HEADING}\n{users}{_USER_MESSAGES_NOTE}\n\n"
+        f"{_LEAN_RECOVERY_HEADING}\nThe 400 compacted message(s) remain fully preserved in session history."
+    )
+    ledger_before = _ledger(summary)
+    assert len(ledger_before) == 50
+    assert len(summary) > _TIERED_SOFT_CHARS
+
+    guarded = _guard_summary_size(summary, 10_000, tiered=True)
+
+    assert _ledger(guarded) == ledger_before
+    anchor_body = _extract_lean_sections(guarded, EXTRA)[_LEAN_ANCHOR_HEADING]
+    assert len(anchor_body) <= _TIERED_ANCHOR_FLOOR_CHARS + len(_ANCHOR_NOTE) + 96
+    files_line = next(line for line in anchor_body.splitlines() if line.startswith("files: "))
+    assert files_line.count("src/pkg/module_") >= 100
+
+
+# ── R2: grouped subheadings and fenced examples inside ``## New Milestones`` ─
+
+GROUPED_MILESTONES = (
+    f"{_TIERED_NEW_MILESTONES_HEADING}\n"
+    "### Arc 1\n"
+    "- 2026-11-23 · parser · landed it\n"
+    "#### Details\n"
+    "- 2026-11-23 · parser · narrowed the failure to the fence tracker\n"
+    "### Arc 2\n"
+    "- 2026-11-24 · tests · green\n"
+)
+GROUPED_ENTRIES = [
+    "- 2026-11-23 · parser · landed it",
+    "- 2026-11-23 · parser · narrowed the failure to the fence tracker",
+    "- 2026-11-24 · tests · green",
+]
+
+
+def test_grouped_subheadings_inside_new_milestones_do_not_end_the_block() -> None:
+    """``### Arc 1`` under ``## New Milestones`` is grouping, not the end of the emitted block."""
+    body, entries = _split_milestone_section("## Goal\nShip it.\n\n" + GROUPED_MILESTONES)
+
+    assert entries == GROUPED_ENTRIES
+    assert body == "## Goal\nShip it.\n\n"
+
+    reply = (
+        f"{TASK_HEADING}\nUser asked: keep going.\n\n"
+        "## Goal\nShip it.\n\n"
+        "## Active State\nStill working.\n\n" + GROUPED_MILESTONES
+    )
+    summary = _run(_compressor(), _turns("ask"), reply)
+
+    assert _ledger(summary) == GROUPED_ENTRIES
+    # Nothing from the block is left behind in the Working State as orphaned prose.
+    for heading in ("### Arc 1", "#### Details", "### Arc 2"):
+        assert heading not in summary
+    assert summary.count("landed it") == 1
+
+
+def test_a_shallower_heading_still_ends_the_block() -> None:
+    """The rule is level-aware in both directions: a ``## `` heading closes a ``###``-opened block."""
+    summary = (
+        "### New Milestones\n"
+        "- 2026-11-23 · parser · landed it\n"
+        "## Active State\nStill working.\n"
+    )
+
+    body, entries = _split_milestone_section(summary)
+
+    assert entries == ["- 2026-11-23 · parser · landed it"]
+    assert body == "## Active State\nStill working.\n"
+
+
+def test_a_fenced_example_inside_new_milestones_is_not_harvested() -> None:
+    """A format example in a code fence is prose, not a milestone."""
+    summary = (
+        f"{_TIERED_NEW_MILESTONES_HEADING}\n"
+        "```markdown\n"
+        "- 2026-11-23 · example · this line only shows the shape\n"
+        "```\n"
+        "- 2026-11-23 · real · harvested\n"
+        "\n## Active State\nStill working.\n"
+    )
+
+    body, entries = _split_milestone_section(summary)
+
+    assert entries == ["- 2026-11-23 · real · harvested"]
+    assert "Active State" in body
+
+    reply = f"{TASK_HEADING}\nUser asked: keep going.\n\n## Goal\nShip it.\n\n" + summary
+    end_to_end = _run(_compressor(), _turns("ask"), reply)
+    assert _ledger(end_to_end) == ["- 2026-11-23 · real · harvested"]
+    assert "only shows the shape" not in end_to_end
+
+
+# ── date clamping: multi-day windows and date-only lines ────────────────────
+
+
+def test_undated_entries_take_the_windows_last_day_in_a_multi_day_window() -> None:
+    """An undated entry in a finished multi-day window is stamped with the window's last day (``d_max``)."""
+    assert _clamp_milestone_dates(["- undated outcome"], ("2026-11-22", "2026-11-24"),
+                                  today=TODAY) == ["- 2026-11-24 · undated outcome"]
+    # A window that may still include today leaves it alone rather than guessing.
+    assert _clamp_milestone_dates(["- undated outcome"], ("2026-12-05", TODAY),
+                                  today=TODAY) == ["- undated outcome"]
+
+    compressor = _compressor()
+    turns = _stamped_turns(_epoch("2026-11-22", 9), _epoch("2026-11-24", 16))
+    reply = _reply("- undated outcome from the middle of the window")
+    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+        summary = _run(compressor, turns, reply)
+
+    assert _ledger(summary) == ["- 2026-11-24 · undated outcome from the middle of the window"]
+
+
+def test_a_date_only_line_is_not_a_milestone() -> None:
+    """A bare ``- 2026-12-06`` heading must not become ``- 2026-11-23 · `` after clamping."""
+    assert _milestone_lines("- 2026-12-06") == []
+    assert _milestone_lines("- 2026-12-06 ·") == []
+    assert _milestone_lines("2026-12-06 · ") == []
+    assert _milestone_lines("1. 2026-12-06") == []
+    assert _milestone_lines("- 2026-12-06 · parser · landed it") == ["- 2026-12-06 · parser · landed it"]
+
+    compressor = _compressor()
+    turns = _stamped_turns(_epoch("2026-11-23", 9))
+    reply = _reply(
+        "- 2026-12-06",
+        "- 2026-12-06 · real · landed the parser",
+    )
+    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+        summary = _run(compressor, turns, reply)
+
+    assert _ledger(summary) == ["- 2026-11-23 · real · landed the parser"]
+    assert not any(line.endswith("·") for line in _ledger(summary))
+
+
+# ── the soft cap is a ceiling, not a rewrite ────────────────────────────────
+
+
+def _small_tiered_document() -> str:
+    """A tiered summary that already fits ``soft``, with both Tier-3 sections above their floors."""
+    users = "\n\n".join("> ask-" + str(n) + " " + "u" * 900 for n in range(3))
+    ledger = "\n".join(f"- 2026-11-2{n} · arc {n} · outcome " + "l" * 120 for n in range(4))
+    return (
+        f"{SUMMARY_PREFIX}\n"
+        f"{TASK_HEADING}\nKeep the tiered snapshot.\n\n"
+        "## Goal\nShip it.\n\n"
+        "## Active State\nWorking tree clean.\n\n"
+        f"{_TIERED_MILESTONE_HEADING}\n{ledger}\n\n"
+        f"{_LEAN_ANCHOR_HEADING}\n{_anchor_body({'files': 1_400, 'commits': 900})}{_ANCHOR_NOTE}\n\n"
+        f"{_LEAN_USER_MESSAGES_HEADING}\n{users}{_USER_MESSAGES_NOTE}\n\n"
+        f"{_LEAN_RECOVERY_HEADING}\nThe 400 compacted message(s) remain fully preserved in session history."
+    )
+
+
+def test_a_tiered_summary_under_the_soft_cap_passes_through_byte_identical() -> None:
+    summary = _small_tiered_document()
+    assert len(summary) <= _TIERED_SOFT_CHARS
+
+    guarded = _guard_summary_size(summary, 10_000, tiered=True)
+
+    assert guarded is summary
+    assert guarded == summary

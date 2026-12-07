@@ -982,6 +982,13 @@ _MILESTONE_SECTION_HEADING_RE = re.compile(
     r"(?:[ \t]*\([^)\n]*\))?[ \t]*$",
     re.IGNORECASE)
 _ANY_MARKDOWN_HEADING_RE = re.compile(r"^#{1,6}[ \t]+\S")
+# Canonical tier/mechanical sections a milestone block must always hand over to, whatever level opened it.
+# A deeper opener (``### New Milestones``) still ends on these, so a ``### Anchor Index`` echo cannot swallow
+# the rest of the summary into the harvest.
+_MILESTONE_BLOCK_STOP_HEADINGS = frozenset({
+    "anchor index", "user messages", "context recovery", "milestone ledger",
+    "historical task snapshot", "detailed session log", "completed actions",
+})
 # Ledger budget: characters and lines both bound it, newest entries kept.
 _TIERED_LEDGER_MAX_CHARS = 12_000
 _TIERED_LEDGER_MAX_LINES = 150
@@ -990,9 +997,11 @@ _TIERED_LEDGER_TAIL_LINES = 10
 _TIERED_LEDGER_TAIL_CHARS = 2_500
 # The size guard never empties the ledger: the newest entries survive every trim.
 _TIERED_LEDGER_FLOOR_LINES = 20
-# Tier-3 floors (fits ~6 KB Tier 1 + 12 KB ledger + 6 KB anchors + 6 KB user quotes + 2 KB prefix/recovery).
-_TIERED_USER_MESSAGES_FLOOR_CHARS = 3_000
-_TIERED_ANCHOR_FLOOR_CHARS = 2_000
+# Tier-3 floors: ~2 KB prefix + ~7 KB Tier 1 + a full 12 KB ledger + 4 KB anchors + 4 KB user quotes + 0.5 KB
+# recovery is ~29 KB, under the 32 KB soft cap, so a full ledger is never trimmed while both Tier-3 sections
+# keep a healthy floor. They are trimmed first (they are the most recoverable tier), but never past these.
+_TIERED_USER_MESSAGES_FLOOR_CHARS = 4_000
+_TIERED_ANCHOR_FLOOR_CHARS = 4_000
 # Post-call bounds for the tiered layout (the flat layout keeps its budget-derived caps).
 _TIERED_SOFT_CHARS = 32_000
 _TIERED_HARD_CHARS = 40_000
@@ -1258,6 +1267,9 @@ def _milestone_line(text: str) -> str:
     Models emit the ledger block in several shapes: ``- ...``, ``* ...``, ``1. ...``/``1) ...`` numbered items,
     and bare dated lines (``2026-11-23 · ...``). All of them are the same entry; normalizing here is what keeps
     a numbered or date-only emission from being silently dropped.
+
+    A line that carries only a date (``- 2026-12-06`` or ``- 2026-12-06 ·``) is a heading the model emitted by
+    mistake, not a milestone: re-stamping it would store a dangling ``- YYYY-MM-DD · `` with no outcome.
     """
     line = " ".join((text or "").split())
     if not line:
@@ -1267,6 +1279,9 @@ def _milestone_line(text: str) -> str:
     elif _MILESTONE_BARE_DATE_RE.match(line):
         body = line
     else:
+        return ""
+    date_only = _MILESTONE_DATE_RE.match(body)
+    if date_only and not body[date_only.end():].strip(" ·-|:"):
         return ""
     return "- " + body if body else ""
 
@@ -1309,11 +1324,14 @@ def _milestone_description(line: str) -> tuple[str, str]:
 def _clamp_milestone_dates(
     lines: list[str], date_range: tuple[str, str] | None, today: str | None = None,
 ) -> list[str]:
-    """Re-stamp generation-day leakage in newly emitted entries onto the compacted window's last day.
+    """Re-stamp newly emitted entries that carry no trustworthy date onto the compacted window's last day.
 
-    Only runs when the compacted turns carry timestamps (*date_range*). A date inside the window, or an earlier
-    date the turn text itself refers to, is never touched: only an entry stamped with *today* while the window
-    excludes today, and an undated entry whose day is unambiguous, are re-stamped.
+    Only runs when the compacted turns carry timestamps (*date_range*). An entry whose leading date is inside
+    the window, or is an earlier date the turn text itself refers to, is never touched; only an entry stamped
+    with *today* while the window excludes today is re-stamped to the window's last day. An entry with no date
+    at all is stamped with the window's last day (``d_max``) when that day is knowable — always for a
+    single-day window, and for a multi-day window only once it is history (its last day is before *today*;
+    an open-ended window that may still include today leaves undated entries alone rather than guess).
     """
     if not date_range or not lines:
         return list(lines)
@@ -1391,16 +1409,34 @@ def _render_milestone_section(lines: list[str]) -> str:
     return "\n\n" + _TIERED_MILESTONE_HEADING + "\n" + "\n".join(kept)
 
 
+def _heading_level_and_name(body: str) -> tuple[int, str]:
+    """``(level, name)`` for a markdown heading line: the ``#`` run length and the folded heading text.
+
+    The name drops the markers, folds whitespace and case, and drops a trailing ``(...)`` qualifier, so
+    ``### Anchor Index (mechanically extracted, exact)`` matches the same canonical section as ``## Anchor
+    Index``. Only meaningful for a line ``_ANY_MARKDOWN_HEADING_RE`` matched.
+    """
+    text = body.lstrip("# \t")
+    return len(body) - len(body.lstrip("#")), re.sub(r"\s*\([^)]*\)\s*$", "", " ".join(text.split()).lower())
+
+
 def _split_milestone_section(summary: str) -> tuple[str, list[str]]:
     """``(summary without its emitted milestone block, the entries it carried)`` — fence-aware.
 
     The model is asked for ``## New Milestones`` but answers with whatever it likes: ``### New Milestones``,
     ``## **New Milestones**``, ``## Milestone Ledger``, ``## Milestones``. All of them are the same block, at
     heading level 2 or 3, with or without bold markers and in any case. A fenced copy is prose, never structure.
+
+    The block runs until a non-fenced heading at or above the level that opened it, or any canonical
+    tier/mechanical section. Subheadings a model groups its entries under (``### Arc 1`` under ``## New
+    Milestones``, ``#### Details`` under either) therefore stay INSIDE the block: ending the harvest on them
+    left the rest of the arc's entries in the Working State as orphaned prose. Fenced lines inside the block are
+    illustrative code, not entries, and are never harvested.
     """
     kept: list[str] = []
     lines: list[str] = []
     skipping = False
+    opener_level = 0
     open_fence = ""
     for line in (summary or "").splitlines(keepends=True):
         body = line.rstrip("\r\n")
@@ -1411,14 +1447,19 @@ def _split_milestone_section(summary: str) -> tuple[str, list[str]]:
                 kept.append(line)
             continue
         if not open_fence and _ANY_MARKDOWN_HEADING_RE.match(body):
+            level, name = _heading_level_and_name(body)
             if _MILESTONE_SECTION_HEADING_RE.match(body):
                 skipping = True  # the canonical heading is code-owned; this copy is dropped
+                opener_level = level
                 continue
+            if skipping and level > opener_level and name not in _MILESTONE_BLOCK_STOP_HEADINGS:
+                continue  # a deeper subheading stays inside the block and keeps the harvest open
             skipping = False
             kept.append(line)
             continue
         if skipping:
-            lines.extend(_milestone_lines(body))
+            if not open_fence:
+                lines.extend(_milestone_lines(body))
             continue
         kept.append(line)
     return "".join(kept), lines
@@ -1674,7 +1715,12 @@ def _render_user_body(blocks: list[str]) -> str:
 
 
 def _trim_anchor_lines(block: str, excess: int, floor: int, *, keep_at_least_one: bool = True) -> str:
-    """*block* without its tail (least important) anchor lines, until *excess* is covered or *floor* reached."""
+    """*block* without its tail (least important) anchor lines, until *excess* is covered or *floor* reached.
+
+    When one category alone is over the target (a ``files:`` line with hundreds of paths), its value list is
+    cut at the tail instead. Dropping lines cannot shrink that case, and a Tier-3 section that cannot give way
+    would push the next trimmer — the append-only ledger — below its floor.
+    """
     heading, body = _block_heading_body(block)
     lines = list(_anchor_entries(body).items())
     rendered = [f"{label}: " + ", ".join(values) for label, values in lines if values]
@@ -1683,6 +1729,12 @@ def _trim_anchor_lines(block: str, excess: int, floor: int, *, keep_at_least_one
     target = max(floor if keep_at_least_one else 0, sum(len(line) + 1 for line in rendered) - max(0, excess))
     while len(rendered) > (1 if keep_at_least_one else 0) and sum(len(line) + 1 for line in rendered) > target:
         rendered.pop()
+    if len(rendered) == 1 and len(rendered[0]) > target:
+        # One category alone can exceed the target: keep its highest-priority values (a single runaway value is
+        # truncated, never dropped) so the retrieval map can always make room for the ledger.
+        label, _, values = rendered[0].partition(": ")
+        line = _fit_anchor_line(f"{label}: ", values.split(", "), target, allow_truncate=True)
+        rendered = [line] if line else []
     if not rendered:
         return ""
     return _keep_block_trailer(block, heading + "\n" + "\n".join(rendered) + _ANCHOR_NOTE)
@@ -1866,13 +1918,14 @@ def _guard_summary_size(summary: str, summary_budget: int, *, tiered: bool = Fal
     fallback keeps that heading and its grounded snapshot lines and elides only the excess body — the hard
     bound always holds and an oversized summary can never be stored.
 
-    *tiered* applies the tiered layout's fixed bounds and its own trim order. The code-managed
-    ``## Milestone Ledger`` is trimmed first, oldest entries first and never below
-    ``_TIERED_LEDGER_FLOOR_LINES``; Tier 3 (``## User Messages`` and ``## Anchor Index``) keeps real floors
-    (``_TIERED_USER_MESSAGES_FLOOR_CHARS`` / ``_TIERED_ANCHOR_FLOOR_CHARS``, and at least one quote / one
-    category) until the ledger and every Tier-1 section have been spent, so a document that fits the tiered
-    budget never has its retrieval map shredded. Only after that fallback pass, and only if the document is
-    still over ``hard``, may Tier 3 drop below its floors.
+    *tiered* applies the tiered layout's fixed bounds and its own trim order. Tier 3 is spent first: the
+    quoted user messages and then the ``## Anchor Index`` are trimmed down to their floors
+    (``_TIERED_USER_MESSAGES_FLOOR_CHARS`` / ``_TIERED_ANCHOR_FLOOR_CHARS``, and never below one quote / one
+    category). Only if the document is STILL over ``soft`` once both sit at their floors is the code-managed
+    ``## Milestone Ledger`` trimmed, oldest entries first and never below ``_TIERED_LEDGER_FLOOR_LINES``. The
+    sum of the fixed budgets (``soft``) is what makes a ledger inside its own budget survive untouched. Only
+    after that fallback pass, and only if the document is still over ``hard``, may Tier 3 drop below its
+    floors.
     """
     if not summary:
         return summary
@@ -1891,15 +1944,23 @@ def _guard_summary_size(summary: str, summary_budget: int, *, tiered: bool = Fal
         return heading == _LEAN_ANCHOR_HEADING
 
     if tiered:
-        # Trim order = what gives up first. The ledger goes before Tier 3: it is the most compact history and
-        # the retrieval map is what makes a dropped identifier recoverable at all.
-        trimmers: list[tuple] = [
-            (lambda heading: heading == _TIERED_MILESTONE_HEADING,
-             _trim_milestone_lines, _TIERED_LEDGER_FLOOR_LINES),
+        # Trim order = what gives up first. Tier 3 (the retrieval map) goes first: it is the only tier whose
+        # content can be rebuilt with session_search, so it gives way before the append-only ledger. The
+        # ledger is trimmed third and only after both Tier-3 sections have reached their 4 KB floors — with
+        # those floors the whole layout fits under the soft cap, so a ledger inside its own budget is never
+        # elided at all. That order is what the A/B replay showed: trimming the ledger first cost 60% of the
+        # emitted milestones and dropped strict needle recall from 85% to 30%.
+        tier3_trimmers: list[tuple] = [
             (user_messages, _trim_quoted_blocks, _TIERED_USER_MESSAGES_FLOOR_CHARS),
             (anchor_index, _trim_anchor_lines, _TIERED_ANCHOR_FLOOR_CHARS),
         ]
+        trimmers: list[tuple] = [
+            *tier3_trimmers,
+            (lambda heading: heading == _TIERED_MILESTONE_HEADING,
+             _trim_milestone_lines, _TIERED_LEDGER_FLOOR_LINES),
+        ]
     else:
+        tier3_trimmers = []
         trimmers = [
             (user_messages, _trim_quoted_blocks, _SUMMARY_USER_MESSAGES_FLOOR_CHARS),
             (anchor_index, _trim_anchor_lines, _SUMMARY_ANCHOR_FLOOR_CHARS),
@@ -1909,6 +1970,19 @@ def _guard_summary_size(summary: str, summary_budget: int, *, tiered: bool = Fal
 
     def total() -> int:
         return sum(len(block) for block in blocks)
+
+    for matches, trim, floor in tier3_trimmers:
+        # Tier 3 gives way first, all the way to its floors. The retrieval map is the only tier whose content is
+        # rebuildable with session_search, and with both floors in place the rest of the layout fits the soft
+        # cap — so a ledger inside its own budget must never lose an entry to a fat quote section. This runs as
+        # its own pass (not as part of the loop below, which only trims by the current excess) so the order is
+        # not "every section gives up a proportional slice".
+        if total() <= soft:
+            break
+        for index, block in enumerate(blocks):
+            if matches(heading_is(block)):
+                blocks[index] = trim(block, len(block), floor)
+                break
 
     for target in (soft, hard):
         # Converge: one trimmer pass can stop a few chars short (a section's own note, a block trailer), so
