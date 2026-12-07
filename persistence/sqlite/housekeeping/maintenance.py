@@ -1,6 +1,7 @@
-"""``SessionMaintenance`` on SQLite: the prune selection and delete, the ghost and orphan sweeps, the idle archive,
-backend heartbeats, the export bound, the session projection digest and the retained-worktree reads, each one
-transaction or read through the store holder. The export and import verbs come from ``SessionPortability``.
+"""``SessionMaintenance`` on SQLite: the in-place admission-prompt cap, the prune selection and delete, the ghost and
+orphan sweeps, the idle archive, backend heartbeats, the export bound, the session projection digest and the
+retained-worktree reads, each one transaction or read through the store holder. The export and import verbs come
+from ``SessionPortability``.
 
 Post-commit effects of a delete (the delete hook, retired media, transcript files) are not run here: callers run
 them over the ids ``prune_sessions`` and ``prune_empty_ghost_sessions`` return."""
@@ -22,6 +23,7 @@ from persistence.housekeeping.maintenance import (
     STALE_OPEN_EMPTY_MIN_AGE, STALE_OPEN_EMPTY_SOURCES,
     PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult, TreeServeFacts,
 )
+from session_rules.admission_payloads import DEFAULT_MAX_PAYLOAD_CHARS, DEFAULT_MIN_TEXT_CHARS
 
 from .._backend import SQLiteStore, register_repository, translated
 from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
@@ -31,7 +33,7 @@ from ..conversation._store.sessions import _cwd_prefix_clause, _set_lineage_colu
 from .._schema_ddl import _non_continuation_child_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._routes import _sql_session_last_active
-from ._admission_payloads import cap_oversized_terminal_admissions
+from ._admission_payloads import cap_oversized_terminal_admissions, has_oversized_terminal_admissions
 from ._portability import SessionPortability
 from ._retirement import prune_retired_tombstones
 
@@ -272,7 +274,8 @@ class SQLiteSessionMaintenance(SessionPortability):
             count = holder._execute_write(_do)
         return PruneResult(count=count, deleted_ids=tuple(SessionId(sid) for sid in removed_ids))
 
-    def cap_oversized_terminal_admissions(self, *, limit=100, max_payload_chars=65536, min_text_chars=10240) -> int:
+    def cap_oversized_terminal_admissions(self, *, limit=100, max_payload_chars=DEFAULT_MAX_PAYLOAD_CHARS,
+                                          min_text_chars=DEFAULT_MIN_TEXT_CHARS) -> int:
         """Elide the oversized stored prompt of up to *limit* terminal admissions of ended sessions, in place; returns
         how many rows were rewritten. No row is deleted and no ``payload_digest`` changes, so an exact retry still
         matches its row. Run by the housekeeping tick (bounded batch) and by the storage maintenance command."""
@@ -280,6 +283,14 @@ class SQLiteSessionMaintenance(SessionPortability):
             return cap_oversized_terminal_admissions(
                 self._store.holder(), max_payload_chars=max_payload_chars, limit=limit,
                 min_text_chars=min_text_chars)
+
+    def has_oversized_terminal_admissions(self, *, max_payload_chars=DEFAULT_MAX_PAYLOAD_CHARS,
+                                          min_text_chars=DEFAULT_MIN_TEXT_CHARS) -> bool:
+        """Whether one eligible oversized prompt exists. Read-only, so a command can decide whether it has work
+        without writing anything before the user consents."""
+        with translated():
+            return has_oversized_terminal_admissions(
+                self._store.holder(), max_payload_chars=max_payload_chars, min_text_chars=min_text_chars)
 
     def prune_empty_ghost_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
         cutoff = time.time() - 86400

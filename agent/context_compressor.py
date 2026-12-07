@@ -69,6 +69,7 @@ from session_rules.turns import (
     _HISTORICAL_TASK_SECTION_RE,
     _IMAGE_PART_TYPES,
     _INFLIGHT_TASK_REPLAY_HEADER,
+    _LEGACY_ACTIVE_TASK_HEADING,
     _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
     _MERGED_PRIOR_CONTEXT_HEADER,
     _MERGED_SUMMARY_DELIMITER,
@@ -982,18 +983,44 @@ _ANCHOR_NOISE = frozenset({
 })
 
 
+_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _fence_marker(line: str) -> str:
+    """The fence run a line opens or closes with: a backtick or tilde run of at least three, else ``""``."""
+    match = _FENCE_LINE_RE.match(line)
+    return match.group(1) if match else ""
+
+
+def _fence_after(open_fence: str, marker: str) -> str:
+    """The open fence after a line carrying *marker*.
+
+    CommonMark-style: the closing run must use the opener's character and be at least as long. Tracking the
+    character (not just "inside a fence") keeps a tilde-fenced fake heading out of the structure, and keeps a
+    backtick line inside a tilde fence from closing it early.
+    """
+    if not marker:
+        return open_fence
+    if not open_fence:
+        return marker
+    if marker[0] == open_fence[0] and len(marker) >= len(open_fence):
+        return ""
+    return open_fence
+
+
 def _column0_headings(summary: str) -> set[str]:
-    """``## `` headings at column 0 that are not inside a fenced code block."""
+    """``## `` headings at column 0 that are not inside a fenced code block (backtick or tilde)."""
     found: set[str] = set()
     if not summary:
         return found
-    fenced = False
+    open_fence = ""
     for line in summary.splitlines():
         body = line.rstrip("\r\n")
-        if body.lstrip().startswith("```"):
-            fenced = not fenced
+        marker = _fence_marker(body)
+        if marker:
+            open_fence = _fence_after(open_fence, marker)
             continue
-        if fenced or not body.startswith("## "):
+        if open_fence or not body.startswith("## "):
             continue
         found.add(body.strip())
     return found
@@ -1010,15 +1037,16 @@ def _strip_lean_mechanical_sections(summary: str) -> str:
         return summary
     kept: list[str] = []
     skipping = False
-    fenced = False
+    open_fence = ""
     for line in summary.splitlines(keepends=True):
         body = line.rstrip("\r\n")
-        if body.lstrip().startswith("```"):
-            fenced = not fenced
+        marker = _fence_marker(body)
+        if marker:
+            open_fence = _fence_after(open_fence, marker)
             if not skipping:
                 kept.append(line)
             continue
-        if not fenced and body.startswith("## "):
+        if not open_fence and body.startswith("## "):
             if body.strip() in _LEAN_MECHANICAL_HEADINGS:
                 skipping = True
                 continue
@@ -1034,8 +1062,7 @@ def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
     text = "\n".join(c for c in contents if isinstance(c, str) and c)
     if not text:
         return ""
-    sections: list[str] = []
-    used = 0
+    entries: dict[str, list[str]] = {}
     for label, pattern, cap in _ANCHOR_PATTERNS:
         counts: dict[str, int] = {}
         last_seen: dict[str, int] = {}
@@ -1048,18 +1075,8 @@ def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
         if not counts:
             continue
         ranked = sorted(counts, key=lambda v: (-counts[v], -last_seen[v]))[:cap]
-        line = f"{label}: " + ", ".join(f"{v}(x{counts[v]})" if counts[v] > 1 else v for v in ranked)
-        if used + len(line) > _LEAN_ANCHOR_BUDGET_CHARS:
-            break
-        sections.append(line)
-        used += len(line)
-    if not sections:
-        return ""
-    return (
-        "\n\n" + _LEAN_ANCHOR_HEADING + "\n"
-        + "\n".join(sections)
-        + _ANCHOR_NOTE
-    )
+        entries[label] = [f"{v}(x{counts[v]})" if counts[v] > 1 else v for v in ranked]
+    return _render_anchor_section(entries)
 
 
 # ── cumulative mechanical sections ───────────────────────────────────────────
@@ -1074,17 +1091,18 @@ _ANCHOR_COUNT_RE = re.compile(r"\(x\d+\)$")
 def _split_lean_sections(summary: str) -> list[str]:
     """Split *summary* into blocks, each starting at a column-0 ``## `` heading outside a fence.
 
-    Text before the first heading is its own (heading-less) block. Fenced copies of a heading stay
-    inside their block, so extraction and trimming never mistake code for structure.
+    Text before the first heading is its own (heading-less) block. Fenced copies of a heading (backtick or
+    tilde) stay inside their block, so extraction and trimming never mistake code for structure.
     """
     blocks: list[str] = []
     current: list[str] = []
-    fenced = False
+    open_fence = ""
     for line in (summary or "").splitlines(keepends=True):
         body = line.rstrip("\r\n")
-        if body.lstrip().startswith("```"):
-            fenced = not fenced
-        elif not fenced and body.startswith("## "):
+        marker = _fence_marker(body)
+        if marker:
+            open_fence = _fence_after(open_fence, marker)
+        elif not open_fence and body.startswith("## "):
             if current:
                 blocks.append("".join(current))
             current = [line]
@@ -1128,18 +1146,62 @@ def _anchor_key(value: str) -> str:
     return _ANCHOR_COUNT_RE.sub("", value)
 
 
+_ANCHOR_CAPS = {label: cap for label, _pattern, cap in _ANCHOR_PATTERNS}
+_ANCHOR_DEFAULT_CAP = max(_ANCHOR_CAPS.values())
+
+
+def _anchor_cap(label: str) -> int:
+    """The most values one category may carry; an unknown label gets the largest known cap."""
+    return _ANCHOR_CAPS.get(label, _ANCHOR_DEFAULT_CAP)
+
+
+def _fit_anchor_line(prefix: str, values: list[str], remaining: int, *, allow_truncate: bool) -> str:
+    """*prefix* plus as many of *values* as fit in *remaining* chars.
+
+    When even the first value overflows and *allow_truncate* is set, that value is truncated with an ellipsis
+    instead of dropped, so a single runaway value can never empty the whole category. Later values that do not
+    fit are dropped (never truncated): the list keeps its most important entries intact.
+    """
+    room = remaining - len(prefix)
+    if room < 1:
+        if not allow_truncate:
+            return ""
+        room = 2  # one kept character plus the ellipsis
+    kept: list[str] = []
+    used = 0
+    for value in values:
+        cost = len(value) + (2 if kept else 0)
+        if used + cost <= room:
+            kept.append(value)
+            used += cost
+            continue
+        if not kept:
+            kept.append(value[:max(1, room - 1)] + "…")
+        break
+    return prefix + ", ".join(kept) if kept else ""
+
+
 def _render_anchor_section(entries: dict[str, list[str]], budget: int = _LEAN_ANCHOR_BUDGET_CHARS) -> str:
-    """An anchor section from ordered entries; a line that would cross *budget* ends the section."""
+    """An anchor section from ordered entries, fitting as much of every category as *budget* allows.
+
+    A category that would overflow the remaining budget keeps the values that fit (its first value truncated
+    when even that overflows) instead of ending the whole section. A carried ``files:`` line can grow past the
+    budget; breaking there used to erase every other anchor and the section itself. The loop ends only when the
+    budget is genuinely spent, and non-empty *entries* always renders at least one line.
+    """
     order = [label for label, _pattern, _cap in _ANCHOR_PATTERNS]
     order += [label for label in entries if label not in order]
-    lines, used = [], 0
+    lines: list[str] = []
+    used = 0
     for label in order:
-        values = entries.get(label) or []
+        values = [value for value in (entries.get(label) or []) if value]
         if not values:
             continue
-        line = f"{label}: " + ", ".join(values)
-        if used + len(line) > budget:
-            break
+        line = _fit_anchor_line(f"{label}: ", values, budget - used, allow_truncate=not lines)
+        if not line:
+            if lines:
+                break  # the budget is spent: no later category can fit either
+            continue
         lines.append(line)
         used += len(line)
     if not lines:
@@ -1155,7 +1217,10 @@ def _merge_anchor_sections(fresh: str, carried: str) -> str:
         for label, values in _anchor_entries(_section_body_for(section, _LEAN_ANCHOR_HEADING)).items():
             kept = entries.setdefault(label, [])
             keys = seen.setdefault(label, set())
+            cap = _anchor_cap(label)
             for value in values:
+                if len(kept) >= cap:
+                    break  # a carried category can never grow past its per-category cap
                 key = _anchor_key(value)
                 if key in keys:
                     continue
@@ -1200,21 +1265,19 @@ def _render_user_message_section(blocks: list[str], budget: int = _LEAN_USER_MES
             + _USER_MESSAGES_NOTE)
 
 
-def _user_quote_duplicate(kept: list[str], text: str) -> bool:
-    """Whether *text* repeats a quote already in *kept*: the same words, or a truncated copy of one.
+def _normalized_quote(text: str) -> str:
+    """A quote's identity: every run of whitespace collapsed and case folded."""
+    return " ".join((text or "").split()).casefold()
 
-    A re-quoted message is often the prior epoch's elided quote against this epoch's fuller one, so a
-    long quote that is a prefix of the other counts as the same message (the longer copy is kept).
+
+def _user_quote_duplicate(kept: list[str], text: str) -> bool:
+    """Whether *text* repeats a quote already in *kept*: the same words after whitespace and case folding.
+
+    Comparison is on the full normalized text, never on a fixed-length prefix: two distinct asks that merely
+    open with the same 200 characters stay distinct, so the newer instruction is not silently dropped.
     """
-    folded = " ".join(text.split())
-    for existing in kept:
-        other = " ".join(existing.split())
-        if folded == other:
-            return True
-        shorter, longer = sorted((folded, other), key=len)
-        if len(shorter) >= 200 and longer.startswith(shorter):
-            return True
-    return False
+    folded = _normalized_quote(text)
+    return any(_normalized_quote(existing) == folded for existing in kept)
 
 
 def _merge_user_message_sections(fresh: str, carried: str) -> str:
@@ -1232,29 +1295,45 @@ def _merge_user_message_sections(fresh: str, carried: str) -> str:
 # routinely stored 25-60 K tokens after accumulation, and a runaway reply arrived as a 50-250 KB
 # document. Bounds are derived from the ask plus the mechanical allowance the compressor appends
 # (anchor 7 K + user quotes 24 K + recovery). A healthy summary stays under the soft bound; past it
-# the append-heavy sections are trimmed oldest-first, and the hard bound caps the whole document.
-_SUMMARY_MECHANICAL_ALLOWANCE_CHARS = 40_000
-_SUMMARY_SIZE_SOFT_FACTOR = 2.0
-_SUMMARY_SIZE_HARD_FACTOR = 3.0
-_SUMMARY_SIZE_SOFT_FLOOR_CHARS = 96_000
-_SUMMARY_SIZE_HARD_FLOOR_CHARS = 160_000
+# the append-heavy sections are trimmed oldest-first, past the hard bound a catch-all squeezes the
+# largest remaining non-protected section. 2 K tok -> 36 K/56 K chars, 10 K tok -> 64 K/92 K.
+_SUMMARY_MECHANICAL_ALLOWANCE_CHARS = 24_000
+_SUMMARY_SIZE_HARD_FACTOR = 1.5
+_SUMMARY_SIZE_HARD_ALLOWANCE_CHARS = 32_000
+_SUMMARY_SIZE_SOFT_FLOOR_CHARS = 36_000
+_SUMMARY_SIZE_HARD_FLOOR_CHARS = 56_000
 # Floors: trimming never leaves a section emptier than this (except the last-resort hard clamp).
 _SUMMARY_USER_MESSAGES_FLOOR_CHARS = 4_000
 _SUMMARY_ANCHOR_FLOOR_CHARS = 1_500
 _SUMMARY_HISTORY_FLOOR_CHARS = 2_000
-# Sections the summarizer grows by appending; only their oldest lines are dropped. Ordered: the detailed log
-# absorbs the trim first, then the numbered completed-actions list.
-_SUMMARY_HISTORY_HEADINGS = (_LEAN_SESSION_LOG_HEADING, "## Completed Actions")
+# Sections the summarizer grows by appending; only their oldest lines are dropped. The detailed log absorbs the
+# trim first, then the numbered completed-actions list. Heading identity is case-insensitive, whitespace-collapsed
+# and drops a trailing qualifier, so a summarizer that writes ``## detailed session log`` or
+# ``## Completed Actions (oldest first)`` is still the same section. Ordered: each key owns exactly one trimmer.
+_SUMMARY_HISTORY_HEADING_KEYS = ("## detailed session log", "## completed actions")
+# Sections no trimmer may touch: the preamble, the machine-parsed task snapshot (both its current and legacy
+# headings, which ``HISTORICAL_TASK_SECTION_RE`` accepts) and the recovery footer.
+_SUMMARY_PROTECTED_HEADINGS = frozenset({HISTORICAL_TASK_HEADING, _LEGACY_ACTIVE_TASK_HEADING, _LEAN_RECOVERY_HEADING})
 _GUARD_MARKER = "[... {count} older line(s) elided by the summary size guard ...]\n"
+_GUARD_CHAR_MARKER = "\n[... {count} character(s) elided by the summary size guard ...]\n"
+
+
+def _summary_heading_key(heading: str) -> str:
+    """A heading's identity: lower-cased, whitespace collapsed, a trailing ``(...)`` qualifier dropped."""
+    return re.sub(r"\s*\([^)]*\)\s*$", "", " ".join((heading or "").strip().lower().split()))
+
+
+def _heading_key_is(key: str):
+    """A matcher for one history-heading identity, tolerant of case and a trailing qualifier."""
+    return lambda heading: bool(heading) and _summary_heading_key(heading) == key
 
 
 def _summary_size_caps(summary_budget: int) -> tuple[int, int]:
     """``(soft, hard)`` character bounds for a summary whose LLM body was asked to fit *summary_budget* tokens."""
     budget_chars = max(0, int(summary_budget or 0)) * _CHARS_PER_TOKEN
-    soft = max(_SUMMARY_SIZE_SOFT_FLOOR_CHARS,
-               int(budget_chars * _SUMMARY_SIZE_SOFT_FACTOR) + _SUMMARY_MECHANICAL_ALLOWANCE_CHARS)
+    soft = max(_SUMMARY_SIZE_SOFT_FLOOR_CHARS, budget_chars + _SUMMARY_MECHANICAL_ALLOWANCE_CHARS)
     hard = max(_SUMMARY_SIZE_HARD_FLOOR_CHARS,
-               int(budget_chars * _SUMMARY_SIZE_HARD_FACTOR) + _SUMMARY_MECHANICAL_ALLOWANCE_CHARS)
+               int(budget_chars * _SUMMARY_SIZE_HARD_FACTOR) + _SUMMARY_SIZE_HARD_ALLOWANCE_CHARS)
     return soft, hard
 
 
@@ -1308,7 +1387,11 @@ def _trim_history_block(block: str, excess: int, floor: int, *, keep_at_least_on
     lines = body.splitlines(keepends=True)
     if not lines:
         return block
-    target = max(floor if keep_at_least_one else 0, len(body) - max(0, excess))
+    # Reserve the marker's own length: dropping lines must cover the excess plus the note that says so,
+    # otherwise a trim lands a few dozen chars over its target and the guard never reaches the bound.
+    marker_allowance = len(_GUARD_MARKER.format(count=len(lines)))
+    target = max(floor if keep_at_least_one else 0,
+                 len(body) - max(0, excess) - marker_allowance)
     kept: list[str] = []
     used = 0
     for line in reversed(lines):
@@ -1326,47 +1409,136 @@ def _trim_history_block(block: str, excess: int, floor: int, *, keep_at_least_on
     return _keep_block_trailer(block, heading + "\n\n" + (_GUARD_MARKER.format(count=dropped) if dropped else "") + "".join(kept))
 
 
+def _trim_flood_body(body: str, target: int) -> str:
+    """*body* cut to about *target* characters, keeping its head and tail and marking the elided middle.
+
+    Works on characters, not lines: a single very long line with no newline is sliced the same way a long
+    paragraph is, so the catch-all can always make progress.
+    """
+    if len(body) <= target:
+        return body
+    if target <= 0:
+        return ""
+    keep = max(0, target - len(_GUARD_CHAR_MARKER.format(count=len(body))))
+    for _ in range(4):
+        head = keep * 2 // 3
+        tail = keep - head
+        dropped = len(body) - head - tail
+        marker = _GUARD_CHAR_MARKER.format(count=dropped)
+        lowered = max(0, target - len(marker))
+        if lowered == keep:
+            break
+        keep = lowered
+    head = keep * 2 // 3
+    tail = keep - head
+    dropped = len(body) - head - tail
+    marker = _GUARD_CHAR_MARKER.format(count=dropped)
+    out = body[:head] + marker + (body[-tail:] if tail else "")
+    return out if len(out) <= target else out[:target]
+
+
+def _catchall_body(block: str) -> str:
+    """The trimmable body of *block*: ``""`` for the preamble, a protected heading, or an empty block."""
+    block = block.removeprefix(SUMMARY_PREFIX)
+    heading, body = _block_heading_body(block)
+    if heading in _SUMMARY_PROTECTED_HEADINGS or not body.strip():
+        return ""
+    return body
+
+
+def _trim_catchall_block(block: str, excess: int) -> str:
+    """*block* with *excess* characters removed from its non-protected body, head and tail kept.
+
+    The ``SUMMARY_PREFIX`` preamble is kept verbatim and only the prose after it is trimmed; a heading rides
+    with its body. A protected section is returned unchanged.
+    """
+    if not block or excess <= 0:
+        return block
+    if block.startswith(SUMMARY_PREFIX):
+        rest = block.removeprefix(SUMMARY_PREFIX)
+        return SUMMARY_PREFIX + _trim_catchall_block(rest, excess)
+    heading, body = _block_heading_body(block)
+    if heading in _SUMMARY_PROTECTED_HEADINGS:
+        return block
+    trimmed = _trim_flood_body(body, max(0, len(body) - excess))
+    if not trimmed.strip():
+        return ""
+    if heading:
+        trailer = block[len(block.rstrip("\r\n")):]
+        return heading + "\n" + trimmed.rstrip("\r\n") + trailer
+    return _keep_block_trailer(block, trimmed)
+
+
 def _guard_summary_size(summary: str, summary_budget: int) -> str:
     """Bound a summary the summarizer let run away, without touching the sections the transcript contract needs.
 
     Never modified: the ``SUMMARY_PREFIX`` preamble, ``## Historical Task Snapshot`` (machine-parsed by the
     restore path) and the ``## Context Recovery`` footer. Trimmed in order, oldest first, only as far as needed:
-    quoted user messages, anchor lines, then the append-heavy history sections."""
+    quoted user messages, anchor lines, then the append-heavy history sections. If the document is still over
+    the hard bound, a catch-all squeezes the largest remaining non-protected body section (``## Critical
+    Context``, heading-less prose, ...) until the hard bound holds, so an oversized summary can never be stored.
+    """
     if not summary:
         return summary
     soft, hard = _summary_size_caps(summary_budget)
     if len(summary) <= soft:
         return summary
     blocks = _split_lean_sections(summary)
+
+    def heading_is(block: str) -> str:
+        return _block_heading_body(block)[0]
+
     trimmers = (
-        (_LEAN_USER_MESSAGES_HEADING, _trim_quoted_blocks, _SUMMARY_USER_MESSAGES_FLOOR_CHARS),
-        (_LEAN_ANCHOR_HEADING, _trim_anchor_lines, _SUMMARY_ANCHOR_FLOOR_CHARS),
-        *((heading, _trim_history_block, _SUMMARY_HISTORY_FLOOR_CHARS) for heading in _SUMMARY_HISTORY_HEADINGS),
+        (lambda heading: heading == _LEAN_USER_MESSAGES_HEADING,
+         _trim_quoted_blocks, _SUMMARY_USER_MESSAGES_FLOOR_CHARS),
+        (lambda heading: heading == _LEAN_ANCHOR_HEADING,
+         _trim_anchor_lines, _SUMMARY_ANCHOR_FLOOR_CHARS),
+        *((_heading_key_is(key), _trim_history_block, _SUMMARY_HISTORY_FLOOR_CHARS)
+          for key in _SUMMARY_HISTORY_HEADING_KEYS),
     )
 
     def total() -> int:
         return sum(len(block) for block in blocks)
 
     for target in (soft, hard):
-        for heading, trim, floor in trimmers:
-            excess = total() - target
-            if excess <= 0:
-                break
-            for index, block in enumerate(blocks):
-                if _block_heading_body(block)[0] == heading:
-                    blocks[index] = trim(block, excess, floor)
+        # Converge: one trimmer pass can stop a few chars short (a section's own note, a block trailer), so
+        # repeat while the document still shrinks. Bounded, and a pass that changes nothing ends it (floors).
+        for _pass in range(4):
+            pass_total = total()
+            for matches, trim, floor in trimmers:
+                excess = total() - target
+                if excess <= 0:
                     break
+                for index, block in enumerate(blocks):
+                    if matches(heading_is(block)):
+                        blocks[index] = trim(block, excess, floor)
+                        break
+            if total() <= target or total() == pass_total:
+                break
     if total() > hard:
-        # Still over the hard bound: the protected sections alone cannot fit, so each trimmable section
-        # gives up everything past its floor (and then its last line) rather than the guard overrunning.
-        for heading, trim, _floor in trimmers:
+        # Still over the hard bound after the floor pass: the protected sections alone cannot fit, so each
+        # trimmable section gives up everything past its floor (and then its last line) rather than overrun.
+        for _matches, trim, _floor in trimmers:
             excess = total() - hard
             if excess <= 0:
                 break
             for index, block in enumerate(blocks):
-                if _block_heading_body(block)[0] == heading:
+                if _matches(heading_is(block)):
                     blocks[index] = trim(block, excess, 0, keep_at_least_one=False)
                     break
+    # Catch-all: a section no targeted trimmer owns (``## Critical Context``, ``## Relevant Files``,
+    # ``## Key Decisions``, ``## Previous Summary Snapshot``, heading-less prose) is squeezed head+tail,
+    # largest first, until the hard bound holds. Deterministic: ties go to the earlier block.
+    while total() > hard:
+        excess = total() - hard
+        candidates = [index for index, block in enumerate(blocks) if _catchall_body(block)]
+        if not candidates:
+            break
+        index = max(candidates, key=lambda i: (len(blocks[i]), -i))
+        trimmed = _trim_catchall_block(blocks[index], excess)
+        if trimmed == blocks[index]:
+            break  # nothing left that can shrink: only protected content remains
+        blocks[index] = trimmed
     return "".join(block for block in blocks if block.strip())
 
 
@@ -2547,6 +2719,9 @@ class ContextCompressor(
         # A handoff may carry role="user" only for alternation, so role alone can't prove a human turn existed.
         self._previous_summary = self._summary_has_user_turn = self._last_summary_error = None
         self._carried_lean_sections_state = {}
+        # Monotonic per-compaction counter. A prepared pass records the value it started from, so adopting its
+        # summary can tell whether a newer compaction already advanced the live carried mechanical sections.
+        self._summary_success_seq = 0
         self._last_aux_model_failure_error = self._last_aux_model_failure_model = None
         # The model the aux lane actually resolved for the most recent summary call (an ``auto`` route
         # may differ from ``summary_model``/``model``). Recorded so a failed auto-resolved model is
@@ -4006,6 +4181,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         The transcript keeps the summary it was given, including fresh lean
         sections. The rolling input for the next compaction does not.
         """
+        self._summary_success_seq = getattr(self, "_summary_success_seq", 0) + 1
         self._previous_summary = self._adopt_lean_mechanical_sections(summary)
         self._clear_compression_failure_cooldown()
         self._summary_model_fallen_back = False
@@ -5225,8 +5401,11 @@ Write only the summary body. Do not include any preamble or prefix."""
         )
         # The fallback row replaces the older handoff in the transcript, and the next compaction drops
         # handoff rows from its window as "already folded into _previous_summary". Publish it like a
-        # real summary so its anchors reach the next summarizer instead of the stale in-memory one.
-        self._previous_summary = _strip_lean_mechanical_sections(self._strip_summary_prefix(summary))
+        # real summary so its anchors reach the next summarizer instead of the stale in-memory one. The
+        # fallback already built the cumulative mechanical sections (``_augment_summary_lean``), so adopt
+        # them exactly like a real summary: otherwise the fallback epoch's anchors and user quotes are
+        # stripped here and never handed to the next epoch.
+        self._previous_summary = self._adopt_lean_mechanical_sections(self._strip_summary_prefix(summary))
         return summary
 
     def _assemble_tail(

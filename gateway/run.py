@@ -4176,7 +4176,7 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
 
 
 def _housekeeping_admission_payload_cap() -> None:
-    """Elide the oversized stored prompt of settled admissions whose session ended, one bounded batch per tick.
+    """Elide the oversized stored prompt of settled admissions whose session ended, one bounded batch per hourly run.
     The ledger row and its digest stay: only the prompt text is capped, and the full text remains in the transcript.
     Profile-scoped by its caller, like ``_housekeeping_state_db_maintenance``; no-op when nothing is oversized."""
     from persistence_assembly import open_persistence, profile_scope
@@ -4289,9 +4289,11 @@ def _start_gateway_housekeeping(
         # profile's own (get_hermes_home()/load_config_readonly() bind to the scope).
         (1, "Plugin update check", profile_scoped_chore(runner, _housekeeping_plugin_update_check)),
         (1, "Deferred FTS retry tick", _housekeeping_deferred_fts_retry),
-        # Bounded batch per tick per served profile (the scan is one indexed read; a write opens only when an
-        # oversized row is found).
-        (1, "Admission payload cap", profile_scoped_chore(runner, _housekeeping_admission_payload_cap)),
+        # Hourly at the default 60 s tick, one bounded batch per served profile: the scan is one indexed read,
+        # a write opens only when an oversized row is found, and no row is ever deleted. No seq watermark: a
+        # long-running session can end after a later session's seq was scanned, and a watermark would skip it.
+        # The ended-session join re-evaluates every run, so a session that ends later is caught by the next run.
+        (60, "Admission payload cap", profile_scoped_chore(runner, _housekeeping_admission_payload_cap)),
         (1, "gateway housekeeping memory trim", _housekeeping_memory_trim),
         (1, "MCP config reconcile", _mcp_config_reconciler(runner)),
         # Last: a real prune can hold this thread for a while; every other chore of the tick runs first.

@@ -119,6 +119,9 @@ class PreparedSummary(_Window):
     call_state: dict[str, Any] = field(default_factory=dict, compare=False)  # _SUMMARY_CALL_STATE after the pass
     telemetry: dict[str, Any] = field(default_factory=dict, compare=False)  # _SUMMARY_CALL_TELEMETRY of the pass
     waited: Optional[float] = field(default=None, compare=False)  # seconds the taking compaction waited on the pass
+    # The live compressor's ``_summary_success_seq`` when the pass started: a later adoption can tell whether a
+    # newer compaction advanced the carried mechanical sections while this pass was running.
+    base_seq: int = field(default=0, compare=False)
 
 
 class _PendingPass:
@@ -442,9 +445,13 @@ class PreparedCompaction:
             turns = worker._scan_window_handoffs(source, start, end, source[start:end]).turns_to_summarize
             from agent.memory_provider import spawn_context_thread
 
+            # Capture the live compaction generation: a newer compaction while this pass runs must not be
+            # overwritten by the pass's older carried mechanical sections at adoption.
+            base_seq = int(getattr(compressor, "_summary_success_seq", 0) or 0)
             # Profile and secret scope ride the contextvars into the pass.
             thread = spawn_context_thread(
-                self._run_pass, name="compaction-prepare", args=(worker, copy.deepcopy(turns), focus, token, origin),
+                self._run_pass, name="compaction-prepare",
+                args=(worker, copy.deepcopy(turns), focus, token, origin, base_seq),
             )
             thread.start()
             _record("pass_started", origin=origin)
@@ -462,6 +469,7 @@ class PreparedCompaction:
 
     def _run_pass(
         self, worker: Any, turns: list[dict[str, Any]], focus: Optional[str], token: _PendingPass, origin: str,
+        base_seq: int = 0,
     ) -> None:
         from agent.auxiliary_client import AuxiliaryExplicitCancellation, aux_interrupt_protection, aux_progress_hook
         from agent.local_prompt_progress import prompt_reading_hook
@@ -491,6 +499,7 @@ class PreparedCompaction:
                     summary, worker._previous_summary,
                     call_state={name: getattr(worker, name, None) for name in _SUMMARY_CALL_STATE},
                     telemetry={key: telemetry.get(key) for key in _SUMMARY_CALL_TELEMETRY},
+                    base_seq=base_seq,
                 )
                 logger.info("prepared compaction: pass completed session=%s window=%d-%d in %.1fs",
                             window.session_id, window.compress_start, window.compress_end, time.monotonic() - started)
@@ -542,11 +551,43 @@ def release_for_agent(agent: Any) -> None:
         prepared.discard("agent released", "agent_released")
 
 
+def _merge_carried_sections(live: dict[str, Any], passed: dict[str, Any]) -> dict[str, Any]:
+    """Union of the live carried mechanical sections and a prepared pass's, *live* first (it is the newer one).
+
+    The pass planned before the newer compaction, so its anchors and quotes follow the live ones; the shared
+    merge helpers dedupe and re-cap, and the result keeps the body-only shape ``_extract_lean_sections`` yields.
+    """
+    from agent.context_compressor import (
+        _LEAN_ANCHOR_HEADING, _LEAN_USER_MESSAGES_HEADING, _merge_anchor_sections, _merge_user_message_sections,
+        _section_body_for,
+    )
+
+    merged = dict(live or {})
+    for heading, merge in (
+        (_LEAN_ANCHOR_HEADING, _merge_anchor_sections),
+        (_LEAN_USER_MESSAGES_HEADING, _merge_user_message_sections),
+    ):
+        passed_section = (passed or {}).get(heading) or ""
+        if not passed_section:
+            continue
+        rendered = merge((live or {}).get(heading) or "", passed_section)
+        merged[heading] = _section_body_for(rendered, heading).strip("\n")
+    for heading, body in (passed or {}).items():
+        merged.setdefault(heading, body)
+    return merged
+
+
 def adopt(compressor: Any, prepared: PreparedSummary) -> None:
     """Leave the live compressor as the inline summary call would have: the summary is the iterative base,
-    failure state cleared, the pass's main-model fallback (if any) carried over, its call in the telemetry."""
+    failure state cleared, the pass's main-model fallback (if any) carried over, its call in the telemetry.
+
+    A compaction that ran while the pass was in flight is newer than it: the live carried mechanical sections
+    are merged with the pass's (live first) instead of being overwritten with the pass's older copy.
+    """
     state = getattr(compressor, "prepared_compaction", None)
     telemetry = getattr(compressor, "_active_compression_telemetry", None)
+    live_carried = dict(getattr(compressor, "_carried_lean_sections_state", None) or {})
+    live_seq = int(getattr(compressor, "_summary_success_seq", 0) or 0)
     if state is not None:
         with state._lock:
             if state._taken is prepared:
@@ -554,6 +595,8 @@ def adopt(compressor: Any, prepared: PreparedSummary) -> None:
             state.spliced_attempt_id = telemetry.get("attempt_id") if isinstance(telemetry, dict) else None
     compressor._record_summary_success(prepared.body)
     for name, value in prepared.call_state.items():
+        if name == "_carried_lean_sections_state" and live_carried and live_seq > prepared.base_seq:
+            value = _merge_carried_sections(live_carried, value or {})
         setattr(compressor, name, value)
     if isinstance(telemetry, dict):
         telemetry.update({key: value for key, value in prepared.telemetry.items() if value is not None})

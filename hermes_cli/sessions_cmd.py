@@ -1164,13 +1164,27 @@ def _cap_settled_admission_payloads(persistence) -> int:
 
 def _cmd_optimize_storage(args, *, persistence=None):
     admin, db_path = _store_admin(persistence)
-    if persistence is not None and not getattr(args, "dry_run", False):
-        _cap_settled_admission_payloads(persistence)
-    if admin is None or not admin.fts_optimize_available():
-        print("Search index is already on the compact layout — nothing to do.")
+    index_pending = admin is not None and admin.fts_optimize_available()
+    # Read-only probes only: nothing is written before the disk preflight and the confirmation.
+    cap_pending = bool(persistence is not None
+                       and persistence.maintenance.has_oversized_terminal_admissions())
+    if not index_pending and not cap_pending:
+        print("Search index is already on the compact layout and no oversized settled prompts remain — nothing to do.")
         return
-    before_bytes = os.path.getsize(db_path) if db_path.exists() else 0
+    before_bytes = os.path.getsize(db_path) if db_path is not None and db_path.exists() else 0
     before_mb = before_bytes / (1024 * 1024)
+    if not index_pending:
+        # Index work is already done, but the in-place prompt cap still has rows to elide. The cap mutates the
+        # store, so it too waits for consent.
+        location = db_path if db_path is not None else "the session store"
+        print(f"Settled-admission prompt cap for {location}\n  Current database size: {before_mb:.1f} MB")
+        if not getattr(args, "yes", False) and (refused := _confirm_or_exit_code("Proceed? [y/N] ")) is not None:
+            return refused
+        _cap_settled_admission_payloads(persistence)
+        if admin is not None:
+            _print_size_change(admin, db_path, before_mb, prefix="  ")
+        return
+    assert admin is not None  # index_pending is only true with a usable admin
     # Disk preflight: the new index is built before the old is torn down, and VACUUM needs a full
     # second copy — require headroom ≈ current file size.
     do_vacuum = not getattr(args, "no_vacuum", False)
@@ -1190,8 +1204,14 @@ def _cmd_optimize_storage(args, *, persistence=None):
     if before_mb > 500:
         print("  This may take a while on a large database. It runs in the foreground with progress below; "
               "safe to Ctrl-C and re-run (it resumes).")
+    if cap_pending:
+        print("  Oversized settled prompts will be capped in place first, and this run's VACUUM reclaims them.")
     if not getattr(args, "yes", False) and (refused := _confirm_or_exit_code("Proceed? [y/N] ")) is not None:
         return refused
+    # Only now, with consent given and the disk preflight passed, does anything write: the admission cap goes
+    # immediately before the index work so its freed pages are reclaimed by this run's VACUUM.
+    if cap_pending:
+        _cap_settled_admission_payloads(persistence)
     # optimize_fts_storage re-scans for holders itself (--force past one, or a writer that opens the
     # store mid-run) and paces while one is there; the progress line says so.
     progress = _OptimizeProgress()

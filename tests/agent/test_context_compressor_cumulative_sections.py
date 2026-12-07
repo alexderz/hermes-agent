@@ -17,8 +17,12 @@ from agent.context_compressor import (
     _LEAN_SESSION_LOG_HEADING,
     _LEAN_USER_MESSAGES_HEADING,
     _USER_MESSAGES_NOTE,
+    _column0_headings,
     _extract_lean_sections,
     _guard_summary_size,
+    _merge_anchor_sections,
+    _section_body_for,
+    _split_lean_sections,
     _summary_size_caps,
 )
 from agent.context_compressor import HISTORICAL_TASK_HEADING
@@ -234,8 +238,8 @@ def test_size_caps_scale_with_the_summary_budget():
     small_soft, small_hard = _summary_size_caps(2_000)
     large_soft, large_hard = _summary_size_caps(10_000)
     assert small_soft <= large_soft and small_hard <= large_hard
-    assert small_soft >= 96_000 and small_hard >= 160_000
-    assert large_soft == 120_000 and large_hard == 160_000
+    assert (small_soft, small_hard) == (36_000, 56_000)
+    assert (large_soft, large_hard) == (64_000, 92_000)
 
 
 def test_a_normal_summary_is_returned_untouched():
@@ -254,7 +258,7 @@ def test_the_guard_bounds_a_runaway_summary_and_keeps_the_protected_sections():
 
     guarded = _guard_summary_size(summary, 10_000)
 
-    assert len(guarded) <= 160_000
+    assert len(guarded) <= 92_000
     assert guarded.startswith(SUMMARY_PREFIX)
     # The machine-parsed task snapshot survives verbatim and still classifies as a handoff.
     assert _HISTORICAL_TASK_SECTION_RE.search(guarded) is not None
@@ -273,24 +277,24 @@ def test_the_guard_bounds_a_runaway_summary_and_keeps_the_protected_sections():
 
 
 def test_the_guard_trims_quoted_messages_before_history_when_that_is_enough():
-    soft, _hard = _summary_size_caps(10_000)
+    soft, hard = _summary_size_caps(10_000)
     summary = (
         "## Goal\nKeep the plan.\n\n"
         f"{_LEAN_USER_MESSAGES_HEADING}\n"
-        + "\n\n".join("> ask-" + str(n) + " " + "u" * 3_000 for n in range(40))
+        + "\n\n".join("> ask-" + str(n) + " " + "u" * 3_000 for n in range(20))
         + f"{_USER_MESSAGES_NOTE}\n\n"
-        f"{_LEAN_SESSION_LOG_HEADING}\n" + "\n".join(f"- line {n} " + "l" * 900 for n in range(30))
+        f"{_LEAN_SESSION_LOG_HEADING}\n" + "\n".join(f"- line {n} " + "l" * 900 for n in range(20))
         + f"\n\n{_LEAN_RECOVERY_HEADING}\nrecover with session_search."
     )
-    assert soft < len(summary) <= _hard
+    assert soft < len(summary) <= hard
 
     guarded = _guard_summary_size(summary, 10_000)
 
     # Trimming the quoted messages alone dropped it under the soft bound: the session log is untouched.
     assert len(guarded) <= soft
-    assert "- line 0 " in guarded and "- line 29" in guarded
+    assert "- line 0 " in guarded and "- line 19" in guarded
     quotes = _extract_lean_sections(guarded)[_LEAN_USER_MESSAGES_HEADING]
-    assert "ask-0 " in quotes and "ask-39 " not in quotes
+    assert "ask-0 " in quotes and "ask-19 " not in quotes
 
 
 def test_guard_never_corrupts_a_fenced_block_that_looks_like_a_section():
@@ -311,3 +315,246 @@ def test_the_guard_is_idempotent(budget):
     summary = _runaway_summary()
     once = _guard_summary_size(summary, budget)
     assert _guard_summary_size(once, budget) == once
+
+
+# ── Round-1 review regressions ──────────────────────────────────────────────
+
+def test_anchor_index_survives_epochs_with_an_over_budget_carried_files_line():
+    """A carried category larger than the whole budget used to end the render loop and return ""."""
+    compressor = _compressor()
+    # This carried files: line alone is far longer than the 7 KB anchor budget.
+    congested = ", ".join(f"legacy/pkg{n}/module_{n}.py" for n in range(400))
+    compressor._record_summary_success(
+        f"## Goal\nSeed.\n\n{_LEAN_ANCHOR_HEADING}\nfiles: {congested}{_ANCHOR_NOTE}")
+
+    def fake_summary(messages, _started):
+        return "## Goal\nBody.\n"
+
+    anchors = ""
+    with patch.object(compressor, "_call_summary_llm", side_effect=fake_summary):
+        for epoch in range(6):
+            paths = " ".join(f"src/epoch{epoch}/mod_{n}.py" for n in range(60))
+            summary = compressor._generate_summary(_turns(f"epoch {epoch} touched {paths}")) or ""
+            anchors = _section(summary, _LEAN_ANCHOR_HEADING)
+            assert anchors.strip(), f"anchor section vanished at epoch {epoch}"
+            assert f"src/epoch{epoch}/mod_0.py" in anchors
+            carried = compressor._carried_lean_sections().get(_LEAN_ANCHOR_HEADING, "")
+            assert f"src/epoch{epoch}/mod_0.py" in carried
+
+    # Newest epoch kept, oldest rotated out, and the section stays bounded.
+    assert "src/epoch0/mod_0.py" not in anchors
+    files_line = next(line for line in anchors.splitlines() if line.startswith("files: "))
+    assert len(files_line.split(", ")) <= 80
+    assert len(anchors.split("\n", 1)[1].split(_ANCHOR_NOTE)[0]) <= 7_000
+
+
+def test_anchor_merge_caps_each_carried_category_at_its_pattern_cap():
+    fresh = (f"\n\n{_LEAN_ANCHOR_HEADING}\nfiles: "
+             + ", ".join(f"fresh/f{n}.py" for n in range(10)) + _ANCHOR_NOTE)
+    carried = (f"\n\n{_LEAN_ANCHOR_HEADING}\nfiles: "
+               + ", ".join(f"old/f{n}.py" for n in range(500)) + _ANCHOR_NOTE)
+
+    rendered = _merge_anchor_sections(fresh, carried)
+    body = _section_body_for(rendered, _LEAN_ANCHOR_HEADING)
+    files_line = next(line for line in body.splitlines() if line.startswith("files: "))
+
+    assert len(files_line.split(", ")) == 80
+    assert "fresh/f0.py" in files_line and "old/f0.py" in files_line
+
+
+def test_tilde_fenced_fake_headings_are_never_structure():
+    compressor = _compressor()
+    fenced = (
+        "## Goal\nReal body.\n\n"
+        "~~~markdown\n"
+        f"{_LEAN_ANCHOR_HEADING}\nPRs/issues: #999\n"
+        "```\n"
+        f"{_LEAN_ANCHOR_HEADING}\nPRs/issues: #998\n"
+        "~~~\n\n"
+        f"{_LEAN_ANCHOR_HEADING}\nPRs/issues: #111{_ANCHOR_NOTE}"
+    )
+    stripped = compressor._adopt_lean_mechanical_sections(fenced)
+
+    carried = compressor._carried_lean_sections().get(_LEAN_ANCHOR_HEADING, "")
+    assert "#111" in carried
+    assert "#999" not in carried and "#998" not in carried
+    # Both fenced copies stay in the prose; a backtick run inside the tilde fence never closes it.
+    assert "#999" in stripped and "#998" in stripped
+    assert "\nPRs/issues: #111" not in stripped
+
+
+def test_a_tilde_fenced_heading_is_not_a_column0_heading():
+    heading = f"~~~\n{_LEAN_ANCHOR_HEADING}\n~~~"
+    assert _LEAN_ANCHOR_HEADING not in _column0_headings(heading)
+    # The same heading outside the fence is.
+    assert _LEAN_ANCHOR_HEADING in _column0_headings(f"{_LEAN_ANCHOR_HEADING}\nPRs/issues: #1")
+    # A backtick fence does not close a tilde fence, so the heading between them stays code.
+    mixed = f"~~~\n{_LEAN_ANCHOR_HEADING}\n```\n## Still Fenced\n"
+    assert "## Still Fenced" not in _column0_headings(mixed)
+
+
+def test_user_quotes_sharing_a_long_prefix_are_not_collapsed():
+    compressor = _compressor()
+    prefix = "please update the parser " + "and keep the old behaviour " * 10  # well past 200 chars
+    first = prefix + "then run the linter"
+    second = prefix + "then run the tests"
+    compressor._record_summary_success(
+        f"## Goal\nFirst.\n\n{_LEAN_USER_MESSAGES_HEADING}\n> {first}{_USER_MESSAGES_NOTE}")
+
+    merged = compressor._augment_summary_lean("## Goal\nSecond.\n", _turns(second))
+
+    quotes = _section(merged, _LEAN_USER_MESSAGES_HEADING)
+    assert "then run the tests" in quotes
+    assert "then run the linter" in quotes
+
+
+def _critical_context_summary(body: str) -> str:
+    return (
+        f"{SUMMARY_PREFIX}\n{HISTORICAL_TASK_HEADING}\nKeep the snapshot.\n\n"
+        f"## Critical Context\n{body}\n\n"
+        f"{_LEAN_RECOVERY_HEADING}\nrecover with session_search."
+    )
+
+
+def test_the_guard_squeezes_critical_context_and_keeps_the_protected_sections():
+    body = "\n".join(f"- critical line {n} " + "c" * 1_000 for n in range(120))
+    summary = _critical_context_summary(body)
+    hard = _summary_size_caps(10_000)[1]
+    assert len(summary) > hard
+
+    guarded = _guard_summary_size(summary, 10_000)
+
+    assert len(guarded) <= hard
+    assert guarded.startswith(SUMMARY_PREFIX)
+    assert _HISTORICAL_TASK_SECTION_RE.search(guarded) is not None
+    assert "Keep the snapshot." in guarded
+    assert ContextCompressor.classify_summary_content(guarded) is not None
+    assert _LEAN_RECOVERY_HEADING in guarded and "session_search" in guarded
+    # Head and tail survive the squeeze, and the elided middle is marked.
+    assert "critical line 0" in guarded and "critical line 119" in guarded
+    assert "character(s) elided by the summary size guard" in guarded
+    assert _guard_summary_size(guarded, 10_000) == guarded
+
+
+def test_the_guard_squeezes_a_single_very_long_line():
+    summary = _critical_context_summary("z" * 200_000)
+    hard = _summary_size_caps(10_000)[1]
+
+    guarded = _guard_summary_size(summary, 10_000)
+
+    assert len(guarded) <= hard
+    assert "character(s) elided by the summary size guard" in guarded
+    assert guarded.startswith(SUMMARY_PREFIX)
+    assert _HISTORICAL_TASK_SECTION_RE.search(guarded) is not None
+    assert _LEAN_RECOVERY_HEADING in guarded
+    assert _guard_summary_size(guarded, 10_000) == guarded
+
+
+def test_the_guard_keeps_the_legacy_task_snapshot_heading():
+    summary = (
+        f"{SUMMARY_PREFIX}\n## Active Task\nUser asked: keep me.\n\n"
+        "## Critical Context\n" + "\n".join(f"- c{n} " + "c" * 900 for n in range(120))
+        + f"\n\n{_LEAN_RECOVERY_HEADING}\nrecover."
+    )
+    assert len(summary) > _summary_size_caps(10_000)[1]
+
+    guarded = _guard_summary_size(summary, 10_000)
+
+    assert "## Active Task" in guarded and "keep me." in guarded
+    assert _HISTORICAL_TASK_SECTION_RE.search(guarded) is not None
+    assert len(guarded) <= _summary_size_caps(10_000)[1]
+
+
+def test_history_headings_match_case_and_qualifier_variants():
+    soft, hard = _summary_size_caps(10_000)
+    summary = (
+        "## Goal\nKeep.\n\n"
+        "## detailed session log\n"
+        + "\n".join(f"- old {n} " + "l" * 900 for n in range(45))
+        + "\n\n## completed actions (oldest first)\n"
+        + "\n".join(f"{n}. done {n} " + "a" * 900 for n in range(30))
+        + f"\n\n{_LEAN_RECOVERY_HEADING}\nrecover with session_search."
+    )
+    assert soft < len(summary) <= hard
+
+    guarded = _guard_summary_size(summary, 10_000)
+
+    assert len(guarded) <= soft
+    assert "- old 44" in guarded and "- old 0 " not in guarded
+    assert "29. done 29" in guarded
+
+
+def test_the_completed_actions_variant_is_trimmed_even_when_the_log_is_short():
+    soft, _hard = _summary_size_caps(2_000)
+    summary = (
+        "## Goal\nKeep.\n\n"
+        "## detailed session log\n- one line\n\n"
+        "## Completed Actions (oldest first)\n"
+        + "\n".join(f"{n}. action {n} " + "a" * 900 for n in range(70))
+        + f"\n\n{_LEAN_RECOVERY_HEADING}\nrecover."
+    )
+    assert len(summary) > soft
+
+    guarded = _guard_summary_size(summary, 2_000)
+
+    assert len(guarded) <= soft
+    assert "69. action 69" in guarded and "0. action 0 " not in guarded
+
+
+def test_the_10k_budget_trims_100kb_to_hard_80kb_to_soft_and_keeps_30kb():
+    soft, hard = _summary_size_caps(10_000)
+    assert (soft, hard) == (64_000, 92_000)
+
+    # 100 KB: over the hard bound, squeezed by the catch-all on its ## Critical Context body.
+    big = _critical_context_summary("\n".join(f"- line {n} " + "b" * 900 for n in range(110)))
+    assert len(big) > hard
+    assert len(_guard_summary_size(big, 10_000)) <= hard
+
+    # 80 KB: between soft and hard, trimmed by the soft-stage history trimmer.
+    medium = (
+        f"{SUMMARY_PREFIX}\n{HISTORICAL_TASK_HEADING}\nKeep.\n\n"
+        f"{_LEAN_SESSION_LOG_HEADING}\n" + "\n".join(f"- log {n} " + "l" * 900 for n in range(80))
+        + f"\n\n{_LEAN_RECOVERY_HEADING}\nrecover."
+    )
+    assert soft < len(medium) <= hard
+    trimmed = _guard_summary_size(medium, 10_000)
+    assert len(trimmed) <= soft
+    assert "- log 79" in trimmed
+
+    # A normal 30 KB summary is byte-identical.
+    normal = "## Goal\n" + "n" * 30_000
+    assert _guard_summary_size(normal, 10_000) == normal
+
+
+def test_the_deterministic_fallback_carries_its_anchors_into_the_next_epoch():
+    compressor = _compressor()
+
+    compressor._fallback_summary_for_window(
+        {}, _turns("please fix #451 in src/fallback_target.py"), 4, feasibility_skip=True)
+
+    carried = compressor._carried_lean_sections()
+    assert "#451" in carried.get(_LEAN_ANCHOR_HEADING, "")
+    assert "src/fallback_target.py" in carried.get(_LEAN_ANCHOR_HEADING, "")
+    assert "fix #451" in carried.get(_LEAN_USER_MESSAGES_HEADING, "")
+    # The next epoch's summary still carries the fallback epoch's anchor.
+    merged = compressor._augment_summary_lean("## Goal\nNext.\n", _turns("next ask"))
+    assert "#451" in _section(merged, _LEAN_ANCHOR_HEADING)
+
+
+def test_adopting_a_prepared_pass_merges_newer_carried_sections():
+    from agent.prepared_compaction import PreparedSummary, adopt
+
+    compressor = _compressor()
+    pass_state = f"PRs/issues: #222{_ANCHOR_NOTE}"
+    prepared = PreparedSummary(
+        "sess-cumulative", 0, 1, (), f"{SUMMARY_PREFIX}\nPrepared.", "Prepared.",
+        call_state={"_carried_lean_sections_state": {_LEAN_ANCHOR_HEADING: pass_state}}, base_seq=0)
+    # A newer compaction finished while the pass was in flight: it carries #333.
+    compressor._record_summary_success(
+        f"## Goal\nNewer.\n\n{_LEAN_ANCHOR_HEADING}\nPRs/issues: #333{_ANCHOR_NOTE}")
+
+    adopt(compressor, prepared)
+
+    carried = compressor._carried_lean_sections()[_LEAN_ANCHOR_HEADING]
+    assert "#333" in carried and "#222" in carried
+    assert carried.index("#333") < carried.index("#222")

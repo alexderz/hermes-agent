@@ -162,6 +162,21 @@ def test_a_capped_row_still_matches_its_exact_retry(store):
     assert store.admissions.find(principal_id="uid:960", session_id="s-ended", request_id="req-a-retry") is not None
 
 
+def test_ineligible_rows_do_not_starve_an_eligible_row_behind_them(store):
+    """A bounded batch of oversized rows that can never be elided must not hide the eligible rows behind them."""
+    _session(store, "s-ended")
+    for n in range(120):
+        _admission(store, "s-ended", f"a-busy-{n}", {"text": PROMPT, "surface_v1": {"ui": "cli"}})
+    _admission(store, "s-ended", "a-eligible", {"text": PROMPT})
+    eligible_before = _row(store, "a-eligible")[5]
+    busy_before = _row(store, "a-busy-0")[5]
+
+    assert store.maintenance.cap_oversized_terminal_admissions(limit=100) == 1
+
+    assert _row(store, "a-eligible")[5] != eligible_before
+    assert _row(store, "a-busy-0")[5] == busy_before
+
+
 def test_the_batch_is_bounded_and_drains(store):
     _session(store, "s-ended")
     for n in range(3):
