@@ -76,6 +76,14 @@ def test_compress_uses_the_agent_init_defaults_when_the_keys_are_absent() -> Non
     captured: dict = {}
     _run_prepare({}, captured)
 
+    assert captured['tiered_summary'] is True
+    assert captured['tail_mode'] == 'lean'
+
+
+def test_compress_honors_an_explicit_tiered_summary_opt_out() -> None:
+    captured: dict = {}
+    _run_prepare({'tiered_summary': False}, captured)
+
     assert captured['tiered_summary'] is False
     assert captured['tail_mode'] == 'lean'
 

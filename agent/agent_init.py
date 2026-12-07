@@ -1442,8 +1442,9 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         codex_responses_compact_threshold=compact_threshold,
         idle_compact_after_seconds=idle_compact_after_seconds,
         prepare_ahead=is_truthy_value(cfg.get("prepare_ahead"), default=False),
-        # Opt-in 3-tier summary layout (rewritten working state + dated milestone ledger + retrieval map).
-        tiered_summary=is_truthy_value(cfg.get("tiered_summary"), default=False),
+        # 3-tier summary layout (rewritten working state + dated milestone ledger + retrieval map).
+        # On by default; an explicit `compression.tiered_summary: false` opts back into the flat template.
+        tiered_summary=is_truthy_value(cfg.get("tiered_summary"), default=True),
     )
 
 

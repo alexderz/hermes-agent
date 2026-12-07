@@ -116,16 +116,18 @@ def _run(compressor: ContextCompressor, turns, reply: str, *, seen: list | None 
         return compressor._generate_summary(turns) or ""
 
 
-# ── flag off: byte-identical flat behaviour ─────────────────────────────────
+# ── flag off: the flat summary template ─────────────────────────────────────
 
 
-def test_default_flag_is_off_and_reaches_the_compressor() -> None:
+def test_config_default_is_on_while_a_direct_constructor_stays_flat() -> None:
+    """The shipped config enables the tiered layout; a bare unit-test constructor keeps ``False``."""
     from hermes_cli.config import DEFAULT_CONFIG
 
-    assert DEFAULT_CONFIG["compression"]["tiered_summary"] is False
-    default_compressor = _compressor(tiered=False)
-    assert default_compressor.tiered_summary is False
-    assert default_compressor._tiered_active() is False
+    assert DEFAULT_CONFIG["compression"]["tiered_summary"] is True
+    with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
+        bare = ContextCompressor(model="test/model", quiet_mode=True)
+    assert bare.tiered_summary is False
+    assert bare._tiered_active() is False
     assert _compressor(tiered=True).tiered_summary is True
 
 
@@ -173,19 +175,11 @@ def test_flag_off_ignores_the_milestone_helpers_entirely() -> None:
 # ── config plumbing ─────────────────────────────────────────────────────────
 
 
-def test_config_flag_reaches_the_compressor_through_the_loader() -> None:
+def _engine_kwargs(agent, cfg):
+    """Parse ``cfg`` and build a context engine, returning the compressor kwargs and the settings."""
     from agent.agent_init import _build_context_engine, _parse_compression_config
 
-    agent = SimpleNamespace(
-        model="m", provider="openrouter", api_mode="chat_completions", quiet_mode=True,
-        base_url="", api_key="", session_id="s", context_compressor=None, max_tokens=None,
-    )
-    assert _parse_compression_config(agent, {"compression": {}}).tiered_summary is False
-
-    cfg = {"compression": {"tiered_summary": True}}
     settings = _parse_compression_config(agent, cfg)
-    assert settings.tiered_summary is True
-
     captured: dict = {}
 
     class _Recorder:
@@ -198,8 +192,38 @@ def test_config_flag_reaches_the_compressor_through_the_loader() -> None:
 
     with patch("agent.agent_init.ContextCompressor", _Recorder):
         _build_context_engine(agent, cfg, settings, [], None, None, None)
+    return captured, settings
 
+
+def _agent():
+    return SimpleNamespace(
+        model="m", provider="openrouter", api_mode="chat_completions", quiet_mode=True,
+        base_url="", api_key="", session_id="s", context_compressor=None, max_tokens=None,
+    )
+
+
+def test_config_flag_reaches_the_compressor_through_the_loader() -> None:
+    """An omitted key is on; an explicit ``true`` is on; the parsed settings and the constructor agree."""
+    from agent.agent_init import _parse_compression_config
+
+    assert _parse_compression_config(_agent(), {"compression": {}}).tiered_summary is True
+
+    cfg = {"compression": {"tiered_summary": True}}
+    captured, settings = _engine_kwargs(_agent(), cfg)
+
+    assert settings.tiered_summary is True
     assert captured["tiered_summary"] is True
+    assert captured["tail_mode"] == "lean"
+
+
+@pytest.mark.parametrize("opt_out", [False, "false", "off", "no", "0", 0])
+def test_explicit_false_opts_out_of_the_tiered_layout(opt_out) -> None:
+    """``compression.tiered_summary: false`` (or any falsy spelling) keeps the flat template."""
+    cfg = {"compression": {"tiered_summary": opt_out}}
+    captured, settings = _engine_kwargs(_agent(), cfg)
+
+    assert settings.tiered_summary is False
+    assert captured["tiered_summary"] is False
     assert captured["tail_mode"] == "lean"
 
 

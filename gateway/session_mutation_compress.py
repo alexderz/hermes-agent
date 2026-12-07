@@ -95,9 +95,9 @@ async def prepare_compress(authority, live, payload, prepared):
                 min_tail_user_messages=max(1, _parse_config_int(options.get('min_tail_user_messages', 1), 1)),
                 # Same keys, defaults and parsing agent init applies to the resident compressor: without them a
                 # manual /compress silently produced the flat layout (and the legacy tail) for a session that
-                # runs the 3-tier summary.
+                # runs the 3-tier summary. Default matches agent init: tiered unless explicitly opted out.
                 tail_mode=str(options.get('tail_mode', 'lean')).strip().lower(),
-                tiered_summary=is_truthy_value(options.get('tiered_summary'), default=False),
+                tiered_summary=is_truthy_value(options.get('tiered_summary'), default=True),
                 custom_providers=config.get('custom_providers'))
             compressed = compressor.compress(json.loads(json.dumps(head)), force=True,
                                                focus_topic=request.focus_topic, memory_context=memory_context)
