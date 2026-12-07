@@ -681,6 +681,10 @@ DEFAULT_CONFIG = {
         "idle_compact_after_seconds": 0,
         # Opt-in: write the next summary in the background near the trigger; compaction uses (or waits for) it if it still covers the same messages.
         "prepare_ahead": False,
+        # Opt-in: 3-tier summary (rewritten Working State + code-managed dated Milestone Ledger + the cumulative
+        # retrieval map). Rewrites instead of appending, so long sessions stop growing 2-13 KB per compaction.
+        # Off keeps the flat summary byte-identical.
+        "tiered_summary": False,
     },
     # Anthropic prompt caching (Claude via OpenRouter or native API). cache_ttl: "auto" (default) | "5m" | "1h"
     # (auto = 1h for human-paced sessions — cli/tui/desktop/messaging — and 5m for subagent, cron,

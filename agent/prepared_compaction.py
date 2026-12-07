@@ -558,8 +558,9 @@ def _merge_carried_sections(live: dict[str, Any], passed: dict[str, Any]) -> dic
     merge helpers dedupe and re-cap, and the result keeps the body-only shape ``_extract_lean_sections`` yields.
     """
     from agent.context_compressor import (
-        _LEAN_ANCHOR_HEADING, _LEAN_USER_MESSAGES_HEADING, _merge_anchor_sections, _merge_user_message_sections,
-        _section_body_for,
+        _LEAN_ANCHOR_HEADING, _LEAN_USER_MESSAGES_HEADING, _TIERED_MILESTONE_HEADING,
+        _cap_milestone_lines, _merge_anchor_sections, _merge_milestone_lines, _merge_user_message_sections,
+        _milestone_lines, _render_milestone_section, _section_body_for,
     )
 
     merged = dict(live or {})
@@ -572,6 +573,15 @@ def _merge_carried_sections(live: dict[str, Any], passed: dict[str, Any]) -> dic
             continue
         rendered = merge((live or {}).get(heading) or "", passed_section)
         merged[heading] = _section_body_for(rendered, heading).strip("\n")
+    # The Milestone Ledger is chronological, so the pass's entries (planned before the newer compaction)
+    # come first and the live entries follow; duplicates collapse on the shared identity key.
+    passed_ledger = (passed or {}).get(_TIERED_MILESTONE_HEADING) or ""
+    if passed_ledger:
+        lines = _cap_milestone_lines(_merge_milestone_lines(
+            _milestone_lines(passed_ledger), _milestone_lines((live or {}).get(_TIERED_MILESTONE_HEADING) or ""),
+        ))
+        merged[_TIERED_MILESTONE_HEADING] = _section_body_for(
+            _render_milestone_section(lines), _TIERED_MILESTONE_HEADING).strip("\n")
     for heading, body in (passed or {}).items():
         merged.setdefault(heading, body)
     return merged

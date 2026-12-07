@@ -10,7 +10,7 @@ import sqlite3
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from agent.image_eviction_policy import images_all_within_many_image_limit, latched_retire_count, outbound_image_retire_count, outbound_retired_image_ids
 from agent.compression_marker import (
@@ -965,6 +965,32 @@ _LEAN_MECHANICAL_HEADINGS = frozenset({
     _LEAN_RECOVERY_HEADING,
 })
 _LEAN_ANCHOR_BUDGET_CHARS = 7_000
+
+# ── tiered summary (``compression.tiered_summary``) ──────────────────────────
+# One stored summary row, three tiers: an LLM-authored Working State that is REWRITTEN every compaction
+# (never appended to), a code-managed append-only Milestone Ledger of dated one-line entries, and the
+# cumulative retrieval map. Only the ledger is new state; every heading below is added by the compressor,
+# so the summarizer can never echo or drop it. Off by default: with the flag unset, every function here is
+# bypassed and the stored summary is byte-identical to the flat layout.
+_TIERED_MILESTONE_HEADING = "## Milestone Ledger"
+_TIERED_NEW_MILESTONES_HEADING = "## New Milestones"
+# Headings a model may use for the block it emits; the code owns the canonical one.
+_TIERED_MILESTONE_HEADING_KEYS = frozenset({"## new milestones", "## milestone ledger", "## milestones"})
+# Ledger budget: characters and lines both bound it, newest entries kept.
+_TIERED_LEDGER_MAX_CHARS = 12_000
+_TIERED_LEDGER_MAX_LINES = 150
+# Read-only continuity tail handed to the summarizer (a delimited reminder, never a copy to re-emit).
+_TIERED_LEDGER_TAIL_LINES = 10
+# The size guard never empties the ledger: the newest entries survive every trim.
+_TIERED_LEDGER_FLOOR_LINES = 20
+# Tighter post-call bounds for the tiered layout (the flat layout keeps its budget-derived caps).
+_TIERED_SOFT_CHARS = 28_000
+_TIERED_HARD_CHARS = 38_000
+# Prompt-side target for the LLM-authored Working State; the ledger and retrieval map are appended after.
+_TIERED_WORKING_STATE_TARGET_CHARS = 6_000
+_MILESTONE_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\b")
+_MILESTONE_BULLET_RE = re.compile(r"^\s*[-*]\s+")
+
 # Closing note of the anchor section; shared with the cumulative merge so re-rendering never drifts.
 _ANCHOR_NOTE = (
     "\n(Exact identifiers from the compacted region — use these verbatim, "
@@ -1026,14 +1052,17 @@ def _column0_headings(summary: str) -> set[str]:
     return found
 
 
-def _strip_lean_mechanical_sections(summary: str) -> str:
+def _strip_lean_mechanical_sections(summary: str, extra_headings: Iterable[str] = ()) -> str:
     """Drop lean mechanical sections so the next compaction does not see them.
 
     A section starts at a column-0 ``## `` heading (not inside a fence) that is
     one of the three mechanical headings, and ends at the next such heading or
     the end of the text. Prose headings, inline mentions, and fenced copies are kept.
+    *extra_headings* adds tiered-only headings (the code-managed Milestone Ledger) without changing the
+    default set, so a compressor with the flag off sees exactly the sections it always did.
     """
-    if not summary or not any(heading in summary for heading in _LEAN_MECHANICAL_HEADINGS):
+    headings = _LEAN_MECHANICAL_HEADINGS | frozenset(extra_headings) if extra_headings else _LEAN_MECHANICAL_HEADINGS
+    if not summary or not any(heading in summary for heading in headings):
         return summary
     kept: list[str] = []
     skipping = False
@@ -1047,7 +1076,7 @@ def _strip_lean_mechanical_sections(summary: str) -> str:
                 kept.append(line)
             continue
         if not open_fence and body.startswith("## "):
-            if body.strip() in _LEAN_MECHANICAL_HEADINGS:
+            if body.strip() in headings:
                 skipping = True
                 continue
             skipping = False
@@ -1119,14 +1148,126 @@ def _block_heading_body(block: str) -> tuple[str, str]:
     return (heading.strip() if heading.startswith("## ") else ""), body
 
 
-def _extract_lean_sections(summary: str) -> dict[str, str]:
-    """The body of each mechanical section *summary* carries, keyed by heading (first occurrence wins)."""
+def _extract_lean_sections(summary: str, extra_headings: Iterable[str] = ()) -> dict[str, str]:
+    """The body of each mechanical section *summary* carries, keyed by heading (first occurrence wins).
+
+    *extra_headings* lets a tiered compressor carry the code-managed Milestone Ledger alongside the three
+    fixed mechanical sections; with the flag off the default set is unchanged.
+    """
+    headings = _LEAN_MECHANICAL_HEADINGS | frozenset(extra_headings) if extra_headings else _LEAN_MECHANICAL_HEADINGS
     found: dict[str, str] = {}
     for block in _split_lean_sections(summary):
         heading, body = _block_heading_body(block)
-        if heading in _LEAN_MECHANICAL_HEADINGS and heading not in found:
+        if heading in headings and heading not in found:
             found[heading] = body
     return found
+
+
+# ── Milestone Ledger (tiered summary) ────────────────────────────────────────
+# The LLM emits only the entries for the newly compacted turns; the compressor owns the full ledger. Every
+# helper below is pure, so a merge is reproducible from the same two inputs and a test can pin it exactly.
+
+
+def _milestone_line(text: str) -> str:
+    """*text* as one canonical ledger bullet (``- ...``), or ``""`` for a non-entry line."""
+    line = " ".join((text or "").split())
+    if not line or not _MILESTONE_BULLET_RE.match(line):
+        return ""
+    return "- " + _MILESTONE_BULLET_RE.sub("", line).strip()
+
+
+def _milestone_lines(body: str) -> list[str]:
+    """The ledger entries of a section body, in file order (oldest first), canonically bulleted."""
+    lines: list[str] = []
+    for raw in (body or "").splitlines():
+        line = _milestone_line(raw)
+        if line and line != "-":
+            lines.append(line)
+    return lines
+
+
+def _milestone_identity(line: str) -> str:
+    """A ledger entry's identity: whitespace-collapsed, case-folded, bullet dropped."""
+    return " ".join(_MILESTONE_BULLET_RE.sub("", line or "").split()).casefold()
+
+
+def _milestone_key(line: str) -> tuple[str, str]:
+    """``(date, first eight words)`` of an entry: the identity that survives a rewording of the tail.
+
+    A repeated bullet whose outcome gained an anchor suffix is the same milestone, not a new one, so the
+    full-line check alone would let it accumulate every epoch. The trailing ``[anchors]`` group is dropped
+    before the word split: it is the part a re-emission most often edits.
+    """
+    text = " ".join(_MILESTONE_BULLET_RE.sub("", line or "").split())
+    match = _MILESTONE_DATE_RE.match(text)
+    date = match.group(1) if match else ""
+    words = text.split()
+    if match:
+        words = words[1:]
+    words = re.sub(r"\s*\[[^\]]*\]\s*$", "", " ".join(words)).split()
+    return date, " ".join(words[:8]).casefold()
+
+
+def _merge_milestone_lines(prior: list[str], fresh: list[str]) -> list[str]:
+    """*prior* + *fresh* deduped on both the normalized full line and the ``(date, first-8-words)`` key.
+
+    Order is chronological: the carried ledger is older, so it comes first. An entry that repeats an earlier
+    date+opening is dropped, which keeps a model that re-emits the summary's own ledger from doubling it.
+    """
+    merged: list[str] = []
+    seen_lines: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
+    for line in (*prior, *fresh):
+        identity = _milestone_identity(line)
+        key = _milestone_key(line)
+        if not identity or identity in seen_lines or key in seen_keys:
+            continue
+        seen_lines.add(identity)
+        seen_keys.add(key)
+        merged.append(line)
+    return merged
+
+
+def _cap_milestone_lines(
+    lines: list[str], max_chars: int = _TIERED_LEDGER_MAX_CHARS, max_lines: int = _TIERED_LEDGER_MAX_LINES,
+) -> list[str]:
+    """*lines* trimmed oldest-first until it fits *max_chars* and *max_lines*; the newest always survive.
+
+    A single oversized entry is truncated rather than dropped: the cap is a hard budget, and losing the
+    newest milestone entirely would defeat the ledger's purpose.
+    """
+    kept = [line for line in lines if line]
+    while kept and (len(kept) > max_lines or len("\n".join(kept)) > max_chars):
+        if len(kept) == 1:
+            kept = [kept[0][:max_chars]] if max_chars > 0 else []
+            break
+        kept.pop(0)
+    return kept
+
+
+def _render_milestone_section(lines: list[str]) -> str:
+    """A complete ``## Milestone Ledger`` section (leading blank line), or ``""`` when empty."""
+    kept = [line for line in lines if line]
+    if not kept:
+        return ""
+    return "\n\n" + _TIERED_MILESTONE_HEADING + "\n" + "\n".join(kept)
+
+
+def _split_milestone_section(summary: str) -> tuple[str, list[str]]:
+    """``(summary without its emitted milestone block, the entries it carried)`` — fence-aware.
+
+    The model is asked for ``## New Milestones`` but may answer with ``## Milestone Ledger`` or
+    ``## Milestones``; all three are the same block. A fenced copy is prose, never structure.
+    """
+    kept: list[str] = []
+    lines: list[str] = []
+    for block in _split_lean_sections(summary or ""):
+        heading, body = _block_heading_body(block)
+        if heading and _summary_heading_key(heading) in _TIERED_MILESTONE_HEADING_KEYS:
+            lines.extend(_milestone_lines(body))
+            continue
+        kept.append(block)
+    return "".join(kept), lines
 
 
 def _anchor_entries(section_body: str) -> dict[str, list[str]]:
@@ -1337,8 +1478,14 @@ def _heading_key_is(key: str):
     return lambda heading: bool(heading) and _summary_heading_key(heading) == key
 
 
-def _summary_size_caps(summary_budget: int) -> tuple[int, int]:
-    """``(soft, hard)`` character bounds for a summary whose LLM body was asked to fit *summary_budget* tokens."""
+def _summary_size_caps(summary_budget: int, *, tiered: bool = False) -> tuple[int, int]:
+    """``(soft, hard)`` character bounds for a summary whose LLM body was asked to fit *summary_budget* tokens.
+
+    The tiered layout carries fixed section budgets (a <=6 KB working state, a <=12 KB ledger, the retrieval
+    map), so its bounds are fixed too instead of scaling with a summary budget the model never respected.
+    """
+    if tiered:
+        return _TIERED_SOFT_CHARS, _TIERED_HARD_CHARS
     budget_chars = max(0, int(summary_budget or 0)) * _CHARS_PER_TOKEN
     soft = max(_SUMMARY_SIZE_SOFT_FLOOR_CHARS, budget_chars + _SUMMARY_MECHANICAL_ALLOWANCE_CHARS)
     hard = max(_SUMMARY_SIZE_HARD_FLOOR_CHARS,
@@ -1418,6 +1565,45 @@ def _trim_history_block(block: str, excess: int, floor: int, *, keep_at_least_on
     return _keep_block_trailer(block, heading + "\n\n" + (_GUARD_MARKER.format(count=dropped) if dropped else "") + "".join(kept))
 
 
+def _clip_milestone(line: str, limit: int) -> str:
+    """*line* shortened to *limit* characters while keeping its ``- `` bullet (the ledger's structure)."""
+    if len(line) <= limit:
+        return line
+    body = line.removeprefix("- ")
+    return "- " + body[: max(1, limit - 3)].rstrip() + "…"
+
+
+def _trim_milestone_lines(block: str, excess: int, floor_lines: int, *, keep_at_least_one: bool = True) -> str:
+    """*block* keeping only its newest ledger entries, until *excess* is covered or *floor_lines* reached.
+
+    The ledger is append-only and oldest-first, so the tail is the newest history. Entries are dropped from
+    the front; if a floor is reached while the section is still oversized (one runaway bullet), the kept
+    entries are shortened in place instead — the newest milestone never disappears.
+    """
+    heading, body = _block_heading_body(block)
+    lines = _milestone_lines(body)
+    if not lines:
+        return block
+    floor = int(floor_lines or 0)
+    if keep_at_least_one:
+        floor = max(1, floor)
+    floor = min(floor, len(lines))
+    marker_allowance = len(_GUARD_MARKER.format(count=len(lines)))
+    target = max(0, len(body) - max(0, excess) - marker_allowance)
+    kept = list(lines)
+    while len(kept) > floor and len("\n".join(kept)) > target:
+        kept.pop(0)
+    if kept and target > 0 and len("\n".join(kept)) > target:
+        # A floor of meaningful entries outranks the byte target: shorten each entry, never drop the bullet.
+        per_line = max(200, target // max(1, len(kept)))
+        kept = [_clip_milestone(line, per_line) for line in kept]
+    if not kept:
+        return ""
+    dropped = len(lines) - len(kept)
+    note = _GUARD_MARKER.format(count=dropped) if dropped else ""
+    return _keep_block_trailer(block, heading + "\n" + note + "\n".join(kept))
+
+
 def _trim_flood_body(body: str, target: int) -> str:
     """*body* cut to about *target* characters, keeping its head and tail and marking the elided middle.
 
@@ -1446,7 +1632,7 @@ def _trim_flood_body(body: str, target: int) -> str:
     return out if len(out) <= target else out[:target]
 
 
-def _catchall_body(block: str) -> str:
+def _catchall_body(block: str, protected: frozenset[str] = _SUMMARY_PROTECTED_HEADINGS) -> str:
     """The trimmable body of *block*: ``""`` for a protected heading or an empty block.
 
     A heading-less block has no heading line to split off — its first line is content, so the whole block is
@@ -1455,14 +1641,16 @@ def _catchall_body(block: str) -> str:
     """
     block = block.removeprefix(SUMMARY_PREFIX)
     heading, body = _block_heading_body(block)
-    if heading in _SUMMARY_PROTECTED_HEADINGS:
+    if heading in protected:
         return ""
     if not heading:
         body = block
     return body if body.strip() else ""
 
 
-def _trim_catchall_block(block: str, excess: int) -> str:
+def _trim_catchall_block(
+    block: str, excess: int, protected: frozenset[str] = _SUMMARY_PROTECTED_HEADINGS,
+) -> str:
     """*block* with *excess* characters removed from its non-protected body, head and tail kept.
 
     The ``SUMMARY_PREFIX`` preamble is kept verbatim and only the prose after it is trimmed; a heading rides
@@ -1473,9 +1661,9 @@ def _trim_catchall_block(block: str, excess: int) -> str:
         return block
     if block.startswith(SUMMARY_PREFIX):
         rest = block.removeprefix(SUMMARY_PREFIX)
-        return SUMMARY_PREFIX + _trim_catchall_block(rest, excess)
+        return SUMMARY_PREFIX + _trim_catchall_block(rest, excess, protected)
     heading, body = _block_heading_body(block)
-    if heading in _SUMMARY_PROTECTED_HEADINGS:
+    if heading in protected:
         return block
     if not heading:
         # Never split off line 1: for heading-less prose it is content, not a heading.
@@ -1513,7 +1701,7 @@ def _trim_protected_task_block(block: str, excess: int) -> str:
     return (rebuilt if rebuilt[len(heading) + 1:].strip() else rebuilt + "…") + trailer
 
 
-def _guard_summary_size(summary: str, summary_budget: int) -> str:
+def _guard_summary_size(summary: str, summary_budget: int, *, tiered: bool = False) -> str:
     """Bound a summary the summarizer let run away, without touching the sections the transcript contract needs.
 
     Never modified: the ``SUMMARY_PREFIX`` preamble and the ``## Context Recovery`` footer. Trimmed in order,
@@ -1523,25 +1711,35 @@ def _guard_summary_size(summary: str, summary_budget: int) -> str:
     can also ride inside ``## Historical Task Snapshot`` (machine-parsed by the restore path), so a final
     fallback keeps that heading and its grounded snapshot lines and elides only the excess body — the hard
     bound always holds and an oversized summary can never be stored.
+
+    *tiered* applies the tiered layout's fixed bounds and adds the code-managed ``## Milestone Ledger`` to the
+    trim order: after the anchor index, oldest entries first, never below the newest
+    ``_TIERED_LEDGER_FLOOR_LINES``. The ledger is protected from the catch-all so only its own trimmer (which
+    understands the bullet entries) ever touches it.
     """
     if not summary:
         return summary
-    soft, hard = _summary_size_caps(summary_budget)
+    soft, hard = _summary_size_caps(summary_budget, tiered=tiered)
     if len(summary) <= soft:
         return summary
     blocks = _split_lean_sections(summary)
+    protected = _SUMMARY_PROTECTED_HEADINGS | {_TIERED_MILESTONE_HEADING} if tiered else _SUMMARY_PROTECTED_HEADINGS
 
     def heading_is(block: str) -> str:
         return _block_heading_body(block)[0]
 
-    trimmers = (
+    trimmers: list[tuple] = [
         (lambda heading: heading == _LEAN_USER_MESSAGES_HEADING,
          _trim_quoted_blocks, _SUMMARY_USER_MESSAGES_FLOOR_CHARS),
         (lambda heading: heading == _LEAN_ANCHOR_HEADING,
          _trim_anchor_lines, _SUMMARY_ANCHOR_FLOOR_CHARS),
-        *((_heading_key_is(key), _trim_history_block, _SUMMARY_HISTORY_FLOOR_CHARS)
-          for key in _SUMMARY_HISTORY_HEADING_KEYS),
-    )
+    ]
+    if tiered:
+        # After the anchor index and before anything else: the ledger is the next-oldest append-only history.
+        trimmers.append((lambda heading: heading == _TIERED_MILESTONE_HEADING,
+                         _trim_milestone_lines, _TIERED_LEDGER_FLOOR_LINES))
+    trimmers.extend((_heading_key_is(key), _trim_history_block, _SUMMARY_HISTORY_FLOOR_CHARS)
+                    for key in _SUMMARY_HISTORY_HEADING_KEYS)
 
     def total() -> int:
         return sum(len(block) for block in blocks)
@@ -1564,7 +1762,11 @@ def _guard_summary_size(summary: str, summary_budget: int) -> str:
     if total() > hard:
         # Still over the hard bound after the floor pass: the protected sections alone cannot fit, so each
         # trimmable section gives up everything past its floor (and then its last line) rather than overrun.
+        # The Milestone Ledger keeps its line floor: it is code-managed history, so the catch-all below
+        # squeezes the Tier-1 prose first instead of erasing the dated record.
         for _matches, trim, _floor in trimmers:
+            if trim is _trim_milestone_lines:
+                continue
             excess = total() - hard
             if excess <= 0:
                 break
@@ -1577,11 +1779,11 @@ def _guard_summary_size(summary: str, summary_budget: int) -> str:
     # largest first, until the hard bound holds. Deterministic: ties go to the earlier block.
     while total() > hard:
         excess = total() - hard
-        candidates = [index for index, block in enumerate(blocks) if _catchall_body(block)]
+        candidates = [index for index, block in enumerate(blocks) if _catchall_body(block, protected)]
         if not candidates:
             break
         index = max(candidates, key=lambda i: (len(blocks[i]), -i))
-        trimmed = _trim_catchall_block(blocks[index], excess)
+        trimmed = _trim_catchall_block(blocks[index], excess, protected)
         if trimmed == blocks[index]:
             break  # nothing left that can shrink: only protected content remains
         blocks[index] = trimmed
@@ -3282,11 +3484,15 @@ class ContextCompressor(
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
-        custom_providers: list | None = None,
+        custom_providers: list | None = None, tiered_summary: bool = False,
     ):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
         self.tail_mode = tail_mode if tail_mode in ("legacy", "lean") else "lean"
+        # Opt-in 3-tier summary (Working State + code-managed Milestone Ledger + retrieval map). Off keeps the
+        # flat layout and every prompt byte-identical; it only applies to the lean layout, which owns the
+        # cumulative sections the ledger sits beside.
+        self.tiered_summary = bool(tiered_summary)
         # Per-model context_length overrides live in custom_providers; without them deferred
         # resolution falls back to the hardcoded family catalog (#83324).
         self.custom_providers = custom_providers or None
@@ -3982,8 +4188,12 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         summary = elide(summary, _FALLBACK_SUMMARY_MAX_CHARS)
         # Re-inject AFTER the size cap: markers live at the end, where truncation cuts.
         summary = _reinject_pruned_skill_markers(summary, _pruned_names)
+        if self._tiered_active():
+            # A failed summary must not lose the dated history: carry the ledger the previous epoch built.
+            summary = self._with_milestone_ledger(summary)
         return _guard_summary_size(self._augment_summary_lean(summary, turns_to_summarize),
-                                  self._compute_summary_budget(turns_to_summarize))
+                                  self._compute_summary_budget(turns_to_summarize),
+                                  tiered=self._tiered_active())
 
     def _demote_stale_tail_tools(self, messages: list[dict[str, Any]], tail_start: int) -> list[dict[str, Any]]:
         """Lean mode: demote stale tail tool results to recovery stubs (``demote_stale_tail_tools``)."""
@@ -4018,13 +4228,57 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         """The mechanical sections a previous epoch carried forward, keyed by heading."""
         return getattr(self, "_carried_lean_sections_state", None) or {}
 
+    def _tiered_active(self) -> bool:
+        """True when the opt-in 3-tier layout owns this compressor's summary (lean layout only)."""
+        return bool(getattr(self, "tiered_summary", False)) and getattr(self, "tail_mode", "lean") == "lean"
+
+    def _mechanical_extra(self) -> frozenset[str]:
+        """Tiered-only headings the carried-section machinery must treat as mechanical; empty when off."""
+        return frozenset({_TIERED_MILESTONE_HEADING}) if self._tiered_active() else frozenset()
+
+    def _carried_milestone_lines(self) -> list[str]:
+        """The ledger entries the previous epochs carry, oldest first."""
+        return _milestone_lines(self._carried_lean_sections().get(_TIERED_MILESTONE_HEADING, ""))
+
+    def _with_milestone_ledger(self, summary: str, fresh: list[str] | None = None) -> str:
+        """*summary* with the deterministically merged ``## Milestone Ledger`` appended.
+
+        The ledger is the LLM's new entries merged into the carried one, deduped and re-capped. When the
+        summarizer emitted nothing new (a trivial turn), the carried ledger is kept intact rather than dropped.
+        """
+        lines = _cap_milestone_lines(_merge_milestone_lines(self._carried_milestone_lines(), list(fresh or [])))
+        section = _render_milestone_section(lines)
+        return (summary.rstrip() + section) if section else summary
+
+    def _apply_tiered_milestones(self, summary: str) -> str:
+        """Fold the summarizer's ``## New Milestones`` entries into the code-managed ledger.
+
+        The emitted block is removed from the Working State (the compressor owns the canonical heading), any
+        echoed mechanical section is stripped, and the merged ledger is appended last so the retrieval map
+        lands after it. Deterministic: the same two inputs always produce the same ledger.
+        """
+        body, fresh = _split_milestone_section(summary or "")
+        body = _strip_lean_mechanical_sections(body, self._mechanical_extra())
+        return self._with_milestone_ledger(body, fresh)
+
+    def _milestone_ledger_tail(self) -> str:
+        """A short read-only ledger tail for the summarizer: continuity without a block to re-emit."""
+        lines = self._carried_milestone_lines()
+        if not lines:
+            return ""
+        tail = "\n".join(lines[-_TIERED_LEDGER_TAIL_LINES:])
+        return (
+            "\nRECENT MILESTONE LEDGER TAIL (read-only continuity — the compaction code already keeps the full "
+            f"ledger; do NOT repeat, re-emit, or renumber these entries):\n{tail}\n"
+        )
+
     def _adopt_lean_mechanical_sections(self, summary: str) -> str:
         """Store the mechanical sections *summary* carries for the next epoch and return it stripped of them.
 
         The previous summary handed to the summarizer must never contain them (the model would echo them and they
         would compound), but the entries themselves are exactly what the next epoch has to carry forward."""
-        self._carried_lean_sections_state = _extract_lean_sections(summary or "")
-        return _strip_lean_mechanical_sections(summary or "")
+        self._carried_lean_sections_state = _extract_lean_sections(summary or "", self._mechanical_extra())
+        return _strip_lean_mechanical_sections(summary or "", self._mechanical_extra())
 
     def _record_summary_input_coverage(self, coverage: dict[str, int]) -> None:
         """Expose lean sampling coverage without including transcript content in telemetry."""
@@ -4216,13 +4470,20 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             summary = self._ground_historical_task_snapshot(summary, turns_to_summarize)
             # An echoed mechanical heading must not suppress a fresh one, and must
             # not be what the next compaction reads as the previous summary.
-            summary = _strip_lean_mechanical_sections(summary)
+            if self._tiered_active():
+                # The model's `## New Milestones` block is folded into the code-managed ledger and removed from
+                # the Working State; every echoed mechanical section (ledger included) is stripped first.
+                summary = self._apply_tiered_milestones(summary)
+            else:
+                summary = _strip_lean_mechanical_sections(summary)
             summary = self._augment_summary_lean(summary, turns_to_summarize)
             self._validate_summary_user_provenance(summary, has_user_turn)
             # Deterministic post-call bound: a runaway reply is trimmed oldest-first (never the prefix, the
             # task snapshot's heading/grounded lines or the recovery footer) before it is stored and carried
             # into every later turn. Bound the STORED form: the handoff prefix counts toward the limit too.
-            summary = _guard_summary_size(self._with_summary_prefix(summary), summary_budget)
+            summary = _guard_summary_size(
+                self._with_summary_prefix(summary), summary_budget, tiered=self._tiered_active(),
+            )
             # A detached stale attempt must not publish its late summary onto shared compressor state:
             # the fallback already advanced _previous_summary and owns the cooldown/error fields. The
             # candidate itself is discarded downstream by the working-attempt check; bail here so the
@@ -4280,19 +4541,48 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             "not preserve their values."
         )
         # Lean mode folds the session log into this SAME single request (one aux call).
-        _session_log_section = _LEAN_SESSION_LOG_SECTION if getattr(self, "tail_mode", "lean") == "lean" else ""
-        _template_sections = self._summary_template_sections(_section, summary_budget, _session_log_section)
+        # One template-selection site: a profile's custom summary instructions (upstream
+        # `compression.summary_instructions`) replace the template wholesale, and the tiered template is chosen
+        # from the same hook, so the two features merge here rather than in two competing mechanisms.
+        _tiered = self._tiered_active()
+        _session_log_section = (
+            _LEAN_SESSION_LOG_SECTION
+            if getattr(self, "tail_mode", "lean") == "lean" and not _tiered else ""
+        )
+        _template_sections = (
+            self._tiered_template_sections(_section)
+            if _tiered else self._summary_template_sections(_section, summary_budget, _session_log_section)
+        )
         if self._previous_summary:
             # Iterative update. Bound the previous summary too: a rehydrated handoff can be huge.
             _bounded_previous_summary = self._bound_summary_input(self._previous_summary)
-            instructions = f"""{_summarizer_preamble}
+            if _tiered:
+                # Rewrite, don't append: the cumulative "preserve everything / continue numbering" wording is
+                # exactly the 2-13 KB-per-compaction drift the ledger replaces. Only new entries are emitted.
+                instructions = f"""{_summarizer_preamble}
+
+You are updating a context compaction summary. A previous compaction produced the summary below. New conversation turns have occurred since then and need to be incorporated.
+
+REWRITE the summary from scratch in the exact structure below. Rewrite "{HISTORICAL_TASK_HEADING}", "## Goal", "## Active State", "## Open Decisions & Constraints" and "## Active Files & Paths" as a clean snapshot of the CURRENT state: replace the previous text instead of appending to it, do not keep stale items, and do not continue any numbering. Update "{HISTORICAL_TASK_HEADING}" to reflect the user's most recent unfulfilled input — this includes any question, decision request, or discussion turn that the assistant has not yet answered. Only write "None" if the last exchange was fully resolved.
+
+Record what the NEW turns accomplished as ONE dated line per distinct outcome under "{_TIERED_NEW_MILESTONES_HEADING}". The compaction code keeps the full ledger and shows you a short read-only tail of it below; never repeat, re-emit, or renumber those entries, and never write your own "{_TIERED_MILESTONE_HEADING}" section.
+
+{_template_sections}"""
+                _ledger_tail = self._milestone_ledger_tail()
+                source_material = f"""PREVIOUS SUMMARY:
+{_bounded_previous_summary}
+{_ledger_tail}
+NEW TURNS TO INCORPORATE:
+{content_to_summarize}{_memory_section}"""
+            else:
+                instructions = f"""{_summarizer_preamble}
 
 You are updating a context compaction summary. A previous compaction produced the summary below. New conversation turns have occurred since then and need to be incorporated.
 
 Update the summary using this exact structure. PRESERVE all existing information that is still relevant. ADD new completed actions to the numbered list (continue numbering). Move items from "In Progress" to "Completed Actions" when done. Move answered questions to "Resolved Questions". Update "Active State" to reflect current state. Remove information only if it is clearly obsolete. CRITICAL: Update "{HISTORICAL_TASK_HEADING}" to reflect the user's most recent unfulfilled input — this includes any question, decision request, or discussion turn that the assistant has not yet answered. Only write "None" if the last exchange was fully resolved.
 
 {_template_sections}"""
-            source_material = f"""PREVIOUS SUMMARY:
+                source_material = f"""PREVIOUS SUMMARY:
 {_bounded_previous_summary}
 
 NEW TURNS TO INCORPORATE:
@@ -4389,6 +4679,61 @@ or describe them. These markers tell the agent which skills must be reloaded bef
 use. If none appear, omit this section entirely.]
 
 Target ~{summary_budget + (_LEAN_SESSION_LOG_BUDGET_TOKENS if _session_log_section else 0)} tokens. Be CONCRETE — include file paths, command outputs, error messages, line numbers, and specific values. Avoid vague descriptions like "made some changes" — say exactly what changed.
+{_temporal_anchoring_rule}
+Write only the summary body. Do not include any preamble or prefix."""
+
+    @classmethod
+    def _tiered_template_sections(cls, _section: dict[str, str]) -> str:
+        """The tiered layout: a rewritable Working State plus the entries the model must emit for new turns.
+
+        ``## Historical Task Snapshot`` stays first and byte-shaped exactly as ``HISTORICAL_TASK_SECTION_RE``
+        and ``classify_summary_content`` expect. The Milestone Ledger and the retrieval map are appended by the
+        compressor, so no heading for either appears here — the model cannot echo what it was never shown.
+        """
+        _temporal_anchoring_rule = cls._temporal_anchoring_rule()
+        return f"""{HISTORICAL_TASK_HEADING}
+{_section["historical_task"]}
+
+## Goal
+{_section["goal"]}
+
+## Active State
+[The CURRENT working state, rewritten from scratch:
+- Working directory, branch, and the exact commit if one is checked out
+- Files created or modified right now, one line each, with what changed
+- Test/build status as last observed (X/Y passing)
+- Running processes, servers, or jobs that matter
+- Anything the next turn must know to continue without re-reading the transcript
+This is a snapshot, not a log: no completed-action lists, no numbering.]
+
+## Open Decisions & Constraints
+{_section["constraints"]}
+[Questions still awaiting a decision, and the constraints or preferences that still apply. Quote a
+security or safety constraint the user stated VERBATIM. Drop a decision once it is made — made decisions
+belong in the Milestone Ledger.]{UNVERIFIED_HYPOTHESES_SECTION}
+
+## Active Files & Paths
+[Files and paths that are LIVE right now — being edited, watched, or needed to continue. One per line with
+a short note. Files merely touched earlier belong in the Milestone Ledger.]
+
+## New Milestones
+[Append-only ledger entries for the NEW turns only; the compaction code keeps the full ledger, so emit ONLY
+what these turns accomplished. One line per distinct outcome, newest last, exactly in this shape:
+- YYYY-MM-DD · <arc/topic> · <outcome> · [anchors: PR/file/command/error]
+One line per outcome — never a paragraph, never a numbered list, never several lines for one outcome. Use
+the date the work happened. Never repeat an entry from the recent ledger tail. If a turn changed nothing
+worth remembering, emit nothing under this heading.]
+
+{_PRUNED_SKILLS_SECTION_HEADING}
+[If any [SKILL_PRUNED: ...reload with skill_view(...)] markers appear in the input,
+repeat each one verbatim here — copy the exact text, do NOT paraphrase, summarize,
+or describe them. These markers tell the agent which skills must be reloaded before
+use. If none appear, omit this section entirely.]
+
+Target: at most ~1,500 tokens (about {_TIERED_WORKING_STATE_TARGET_CHARS} characters) across the Working
+State sections combined, plus a handful of one-line milestone entries. The Milestone Ledger and the
+retrieval map are appended by the compaction code, so they do not count against that target. Be CONCRETE:
+file paths, command output, error text, line numbers, specific values.
 {_temporal_anchoring_rule}
 Write only the summary body. Do not include any preamble or prefix."""
 
@@ -5297,13 +5642,15 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         summary_idx, summary_body = summary_hits[-1]
         if not self._previous_summary:
-            parts = [_strip_lean_mechanical_sections(body) for _, body in summary_hits if body]
+            extra = self._mechanical_extra()
+            parts = [_strip_lean_mechanical_sections(body, extra) for _, body in summary_hits if body]
             joined = "\n\n".join(parts)
             self._previous_summary = joined or self._previous_summary
             # The newest stored summary's mechanical sections are the cumulative ones the next epoch continues
-            # from; they never travel to the summarizer (the parts above are stripped).
+            # from; they never travel to the summarizer (the parts above are stripped). The tiered ledger rides
+            # in the same carry-forward, so a resumed session keeps its dated history.
             if summary_body and not self._carried_lean_sections():
-                self._carried_lean_sections_state = _extract_lean_sections(summary_body)
+                self._carried_lean_sections_state = _extract_lean_sections(summary_body, extra)
         # Zero-user provenance (#64650) rides on the newest handoff hit.
         provenance = messages[summary_idx].get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY)
         if real_user_present:
