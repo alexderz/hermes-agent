@@ -1149,8 +1149,23 @@ class _OptimizeProgress:
         self._last, self._line = None, ""
 
 
+def _cap_settled_admission_payloads(persistence) -> int:
+    """Elide the oversized stored prompt of settled admissions on ended sessions, one maintenance pass. The ledger
+    row and its digest stay, so an exact retry still matches; only the prompt text is capped."""
+    try:
+        rewritten = persistence.maintenance.cap_oversized_terminal_admissions(limit=10_000)
+    except Exception as e:  # health: allow BLE001 -- a capping failure must not block the index work
+        print(f"  (settled-admission payload cap skipped: {e})")
+        return 0
+    if rewritten:
+        print(f"  Capped the stored prompt of {rewritten} settled admission(s).")
+    return rewritten
+
+
 def _cmd_optimize_storage(args, *, persistence=None):
     admin, db_path = _store_admin(persistence)
+    if persistence is not None and not getattr(args, "dry_run", False):
+        _cap_settled_admission_payloads(persistence)
     if admin is None or not admin.fts_optimize_available():
         print("Search index is already on the compact layout — nothing to do.")
         return

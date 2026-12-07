@@ -4175,6 +4175,20 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
         store.close()
 
 
+def _housekeeping_admission_payload_cap() -> None:
+    """Elide the oversized stored prompt of settled admissions whose session ended, one bounded batch per tick.
+    The ledger row and its digest stay: only the prompt text is capped, and the full text remains in the transcript.
+    Profile-scoped by its caller, like ``_housekeeping_state_db_maintenance``; no-op when nothing is oversized."""
+    from persistence_assembly import open_persistence, profile_scope
+    store = open_persistence(profile_scope(), eager=True)
+    try:
+        rewritten = store.maintenance.cap_oversized_terminal_admissions(limit=100)
+    finally:
+        store.close()
+    if rewritten:
+        logger.info("Capped the stored prompt of %d settled admission(s).", rewritten)
+
+
 def _housekeeping_deferred_fts_retry() -> None:
     """A store opened while another process held the rebuild lock fails closed onto the LIKE fallback
     and the gateway stays up for days. Non-blocking, rate-limited inside the store; no-op when not stale."""
@@ -4275,6 +4289,9 @@ def _start_gateway_housekeeping(
         # profile's own (get_hermes_home()/load_config_readonly() bind to the scope).
         (1, "Plugin update check", profile_scoped_chore(runner, _housekeeping_plugin_update_check)),
         (1, "Deferred FTS retry tick", _housekeeping_deferred_fts_retry),
+        # Bounded batch per tick per served profile (the scan is one indexed read; a write opens only when an
+        # oversized row is found).
+        (1, "Admission payload cap", profile_scoped_chore(runner, _housekeeping_admission_payload_cap)),
         (1, "gateway housekeeping memory trim", _housekeeping_memory_trim),
         (1, "MCP config reconcile", _mcp_config_reconciler(runner)),
         # Last: a real prune can hold this thread for a while; every other chore of the tick runs first.
