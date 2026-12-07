@@ -598,6 +598,7 @@ class _HandoffScan:
     tail_start: int
     previous_summary_before: Optional[str]
     has_user_turn_before: Optional[bool]
+    carried_lean_sections_before: Optional[dict[str, str]] = None
 
 
 def _short_error_text(e: Exception, limit: int = 220) -> str:
@@ -858,6 +859,11 @@ TAIL_MAX_CONTEXT_FRACTION = 0.20
 _LEAN_USER_MESSAGES_BUDGET_CHARS = 24_000  # ~6K tokens
 _LEAN_USER_MESSAGE_MAX_CHARS = 4_000
 _LEAN_USER_MESSAGES_HEADING = "## User Messages (verbatim, newest first)"
+# The closing note of each mechanical section; shared with the cumulative merge so re-rendering never drifts.
+_USER_MESSAGES_NOTE = (
+    "\n(Every real user message from the compacted region, quoted "
+    "verbatim. These are the user's actual words and override any "
+    "paraphrase of them above.)")
 _LEAN_RECOVERY_HEADING = "## Context Recovery"
 _SYNTHETIC_USER_ROW_PREFIXES = (
     "[System:", "[CONTEXT", "[PRIOR CONTEXT", "[IMPORTANT: Background", "[Your active task list",
@@ -904,9 +910,7 @@ def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
     return (
         "\n\n" + _LEAN_USER_MESSAGES_HEADING + "\n"
         + "\n\n".join(collected)
-        + "\n(Every real user message from the compacted region, quoted "
-        "verbatim. These are the user's actual words and override any "
-        "paraphrase of them above.)"
+        + _USER_MESSAGES_NOTE
     )
 
 
@@ -960,6 +964,10 @@ _LEAN_MECHANICAL_HEADINGS = frozenset({
     _LEAN_RECOVERY_HEADING,
 })
 _LEAN_ANCHOR_BUDGET_CHARS = 7_000
+# Closing note of the anchor section; shared with the cumulative merge so re-rendering never drifts.
+_ANCHOR_NOTE = (
+    "\n(Exact identifiers from the compacted region — use these verbatim, "
+    "and as session_search query anchors to recover their full context.)")
 _ANCHOR_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("PRs/issues", re.compile(r"#\d{3,6}\b"), 120),
     ("commits", re.compile(r"\b[0-9a-f]{9,40}\b"), 40),
@@ -1050,9 +1058,316 @@ def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
     return (
         "\n\n" + _LEAN_ANCHOR_HEADING + "\n"
         + "\n".join(sections)
-        + "\n(Exact identifiers from the compacted region — use these verbatim, "
-        "and as session_search query anchors to recover their full context.)"
+        + _ANCHOR_NOTE
     )
+
+
+# ── cumulative mechanical sections ───────────────────────────────────────────
+# The mechanical sections are rebuilt from THIS compaction's region, so a previous epoch's exact
+# identifiers and the user's verbatim words vanished at the next compaction unless the summarizer
+# happened to echo them. They are now carried forward and merged here — deterministically, with the
+# current region first (it is the fresher evidence) and the existing char caps re-applied.
+_ANCHOR_LINE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9 /&+_-]{0,40}): (.+)$")
+_ANCHOR_COUNT_RE = re.compile(r"\(x\d+\)$")
+
+
+def _split_lean_sections(summary: str) -> list[str]:
+    """Split *summary* into blocks, each starting at a column-0 ``## `` heading outside a fence.
+
+    Text before the first heading is its own (heading-less) block. Fenced copies of a heading stay
+    inside their block, so extraction and trimming never mistake code for structure.
+    """
+    blocks: list[str] = []
+    current: list[str] = []
+    fenced = False
+    for line in (summary or "").splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if body.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced and body.startswith("## "):
+            if current:
+                blocks.append("".join(current))
+            current = [line]
+            continue
+        current.append(line)
+    if current:
+        blocks.append("".join(current))
+    return blocks
+
+
+def _block_heading_body(block: str) -> tuple[str, str]:
+    """``(heading line, body)`` for one block; the body keeps everything after the heading's newline."""
+    heading, _, body = block.partition("\n")
+    return (heading.strip() if heading.startswith("## ") else ""), body
+
+
+def _extract_lean_sections(summary: str) -> dict[str, str]:
+    """The body of each mechanical section *summary* carries, keyed by heading (first occurrence wins)."""
+    found: dict[str, str] = {}
+    for block in _split_lean_sections(summary):
+        heading, body = _block_heading_body(block)
+        if heading in _LEAN_MECHANICAL_HEADINGS and heading not in found:
+            found[heading] = body
+    return found
+
+
+def _anchor_entries(section_body: str) -> dict[str, list[str]]:
+    """``label -> [value, ...]`` from an anchor section's ``label: v1, v2`` lines, in order."""
+    entries: dict[str, list[str]] = {}
+    for line in (section_body or "").splitlines():
+        match = _ANCHOR_LINE_RE.match(line.strip())
+        if match is None:
+            continue
+        values = [value.strip() for value in match.group(2).split(", ") if value.strip()]
+        entries.setdefault(match.group(1), []).extend(values)
+    return entries
+
+
+def _anchor_key(value: str) -> str:
+    """A value without its ``(xN)`` frequency suffix: the identity used for dedupe."""
+    return _ANCHOR_COUNT_RE.sub("", value)
+
+
+def _render_anchor_section(entries: dict[str, list[str]], budget: int = _LEAN_ANCHOR_BUDGET_CHARS) -> str:
+    """An anchor section from ordered entries; a line that would cross *budget* ends the section."""
+    order = [label for label, _pattern, _cap in _ANCHOR_PATTERNS]
+    order += [label for label in entries if label not in order]
+    lines, used = [], 0
+    for label in order:
+        values = entries.get(label) or []
+        if not values:
+            continue
+        line = f"{label}: " + ", ".join(values)
+        if used + len(line) > budget:
+            break
+        lines.append(line)
+        used += len(line)
+    if not lines:
+        return ""
+    return "\n\n" + _LEAN_ANCHOR_HEADING + "\n" + "\n".join(lines) + _ANCHOR_NOTE
+
+
+def _merge_anchor_sections(fresh: str, carried: str) -> str:
+    """Union of this region's anchor section and a previous epoch's: current entries first, deduped, re-capped."""
+    entries: dict[str, list[str]] = {}
+    seen: dict[str, set[str]] = {}
+    for section in (fresh, carried):
+        for label, values in _anchor_entries(_section_body_for(section, _LEAN_ANCHOR_HEADING)).items():
+            kept = entries.setdefault(label, [])
+            keys = seen.setdefault(label, set())
+            for value in values:
+                key = _anchor_key(value)
+                if key in keys:
+                    continue
+                keys.add(key)
+                kept.append(value)
+    return _render_anchor_section(entries)
+
+
+def _section_body_for(section: str, heading: str) -> str:
+    """The body of a section that may arrive as a whole section or as its body alone."""
+    if not section:
+        return ""
+    text = section.lstrip("\r\n")
+    head, body = _block_heading_body(text)
+    return body if head == heading else text
+
+
+def _user_quote_blocks(section_body: str) -> list[str]:
+    """The quoted user messages of a section, newest first, without the ``> `` markers."""
+    blocks: list[str] = []
+    for chunk in (section_body or "").split("\n\n"):
+        lines = [line[2:] for line in chunk.splitlines() if line.startswith("> ")]
+        text = "\n".join(lines).strip()
+        if text:
+            blocks.append(text)
+    return blocks
+
+
+def _render_user_message_section(blocks: list[str], budget: int = _LEAN_USER_MESSAGES_BUDGET_CHARS) -> str:
+    """A user-message section from newest-first *blocks*, kept while the quoted text fits *budget*."""
+    kept: list[str] = []
+    used = 0
+    for text in blocks:
+        if used + len(text) > budget:
+            break
+        kept.append(text)
+        used += len(text)
+    if not kept:
+        return ""
+    return ("\n\n" + _LEAN_USER_MESSAGES_HEADING + "\n"
+            + "\n\n".join("> " + text.replace("\n", "\n> ") for text in kept)
+            + _USER_MESSAGES_NOTE)
+
+
+def _user_quote_duplicate(kept: list[str], text: str) -> bool:
+    """Whether *text* repeats a quote already in *kept*: the same words, or a truncated copy of one.
+
+    A re-quoted message is often the prior epoch's elided quote against this epoch's fuller one, so a
+    long quote that is a prefix of the other counts as the same message (the longer copy is kept).
+    """
+    folded = " ".join(text.split())
+    for existing in kept:
+        other = " ".join(existing.split())
+        if folded == other:
+            return True
+        shorter, longer = sorted((folded, other), key=len)
+        if len(shorter) >= 200 and longer.startswith(shorter):
+            return True
+    return False
+
+
+def _merge_user_message_sections(fresh: str, carried: str) -> str:
+    """This region's quoted user messages, then the previous epochs' not already present, re-capped."""
+    fresh_blocks = _user_quote_blocks(_section_body_for(fresh, _LEAN_USER_MESSAGES_HEADING))
+    blocks = list(fresh_blocks)
+    for text in _user_quote_blocks(_section_body_for(carried, _LEAN_USER_MESSAGES_HEADING)):
+        if not _user_quote_duplicate(blocks, text):
+            blocks.append(text)
+    return _render_user_message_section(blocks)
+
+
+# ── post-call summary size guard ─────────────────────────────────────────────
+# The summarizer is asked for ``summary_budget`` tokens and nothing enforced it: a 10 K-token ask
+# routinely stored 25-60 K tokens after accumulation, and a runaway reply arrived as a 50-250 KB
+# document. Bounds are derived from the ask plus the mechanical allowance the compressor appends
+# (anchor 7 K + user quotes 24 K + recovery). A healthy summary stays under the soft bound; past it
+# the append-heavy sections are trimmed oldest-first, and the hard bound caps the whole document.
+_SUMMARY_MECHANICAL_ALLOWANCE_CHARS = 40_000
+_SUMMARY_SIZE_SOFT_FACTOR = 2.0
+_SUMMARY_SIZE_HARD_FACTOR = 3.0
+_SUMMARY_SIZE_SOFT_FLOOR_CHARS = 96_000
+_SUMMARY_SIZE_HARD_FLOOR_CHARS = 160_000
+# Floors: trimming never leaves a section emptier than this (except the last-resort hard clamp).
+_SUMMARY_USER_MESSAGES_FLOOR_CHARS = 4_000
+_SUMMARY_ANCHOR_FLOOR_CHARS = 1_500
+_SUMMARY_HISTORY_FLOOR_CHARS = 2_000
+# Sections the summarizer grows by appending; only their oldest lines are dropped. Ordered: the detailed log
+# absorbs the trim first, then the numbered completed-actions list.
+_SUMMARY_HISTORY_HEADINGS = (_LEAN_SESSION_LOG_HEADING, "## Completed Actions")
+_GUARD_MARKER = "[... {count} older line(s) elided by the summary size guard ...]\n"
+
+
+def _summary_size_caps(summary_budget: int) -> tuple[int, int]:
+    """``(soft, hard)`` character bounds for a summary whose LLM body was asked to fit *summary_budget* tokens."""
+    budget_chars = max(0, int(summary_budget or 0)) * _CHARS_PER_TOKEN
+    soft = max(_SUMMARY_SIZE_SOFT_FLOOR_CHARS,
+               int(budget_chars * _SUMMARY_SIZE_SOFT_FACTOR) + _SUMMARY_MECHANICAL_ALLOWANCE_CHARS)
+    hard = max(_SUMMARY_SIZE_HARD_FLOOR_CHARS,
+               int(budget_chars * _SUMMARY_SIZE_HARD_FACTOR) + _SUMMARY_MECHANICAL_ALLOWANCE_CHARS)
+    return soft, hard
+
+
+def _keep_block_trailer(original: str, rebuilt: str) -> str:
+    """*rebuilt* with the blank lines that separated *original* from the next block (they ride the block)."""
+    stripped = original.rstrip("\r\n")
+    return rebuilt + original[len(stripped):]
+
+
+def _trim_quoted_blocks(block: str, excess: int, floor: int, *, keep_at_least_one: bool = True) -> str:
+    """*block* without its oldest quoted user messages, dropping until *excess* is covered or *floor* reached."""
+    heading, body = _block_heading_body(block)
+    blocks = _user_quote_blocks(body)
+    if not blocks:
+        return block
+    target = max(floor if keep_at_least_one else 0, len(body) - max(0, excess))
+    while len(blocks) > (1 if keep_at_least_one else 0) and len(_render_user_body(blocks)) > target:
+        blocks.pop()
+    if not blocks:
+        return ""
+    return _keep_block_trailer(block, heading + _render_user_body(blocks))
+
+
+def _render_user_body(blocks: list[str]) -> str:
+    """The inside of a user-message section (leading newline, quotes, note) for *blocks*."""
+    return ("\n" + "\n\n".join("> " + text.replace("\n", "\n> ") for text in blocks)
+            + _USER_MESSAGES_NOTE) if blocks else ""
+
+
+def _trim_anchor_lines(block: str, excess: int, floor: int, *, keep_at_least_one: bool = True) -> str:
+    """*block* without its tail (least important) anchor lines, until *excess* is covered or *floor* reached."""
+    heading, body = _block_heading_body(block)
+    lines = list(_anchor_entries(body).items())
+    rendered = [f"{label}: " + ", ".join(values) for label, values in lines if values]
+    if not rendered:
+        return block
+    target = max(floor if keep_at_least_one else 0, sum(len(line) + 1 for line in rendered) - max(0, excess))
+    while len(rendered) > (1 if keep_at_least_one else 0) and sum(len(line) + 1 for line in rendered) > target:
+        rendered.pop()
+    if not rendered:
+        return ""
+    return _keep_block_trailer(block, heading + "\n" + "\n".join(rendered) + _ANCHOR_NOTE)
+
+
+def _trim_history_block(block: str, excess: int, floor: int, *, keep_at_least_one: bool = True) -> str:
+    """*block* keeping only its newest tail lines, until *excess* is covered or *floor* reached.
+
+    ``## Detailed Session Log`` is oldest-first and ``## Completed Actions`` numbers upward, so the tail is
+    the newest work; the active working sections are never trimmed at all."""
+    heading, body = _block_heading_body(block)
+    lines = body.splitlines(keepends=True)
+    if not lines:
+        return block
+    target = max(floor if keep_at_least_one else 0, len(body) - max(0, excess))
+    kept: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        if keep_at_least_one and not kept and len(line) > target:
+            kept.append(line)  # never drop the newest line itself
+            break
+        if used + len(line) > target:
+            break
+        kept.append(line)
+        used += len(line)
+    kept.reverse()
+    dropped = len(lines) - len(kept)
+    if not kept:
+        return ""
+    return _keep_block_trailer(block, heading + "\n\n" + (_GUARD_MARKER.format(count=dropped) if dropped else "") + "".join(kept))
+
+
+def _guard_summary_size(summary: str, summary_budget: int) -> str:
+    """Bound a summary the summarizer let run away, without touching the sections the transcript contract needs.
+
+    Never modified: the ``SUMMARY_PREFIX`` preamble, ``## Historical Task Snapshot`` (machine-parsed by the
+    restore path) and the ``## Context Recovery`` footer. Trimmed in order, oldest first, only as far as needed:
+    quoted user messages, anchor lines, then the append-heavy history sections."""
+    if not summary:
+        return summary
+    soft, hard = _summary_size_caps(summary_budget)
+    if len(summary) <= soft:
+        return summary
+    blocks = _split_lean_sections(summary)
+    trimmers = (
+        (_LEAN_USER_MESSAGES_HEADING, _trim_quoted_blocks, _SUMMARY_USER_MESSAGES_FLOOR_CHARS),
+        (_LEAN_ANCHOR_HEADING, _trim_anchor_lines, _SUMMARY_ANCHOR_FLOOR_CHARS),
+        *((heading, _trim_history_block, _SUMMARY_HISTORY_FLOOR_CHARS) for heading in _SUMMARY_HISTORY_HEADINGS),
+    )
+
+    def total() -> int:
+        return sum(len(block) for block in blocks)
+
+    for target in (soft, hard):
+        for heading, trim, floor in trimmers:
+            excess = total() - target
+            if excess <= 0:
+                break
+            for index, block in enumerate(blocks):
+                if _block_heading_body(block)[0] == heading:
+                    blocks[index] = trim(block, excess, floor)
+                    break
+    if total() > hard:
+        # Still over the hard bound: the protected sections alone cannot fit, so each trimmable section
+        # gives up everything past its floor (and then its last line) rather than the guard overrunning.
+        for heading, trim, _floor in trimmers:
+            excess = total() - hard
+            if excess <= 0:
+                break
+            for index, block in enumerate(blocks):
+                if _block_heading_body(block)[0] == heading:
+                    blocks[index] = trim(block, excess, 0, keep_at_least_one=False)
+                    break
+    return "".join(block for block in blocks if block.strip())
 
 
 # Message-count window (distinct from the token-based tail boundary) in which a
@@ -2231,6 +2546,7 @@ class ContextCompressor(
             self.prepared_compaction.discard("session boundary")
         # A handoff may carry role="user" only for alternation, so role alone can't prove a human turn existed.
         self._previous_summary = self._summary_has_user_turn = self._last_summary_error = None
+        self._carried_lean_sections_state = {}
         self._last_aux_model_failure_error = self._last_aux_model_failure_model = None
         # The model the aux lane actually resolved for the most recent summary call (an ``auto`` route
         # may differ from ``summary_model``/``model``). Recorded so a failed auto-resolved model is
@@ -3431,7 +3747,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         summary = elide(summary, _FALLBACK_SUMMARY_MAX_CHARS)
         # Re-inject AFTER the size cap: markers live at the end, where truncation cuts.
         summary = _reinject_pruned_skill_markers(summary, _pruned_names)
-        return self._augment_summary_lean(summary, turns_to_summarize)
+        return _guard_summary_size(self._augment_summary_lean(summary, turns_to_summarize),
+                                  self._compute_summary_budget(turns_to_summarize))
 
     def _demote_stale_tail_tools(self, messages: list[dict[str, Any]], tail_start: int) -> list[dict[str, Any]]:
         """Lean mode: demote stale tail tool results to recovery stubs (``demote_stale_tail_tools``)."""
@@ -3441,17 +3758,38 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         return result
 
     def _augment_summary_lean(self, summary: str, turns_to_summarize: list[dict[str, Any]]) -> str:
-        """Append deterministic lean-mode sections to a summary; no-op in legacy mode."""
+        """Append deterministic lean-mode sections to a summary; no-op in legacy mode.
+
+        The anchor index and the verbatim user quotes are CUMULATIVE: this region's entries come first and the
+        previous epochs' (``_carried_lean_sections``) follow, deduped and re-capped, so an epoch-1 anchor or the
+        user's own words do not vanish at epoch 2. Only the LLM body is ever asked to be rewritten."""
         if getattr(self, "tail_mode", "lean") != "lean":
             return summary
+        carried = self._carried_lean_sections()
         for heading, build in (
-            (_LEAN_ANCHOR_HEADING, lambda: _redact_compaction_text(_build_anchor_index(turns_to_summarize))),
-            (_LEAN_USER_MESSAGES_HEADING, lambda: _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize))),
+            (_LEAN_ANCHOR_HEADING, lambda: _merge_anchor_sections(
+                _redact_compaction_text(_build_anchor_index(turns_to_summarize)),
+                carried.get(_LEAN_ANCHOR_HEADING, ""))),
+            (_LEAN_USER_MESSAGES_HEADING, lambda: _merge_user_message_sections(
+                _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize)),
+                carried.get(_LEAN_USER_MESSAGES_HEADING, ""))),
             (_LEAN_RECOVERY_HEADING, lambda: _build_recovery_footer(getattr(self, "_session_id", "") or "", len(turns_to_summarize))),
         ):
             if heading not in _column0_headings(summary):
                 summary += build()
         return summary
+
+    def _carried_lean_sections(self) -> dict[str, str]:
+        """The mechanical sections a previous epoch carried forward, keyed by heading."""
+        return getattr(self, "_carried_lean_sections_state", None) or {}
+
+    def _adopt_lean_mechanical_sections(self, summary: str) -> str:
+        """Store the mechanical sections *summary* carries for the next epoch and return it stripped of them.
+
+        The previous summary handed to the summarizer must never contain them (the model would echo them and they
+        would compound), but the entries themselves are exactly what the next epoch has to carry forward."""
+        self._carried_lean_sections_state = _extract_lean_sections(summary or "")
+        return _strip_lean_mechanical_sections(summary or "")
 
     def _record_summary_input_coverage(self, coverage: dict[str, int]) -> None:
         """Expose lean sampling coverage without including transcript content in telemetry."""
@@ -3646,6 +3984,9 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             summary = _strip_lean_mechanical_sections(summary)
             summary = self._augment_summary_lean(summary, turns_to_summarize)
             self._validate_summary_user_provenance(summary, has_user_turn)
+            # Deterministic post-call bound: a runaway reply is trimmed oldest-first (never the prefix, the
+            # task snapshot or the recovery footer) before it is stored and carried into every later turn.
+            summary = _guard_summary_size(summary, summary_budget)
             # A detached stale attempt must not publish its late summary onto shared compressor state:
             # the fallback already advanced _previous_summary and owns the cooldown/error fields. The
             # candidate itself is discarded downstream by the working-attempt check; bail here so the
@@ -3665,7 +4006,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         The transcript keeps the summary it was given, including fresh lean
         sections. The rolling input for the next compaction does not.
         """
-        self._previous_summary = _strip_lean_mechanical_sections(summary)
+        self._previous_summary = self._adopt_lean_mechanical_sections(summary)
         self._clear_compression_failure_cooldown()
         self._summary_model_fallen_back = False
         self._last_summary_error = None
@@ -4701,6 +5042,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             # Snapshot so an aborted attempt can roll back the self-heal mutation (#57835).
             previous_summary_before=self._previous_summary,
             has_user_turn_before=getattr(self, "_summary_has_user_turn", None),
+            carried_lean_sections_before=getattr(self, "_carried_lean_sections_state", None),
         )
         # Always scan the full transcript for handoffs: a narrow scan could hide a same-session
         # handoff and wrongly trigger the cross-session discard (#57835, #83248).
@@ -4712,6 +5054,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             # discard. Never decide this from a compress_end-bounded miss (#83248).
             if self._previous_summary:
                 self._previous_summary = None
+            self._carried_lean_sections_state = {}
             self._summary_has_user_turn = real_user_present
             return scan
 
@@ -4720,6 +5063,10 @@ Write only the summary body. Do not include any preamble or prefix."""
             parts = [_strip_lean_mechanical_sections(body) for _, body in summary_hits if body]
             joined = "\n\n".join(parts)
             self._previous_summary = joined or self._previous_summary
+            # The newest stored summary's mechanical sections are the cumulative ones the next epoch continues
+            # from; they never travel to the summarizer (the parts above are stripped).
+            if summary_body and not self._carried_lean_sections():
+                self._carried_lean_sections_state = _extract_lean_sections(summary_body)
         # Zero-user provenance (#64650) rides on the newest handoff hit.
         provenance = messages[summary_idx].get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY)
         if real_user_present:
@@ -4802,6 +5149,7 @@ Write only the summary body. Do not include any preamble or prefix."""
 
     def _abort_on_summary_failure(
         self, telemetry: dict[str, Any], n_skipped: int, previous_summary_before_scan: Optional[str],
+        carried_lean_sections_before_scan: Optional[dict[str, str]] = None,
     ) -> bool:
         """Abort (messages unchanged) on a terminal failure or when configured to; True when aborted.
         Access/quota, network, truncated and empty-content failures ALWAYS abort (#29559); an overload
@@ -4829,6 +5177,7 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         if _caller_attempt_is_current(self):
             self._previous_summary = previous_summary_before_scan
+            self._carried_lean_sections_state = carried_lean_sections_before_scan or {}
         if not self.quiet_mode:
             logger.warning(message, n_skipped)
         return True
@@ -5115,6 +5464,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             )
             if not summary and self._abort_on_summary_failure(
                 telemetry, compress_end - compress_start, scan.previous_summary_before,
+                scan.carried_lean_sections_before,
             ):
                 return canonical_messages
         if not summary:

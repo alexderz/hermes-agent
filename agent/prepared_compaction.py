@@ -66,6 +66,8 @@ _WAIT_POLL_SECONDS = 0.5
 # inline or prepared alike). A splice adopts the pass's.
 _SUMMARY_CALL_STATE = (
     "summary_model", "_last_aux_model_failure_error", "_last_aux_model_failure_model", "_last_aux_resolved_model",
+    # The cumulative mechanical sections the pass adopted, so splicing its summary keeps them.
+    "_carried_lean_sections_state",
 )
 # Attempt telemetry the summary call fills; a splice copies the pass's values onto the attempt.
 _SUMMARY_CALL_TELEMETRY = (

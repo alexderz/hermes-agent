@@ -135,4 +135,5 @@ class SummaryDispatchMixin:
             if _caller_attempt_is_current(self):
                 self._previous_summary = scan.previous_summary_before
                 self._summary_has_user_turn = scan.has_user_turn_before
+                self._carried_lean_sections_state = scan.carried_lean_sections_before or {}
             raise
