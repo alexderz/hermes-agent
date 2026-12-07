@@ -10,6 +10,7 @@ import sqlite3
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from agent.image_eviction_policy import images_all_within_many_image_limit, latched_retire_count, outbound_image_retire_count, outbound_retired_image_ids
@@ -974,22 +975,37 @@ _LEAN_ANCHOR_BUDGET_CHARS = 7_000
 # bypassed and the stored summary is byte-identical to the flat layout.
 _TIERED_MILESTONE_HEADING = "## Milestone Ledger"
 _TIERED_NEW_MILESTONES_HEADING = "## New Milestones"
-# Headings a model may use for the block it emits; the code owns the canonical one.
-_TIERED_MILESTONE_HEADING_KEYS = frozenset({"## new milestones", "## milestone ledger", "## milestones"})
+# The block a model may emit for the new entries, in any of the shapes models actually produce: heading level
+# 2 or 3, optional ``**`` bold, any case. The code owns the canonical heading, so every variant is folded in.
+_MILESTONE_SECTION_HEADING_RE = re.compile(
+    r"^#{2,3}[ \t]+\*{0,2}[ \t]*(?:new[ \t]+milestones?|milestone[ \t]+ledger|milestones?)\*{0,2}"
+    r"(?:[ \t]*\([^)\n]*\))?[ \t]*$",
+    re.IGNORECASE)
+_ANY_MARKDOWN_HEADING_RE = re.compile(r"^#{1,6}[ \t]+\S")
 # Ledger budget: characters and lines both bound it, newest entries kept.
 _TIERED_LEDGER_MAX_CHARS = 12_000
 _TIERED_LEDGER_MAX_LINES = 150
 # Read-only continuity tail handed to the summarizer (a delimited reminder, never a copy to re-emit).
 _TIERED_LEDGER_TAIL_LINES = 10
+_TIERED_LEDGER_TAIL_CHARS = 2_500
 # The size guard never empties the ledger: the newest entries survive every trim.
 _TIERED_LEDGER_FLOOR_LINES = 20
-# Tighter post-call bounds for the tiered layout (the flat layout keeps its budget-derived caps).
-_TIERED_SOFT_CHARS = 28_000
-_TIERED_HARD_CHARS = 38_000
+# Tier-3 floors (fits ~6 KB Tier 1 + 12 KB ledger + 6 KB anchors + 6 KB user quotes + 2 KB prefix/recovery).
+_TIERED_USER_MESSAGES_FLOOR_CHARS = 3_000
+_TIERED_ANCHOR_FLOOR_CHARS = 2_000
+# Post-call bounds for the tiered layout (the flat layout keeps its budget-derived caps).
+_TIERED_SOFT_CHARS = 32_000
+_TIERED_HARD_CHARS = 40_000
 # Prompt-side target for the LLM-authored Working State; the ledger and retrieval map are appended after.
 _TIERED_WORKING_STATE_TARGET_CHARS = 6_000
 _MILESTONE_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\b")
-_MILESTONE_BULLET_RE = re.compile(r"^\s*[-*]\s+")
+# One entry, in any of the shapes a summarizer emits: bullet, numbered item, or a bare dated line.
+_MILESTONE_BULLET_RE = re.compile(r"^\s*(?:[-*]|\d{1,2}[.)])\s+")
+_MILESTONE_BARE_DATE_RE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s*[·\-|:]")
+# A ledger entry's leading date (and the separator that follows it), for deterministic re-stamping.
+_MILESTONE_LEAD_DATE_RE = re.compile(r"^- (?P<date>\d{4}-\d{2}-\d{2})(?=[\s·\-|:]|$)")
+# Turn timestamps ride on these keys; ``timestamp`` is the stored epoch float (seconds).
+_TURN_TIMESTAMP_KEYS = ("timestamp", "created_at")
 
 # Closing note of the anchor section; shared with the cumulative merge so re-rendering never drifts.
 _ANCHOR_NOTE = (
@@ -1052,16 +1068,8 @@ def _column0_headings(summary: str) -> set[str]:
     return found
 
 
-def _strip_lean_mechanical_sections(summary: str, extra_headings: Iterable[str] = ()) -> str:
-    """Drop lean mechanical sections so the next compaction does not see them.
-
-    A section starts at a column-0 ``## `` heading (not inside a fence) that is
-    one of the three mechanical headings, and ends at the next such heading or
-    the end of the text. Prose headings, inline mentions, and fenced copies are kept.
-    *extra_headings* adds tiered-only headings (the code-managed Milestone Ledger) without changing the
-    default set, so a compressor with the flag off sees exactly the sections it always did.
-    """
-    headings = _LEAN_MECHANICAL_HEADINGS | frozenset(extra_headings) if extra_headings else _LEAN_MECHANICAL_HEADINGS
+def _strip_named_sections(summary: str, headings: frozenset[str]) -> str:
+    """*summary* without the column-0 ``## `` sections named in *headings* (fence-aware, exact identity)."""
     if not summary or not any(heading in summary for heading in headings):
         return summary
     kept: list[str] = []
@@ -1083,6 +1091,30 @@ def _strip_lean_mechanical_sections(summary: str, extra_headings: Iterable[str] 
         if not skipping:
             kept.append(line)
     return "".join(kept).rstrip()
+
+
+def _strip_lean_mechanical_sections(summary: str, extra_headings: Iterable[str] = ()) -> str:
+    """Drop lean mechanical sections so the next compaction does not see them.
+
+    A section starts at a column-0 ``## `` heading (not inside a fence) that is
+    one of the three mechanical headings, and ends at the next such heading or
+    the end of the text. Prose headings, inline mentions, and fenced copies are kept.
+    *extra_headings* adds tiered-only headings (the code-managed Milestone Ledger) without changing the
+    default set, so a compressor with the flag off sees exactly the sections it always did.
+    """
+    headings = _LEAN_MECHANICAL_HEADINGS | frozenset(extra_headings) if extra_headings else _LEAN_MECHANICAL_HEADINGS
+    return _strip_named_sections(summary, headings)
+
+
+def _strip_milestone_ledger_section(summary: str) -> str:
+    """*summary* without a ``## Milestone Ledger`` section, and nothing else.
+
+    The ledger is code-managed state: handing it back to the summarizer invites an echo that compounds every
+    epoch. This runs on the previous summary whether or not the tiered flag is on now, so turning the flag off
+    on a session that already has a ledger cannot leak 12 KB of dated history into a flat prompt. It is a
+    byte-for-byte no-op for a summary that never had the heading.
+    """
+    return _strip_named_sections(summary, frozenset({_TIERED_MILESTONE_HEADING}))
 
 
 def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
@@ -1168,12 +1200,75 @@ def _extract_lean_sections(summary: str, extra_headings: Iterable[str] = ()) -> 
 # helper below is pure, so a merge is reproducible from the same two inputs and a test can pin it exactly.
 
 
+def _turn_instant(msg: Any) -> float | None:
+    """Epoch seconds from a turn's timestamp, or ``None`` when it carries none.
+
+    Accepts what the stores actually hold: epoch seconds (the persisted ``timestamp``), epoch milliseconds
+    (some importers), and ISO-8601 text (``created_at``). A naive ISO string is read as local time, exactly
+    like ``datetime.timestamp()`` does, so a date never shifts a day across the user's calendar boundary.
+    """
+    if not isinstance(msg, dict):
+        return None
+    for key in _TURN_TIMESTAMP_KEYS:
+        value = msg.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            stamp = float(value)
+            if stamp > 1e12:  # milliseconds
+                stamp /= 1_000.0
+            if stamp > 0:
+                return stamp
+            continue
+        if isinstance(value, str) and value.strip():
+            text = value.strip()
+            try:
+                # Python 3.11+ parses a trailing "Z" itself.
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                continue
+            try:
+                return parsed.timestamp()
+            except (OverflowError, OSError, ValueError):
+                continue
+    return None
+
+
+def _turn_local_stamp(msg: Any) -> tuple[str, str] | None:
+    """``(YYYY-MM-DD, "YYYY-MM-DD HH:MM")`` for a turn in the LOCAL calendar, or ``None``."""
+    instant = _turn_instant(msg)
+    if instant is None:
+        return None
+    try:
+        local = time.localtime(instant)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return time.strftime("%Y-%m-%d", local), time.strftime("%Y-%m-%d %H:%M", local)
+
+
+def _turn_date_range(turns: Iterable[dict[str, Any]]) -> tuple[str, str] | None:
+    """``(earliest, latest)`` local day over the turns that carry a timestamp, or ``None`` when none do."""
+    days = [stamp[0] for msg in (turns or []) if (stamp := _turn_local_stamp(msg))]
+    return (min(days), max(days)) if days else None
+
+
 def _milestone_line(text: str) -> str:
-    """*text* as one canonical ledger bullet (``- ...``), or ``""`` for a non-entry line."""
+    """*text* as one canonical ledger bullet (``- ...``), or ``""`` for a non-entry line.
+
+    Models emit the ledger block in several shapes: ``- ...``, ``* ...``, ``1. ...``/``1) ...`` numbered items,
+    and bare dated lines (``2026-11-23 · ...``). All of them are the same entry; normalizing here is what keeps
+    a numbered or date-only emission from being silently dropped.
+    """
     line = " ".join((text or "").split())
-    if not line or not _MILESTONE_BULLET_RE.match(line):
+    if not line:
         return ""
-    return "- " + _MILESTONE_BULLET_RE.sub("", line).strip()
+    if _MILESTONE_BULLET_RE.match(line):
+        body = _MILESTONE_BULLET_RE.sub("", line).strip()
+    elif _MILESTONE_BARE_DATE_RE.match(line):
+        body = line
+    else:
+        return ""
+    return "- " + body if body else ""
 
 
 def _milestone_lines(body: str) -> list[str]:
@@ -1191,41 +1286,84 @@ def _milestone_identity(line: str) -> str:
     return " ".join(_MILESTONE_BULLET_RE.sub("", line or "").split()).casefold()
 
 
-def _milestone_key(line: str) -> tuple[str, str]:
-    """``(date, first eight words)`` of an entry: the identity that survives a rewording of the tail.
+_MILESTONE_ANCHOR_TAIL_RE = re.compile(r"\s*\[[^\]]*\]\s*$")
 
-    A repeated bullet whose outcome gained an anchor suffix is the same milestone, not a new one, so the
-    full-line check alone would let it accumulate every epoch. The trailing ``[anchors]`` group is dropped
-    before the word split: it is the part a re-emission most often edits.
+
+def _milestone_description(line: str) -> tuple[str, str]:
+    """``(date, normalized description)`` for an entry; the trailing ``[anchors]`` group is dropped.
+
+    The anchor suffix is the part a re-emission most often edits, so it must not distinguish two otherwise
+    identical entries. Unlike the old ``(date, first eight words)`` key it keeps the WHOLE description: two
+    distinct outcomes that merely share an opening phrase stay distinct milestones.
     """
     text = " ".join(_MILESTONE_BULLET_RE.sub("", line or "").split())
     match = _MILESTONE_DATE_RE.match(text)
     date = match.group(1) if match else ""
-    words = text.split()
     if match:
-        words = words[1:]
-    words = re.sub(r"\s*\[[^\]]*\]\s*$", "", " ".join(words)).split()
-    return date, " ".join(words[:8]).casefold()
+        text = text[match.end():].lstrip(" ·-|:")
+    text = _MILESTONE_ANCHOR_TAIL_RE.sub("", text).strip()
+    # The separator that introduced the stripped anchor group is not part of the description either.
+    return date, " ".join(text.rstrip(" ·-|:").split()).casefold()
+
+
+def _clamp_milestone_dates(
+    lines: list[str], date_range: tuple[str, str] | None, today: str | None = None,
+) -> list[str]:
+    """Re-stamp generation-day leakage in newly emitted entries onto the compacted window's last day.
+
+    Only runs when the compacted turns carry timestamps (*date_range*). A date inside the window, or an earlier
+    date the turn text itself refers to, is never touched: only an entry stamped with *today* while the window
+    excludes today, and an undated entry whose day is unambiguous, are re-stamped.
+    """
+    if not date_range or not lines:
+        return list(lines)
+    first, last = date_range
+    today = today if today is not None else _today_for_prompt()
+    undated_stamp = last if first == last or (today and last < today) else ""
+    out: list[str] = []
+    for line in lines:
+        match = _MILESTONE_LEAD_DATE_RE.match(line)
+        if match:
+            date = match.group("date")
+            if today and date == today and not (first <= date <= last):
+                out.append(f"- {last} · {line[match.end():].lstrip(' ·-|:')}")
+                continue
+            out.append(line)
+            continue
+        out.append(f"- {undated_stamp} · {line.removeprefix('- ').lstrip()}" if undated_stamp else line)
+    return out
 
 
 def _merge_milestone_lines(prior: list[str], fresh: list[str]) -> list[str]:
-    """*prior* + *fresh* deduped on both the normalized full line and the ``(date, first-8-words)`` key.
+    """*prior* + *fresh*, deduped on the normalized description, then sorted chronologically (stable).
 
-    Order is chronological: the carried ledger is older, so it comes first. An entry that repeats an earlier
-    date+opening is dropped, which keeps a model that re-emits the summary's own ledger from doubling it.
+    Two entries are the same milestone when their (anchor-free, case-folded) descriptions are equal, or when one
+    is a clean word-prefix of the other AND they share a date (or are both undated) — the case a re-emission with
+    a longer tail produces. The richer (longer) description wins its slot. Dated entries are sorted oldest-first,
+    undated entries keep their relative order at the end, so the carried ledger and this epoch's entries always
+    read as one chronological record.
     """
-    merged: list[str] = []
-    seen_lines: set[str] = set()
-    seen_keys: set[tuple[str, str]] = set()
+    merged: list[list[str]] = []  # [line, date, description]
     for line in (*prior, *fresh):
-        identity = _milestone_identity(line)
-        key = _milestone_key(line)
-        if not identity or identity in seen_lines or key in seen_keys:
+        date, description = _milestone_description(line)
+        description = description or _milestone_identity(line)
+        if not description:
             continue
-        seen_lines.add(identity)
-        seen_keys.add(key)
-        merged.append(line)
-    return merged
+        for slot in merged:
+            if slot[1] != date:
+                continue
+            existing = slot[2]
+            if (description == existing
+                    or description.startswith(existing + " ")
+                    or existing.startswith(description + " ")):
+                if len(description) > len(existing):
+                    slot[0], slot[2] = line, description
+                break
+        else:
+            merged.append([line, date, description])
+    dated = sorted((slot for slot in merged if slot[1]), key=lambda slot: slot[1])
+    undated = [slot for slot in merged if not slot[1]]
+    return [slot[0] for slot in (*dated, *undated)]
 
 
 def _cap_milestone_lines(
@@ -1256,17 +1394,33 @@ def _render_milestone_section(lines: list[str]) -> str:
 def _split_milestone_section(summary: str) -> tuple[str, list[str]]:
     """``(summary without its emitted milestone block, the entries it carried)`` — fence-aware.
 
-    The model is asked for ``## New Milestones`` but may answer with ``## Milestone Ledger`` or
-    ``## Milestones``; all three are the same block. A fenced copy is prose, never structure.
+    The model is asked for ``## New Milestones`` but answers with whatever it likes: ``### New Milestones``,
+    ``## **New Milestones**``, ``## Milestone Ledger``, ``## Milestones``. All of them are the same block, at
+    heading level 2 or 3, with or without bold markers and in any case. A fenced copy is prose, never structure.
     """
     kept: list[str] = []
     lines: list[str] = []
-    for block in _split_lean_sections(summary or ""):
-        heading, body = _block_heading_body(block)
-        if heading and _summary_heading_key(heading) in _TIERED_MILESTONE_HEADING_KEYS:
+    skipping = False
+    open_fence = ""
+    for line in (summary or "").splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        marker = _fence_marker(body)
+        if marker:
+            open_fence = _fence_after(open_fence, marker)
+            if not skipping:
+                kept.append(line)
+            continue
+        if not open_fence and _ANY_MARKDOWN_HEADING_RE.match(body):
+            if _MILESTONE_SECTION_HEADING_RE.match(body):
+                skipping = True  # the canonical heading is code-owned; this copy is dropped
+                continue
+            skipping = False
+            kept.append(line)
+            continue
+        if skipping:
             lines.extend(_milestone_lines(body))
             continue
-        kept.append(block)
+        kept.append(line)
     return "".join(kept), lines
 
 
@@ -1712,10 +1866,13 @@ def _guard_summary_size(summary: str, summary_budget: int, *, tiered: bool = Fal
     fallback keeps that heading and its grounded snapshot lines and elides only the excess body — the hard
     bound always holds and an oversized summary can never be stored.
 
-    *tiered* applies the tiered layout's fixed bounds and adds the code-managed ``## Milestone Ledger`` to the
-    trim order: after the anchor index, oldest entries first, never below the newest
-    ``_TIERED_LEDGER_FLOOR_LINES``. The ledger is protected from the catch-all so only its own trimmer (which
-    understands the bullet entries) ever touches it.
+    *tiered* applies the tiered layout's fixed bounds and its own trim order. The code-managed
+    ``## Milestone Ledger`` is trimmed first, oldest entries first and never below
+    ``_TIERED_LEDGER_FLOOR_LINES``; Tier 3 (``## User Messages`` and ``## Anchor Index``) keeps real floors
+    (``_TIERED_USER_MESSAGES_FLOOR_CHARS`` / ``_TIERED_ANCHOR_FLOOR_CHARS``, and at least one quote / one
+    category) until the ledger and every Tier-1 section have been spent, so a document that fits the tiered
+    budget never has its retrieval map shredded. Only after that fallback pass, and only if the document is
+    still over ``hard``, may Tier 3 drop below its floors.
     """
     if not summary:
         return summary
@@ -1723,21 +1880,30 @@ def _guard_summary_size(summary: str, summary_budget: int, *, tiered: bool = Fal
     if len(summary) <= soft:
         return summary
     blocks = _split_lean_sections(summary)
-    protected = _SUMMARY_PROTECTED_HEADINGS | {_TIERED_MILESTONE_HEADING} if tiered else _SUMMARY_PROTECTED_HEADINGS
 
     def heading_is(block: str) -> str:
         return _block_heading_body(block)[0]
 
-    trimmers: list[tuple] = [
-        (lambda heading: heading == _LEAN_USER_MESSAGES_HEADING,
-         _trim_quoted_blocks, _SUMMARY_USER_MESSAGES_FLOOR_CHARS),
-        (lambda heading: heading == _LEAN_ANCHOR_HEADING,
-         _trim_anchor_lines, _SUMMARY_ANCHOR_FLOOR_CHARS),
-    ]
+    def user_messages(heading: str) -> bool:
+        return heading == _LEAN_USER_MESSAGES_HEADING
+
+    def anchor_index(heading: str) -> bool:
+        return heading == _LEAN_ANCHOR_HEADING
+
     if tiered:
-        # After the anchor index and before anything else: the ledger is the next-oldest append-only history.
-        trimmers.append((lambda heading: heading == _TIERED_MILESTONE_HEADING,
-                         _trim_milestone_lines, _TIERED_LEDGER_FLOOR_LINES))
+        # Trim order = what gives up first. The ledger goes before Tier 3: it is the most compact history and
+        # the retrieval map is what makes a dropped identifier recoverable at all.
+        trimmers: list[tuple] = [
+            (lambda heading: heading == _TIERED_MILESTONE_HEADING,
+             _trim_milestone_lines, _TIERED_LEDGER_FLOOR_LINES),
+            (user_messages, _trim_quoted_blocks, _TIERED_USER_MESSAGES_FLOOR_CHARS),
+            (anchor_index, _trim_anchor_lines, _TIERED_ANCHOR_FLOOR_CHARS),
+        ]
+    else:
+        trimmers = [
+            (user_messages, _trim_quoted_blocks, _SUMMARY_USER_MESSAGES_FLOOR_CHARS),
+            (anchor_index, _trim_anchor_lines, _SUMMARY_ANCHOR_FLOOR_CHARS),
+        ]
     trimmers.extend((_heading_key_is(key), _trim_history_block, _SUMMARY_HISTORY_FLOOR_CHARS)
                     for key in _SUMMARY_HISTORY_HEADING_KEYS)
 
@@ -1759,34 +1925,58 @@ def _guard_summary_size(summary: str, summary_budget: int, *, tiered: bool = Fal
                         break
             if total() <= target or total() == pass_total:
                 break
+    tier3_trims = (_trim_quoted_blocks, _trim_anchor_lines)
     if total() > hard:
         # Still over the hard bound after the floor pass: the protected sections alone cannot fit, so each
         # trimmable section gives up everything past its floor (and then its last line) rather than overrun.
-        # The Milestone Ledger keeps its line floor: it is code-managed history, so the catch-all below
-        # squeezes the Tier-1 prose first instead of erasing the dated record.
-        for _matches, trim, _floor in trimmers:
-            if trim is _trim_milestone_lines:
+        # The Milestone Ledger keeps its line floor (code-managed dated history), and in the tiered layout so
+        # does Tier 3, so the catch-all below squeezes the Tier-1 prose first.
+        for matches, trim, _floor in trimmers:
+            if trim is _trim_milestone_lines or (tiered and trim in tier3_trims):
                 continue
             excess = total() - hard
             if excess <= 0:
                 break
             for index, block in enumerate(blocks):
-                if _matches(heading_is(block)):
+                if matches(heading_is(block)):
                     blocks[index] = trim(block, excess, 0, keep_at_least_one=False)
                     break
-    # Catch-all: a section no targeted trimmer owns (``## Critical Context``, ``## Relevant Files``,
-    # ``## Key Decisions``, ``## Previous Summary Snapshot``, heading-less prose) is squeezed head+tail,
-    # largest first, until the hard bound holds. Deterministic: ties go to the earlier block.
-    while total() > hard:
-        excess = total() - hard
-        candidates = [index for index, block in enumerate(blocks) if _catchall_body(block, protected)]
-        if not candidates:
-            break
-        index = max(candidates, key=lambda i: (len(blocks[i]), -i))
-        trimmed = _trim_catchall_block(blocks[index], excess, protected)
-        if trimmed == blocks[index]:
-            break  # nothing left that can shrink: only protected content remains
-        blocks[index] = trimmed
+
+    tier3_headings = frozenset({_LEAN_USER_MESSAGES_HEADING, _LEAN_ANCHOR_HEADING})
+    history_protected = _SUMMARY_PROTECTED_HEADINGS | ({_TIERED_MILESTONE_HEADING} if tiered else set())
+
+    def catchall(protected: frozenset[str]) -> None:
+        # A section no targeted trimmer owns (``## Critical Context``, ``## Relevant Files``, ``## Key
+        # Decisions``, ``## Previous Summary Snapshot``, heading-less prose) is squeezed head+tail, largest
+        # first, until the hard bound holds. Deterministic: ties go to the earlier block.
+        while total() > hard:
+            excess = total() - hard
+            candidates = [index for index, block in enumerate(blocks) if _catchall_body(block, protected)]
+            if not candidates:
+                break
+            index = max(candidates, key=lambda i: (len(blocks[i]), -i))
+            trimmed = _trim_catchall_block(blocks[index], excess, protected)
+            if trimmed == blocks[index]:
+                break  # nothing left that can shrink: only protected content remains
+            blocks[index] = trimmed
+
+    catchall(history_protected | (tier3_headings if tiered else frozenset()))
+    if tiered and total() > hard:
+        # Last resort: the ledger is at its floor and every Tier-1 section has been squeezed, so Tier 3 now
+        # gives up everything past its floor (and finally its last quote / category) rather than overrun.
+        for matches, trim, _floor in trimmers:
+            if trim not in tier3_trims:
+                continue
+            excess = total() - hard
+            if excess <= 0:
+                break
+            for index, block in enumerate(blocks):
+                if matches(heading_is(block)):
+                    blocks[index] = trim(block, excess, 0, keep_at_least_one=False)
+                    break
+        catchall(history_protected)
+    if total() > hard:
+        catchall(_SUMMARY_PROTECTED_HEADINGS)
     # Final bounded fallback: no trimmer above may touch the task snapshot, yet ``_ground_historical_task_snapshot``
     # attaches a heading-less runaway reply to it, so the protected block itself can be the reason the document is
     # over the hard bound. Keep the heading and the grounded snapshot lines, elide the excess body head+tail.
@@ -4033,9 +4223,15 @@ class ContextCompressor(
         return f"  {fn.get('name', '?')}({self._render_tool_args_for_summary(fn.get('arguments', ''))})"
 
     def _serialize_records_for_summary(self, turns: list[dict[str, Any]]) -> list[str]:
-        """Serialize turns into a list of labeled, redacted records for the summarizer."""
+        """Serialize turns into a list of labeled, redacted records for the summarizer.
+
+        In the tiered layout each record also carries the turn's local date/time right after its label, so the
+        summarizer can stamp a milestone with the day the work happened instead of the only other date in the
+        prompt (today, the generation day). The flat layout emits byte-identical records as before.
+        """
         # Lazy import: agent_runtime_helpers pulls heavy transitive imports.
         from agent.agent_runtime_helpers import strip_think_blocks
+        date_stamps = self._tiered_active()
         parts = []
         for msg in turns:
             role = msg.get("role", "unknown")
@@ -4044,17 +4240,19 @@ class ContextCompressor(
                 content = "\n".join(_summary_part_text(part) for part in content if isinstance(part, (dict, str)))
             content = _redact_compaction_text(content or "")
             content = _MEDIA_DIRECTIVE_RE.sub("[media attachment]", content)
-            # Strip inline <think>-style blocks: scratch work wastes summarizer context and risks being kept as fact.
+            # Strip inline  thinking-style blocks: scratch work wastes summarizer context and risks being kept as fact.
             if role == "assistant" and content:
                 content = strip_think_blocks(None, content)
             if len(content) > self._CONTENT_MAX:
                 content = elide_middle(content, self._CONTENT_HEAD, self._CONTENT_TAIL)
+            stamp = _turn_local_stamp(msg) if date_stamps else None
+            marker = f"[{stamp[1]}] " if stamp else ""
             if role == "tool":
-                parts.append(f"[TOOL RESULT {msg.get('tool_call_id', '')}]: {content}")
+                parts.append(f"[TOOL RESULT {msg.get('tool_call_id', '')}]: {marker}{content}")
                 continue
             if role == "assistant" and msg.get("tool_calls", []):
                 content += "\n[Tool calls:\n" + "\n".join(map(self._render_tool_call_for_summary, msg["tool_calls"])) + "\n]"
-            parts.append(f"[{role.upper()}]: {content}")
+            parts.append(f"[{role.upper()}]: {marker}{content}")
         return parts
 
     def _serialize_for_summary(self, turns: list[dict[str, Any]]) -> str:
@@ -4250,26 +4448,39 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         section = _render_milestone_section(lines)
         return (summary.rstrip() + section) if section else summary
 
-    def _apply_tiered_milestones(self, summary: str) -> str:
+    def _apply_tiered_milestones(self, summary: str, date_range: tuple[str, str] | None = None) -> str:
         """Fold the summarizer's ``## New Milestones`` entries into the code-managed ledger.
 
         The emitted block is removed from the Working State (the compressor owns the canonical heading), any
         echoed mechanical section is stripped, and the merged ledger is appended last so the retrieval map
-        lands after it. Deterministic: the same two inputs always produce the same ledger.
+        lands after it. *date_range* (the compacted turns' local-day span) re-stamps generation-day leakage in
+        the new entries before they merge. Deterministic: the same inputs always produce the same ledger.
         """
         body, fresh = _split_milestone_section(summary or "")
+        if fresh:
+            fresh = _clamp_milestone_dates(fresh, date_range)
         body = _strip_lean_mechanical_sections(body, self._mechanical_extra())
         return self._with_milestone_ledger(body, fresh)
 
     def _milestone_ledger_tail(self) -> str:
-        """A short read-only ledger tail for the summarizer: continuity without a block to re-emit."""
+        """A short read-only ledger tail for the summarizer: continuity without a block to re-emit.
+
+        Bounded by both lines and characters (newest kept): a few very long entries must not hand the summarizer
+        a multi-kilobyte echo of the ledger it is told not to repeat. One oversized newest entry is truncated
+        rather than dropped.
+        """
         lines = self._carried_milestone_lines()
         if not lines:
             return ""
-        tail = "\n".join(lines[-_TIERED_LEDGER_TAIL_LINES:])
+        tail = list(lines[-_TIERED_LEDGER_TAIL_LINES:])
+        while len(tail) > 1 and len("\n".join(tail)) > _TIERED_LEDGER_TAIL_CHARS:
+            tail.pop(0)
+        if len("\n".join(tail)) > _TIERED_LEDGER_TAIL_CHARS:
+            tail = [_clip_milestone(tail[0], _TIERED_LEDGER_TAIL_CHARS)]
+        joined = "\n".join(tail)
         return (
             "\nRECENT MILESTONE LEDGER TAIL (read-only continuity — the compaction code already keeps the full "
-            f"ledger; do NOT repeat, re-emit, or renumber these entries):\n{tail}\n"
+            f"ledger; do NOT repeat, re-emit, or renumber these entries):\n{joined}\n"
         )
 
     def _adopt_lean_mechanical_sections(self, summary: str) -> str:
@@ -4455,7 +4666,10 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         has_user_turn = getattr(self, "_summary_has_user_turn", None)
         if has_user_turn is None:
             has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)
-        messages = self._build_summary_prompt(content_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn)
+        # The compacted window's own day span: the only trustworthy source for a milestone's event date.
+        window_dates = _turn_date_range(turns_to_summarize) if self._tiered_active() else None
+        messages = self._build_summary_prompt(content_to_summarize, summary_budget, focus_topic, memory_context,
+                                              has_user_turn, window_dates=window_dates)
         messages[1:1] = typed_turns
         try:
             content = self._call_summary_llm(messages, prompt_started_at)
@@ -4473,7 +4687,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             if self._tiered_active():
                 # The model's `## New Milestones` block is folded into the code-managed ledger and removed from
                 # the Working State; every echoed mechanical section (ledger included) is stripped first.
-                summary = self._apply_tiered_milestones(summary)
+                summary = self._apply_tiered_milestones(summary, window_dates)
             else:
                 summary = _strip_lean_mechanical_sections(summary)
             summary = self._augment_summary_lean(summary, turns_to_summarize)
@@ -4515,6 +4729,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
     def _build_summary_prompt(
         self, content_to_summarize: str, summary_budget: int, focus_topic: Optional[str],
         memory_context: str, has_user_turn: bool,
+        window_dates: tuple[str, str] | None = None,
     ) -> list[dict[str, str]]:
         """Assemble the summarizer request (fresh or iterative-update form) as ``[system, user]``.
 
@@ -4541,21 +4756,25 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             "not preserve their values."
         )
         # Lean mode folds the session log into this SAME single request (one aux call).
-        # One template-selection site: a profile's custom summary instructions (upstream
-        # `compression.summary_instructions`) replace the template wholesale, and the tiered template is chosen
-        # from the same hook, so the two features merge here rather than in two competing mechanisms.
+        # One template-selection site: this is where a profile's custom summary instructions
+        # (`compression.summary_instructions`, not implemented yet) would replace the template wholesale; the
+        # tiered template is chosen from the same hook, so the two mechanisms merge here rather than in two
+        # competing sites.
         _tiered = self._tiered_active()
         _session_log_section = (
             _LEAN_SESSION_LOG_SECTION
             if getattr(self, "tail_mode", "lean") == "lean" and not _tiered else ""
         )
         _template_sections = (
-            self._tiered_template_sections(_section)
+            self._tiered_template_sections(_section, window_dates)
             if _tiered else self._summary_template_sections(_section, summary_budget, _session_log_section)
         )
         if self._previous_summary:
-            # Iterative update. Bound the previous summary too: a rehydrated handoff can be huge.
-            _bounded_previous_summary = self._bound_summary_input(self._previous_summary)
+            # Iterative update. Bound the previous summary too: a rehydrated handoff can be huge. A
+            # ``## Milestone Ledger`` left by an earlier tiered run is code-managed state: never hand it to the
+            # summarizer (it would be echoed back and compound), whether or not the flag is on now.
+            _bounded_previous_summary = self._bound_summary_input(
+                _strip_milestone_ledger_section(self._previous_summary))
             if _tiered:
                 # Rewrite, don't append: the cumulative "preserve everything / continue numbering" wording is
                 # exactly the 2-13 KB-per-compaction drift the ledger replaces. Only new entries are emitted.
@@ -4682,8 +4901,27 @@ Target ~{summary_budget + (_LEAN_SESSION_LOG_BUDGET_TOKENS if _session_log_secti
 {_temporal_anchoring_rule}
 Write only the summary body. Do not include any preamble or prefix."""
 
+    @staticmethod
+    def _window_date_range_rule(window_dates: tuple[str, str] | None) -> str:
+        """The compacted window's own dates, stated so a milestone gets its EVENT day, not the generation day.
+
+        The only other date in the prompt is today's, and models default to it: a real 5-epoch replay stamped
+        74-83% of ledger entries with the day the summary ran instead of the day the work happened. The turn
+        headers carry ``[YYYY-MM-DD HH:MM]``; this line names the window they span.
+        """
+        if not window_dates:
+            return ""
+        first, last = window_dates
+        if first == last:
+            return (f"\nCOMPACTED WINDOW DATE RANGE: {first}. Every turn below happened on {first}: stamp each "
+                    f"milestone with {first}, never with today's date.\n")
+        return (f"\nCOMPACTED WINDOW DATE RANGE: {first} to {last}. Each turn header carries its own date — "
+                "stamp every milestone with the date its turn shows, never with today's date.\n")
+
     @classmethod
-    def _tiered_template_sections(cls, _section: dict[str, str]) -> str:
+    def _tiered_template_sections(
+        cls, _section: dict[str, str], window_dates: tuple[str, str] | None = None,
+    ) -> str:
         """The tiered layout: a rewritable Working State plus the entries the model must emit for new turns.
 
         ``## Historical Task Snapshot`` stays first and byte-shaped exactly as ``HISTORICAL_TASK_SECTION_RE``
@@ -4691,6 +4929,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         compressor, so no heading for either appears here — the model cannot echo what it was never shown.
         """
         _temporal_anchoring_rule = cls._temporal_anchoring_rule()
+        _window_date_rule = cls._window_date_range_rule(window_dates)
         return f"""{HISTORICAL_TASK_HEADING}
 {_section["historical_task"]}
 
@@ -4721,8 +4960,9 @@ a short note. Files merely touched earlier belong in the Milestone Ledger.]
 what these turns accomplished. One line per distinct outcome, newest last, exactly in this shape:
 - YYYY-MM-DD · <arc/topic> · <outcome> · [anchors: PR/file/command/error]
 One line per outcome — never a paragraph, never a numbered list, never several lines for one outcome. Use
-the date the work happened. Never repeat an entry from the recent ledger tail. If a turn changed nothing
-worth remembering, emit nothing under this heading.]
+the date the work happened, taken from the turn headers or the compacted window range below — never today's
+date. Never repeat an entry from the recent ledger tail. If a turn changed nothing
+worth remembering, emit nothing under this heading.]{_window_date_rule}
 
 {_PRUNED_SKILLS_SECTION_HEADING}
 [If any [SKILL_PRUNED: ...reload with skill_view(...)] markers appear in the input,

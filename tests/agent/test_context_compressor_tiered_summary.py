@@ -21,13 +21,16 @@ from agent.context_compressor import (
     _LEAN_ANCHOR_HEADING,
     _LEAN_RECOVERY_HEADING,
     _LEAN_USER_MESSAGES_HEADING,
+    _TIERED_ANCHOR_FLOOR_CHARS,
     _TIERED_HARD_CHARS,
     _TIERED_LEDGER_MAX_CHARS,
     _TIERED_LEDGER_MAX_LINES,
+    _TIERED_LEDGER_TAIL_CHARS,
     _TIERED_LEDGER_TAIL_LINES,
     _TIERED_MILESTONE_HEADING,
     _TIERED_NEW_MILESTONES_HEADING,
     _TIERED_SOFT_CHARS,
+    _TIERED_USER_MESSAGES_FLOOR_CHARS,
     _block_heading_body,
     _column0_headings,
     _extract_lean_sections,
@@ -36,6 +39,7 @@ from agent.context_compressor import (
     _milestone_lines,
     _split_lean_sections,
     _summary_size_caps,
+    _user_quote_blocks,
 )
 from agent.context_compressor import (
     HISTORICAL_TASK_HEADING as TASK_HEADING,
@@ -334,7 +338,9 @@ def _runaway_tiered(*, ledger_lines: int = 40, tier1_lines: int = 20) -> str:
 
 def test_tiered_size_caps_are_fixed() -> None:
     assert _summary_size_caps(10_000, tiered=True) == (_TIERED_SOFT_CHARS, _TIERED_HARD_CHARS)
-    assert (_TIERED_SOFT_CHARS, _TIERED_HARD_CHARS) == (28_000, 38_000)
+    assert (_TIERED_SOFT_CHARS, _TIERED_HARD_CHARS) == (32_000, 40_000)
+    assert _TIERED_USER_MESSAGES_FLOOR_CHARS >= 3_000
+    assert _TIERED_ANCHOR_FLOOR_CHARS >= 2_000
 
 
 def test_guard_bounds_a_runaway_tiered_summary_and_keeps_every_contract_section() -> None:
@@ -550,3 +556,305 @@ def test_ledger_sits_between_the_working_state_and_the_retrieval_map() -> None:
     assert headings.index(_TIERED_MILESTONE_HEADING) < headings.index(_LEAN_ANCHOR_HEADING)
     assert headings.index(_LEAN_ANCHOR_HEADING) < headings.index(_LEAN_USER_MESSAGES_HEADING)
     assert headings.index(_LEAN_USER_MESSAGES_HEADING) < headings.index(_LEAN_RECOVERY_HEADING)
+
+
+# ── milestone event dates (turn timestamps) ─────────────────────────────────
+
+
+def _epoch(day: str, hour: int = 12) -> float:
+    """Epoch seconds for a LOCAL wall-clock time, so the local-day round trip is timezone-independent."""
+    from datetime import datetime
+
+    return datetime.strptime(f"{day} {hour:02d}:00", "%Y-%m-%d %H:%M").timestamp()
+
+
+def _stamped_turns(*stamps: float, text: str = "work in this turn") -> list[dict]:
+    turns = []
+    for stamp in stamps:
+        turns.append({"role": "user", "content": text, "timestamp": stamp})
+        turns.append({"role": "assistant", "content": "noted", "timestamp": stamp})
+    return turns
+
+
+TODAY = "2026-12-06"
+
+
+def test_turn_timestamps_accept_seconds_milliseconds_and_iso_strings() -> None:
+    from datetime import datetime
+
+    from agent.context_compressor import _turn_date_range, _turn_local_stamp
+
+    stamp = _epoch("2026-11-23", 9)
+    expected = _turn_local_stamp({"timestamp": stamp})
+    assert expected == ("2026-11-23", "2026-11-23 09:00")
+    assert _turn_local_stamp({"timestamp": stamp * 1000}) == expected
+    assert _turn_local_stamp({"created_at": datetime.fromtimestamp(stamp).isoformat()}) == expected
+    assert _turn_date_range([{"timestamp": stamp}, {"role": "user"}]) == ("2026-11-23", "2026-11-23")
+    assert _turn_date_range([{"role": "user"}]) is None
+    assert _turn_local_stamp({"timestamp": "not a date"}) is None
+
+
+def test_single_day_historical_window_restamps_generation_day_and_undated_entries() -> None:
+    """The A/B defect: every entry defaulted to the day the summary ran instead of the event's day."""
+    compressor = _compressor()
+    turns = _stamped_turns(_epoch("2026-11-23", 9), _epoch("2026-11-23", 17))
+    reply = _reply(
+        "- 2026-12-06 · budget · reconciled the ledger · [seeds/budget.yaml]",
+        "- 2026-12-06 · deploy · rolled out the dashboard",
+        "- relevant undated outcome",
+    )
+    seen: list[str] = []
+    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+        summary = _run(compressor, turns, reply, seen=seen)
+
+    assert _ledger(summary) == [
+        "- 2026-11-23 · budget · reconciled the ledger · [seeds/budget.yaml]",
+        "- 2026-11-23 · deploy · rolled out the dashboard",
+        "- 2026-11-23 · relevant undated outcome",
+    ]
+    # The prompt carried the window and the per-turn stamp, not only today's date.
+    assert "COMPACTED WINDOW DATE RANGE: 2026-11-23." in seen[0]
+    assert "[2026-11-23 09:00]" in seen[0]
+    assert "[2026-11-23 17:00]" in seen[0]
+
+
+def test_multi_day_window_keeps_per_turn_dates_and_clamps_only_the_generation_day_leak() -> None:
+    compressor = _compressor()
+    turns = _stamped_turns(_epoch("2026-11-22", 9), _epoch("2026-11-24", 16))
+    reply = _reply(
+        "- 2026-11-22 · first day · landed the parser · [src/parser.py]",
+        "- 2026-11-24 · last day · cut the release · [v2.4.0]",
+        "- 2026-11-19 · earlier · referenced a date before the window",
+        f"- {TODAY} · leak · stamped with the generation day",
+    )
+    seen: list[str] = []
+    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+        summary = _run(compressor, turns, reply, seen=seen)
+
+    ledger = _ledger(summary)
+    assert "- 2026-11-22 · first day · landed the parser · [src/parser.py]" in ledger
+    assert "- 2026-11-24 · last day · cut the release · [v2.4.0]" in ledger
+    assert "- 2026-11-19 · earlier · referenced a date before the window" in ledger
+    assert "- 2026-11-24 · leak · stamped with the generation day" in ledger
+    assert not any(TODAY in line for line in ledger), "no entry keeps the generation day"
+    assert "COMPACTED WINDOW DATE RANGE: 2026-11-22 to 2026-11-24." in seen[0]
+    # Oldest first: the window is a chronological record, not merge order.
+    assert ledger.index("- 2026-11-19 · earlier · referenced a date before the window") < ledger.index(
+        "- 2026-11-22 · first day · landed the parser · [src/parser.py]")
+
+
+def test_undated_turns_keep_the_previous_prompt_and_ledger_behaviour() -> None:
+    """No timestamp keys (older stores, fixtures): no window line, no header stamps, no re-stamping."""
+    compressor = _compressor()
+    plain = _turns("ask")
+    dated_stamped = _stamped_turns(_epoch("2026-11-23"))
+    seen_plain: list[str] = []
+    seen_stamped: list[str] = []
+    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+        _run(_compressor(), plain, _reply("- 2026-11-23 · x · y · [a]"), seen=seen_plain)
+        stamped_summary = _run(compressor, dated_stamped, _reply("- 2026-11-23 · x · y · [a]"),
+                               seen=seen_stamped)
+
+    assert "COMPACTED WINDOW DATE RANGE" in seen_stamped[0]
+    assert "COMPACTED WINDOW DATE RANGE" not in seen_plain[0]
+    assert "[" + TODAY not in seen_plain[0].split("TURNS TO SUMMARIZE:")[-1]
+    assert _ledger(stamped_summary) == ["- 2026-11-23 · x · y · [a]"]
+
+    # A truly undated compressor leaves a generation-day stamp alone (nothing to correct it with).
+    undated = _compressor()
+    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+        summary = _run(undated, plain, _reply(f"- {TODAY} · x · y · [a]"))
+    assert _ledger(summary) == [f"- {TODAY} · x · y · [a]"]
+
+
+def test_flat_layout_is_byte_identical_when_turns_carry_timestamps() -> None:
+    """``tiered_summary=False`` must not change one byte, even with timestamped turns."""
+    stamped = [dict(message, timestamp=_epoch("2026-11-22")) for message in _turns("first ask")]
+    seen_plain: list[str] = []
+    seen_stamped: list[str] = []
+    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+        flat = _run(_compressor(tiered=False), _turns("first ask"), _flat_reply("Flat."), seen=seen_plain)
+        flat_stamped = _run(_compressor(tiered=False), stamped, _flat_reply("Flat."), seen=seen_stamped)
+
+    assert seen_plain == seen_stamped
+    assert flat == flat_stamped
+    assert "2026-11-22" not in seen_stamped[0]
+
+
+# ── emission drift: numbered lists, bare dated lines, heading variants ──────
+
+
+def test_numbered_bare_dated_and_bolded_headings_are_all_captured() -> None:
+    compressor = _compressor()
+    reply = (
+        f"{TASK_HEADING}\nUser asked: keep going.\n\n"
+        "## Goal\nShip it.\n\n"
+        "### New Milestones\n"
+        "1. 2026-11-23 · parser · accepted a numbered entry\n"
+        "2) 2026-11-23 · parser · accepted paren numbering\n"
+        "2026-11-23 · parser · accepted a bare dated line\n"
+        "## **New Milestones**\n"
+        "- 2026-11-23 · parser · bold heading copy\n"
+        "### Milestone Ledger\n"
+        "- 2026-11-23 · parser · level-three ledger heading\n"
+    )
+    summary = _run(compressor, _turns("ask"), reply)
+
+    assert _ledger(summary) == [
+        "- 2026-11-23 · parser · accepted a numbered entry",
+        "- 2026-11-23 · parser · accepted paren numbering",
+        "- 2026-11-23 · parser · accepted a bare dated line",
+        "- 2026-11-23 · parser · bold heading copy",
+        "- 2026-11-23 · parser · level-three ledger heading",
+    ]
+    # None of the emitted heading variants or numbered bullets leaked into the Working State.
+    for heading in ("### New Milestones", "## **New Milestones**", "### Milestone Ledger"):
+        assert heading not in summary
+    assert "1. 2026-11-23" not in summary
+
+
+# ── dedupe: distinct milestones that share an opening phrase ────────────────
+
+
+def test_distinct_milestones_sharing_an_opening_phrase_both_survive() -> None:
+    tilde = "- 2026-12-06 · fix · patched the parser to accept tilde fences safely · [a]"
+    backtick = "- 2026-12-06 · fix · patched the parser to accept backtick fences safely · [b]"
+    assert _merge_milestone_lines([tilde], [backtick]) == [tilde, backtick]
+
+    # The old (date, first-eight-words) key collapsed these; they differ only past the opening phrase.
+    first = "- 2026-12-06 · fix · patched the parser to accept fences that were broken · [a]"
+    second = "- 2026-12-06 · fix · patched the parser to accept fences that are broken · [b]"
+    assert _merge_milestone_lines([], [first, second]) == [first, second]
+
+    # Exact repeats and anchor-only rewrites still dedupe (2 in -> 1 out).
+    assert _merge_milestone_lines([tilde], [tilde]) == [tilde]
+    assert _merge_milestone_lines(
+        [tilde], ["- 2026-12-06 · fix · patched the parser to accept tilde fences safely · [different]"]) == [tilde]
+
+    # A longer re-emission of the SAME entry keeps the richer line in the same slot, chronological.
+    earlier = "- 2026-12-05 · bootstrap · set up the worktree · [w]"
+    richer = "- 2026-12-06 · fix · patched the parser to accept tilde fences safely and quickly · [a]"
+    assert _merge_milestone_lines([earlier, tilde], [richer]) == [earlier, richer]
+
+
+# ── Tier 3 floors under the tiered caps ─────────────────────────────────────
+
+
+def _realistic_max_tiered_document() -> str:
+    """A 57 KB document at the tiered layout's natural maxima (6 KB Tier 1 + 12 KB ledger + Tier 3 + prefix)."""
+    tier1 = "\n".join("- live state " + "s" * 390 for _ in range(75))  # ~30 KB of Tier-1 prose
+    ledger = "\n".join(f"- 2026-11-{20 + (n % 8):02d} · arc {n} · outcome " + "l" * 250 for n in range(40))
+    anchors = "\n".join("files: " + ", ".join(f"src/pkg/mod_{n}_{m}.py" for m in range(20)) for n in range(7))
+    users = "\n\n".join("> ask-" + str(n) + " " + "u" * 900 for n in range(7))
+    return (
+        f"{SUMMARY_PREFIX}\n"
+        f"{TASK_HEADING}\nKeep the tiered snapshot.\n\n"
+        "## Goal\nShip it.\n\n"
+        "## Active State\n"
+        f"{tier1}\n\n"
+        f"{_TIERED_MILESTONE_HEADING}\n{ledger}\n\n"
+        f"{_LEAN_ANCHOR_HEADING}\n{anchors}{_ANCHOR_NOTE}\n\n"
+        f"{_LEAN_USER_MESSAGES_HEADING}\n{users}{_USER_MESSAGES_NOTE}\n\n"
+        f"{_LEAN_RECOVERY_HEADING}\nThe 400 compacted message(s) remain fully preserved in session history."
+    )
+
+
+def test_guard_keeps_tier3_floors_before_shredding_the_retrieval_map() -> None:
+    summary = _realistic_max_tiered_document()
+    assert 50_000 < len(summary) < 65_000
+
+    guarded = _guard_summary_size(summary, 10_000, tiered=True)
+
+    assert len(guarded) <= _TIERED_HARD_CHARS
+    sections = _extract_lean_sections(guarded)
+    assert _LEAN_USER_MESSAGES_HEADING in sections and _LEAN_ANCHOR_HEADING in sections
+    quotes = _user_quote_blocks(sections[_LEAN_USER_MESSAGES_HEADING])
+    assert quotes, "verbatim user quotes survive"
+    assert sum(len(quote) for quote in quotes) >= 1_000
+    anchor_lines = [line for line in sections[_LEAN_ANCHOR_HEADING].splitlines() if line.strip().startswith("files:")]
+    assert anchor_lines, "the anchor index keeps at least one category"
+    assert len(sections[_LEAN_ANCHOR_HEADING]) >= _TIERED_ANCHOR_FLOOR_CHARS // 2
+    # The ledger is trimmed first, but never below its own floor.
+    assert len(_ledger(guarded)) >= 20
+    assert _HISTORICAL_TASK_SECTION_RE.search(guarded) is not None
+    assert _LEAN_RECOVERY_HEADING in guarded
+
+
+# ── bounded ledger tail, chronological order, flat prompt hygiene ───────────
+
+
+def test_ledger_tail_is_char_capped_taking_the_newest_entries() -> None:
+    compressor = _compressor()
+    lines = [f"- 2026-12-{n % 28 + 1:02d} · arc {n} · outcome " + "x" * 900 for n in range(10)]
+    _seed_ledger(compressor, *lines)
+
+    tail = compressor._milestone_ledger_tail()
+
+    body = tail.split(":\n", 1)[1]
+    entries = [line for line in body.splitlines() if line.startswith("- ")]
+    assert len("\n".join(entries)) <= _TIERED_LEDGER_TAIL_CHARS
+    assert entries, "at least the newest entry survives"
+    assert "arc 9" in entries[-1]
+    assert "arc 0 " not in body
+
+
+def test_merge_sorts_dated_entries_chronologically_and_keeps_undated_at_the_end() -> None:
+    prior = [
+        "- 2026-12-06 · later · third · [c]",
+        "- 2026-12-01 · earliest · first · [a]",
+        "- undated outcome kept in place",
+    ]
+    fresh = [
+        "- 2026-12-03 · middle · second · [b]",
+        "- another undated outcome",
+    ]
+
+    merged = _merge_milestone_lines(prior, fresh)
+
+    assert merged[:3] == [
+        "- 2026-12-01 · earliest · first · [a]",
+        "- 2026-12-03 · middle · second · [b]",
+        "- 2026-12-06 · later · third · [c]",
+    ]
+    assert merged[3:] == ["- undated outcome kept in place", "- another undated outcome"]
+
+
+def test_flat_compaction_strips_a_stale_ledger_from_the_previous_summary() -> None:
+    """Turning the flag off on a tiered session must not leak its ledger into the flat prompt."""
+    previous = (
+        f"## Goal\nKeep the flat snapshot.\n\n"
+        f"{_TIERED_MILESTONE_HEADING}\n"
+        "- 2026-11-23 · stale · twelve kilobytes of dated history\n\n"
+        "## Active State\nWorking tree clean.\n"
+    )
+    flush = _compressor(tiered=False)
+    flush._previous_summary = previous
+    seen: list[str] = []
+    _run(flush, _turns("next ask"), _flat_reply(), seen=seen)
+
+    assert _TIERED_MILESTONE_HEADING not in seen[0]
+    assert "twelve kilobytes of dated history" not in seen[0]
+    assert "Keep the flat snapshot." in seen[0]
+
+    # A flat summary that never had a ledger is handed over byte-for-byte.
+    clean = _compressor(tiered=False)
+    clean._previous_summary = "## Goal\nKeep the flat snapshot.\n\n## Active State\nWorking tree clean."
+    expected_previous = clean._previous_summary
+    seen_clean: list[str] = []
+    _run(clean, _turns("next ask"), _flat_reply(), seen=seen_clean)
+    assert expected_previous in seen_clean[0]
+
+
+@pytest.mark.parametrize("reply", ["z" * 200_000, "HEADLINE-" + "h" * 120_000],
+                         ids=["no-newline-flood", "headline-flood"])
+def test_generate_summary_bounds_a_runaway_body_under_the_tiered_hard_cap(reply: str) -> None:
+    compressor = _compressor()
+
+    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+        summary = _run(compressor, _turns("do the big thing"), reply)
+
+    assert len(summary) <= _TIERED_HARD_CHARS
+    assert summary.startswith(SUMMARY_PREFIX)
+    assert _HISTORICAL_TASK_SECTION_RE.search(summary) is not None
+    assert ContextCompressor.classify_summary_content(summary) is not None
+    assert _LEAN_RECOVERY_HEADING in summary
