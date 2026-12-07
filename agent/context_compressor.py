@@ -1293,10 +1293,13 @@ def _merge_user_message_sections(fresh: str, carried: str) -> str:
 # ── post-call summary size guard ─────────────────────────────────────────────
 # The summarizer is asked for ``summary_budget`` tokens and nothing enforced it: a 10 K-token ask
 # routinely stored 25-60 K tokens after accumulation, and a runaway reply arrived as a 50-250 KB
-# document. Bounds are derived from the ask plus the mechanical allowance the compressor appends
-# (anchor 7 K + user quotes 24 K + recovery). A healthy summary stays under the soft bound; past it
-# the append-heavy sections are trimmed oldest-first, past the hard bound a catch-all squeezes the
-# largest remaining non-protected section. 2 K tok -> 36 K/56 K chars, 10 K tok -> 64 K/92 K.
+# document. Bounds are derived from the ask plus a flat mechanical allowance for the sections the compressor
+# appends (anchor, user quotes, recovery). The allowance is deliberately below a fully maxed-out mechanical set
+# (about 7 K + 24 K + recovery), so at the 2 K-token floor a maxed-out set still trips the soft bound and the
+# oldest appended lines are trimmed — the guard only ever drops appended lines, never a caller's prose.
+# A healthy summary stays under the soft bound; past it the append-heavy sections are trimmed oldest-first,
+# past the hard bound a catch-all squeezes the largest remaining non-protected section.
+# 2 K tok -> 36 K/56 K chars, 10 K tok -> 64 K/92 K.
 _SUMMARY_MECHANICAL_ALLOWANCE_CHARS = 24_000
 _SUMMARY_SIZE_HARD_FACTOR = 1.5
 _SUMMARY_SIZE_HARD_ALLOWANCE_CHARS = 32_000
@@ -1316,6 +1319,12 @@ _SUMMARY_HISTORY_HEADING_KEYS = ("## detailed session log", "## completed action
 _SUMMARY_PROTECTED_HEADINGS = frozenset({HISTORICAL_TASK_HEADING, _LEGACY_ACTIVE_TASK_HEADING, _LEAN_RECOVERY_HEADING})
 _GUARD_MARKER = "[... {count} older line(s) elided by the summary size guard ...]\n"
 _GUARD_CHAR_MARKER = "\n[... {count} character(s) elided by the summary size guard ...]\n"
+# The task snapshot is machine-parsed and can never be dropped, but ``_ground_historical_task_snapshot``
+# prepends its heading to a reply that may have no heading of its own, so a whole runaway reply can ride inside
+# the protected block. This final fallback keeps the heading and this many chars of the leading grounded
+# snapshot lines (the deterministic ``User asked ...`` lines are short), then elides the rest head+tail.
+_SUMMARY_TASK_SNAPSHOT_PRESERVE_CHARS = 2_000
+_SUMMARY_PROTECTED_TASK_HEADINGS = frozenset({HISTORICAL_TASK_HEADING, _LEGACY_ACTIVE_TASK_HEADING})
 
 
 def _summary_heading_key(heading: str) -> str:
@@ -1438,19 +1447,27 @@ def _trim_flood_body(body: str, target: int) -> str:
 
 
 def _catchall_body(block: str) -> str:
-    """The trimmable body of *block*: ``""`` for the preamble, a protected heading, or an empty block."""
+    """The trimmable body of *block*: ``""`` for a protected heading or an empty block.
+
+    A heading-less block has no heading line to split off — its first line is content, so the whole block is
+    its body. Splitting on the first newline instead used to drop line 1 and collapse a single-line block to
+    ``""``, which made the catch-all unable to shrink it.
+    """
     block = block.removeprefix(SUMMARY_PREFIX)
     heading, body = _block_heading_body(block)
-    if heading in _SUMMARY_PROTECTED_HEADINGS or not body.strip():
+    if heading in _SUMMARY_PROTECTED_HEADINGS:
         return ""
-    return body
+    if not heading:
+        body = block
+    return body if body.strip() else ""
 
 
 def _trim_catchall_block(block: str, excess: int) -> str:
     """*block* with *excess* characters removed from its non-protected body, head and tail kept.
 
     The ``SUMMARY_PREFIX`` preamble is kept verbatim and only the prose after it is trimmed; a heading rides
-    with its body. A protected section is returned unchanged.
+    with its body. A heading-less block keeps its first line as content rather than treating it as a heading.
+    A protected section is returned unchanged.
     """
     if not block or excess <= 0:
         return block
@@ -1460,6 +1477,9 @@ def _trim_catchall_block(block: str, excess: int) -> str:
     heading, body = _block_heading_body(block)
     if heading in _SUMMARY_PROTECTED_HEADINGS:
         return block
+    if not heading:
+        # Never split off line 1: for heading-less prose it is content, not a heading.
+        body = block.rstrip("\r\n")
     trimmed = _trim_flood_body(body, max(0, len(body) - excess))
     if not trimmed.strip():
         return ""
@@ -1469,14 +1489,40 @@ def _trim_catchall_block(block: str, excess: int) -> str:
     return _keep_block_trailer(block, trimmed)
 
 
+def _trim_protected_task_block(block: str, excess: int) -> str:
+    """*block* with *excess* characters squeezed out of an oversized task-snapshot body.
+
+    ``_ground_historical_task_snapshot`` prepends ``## Historical Task Snapshot`` to the summarizer's reply, so a
+    heading-less runaway reply is attached to the protected block and no other trimmer may touch it. Keep the
+    heading and the leading deterministic snapshot lines verbatim, then elide the remaining body head+tail. The
+    body always stays non-empty so ``HISTORICAL_TASK_SECTION_RE`` and ``classify_summary_content`` still pass.
+    """
+    heading, body = _block_heading_body(block)
+    if heading not in _SUMMARY_PROTECTED_TASK_HEADINGS or excess <= 0:
+        return block
+    trailer = block[len(block.rstrip("\r\n")):]
+    body = body.rstrip("\r\n")
+    preserved = body[:min(len(body), _SUMMARY_TASK_SNAPSHOT_PRESERVE_CHARS)]
+    rest = body[len(preserved):]
+    budget = len(block) - excess - (len(heading) + 1 + len(preserved) + len(trailer))
+    if budget <= 0:
+        # Even the grounded prefix does not fit: keep the heading and a one-character body so it still parses.
+        return heading + "\n" + (preserved[:1] or "…") + trailer
+    squeezed = _trim_flood_body(rest, budget)
+    rebuilt = heading + "\n" + preserved + squeezed
+    return (rebuilt if rebuilt[len(heading) + 1:].strip() else rebuilt + "…") + trailer
+
+
 def _guard_summary_size(summary: str, summary_budget: int) -> str:
     """Bound a summary the summarizer let run away, without touching the sections the transcript contract needs.
 
-    Never modified: the ``SUMMARY_PREFIX`` preamble, ``## Historical Task Snapshot`` (machine-parsed by the
-    restore path) and the ``## Context Recovery`` footer. Trimmed in order, oldest first, only as far as needed:
-    quoted user messages, anchor lines, then the append-heavy history sections. If the document is still over
-    the hard bound, a catch-all squeezes the largest remaining non-protected body section (``## Critical
-    Context``, heading-less prose, ...) until the hard bound holds, so an oversized summary can never be stored.
+    Never modified: the ``SUMMARY_PREFIX`` preamble and the ``## Context Recovery`` footer. Trimmed in order,
+    oldest first, only as far as needed: quoted user messages, anchor lines, then the append-heavy history
+    sections. If the document is still over the hard bound, a catch-all squeezes the largest remaining
+    non-protected body section (``## Critical Context``, heading-less prose, ...). A heading-less runaway reply
+    can also ride inside ``## Historical Task Snapshot`` (machine-parsed by the restore path), so a final
+    fallback keeps that heading and its grounded snapshot lines and elides only the excess body — the hard
+    bound always holds and an oversized summary can never be stored.
     """
     if not summary:
         return summary
@@ -1538,6 +1584,20 @@ def _guard_summary_size(summary: str, summary_budget: int) -> str:
         trimmed = _trim_catchall_block(blocks[index], excess)
         if trimmed == blocks[index]:
             break  # nothing left that can shrink: only protected content remains
+        blocks[index] = trimmed
+    # Final bounded fallback: no trimmer above may touch the task snapshot, yet ``_ground_historical_task_snapshot``
+    # attaches a heading-less runaway reply to it, so the protected block itself can be the reason the document is
+    # over the hard bound. Keep the heading and the grounded snapshot lines, elide the excess body head+tail.
+    while total() > hard:
+        excess = total() - hard
+        task_blocks = [index for index, block in enumerate(blocks)
+                       if _block_heading_body(block)[0] in _SUMMARY_PROTECTED_TASK_HEADINGS]
+        if not task_blocks:
+            break
+        index = max(task_blocks, key=lambda i: (len(blocks[i]), -i))
+        trimmed = _trim_protected_task_block(blocks[index], excess)
+        if trimmed == blocks[index]:
+            break
         blocks[index] = trimmed
     return "".join(block for block in blocks if block.strip())
 
@@ -4160,8 +4220,9 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             summary = self._augment_summary_lean(summary, turns_to_summarize)
             self._validate_summary_user_provenance(summary, has_user_turn)
             # Deterministic post-call bound: a runaway reply is trimmed oldest-first (never the prefix, the
-            # task snapshot or the recovery footer) before it is stored and carried into every later turn.
-            summary = _guard_summary_size(summary, summary_budget)
+            # task snapshot's heading/grounded lines or the recovery footer) before it is stored and carried
+            # into every later turn. Bound the STORED form: the handoff prefix counts toward the limit too.
+            summary = _guard_summary_size(self._with_summary_prefix(summary), summary_budget)
             # A detached stale attempt must not publish its late summary onto shared compressor state:
             # the fallback already advanced _previous_summary and owns the cooldown/error fields. The
             # candidate itself is discarded downstream by the working-attempt check; bail here so the
@@ -4170,8 +4231,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             from agent.conversation_compression import _raise_if_stale_attempt
 
             _raise_if_stale_attempt(self)
-            self._record_summary_success(summary)
-            return self._with_summary_prefix(summary)
+            self._record_summary_success(self._strip_summary_prefix(summary))
+            return summary
         except Exception as e:  # health: allow BLE001 -- unchanged summary boundary: every failure goes to _on_summary_failure
             return self._on_summary_failure(e, turns_to_summarize, focus_topic, memory_context)
 
@@ -5404,7 +5465,9 @@ Write only the summary body. Do not include any preamble or prefix."""
         # real summary so its anchors reach the next summarizer instead of the stale in-memory one. The
         # fallback already built the cumulative mechanical sections (``_augment_summary_lean``), so adopt
         # them exactly like a real summary: otherwise the fallback epoch's anchors and user quotes are
-        # stripped here and never handed to the next epoch.
+        # stripped here and never handed to the next epoch. Bump the success sequence too: an in-flight
+        # prepared pass compares against it and must not overwrite fallback-adopted anchors/quotes.
+        self._summary_success_seq = getattr(self, "_summary_success_seq", 0) + 1
         self._previous_summary = self._adopt_lean_mechanical_sections(self._strip_summary_prefix(summary))
         return summary
 

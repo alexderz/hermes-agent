@@ -121,6 +121,24 @@ class TestLatePrimaryRestoreAfterFallbackCommit:
 
         assert compressor._previous_summary == "primary-era summary"
 
+    def test_rollback_restores_the_summary_success_sequence(self):
+        """A rolled-back attempt must not leave its success sequence advanced: a prepared pass compares
+        against it to decide whether newer fallback-adopted anchors may be overwritten."""
+        compressor = _compressor(
+            _summary_success_seq=7,
+            _carried_lean_sections_state={"## Anchor Index": "PRs/issues: #111"},
+        )
+        snapshot = _snapshot_compressor_attempt_state(compressor)
+        gen = _claim_compressor_attempt(compressor)
+
+        compressor._summary_success_seq = 8
+        compressor._carried_lean_sections_state = {"## Anchor Index": "PRs/issues: #222"}
+
+        _restore_compressor_attempt_state(compressor, snapshot, attempt_generation=gen)
+
+        assert compressor._summary_success_seq == 7
+        assert compressor._carried_lean_sections_state == {"## Anchor Index": "PRs/issues: #111"}
+
     def test_slotted_compressor_disables_guard_gracefully(self):
         """A compressor that rejects attribute writes yields generation 0
         (guard off) rather than raising into the compression path."""

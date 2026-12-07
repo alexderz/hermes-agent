@@ -558,3 +558,97 @@ def test_adopting_a_prepared_pass_merges_newer_carried_sections():
     carried = compressor._carried_lean_sections()[_LEAN_ANCHOR_HEADING]
     assert "#333" in carried and "#222" in carried
     assert carried.index("#333") < carried.index("#222")
+
+
+# ── Round-2 review regressions ──────────────────────────────────────────────
+
+def test_a_heading_less_single_long_line_keeps_its_head_and_tail():
+    """Line 1 of a heading-less block is content: splitting it off left body ``""`` and stored the doc whole."""
+    hard = _summary_size_caps(2_000)[1]
+    tail = "\n".join(f"tail line {n}" for n in range(10))
+    summary = (f"{SUMMARY_PREFIX}\n" + "h" * 150_000 + "\n" + tail
+               + f"\n\n{_LEAN_RECOVERY_HEADING}\nrecover with session_search.")
+    assert len(summary) > hard
+
+    guarded = _guard_summary_size(summary, 2_000)
+
+    assert len(guarded) <= hard
+    assert guarded.startswith(SUMMARY_PREFIX)
+    assert "h" * 1_000 in guarded
+    for n in range(10):
+        assert f"tail line {n}" in guarded
+    assert "character(s) elided by the summary size guard" in guarded
+    assert _guard_summary_size(guarded, 2_000) == guarded
+
+
+def test_a_heading_less_multiline_prose_block_keeps_line_zero_and_the_tail():
+    hard = _summary_size_caps(2_000)[1]
+    lines = [f"prose line {n} " + "p" * 1_000 for n in range(181)]  # ~181 KB
+    summary = "\n".join(lines)
+    assert len(summary) > hard
+
+    guarded = _guard_summary_size(summary, 2_000)
+
+    assert len(guarded) <= hard
+    assert guarded.startswith("prose line 0 ")
+    assert "prose line 180" in guarded
+    assert "character(s) elided by the summary size guard" in guarded
+
+
+def test_a_heading_less_newline_free_block_is_squeezed_head_and_tail():
+    hard = _summary_size_caps(2_000)[1]
+    summary = "z" * 200_000
+
+    guarded = _guard_summary_size(summary, 2_000)
+
+    assert len(guarded) <= hard
+    assert guarded.startswith("z") and guarded.endswith("z")
+    assert "character(s) elided by the summary size guard" in guarded
+
+
+def _generate_with_reply(reply: str) -> tuple[str, list[dict]]:
+    """Drive the real ``_generate_summary`` entry point over four real user turns."""
+    compressor = _compressor()
+    turns = _turns("first ask", "second ask", "third ask", "fourth ask")
+    assert compressor._compute_summary_budget(turns) == 2_000
+    with patch.object(compressor, "_call_summary_llm", side_effect=lambda *_args: reply):
+        return compressor._generate_summary(turns) or "", turns
+
+
+def test_a_runaway_heading_less_reply_grounded_into_the_task_snapshot_still_bounds():
+    hard = _summary_size_caps(2_000)[1]
+    summary, _turns_used = _generate_with_reply("z" * 200_000)
+
+    assert len(summary) <= hard
+    assert summary.startswith(SUMMARY_PREFIX)
+    section = _HISTORICAL_TASK_SECTION_RE.search(summary)
+    assert section is not None
+    assert "User asked (deterministic, from compacted turns):" in section.group(0)
+    assert ContextCompressor.classify_summary_content(summary) == "standalone"
+    assert _LEAN_RECOVERY_HEADING in summary
+
+
+def test_a_runaway_headline_reply_keeps_the_snapshot_lines_and_recovery_footer():
+    hard = _summary_size_caps(2_000)[1]
+    summary, _turns_used = _generate_with_reply("HEADLINE-" + "x" * 120_000 + "\ntrailing prose")
+
+    assert len(summary) <= hard
+    assert summary.startswith(SUMMARY_PREFIX)
+    assert "## Historical Task Snapshot" in summary
+    section = _HISTORICAL_TASK_SECTION_RE.search(summary)
+    assert section is not None
+    assert "User asked (deterministic, from compacted turns):" in section.group(0)
+    assert "Historical only; newer protected-tail messages after this summary win." in section.group(0)
+    assert "HEADLINE-" in summary
+    assert _LEAN_RECOVERY_HEADING in summary
+
+
+def test_the_deterministic_fallback_advances_the_summary_success_sequence():
+    """An in-flight prepared pass must see the fallback as a newer success, not overwrite its anchors."""
+    compressor = _compressor()
+    before = compressor._summary_success_seq
+
+    compressor._fallback_summary_for_window(
+        {}, _turns("please fix #451 in src/fallback_target.py"), 4, feasibility_skip=True)
+
+    assert compressor._summary_success_seq == before + 1

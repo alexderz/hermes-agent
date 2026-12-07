@@ -194,8 +194,10 @@ _COMPRESSOR_ATTEMPT_STATE_FIELDS = (
     "_last_compression_telemetry", "_active_compression_telemetry", "_compression_telemetry_seed",
     "_proactive_prune_rearm_tokens", "_proactive_prune_cold_credit",
     # The cumulative mechanical sections a compaction carries into the next epoch (anchor index, user quotes); a
-    # rolled-back attempt must not advance them.
+    # rolled-back attempt must not advance them. ``_summary_success_seq`` fences prepared-pass adoption, so it
+    # rolls back with them.
     "_carried_lean_sections_state",
+    "_summary_success_seq",
 )
 
 _COMPRESSOR_COOLDOWN_STATE_FIELDS = ("_summary_failure_cooldown_until", "_last_summary_error", "_cooldown_persist_failed")

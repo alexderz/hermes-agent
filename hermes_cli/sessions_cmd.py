@@ -1166,8 +1166,14 @@ def _cmd_optimize_storage(args, *, persistence=None):
     admin, db_path = _store_admin(persistence)
     index_pending = admin is not None and admin.fts_optimize_available()
     # Read-only probes only: nothing is written before the disk preflight and the confirmation.
-    cap_pending = bool(persistence is not None
-                       and persistence.maintenance.has_oversized_terminal_admissions())
+    # A probe failure must not block the index work (it is unrelated maintenance), so treat it as "nothing
+    # pending" and say so rather than crashing the command.
+    try:
+        cap_pending = bool(persistence is not None
+                           and persistence.maintenance.has_oversized_terminal_admissions())
+    except Exception as e:  # health: allow BLE001 -- a probe failure must not block the index work
+        print(f"  (settled-admission probe skipped: {e})")
+        cap_pending = False
     if not index_pending and not cap_pending:
         print("Search index is already on the compact layout and no oversized settled prompts remain — nothing to do.")
         return
