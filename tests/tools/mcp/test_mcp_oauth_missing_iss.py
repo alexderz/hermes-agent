@@ -18,19 +18,14 @@ if not hasattr(_mcp_auth_utils, "validate_authorization_response_iss"):
         allow_module_level=True,
     )
 
-from mcp.client.auth.oauth2 import OAuthClientProvider
 from mcp.client.auth.utils import validate_authorization_response_iss
 from mcp.shared.auth import AuthorizationCodeResult, OAuthMetadata
 
-from tools.mcp.oauth_provider import HermesProviderMixin
+from tools.mcp.auth.coordinator import HermesMCPOAuthProvider
 
 
-class _Provider(HermesProviderMixin, OAuthClientProvider):
-    pass
-
-
-def _provider_for(issuer: str, *, iss_in_redirect: str | None) -> _Provider:
-    provider = _Provider.__new__(_Provider)
+def _provider_for(issuer: str, *, iss_in_redirect: str | None) -> HermesMCPOAuthProvider:
+    provider = HermesMCPOAuthProvider.__new__(HermesMCPOAuthProvider)
     meta = OAuthMetadata(
         issuer=issuer,
         authorization_endpoint=f"{issuer}/oauth",
@@ -47,7 +42,7 @@ def _provider_for(issuer: str, *, iss_in_redirect: str | None) -> _Provider:
     return provider
 
 
-def _redirect_passes_sdk_check(provider: _Provider) -> bool:
+def _redirect_passes_sdk_check(provider: HermesMCPOAuthProvider) -> bool:
     provider._tolerate_missing_iss_for_known_server()
     result = asyncio.run(provider.context.callback_handler())
     try:

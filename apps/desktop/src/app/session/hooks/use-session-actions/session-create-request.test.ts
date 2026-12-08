@@ -1,34 +1,13 @@
 import { JsonRpcGatewayError } from '@hermes/shared'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const requestGatewayForAgent = vi.fn()
-const requestGatewayForProfile = vi.fn()
-const ensureGatewayAgent = vi.fn(async (..._args: unknown[]) => undefined)
-const ensureGatewayProfile = vi.fn(async (..._args: unknown[]) => undefined)
 
 vi.mock('@/store/gateway', () => ({
-  requestGatewayForAgent: (...args: unknown[]) => requestGatewayForAgent(...args),
-  requestGatewayForProfile: (...args: unknown[]) => requestGatewayForProfile(...args)
+  requestGatewayForAgent: (...args: unknown[]) => requestGatewayForAgent(...args)
 }))
 
-vi.mock('@/store/profile', async original => ({
-  ...(await original<Record<string, unknown>>()),
-  ensureGatewayAgent: (...args: unknown[]) => ensureGatewayAgent(...args),
-  ensureGatewayProfile: (...args: unknown[]) => ensureGatewayProfile(...args)
-}))
-
-import { $activeGatewayProfile } from '@/store/profile'
-import {
-  clearComposerSelectionOwner,
-  markComposerSelectionManual,
-  setComposerSelectionOwner,
-  setConnection,
-  setCurrentModel,
-  setCurrentModelSource,
-  setCurrentProvider
-} from '@/store/session'
-
-import { createGatewaySession, desktopSessionCreateParams } from './session-create-request'
+import { createGatewaySession } from './session-create-request'
 
 // Verbatim admission rejections from older backends (tui_gateway/contracts/registry.py).
 const rejection = (field: string, suffix = '') =>
@@ -101,74 +80,47 @@ describe('createGatewaySession', () => {
     }
   })
 
-  it('routes through requestGatewayForProfile when profileFallback is set on an unrouted create', async () => {
-    requestGatewayForProfile.mockResolvedValueOnce({ session_id: 's-profile' })
-    const requestGateway = vi.fn()
+  it('drops project_id only on positive unknown-field rejection and never on invalid_project', async () => {
+    const withProject = { ...params, project_id: 'p_bundles' }
+    const dropped: string[] = []
 
+    // Legacy 4000 rejection naming project_id drops project_id and retries once.
+    const gwLegacy = vi
+      .fn()
+      .mockRejectedValueOnce(rejection('project_id', OUT_OF_SYNC))
+      .mockResolvedValueOnce({ session_id: 's4' })
     await expect(
-      createGatewaySession(null, { ...params, profile: 'work' }, requestGateway, { profileFallback: 'work' })
-    ).resolves.toEqual({ session_id: 's-profile' })
+      createGatewaySession(null, withProject, gwLegacy, { onFieldDropped: f => dropped.push(f) })
+    ).resolves.toEqual({ session_id: 's4' })
+    expect(dropped).toEqual(['project_id'])
+    expect(gwLegacy.mock.calls.map(c => c[1])).toEqual([withProject, params])
 
-    expect(requestGateway).not.toHaveBeenCalled()
-    expect(requestGatewayForProfile).toHaveBeenCalledWith(
-      'work',
-      'session.create',
-      { ...params, profile: 'work' },
-      undefined,
-      undefined,
-      { spawnPriority: 'foreground' }
-    )
-  })
-})
-
-describe('desktopSessionCreateParams cross-profile safeguards', () => {
-  beforeEach(() => {
-    ensureGatewayAgent.mockClear()
-    ensureGatewayProfile.mockClear()
-    $activeGatewayProfile.set('default')
-    setConnection({ baseUrl: '', connectionId: 'local', mode: 'local' } as never)
-    setComposerSelectionOwner('local', 'default')
-    setCurrentModel('default-sticky-model')
-    setCurrentProvider('default-sticky-provider')
-    markComposerSelectionManual()
-  })
-
-  afterEach(() => {
-    clearComposerSelectionOwner()
-    setCurrentModelSource('')
-    setConnection(null)
-    window.localStorage.clear()
-  })
-
-  it('omits sticky composer model/provider/fast when targeting a profile other than $activeGatewayProfile', async () => {
-    const result = await desktopSessionCreateParams(
-      '',
-      { connectionId: 'local', profile: 'work' },
-      'work',
-      false,
-      true,
-      {
-        activateGateway: false
-      }
-    )
-
-    expect(ensureGatewayAgent).not.toHaveBeenCalled()
-    expect(ensureGatewayProfile).not.toHaveBeenCalled()
-    expect(result).toMatchObject({ cols: 96, profile: 'work', source: 'desktop' })
-    expect(result).not.toHaveProperty('model')
-    expect(result).not.toHaveProperty('provider')
-    expect(result).not.toHaveProperty('fast')
-    expect(result).not.toHaveProperty('reasoning_effort')
-  })
-
-  it('still ships sticky selection and activates by default for same-profile creates', async () => {
-    const result = await desktopSessionCreateParams('', { connectionId: 'local', profile: 'default' }, 'default')
-
-    expect(ensureGatewayAgent).toHaveBeenCalledWith('local', 'default')
-    expect(result).toMatchObject({
-      model: 'default-sticky-model',
-      profile: 'default',
-      provider: 'default-sticky-provider'
+    // Canonical 4001 invalid_params naming project_id as unknown create field also drops cleanly.
+    dropped.length = 0
+    const canonicalUnknown = Object.assign(new Error('invalid_params'), {
+      code: 4001,
+      data: { fields: { project_id: 'unknown create field' }, reason: 'invalid_params' }
     })
+    const gwCanonical = vi
+      .fn()
+      .mockRejectedValueOnce(canonicalUnknown)
+      .mockResolvedValueOnce({ session_id: 's5' })
+    await expect(
+      createGatewaySession(null, withProject, gwCanonical, { onFieldDropped: f => dropped.push(f) })
+    ).resolves.toEqual({ session_id: 's5' })
+    expect(dropped).toEqual(['project_id'])
+
+    // Capable backend refusing an archived/deleted project with invalid_project NEVER drops project_id.
+    dropped.length = 0
+    const invalidProjectErr = Object.assign(new Error('invalid_project: unknown or archived project: p_bundles'), {
+      code: 4001,
+      data: { field: 'project_id', reason: 'invalid_project' }
+    })
+    const gwCapable = vi.fn().mockRejectedValueOnce(invalidProjectErr)
+    await expect(
+      createGatewaySession(null, withProject, gwCapable, { onFieldDropped: f => dropped.push(f) })
+    ).rejects.toBe(invalidProjectErr)
+    expect(gwCapable).toHaveBeenCalledTimes(1)
+    expect(dropped).toEqual([])
   })
 })

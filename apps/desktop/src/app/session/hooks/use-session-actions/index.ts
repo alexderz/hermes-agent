@@ -1,18 +1,17 @@
 import { mergeUsage, randomUuid } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
-import type { NavigateFunction } from 'react-router'
+import { useCallback, useEffect, useRef } from 'react'
 
-import { clearDraftModelOverride } from '@/app/chat/draft-profile-state'
 import { NO_PROJECT_ID } from '@/app/chat/sidebar/projects/workspace-groups'
 import {
   extendRefreshPageToOverlap,
   graftRefreshedTailOntoBackfill,
   olderPageReader
 } from '@/app/chat/transcript-backfill'
-import { prepareDefaultNewSession } from '@/app/session/new-session-route'
+import { defaultNewSessionTarget, prepareDefaultNewSession } from '@/app/session/new-session-route'
 import { revealTreePane } from '@/components/pane-shell/tree/store'
 import { setWorkspaceScope } from '@/components/pane-shell/workspace-scope'
+import type { SessionInfo } from '@/hermes'
 import {
   deleteSession,
   fetchStoredTranscriptAcrossBackends,
@@ -32,44 +31,45 @@ import {
 } from '@/lib/chat-messages'
 import { markReasoningEffortPending } from '@/lib/chat-runtime'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
-import { purgeInFlightTurnJournals, recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
+import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { latestSessionTodoSnapshot } from '@/lib/todos'
 import { setSessionYolo } from '@/lib/yolo-session'
 import { $clarifyRequests, clearClarifyRequest } from '@/store/clarify'
-import { announceGoneSessionDraft, announceNewSessionDraftKey, migrateSessionDraft } from '@/store/composer'
-import { clearQueuedPrompts, migrateQueuedPrompts } from '@/store/composer-queue'
-import { resetSessionBackground } from '@/store/composer-status'
+import { announceGoneSessionDraft, migrateSessionDraft } from '@/store/composer'
+import { migrateQueuedPrompts } from '@/store/composer-queue'
 import { $connectionRequests } from '@/store/connection-request'
-import { pendingSessionReplay, requestGatewayForAgent } from '@/store/gateway'
+import { pendingSessionReplay, requestGatewayForAgent, retainGatewayForAgent } from '@/store/gateway'
 import { $gatewaySwitching } from '@/store/gateway-switch'
-import { clearSessionGoal } from '@/store/goals'
 import { $pinnedSessionIds } from '@/store/layout'
+import { setNewSessionTitle } from '@/store/new-session-title'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
-import { adoptDraftPreviewTabs, prunePreviewTabsForSession } from '@/store/preview'
 import {
   $activeGatewayProfile,
   $gatewaySwapTarget,
+  $newChatProfile,
   $profiles,
-  clearKeepGatewayDraftTarget,
+  type AgentProfileRoute,
   ensureGatewayAgent,
   ensureGatewayProfile,
   invalidateNewChatIntent,
-  normalizeProfileKey
+  isLegacyNewChatProfile,
+  normalizeProfileKey,
+  resolveActiveSourceOwnerRoute,
+  resolveNewChatOwnerRoute
 } from '@/store/profile'
 import { $projectScope } from '@/store/project-scope'
-import { resolveNewSessionCwd } from '@/store/projects'
+import { projectProfile, resolveNewSessionCwd } from '@/store/projects'
 import { clearAllPrompts, secretScopeForOwner } from '@/store/prompts'
 import { clearStoredTranscriptReadOnly, markStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import {
   $activeSessionStoredIdRotation,
+  $connection,
   $currentCwd,
   $messages,
   $newChatWorkspaceTarget,
   $sessions,
   $yoloActive,
-  forgetSessionOwnerHintsForSession,
   idsShareLineage,
-  type NewChatWorkspaceTarget,
   ownerLookupSessionRows,
   resolveComposerSessionKey,
   restoreComposerModelSelection,
@@ -97,7 +97,6 @@ import {
   setWorkspaceCwdOwner,
   setYoloActive
 } from '@/store/session'
-import { clearSessionControl } from '@/store/session-control'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { isSessionOwnerResolutionError } from '@/store/session-owner-resolution'
 import {
@@ -108,41 +107,36 @@ import {
   untombstoneSessions
 } from '@/store/session-removal'
 import {
+  isSessionOwnerRoute,
   requestForSessionProfile,
   type SessionOwnerRoute,
   sessionOwnerRouteFromRow,
-  type SessionOwnerScope,
+  sessionOwnerRouteFromScope,
   type SessionProfileRoute
 } from '@/store/session-request-router'
 import {
   $sessionTiles,
   closeSessionTile,
   dropSessionState,
+  focusOpenSession,
   holdSessionOwnerUntilForeground,
   isSessionInForeground,
-  knownOwnerForSession,
   openSessionTile,
   patchSessionTile,
   publishSessionState,
   releaseSessionOwnerHold,
+  type SessionTileWorkspaceScope,
   type TileDock
 } from '@/store/session-states'
 import { broadcastSessionsChanged } from '@/store/session-sync'
 import { forgetSessionUnread } from '@/store/session-unread'
 import { $archivedSessions } from '@/store/sidebar-archive'
-import { clearSessionSubagents } from '@/store/subagents'
-import { clearSessionTodos, restoreSessionTodosFromSnapshot } from '@/store/todos'
-import { dropTranscriptTail, dropTranscriptTailEverywhere, saveTranscriptTail } from '@/store/transcript-tail-cache'
+import { restoreSessionTodosFromSnapshot } from '@/store/todos'
+import { dropTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
 import { isWatchWindow } from '@/store/windows'
-import type {
-  SessionCreateResponse,
-  SessionInfo,
-  SessionMessagesResponse,
-  SessionResumeResult,
-  UsageStats
-} from '@/types/hermes'
+import type { SessionCreateResponse, SessionMessagesResponse, SessionResumeResult, UsageStats } from '@/types/hermes'
 
-import { navigateToWorkspacePage, NEW_CHAT_ROUTE, sessionRoute, SETTINGS_ROUTE } from '../../../routes'
+import { navigateToWorkspacePage, NEW_CHAT_ROUTE, routeSessionOwnerFromHash, sessionRoute, SETTINGS_ROUTE } from '../../../routes'
 import type { ClientSessionState, SidebarNavItem } from '../../../types'
 import {
   pinStoredSessionForOwner,
@@ -156,16 +150,20 @@ import { branchThroughRowId } from './branch-boundary'
 import { branchCreateKey } from './branch-create-key'
 import type { SessionCreateOverrides } from './create-overrides'
 import { markSessionCreatedThisRun, sessionCreatedThisRun } from './created-this-run'
+import { clearNotificationsForDeletion, sessionDeletionPolicy } from './deletion-owner'
 import { captureDisplayHydration } from './display-hydration'
+import { adoptNewSessionDraft } from './draft-adoption'
+import { paintFallbackRecovery, recoverFallbackInFlightTurn } from './fallback-journal-recovery'
+import { type FreshSessionDraftOptions, normalizeNewChatWorkspaceTarget } from './fresh-draft-options'
+import { applyNewSessionTitle } from './new-session-title'
+import type { BranchLoadedSessionOptions, BranchTarget, SessionActionsOptions } from './options'
 import {
-  closeOrphanedSession,
-  type OpenNewSessionTileOptions,
-  prepareSendCreateRequest,
-  recordCreatedSessionOwnerHold,
-  retainCreateTargetLease,
-  routeSessionRequest,
-  runOpenNewSessionTile
-} from './open-new-session-tile'
+  buildNewSessionTileCreate,
+  buildSendSessionCreate,
+  createGatewaySessionForSend,
+  createNewSessionTile,
+  settlePendingProjectAfterCreate
+} from './pending-project-create'
 import { reconcilePersistedLiveTurn } from './persisted-live-turn'
 import { provisionalTranscriptPaint, transcriptRestScope } from './provisional-transcript'
 import { rememberedOwnerForResume } from './remembered-owner'
@@ -187,21 +185,28 @@ import {
 import { clearResumeLatches, clearResumeToasts, notifyResumeFailed, type ResumeAttemptOptions } from './resume-latches'
 import {
   ambientResumeConnectionId,
+  closeSettingsRoute,
+  isSameSelectedSession,
   openResumeGateway,
   primaryResumeParams,
   rememberResolvedResumeOwner,
-  resolveResumeOwner
+  resolveResumeOwner,
+  sessionRouteOwnerForWindow,
+  takeWarmSessionCache
 } from './resume-owner'
+import { coldTranscriptPrefetch, startHoistedTranscriptPrefetch } from './resume-prefetch'
 import {
   livePromptStreamId,
   liveTurnSettledDuringResume,
   reconcileAuthoritativeChatMessages,
   reconcileAuthoritativeMessages,
-  resumedStreamTarget
+  resumedStreamTarget,
+  resumedViewMessages
 } from './resume-reconcile'
-import { backgroundRuntimeOptions, runtimeOwner } from './runtime-owner'
+import { backgroundRuntimeOptions, runtimeOwner, runtimeOwnerProfile } from './runtime-owner'
 import { createGatewaySession, desktopSessionCreateParams } from './session-create-request'
 import { applyStoredUsage, publishWarmSessionRuntime } from './session-usage'
+import { tileWorkspaceScope } from './tile-workspace-scope'
 import {
   createPersistedDisplayTranscriptProvenance,
   hasPersistedDisplayTranscriptProvenance,
@@ -212,6 +217,7 @@ import {
   applyRuntimeInfo,
   applyStoredSessionPreviewRuntimeInfo,
   type BranchMessage,
+  busyChangedDuringResume,
   cachedSessionRow,
   chatMessageArraysEquivalent,
   dedupeInflightUserAgainstTranscript,
@@ -232,64 +238,13 @@ import {
   sessionMatchesStoredId,
   sessionShouldHaveTranscript,
   toBranchMessages,
-  upsertOptimisticSession
+  upsertOptimisticSession,
+  upsertUnlistedSessionOwner
 } from './utils'
-
-interface SessionActionsOptions {
-  activeSessionId: string | null
-  activeSessionIdRef: MutableRefObject<string | null>
-  busyRef: MutableRefObject<boolean>
-  creatingSessionRef: MutableRefObject<boolean>
-  ensureSessionState: (sessionId: string, storedSessionId?: string | null) => ClientSessionState
-  getRouteToken: () => string
-  getRoutedStoredSessionId: () => null | string
-  holdSessionTranscriptView?: (runtimeId: string) => () => void
-  navigate: NavigateFunction
-  onFreshDraftRouteIntent?: () => void
-  requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
-  resetViewSync: () => void
-  // Live route session id from the router. Used to drop creatingSessionRef only
-  // after navigate to a freshly created/forked stored id has actually landed
-  // (setTimeout(0) cleared the guard before the route caught up — #66057).
-  routedSessionId: string | null
-  runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
-  selectedStoredSessionId: string | null
-  selectedStoredSessionIdRef: MutableRefObject<string | null>
-  sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>>
-  syncSessionStateToView: (sessionId: string, state: ClientSessionState) => void
-  updateSessionState: (
-    sessionId: string,
-    updater: (state: ClientSessionState) => ClientSessionState,
-    storedSessionId?: string | null
-  ) => ClientSessionState
-}
-
-export interface BranchLoadedSessionOptions {
-  busy: boolean
-  contextDrift?: () => null | string
-  cwd?: string
-  messageId?: string
-  messages: ChatMessage[]
-  runtimeId: null | string
-  storedSessionId: null | string
-}
 
 // How long we keep creatingSessionRef after create/fork navigate before giving up
 // if the router never lands on the pending stored id (stuck navigate / lost race).
 const CREATE_GUARD_RELEASE_MS = 3_000
-
-interface FreshSessionDraftOptions {
-  /** The rail already owns this draft request; do not supersede its activation. */
-  preserveProfileSwitch?: boolean
-  preserveRoute?: boolean
-  replaceRoute?: boolean
-  rotateFreshDraftKey?: boolean
-  workspaceTarget?: NewChatWorkspaceTarget
-}
-
-function normalizeNewChatWorkspaceTarget(target: NewChatWorkspaceTarget): NewChatWorkspaceTarget {
-  return typeof target === 'string' ? target.trim() || null : target
-}
 
 export function useSessionActions({
   activeSessionId,
@@ -421,7 +376,7 @@ export function useSessionActions({
   const focusedStoredSessionId = useStore($focusedStoredSessionId)
   const routedStoredSessionId = getRoutedStoredSessionId()
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (!storedIdRotation) {
       return
@@ -486,7 +441,7 @@ export function useSessionActions({
     // chat still needs to follow the continuation. Update that selection in
     // place without navigating out of the surface the user deliberately opened.
     if (routedStoredSessionId === previousId) {
-      navigate(sessionRoute(nextId), { replace: true })
+      void navigate(sessionRoute(nextId, routeSessionOwnerFromHash()), { replace: true })
     }
   }, [
     activeSessionId,
@@ -507,9 +462,9 @@ export function useSessionActions({
 
       if (!draftOptions.preserveProfileSwitch) {
         invalidateNewChatIntent()
-        clearDraftModelOverride()
       }
 
+      setNewSessionTitle(draftOptions.title) // Only `/new <name>` names its own draft.
       const preserveRoute = draftOptions.preserveRoute ?? false
       createIntentRef.current = null
       const replaceRoute = draftOptions.replaceRoute ?? false
@@ -604,7 +559,7 @@ export function useSessionActions({
       try {
         // An explicit one-shot workspace target (null → detached, string → that
         // folder) wins; otherwise the live cwd, then the project-aware default
-        // (resolveNewSessionCwd — a project's new session keeps its repo cwd).
+        // (resolveNewSessionCwd — Home unless a default project dir is configured).
         // Home is an explicit detached scope: do not let a stale live cwd from
         // the previously selected project leak into this new session (#84220).
         const workspaceTarget = $newChatWorkspaceTarget.get()
@@ -624,27 +579,26 @@ export function useSessionActions({
         // profile-rail path (selectProfile clears $newChatRoute) can no longer
         // reduce the owner to a bare profile name that later RPCs dial on a
         // different socket than the one that minted the runtime.
-        const { capturedProfile, capturedRoute, crossProfile, params, profileFallback } =
-          await prepareSendCreateRequest(cwd, createIntent)
-
-        // Lease the owner socket for the whole create → owner-publication
-        // sequence (#93602 primitive). The per-request lease inside
-        // requestGatewayForAgent ends when session.create returns; the
-        // foreground hold below takes over from that point until the created
-        // chat is selected. Between the two, nothing may close the socket
-        // that just minted the runtime.
-        //
-        // 'foreground' spawn priority (#102281 primitive): this is the user
-        // hitting send on a fresh chat, so a cold spawn must not queue behind
-        // background roster hydration on a saturated pool. The retain is the
-        // first dial, so it carries the tag as well as the create RPC.
-        const releaseCreateLease = await retainCreateTargetLease(capturedRoute, profileFallback)
+        const capturedRoute = resolveNewChatOwnerRoute()
+        const capturedProfile = $newChatProfile.get() || normalizeProfileKey($activeGatewayProfile.get())
+        const { params, pendingProject } = await buildSendSessionCreate(
+          cwd,
+          capturedRoute,
+          capturedProfile,
+          isLegacyNewChatProfile(capturedProfile),
+          createIntent
+        )
+        const releaseCreateLease = capturedRoute
+          ? await retainGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, {
+              spawnPriority: 'foreground'
+            })
+          : () => undefined
 
         let created: SessionCreateResponse
         let stored: null | string
 
         try {
-          created = await createGatewaySession(capturedRoute, params, requestGateway, { profileFallback })
+          created = await createGatewaySessionForSend(capturedRoute, params, requestGateway, pendingProject)
 
           stored = created.stored_session_id ?? null
 
@@ -657,7 +611,13 @@ export function useSessionActions({
           // row (stamped from ambient) was the only owner record, so the first
           // turn ran on omar and every later session-scoped RPC resolved the row
           // as `default` and 4001'd "session not found".
-          recordCreatedSessionOwnerHold(stored, capturedRoute, profileFallback)
+          if (stored && capturedRoute) {
+            setSessionOwnerHint(stored, capturedRoute)
+            // Pin the owner socket until the foreground publication (route →
+            // $selectedStoredSessionId) covers it, so a prune or lease release
+            // in that gap cannot close the runtime before the first prompt.
+            holdSessionOwnerUntilForeground(stored, capturedRoute)
+          }
         } finally {
           releaseCreateLease()
         }
@@ -680,10 +640,19 @@ export function useSessionActions({
 
         if (drift) {
           console.warn('[submit-drift-abort]', drift, { phase: 'mid-create' })
-          await closeOrphanedSession(capturedRoute, profileFallback, created.session_id, requestGateway)
+
+          // Close on the backend that minted the session: the ambient socket
+          // is a different machine/profile for a routed create and would
+          // 4001 while the orphan lives on (and later ws-orphan-reaps) there.
+          const closeCreated = capturedRoute
+            ? requestGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, 'session.close', {
+                session_id: created.session_id
+              })
+            : requestGateway('session.close', { session_id: created.session_id })
+
+          await closeCreated.catch(() => undefined)
 
           if (stored) {
-            forgetSessionOwnerHintsForSession(stored)
             releaseSessionOwnerHold(stored)
           }
 
@@ -702,22 +671,15 @@ export function useSessionActions({
 
         if (stored) {
           markSessionCreatedThisRun(stored)
-          // Seed the preview until the server supplies its title. Capture the
-          // create route's exact owner, not the profile ambient when it finishes.
-          upsertOptimisticSession(
-            created,
-            stored,
-            null,
-            preview?.trim() || null,
-            null,
-            undefined,
-            capturedRoute ?? profileFallback
-          )
-          // Anything still parked under the pre-session draft bucket belongs
-          // to this chat now (#114122); the composer moves it on scope swap.
-          announceNewSessionDraftKey(stored)
-          // The draft's preview tabs follow it the same way (#73890).
-          adoptDraftPreviewTabs(stored)
+          // Seed the sidebar preview with the user's first message so the row
+          // reads meaningfully while the turn is in flight, instead of flashing
+          // "Untitled session" until the turn persists and auto-title runs. The
+          // server later returns its own preview/title and supersedes this.
+          // The row carries the create route's exact owner (backend profile +
+          // connection), never the ambient profile — see upsertOptimisticSession.
+          upsertOptimisticSession(created, stored, null, preview?.trim() || null, null, undefined, capturedRoute)
+          settlePendingProjectAfterCreate(pendingProject, stored)
+          adoptNewSessionDraft(stored)
           createOverrides?.onComposerScopeAssigned?.(stored)
           // Hold creatingSessionRef until the route lands on `stored` (release
           // effect above). setTimeout(0) raced use-route-resume back onto the
@@ -725,7 +687,7 @@ export function useSessionActions({
           armPendingCreatedSession(stored)
 
           try {
-            navigate(sessionRoute(stored), { replace: true })
+            void navigate(sessionRoute(stored, sessionRouteOwnerForWindow(capturedRoute)), { replace: true })
           } catch {
             releaseCreatingSessionGuard()
           }
@@ -737,36 +699,27 @@ export function useSessionActions({
 
         setFreshDraftReady(false)
         setNewChatWorkspaceTarget(undefined)
-        clearKeepGatewayDraftTarget()
-        clearDraftModelOverride()
         setActiveSessionId(created.session_id)
         setSelectedStoredSessionId(stored)
         const runtimeStartedAt = Date.now()
         setSessionStartedAt(runtimeStartedAt)
         const yoloArmed = $yoloActive.get()
-        const boundOwner = runtimeOwner(capturedRoute, capturedProfile)
-        const runtimeInfo = applyRuntimeInfo(created.info, { foreground: !crossProfile, owner: boundOwner })
-
-        if (crossProfile && runtimeInfo?.cwd) {
-          setCurrentCwdTransient(runtimeInfo.cwd)
-          setWorkspaceCwdOwner(stored)
-        }
+        const createdOwner = runtimeOwner(capturedRoute, capturedProfile)
+        const runtimeInfo = applyRuntimeInfo(created.info, { owner: createdOwner })
 
         updateSessionState(
           created.session_id,
-          state => ({ ...state, ...(runtimeInfo ?? {}), boundOwner, runtimeStartedAt }),
+          state => ({ ...state, ...(runtimeInfo ?? {}), owner: createdOwner ?? state.owner, runtimeStartedAt }),
           stored
         )
 
         // User may have armed YOLO on the new-chat draft before the runtime
         // session existed — apply it to the freshly created session.
         if (yoloArmed) {
-          await setSessionYolo(
-            routeSessionRequest(capturedRoute ?? profileFallback, requestGateway),
-            created.session_id,
-            true
-          ).catch(() => undefined)
+          await setSessionYolo(requestGateway, created.session_id, true).catch(() => undefined)
         }
+
+        await applyNewSessionTitle(created.session_id, stored, capturedRoute, requestGateway)
 
         return created.session_id
       } finally {
@@ -927,8 +880,216 @@ export function useSessionActions({
    *  list (Cursor-style draft tab); it surfaces on the next refresh once the
    *  first message persists a turn. "Open in split" keeps the listed behavior. */
   const openNewSessionTile = useCallback(
-    (dir: TileDock = 'right', options?: OpenNewSessionTileOptions) =>
-      runOpenNewSessionTile({ copy, requestGateway, updateSessionState }, dir, options),
+    async (
+      dir: TileDock = 'right',
+      options?: {
+        anchor?: string
+        before?: null | string
+        cwd?: null | string
+        /** Bind the create to the armed project New chat (`$pendingPortalProjectForNewChat`). */
+        claimPendingProject?: boolean
+        listed?: boolean
+        profile?: string
+        route?: AgentProfileRoute | null
+        workspaceScope?: SessionTileWorkspaceScope
+      }
+    ) => {
+      const listed = options?.listed ?? true
+
+      try {
+        // A tile anchored at a project path belongs to the profile the project
+        // tree is rendered under — the same owner the fresh-draft "+" pins
+        // (#79005). The occupied-chat "+" and project-row drags reach this
+        // path instead, where a stale $newChatProfile pin would otherwise win
+        // and land the session in the wrong profile (#124265). All-profiles
+        // view has no owner and keeps the ordinary fallback.
+        const projectOwnerProfile =
+          options?.profile === undefined && typeof options?.cwd === 'string'
+            ? (projectProfile() ?? undefined)
+            : undefined
+
+        const optionProfile = options?.profile ?? projectOwnerProfile
+
+        // Fresh tile → the caller's workspace when one was named (the sidebar
+        // "+" on a project/worktree lane), explicit null means Home/detached,
+        // else the resolved new-session cwd (project scope → configured default).
+        // `options?.cwd || resolve…` is wrong for Home: null is falsy and used
+        // to fall through into the last project folder while main chat was
+        // occupied (openTab path for "New session in Home").
+        const explicitTarget =
+          optionProfile !== undefined || options?.cwd !== undefined || options?.workspaceScope?.ownerRoute !== undefined
+
+        const defaultTarget = options?.route === undefined && !explicitTarget ? defaultNewSessionTarget() : null
+
+        // The project tree is rendered by the ACTIVE source: its profile pairs
+        // with that source, never with the source a stale new-chat pin captured
+        // on another connection (right profile, wrong host).
+        const capturedRoute =
+          options?.route !== undefined
+            ? options.route
+            : (options?.workspaceScope?.ownerRoute ??
+              (defaultTarget
+                ? defaultTarget.route
+                : projectOwnerProfile
+                  ? resolveActiveSourceOwnerRoute(projectOwnerProfile)
+                  : resolveNewChatOwnerRoute(optionProfile)))
+
+        // A named local profile uses the legacy profile-only transport (no
+        // connectionId). Tab-strip "+" omits `options.profile`; the draft or
+        // active profile is still the owner. Unique non-default local roster
+        // names stay authoritative; default/remote/duplicate stay unresolved.
+        const requestedProfile = normalizeProfileKey(
+          optionProfile || defaultTarget?.profile || $newChatProfile.get() || $activeGatewayProfile.get()
+        )
+
+        const legacyOwnerProfile =
+          options?.route == null &&
+          !capturedRoute &&
+          requestedProfile !== null &&
+          requestedProfile !== 'default' &&
+          $connection.get()?.mode !== 'remote' &&
+          $profiles.get().filter(profile => normalizeProfileKey(profile.name) === requestedProfile).length === 1
+            ? requestedProfile
+            : undefined
+
+        const workspaceScope = tileWorkspaceScope(options?.workspaceScope, capturedRoute, legacyOwnerProfile)
+
+        // The default folder belongs to the profile the session is created in.
+        // A dialled route names it: the Bot Mode "+" aims at the bot's profile
+        // while requestedProfile still holds the window's.
+        const cwd =
+          options?.cwd === null
+            ? ''
+            : typeof options?.cwd === 'string'
+              ? options.cwd.trim()
+              : resolveNewSessionCwd(runtimeOwnerProfile(capturedRoute, requestedProfile))
+
+        // #52589 provenance for the tile path: an explicitly-passed cwd is a
+        // deliberate workspace pick; a resolved default is inherited.
+        setCurrentCwdExplicit(typeof options?.cwd === 'string')
+
+        // Bot-workspace tabs target an agent profile without switching the
+        // window's ambient composer. Do not leak that unrelated session's
+        // composer selection (manual model/provider, reasoning effort, fast
+        // flag) into the bot's chat; omitting them lets the selected profile
+        // supply its configured defaults. Ordinary Sessions tiles keep the
+        // sticky composer override.
+        //
+        // No `hidden` here, in either mode. Only Bot Mode's PLUMBING sessions
+        // are born hidden, and each mints its own row: the canonical Bot Chat
+        // (`hermes-bots/canonical-chat.ts`) and group member sessions
+        // (`hermes-bots/group-turns.ts`). Every session this path creates is a
+        // side chat the user asked for by hand — "New chat with this bot" and
+        // the Bot Mode tab-strip "+" / ⌘T — so it is an ordinary conversation
+        // in the bot's profile and stays listed, exactly as
+        // `apps/desktop/src/AGENTS.md` and the hide sweep's title allow-list
+        // (`hermes-bots/session-sweep.ts`) already promise. Blanket-hiding the
+        // mode stranded them: unlisted in the Sessions sidebar, skipped by
+        // `/resume`, and reachable only while their tab stayed open, since the
+        // bot row opens the canonical chat and "Open recent session" reads
+        // `last_session`, which never reports a hidden row.
+        // A project's New chat still lands in that project when it opens as its own tab.
+        const { params, pendingProject } = await buildNewSessionTileCreate(
+          cwd, capturedRoute, requestedProfile, options, defaultTarget, workspaceScope.workspaceMode
+        )
+
+        // Same lease chain as createBackendSessionForSend: owner socket held
+        // across the create, then the foreground hold carries it until the
+        // tile is mounted ($sessionTiles names the owner from then on). Same
+        // 'foreground' spawn priority too: "New session" / tab-strip "+" is a
+        // direct user click, not background hydration.
+        const releaseCreateLease = capturedRoute
+          ? await retainGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, {
+              spawnPriority: 'foreground'
+            })
+          : () => undefined
+
+        let created: SessionCreateResponse
+        let stored: string | undefined
+
+        try {
+          created = await createNewSessionTile(capturedRoute, params, requestGateway, pendingProject)
+
+          stored = created.stored_session_id
+
+          if (stored && capturedRoute) {
+            // Same ownership transition as createBackendSessionForSend: the
+            // route that minted the session is its exact owner from this
+            // moment on, and its socket stays pinned until the tile mounts.
+            setSessionOwnerHint(stored, capturedRoute)
+            holdSessionOwnerUntilForeground(stored, capturedRoute)
+          } else if (stored && legacyOwnerProfile) {
+            // The tile below persists this bare owner as the stored-id hint;
+            // bridge the create-to-mount gap with the same profile pool.
+            holdSessionOwnerUntilForeground(stored, legacyOwnerProfile)
+          }
+        } finally {
+          releaseCreateLease()
+        }
+
+        if (!stored) {
+          const closeCreated = capturedRoute
+            ? requestGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, 'session.close', {
+                session_id: created.session_id
+              })
+            : requestGateway('session.close', { session_id: created.session_id })
+
+          await closeCreated.catch(() => undefined)
+          notify({ kind: 'error', title: copy.sessionUnavailable, message: copy.createSessionFailed })
+
+          return
+        }
+
+        markSessionCreatedThisRun(stored)
+
+        // Seed the per-runtime cache so the tile renders immediately without a
+        // redundant resume. Only add the row to the SIDEBAR when `listed` — an
+        // unlisted (draft) tab stays out of the session list until its first
+        // turn persists and a refresh surfaces it. An unlisted draft still
+        // records an ownership stub (same stamps, off-list atom): without it a
+        // draft minted on the legacy ambient route (null route) owns NOTHING
+        // the ladder reads — no tile route, no hint, no row — and its
+        // immediate session.resume fails closed on multi-profile installs
+        // (#102792).
+        if (listed) {
+          upsertOptimisticSession(created, stored, null, null, null, undefined, capturedRoute)
+        } else {
+          upsertUnlistedSessionOwner(created, stored, capturedRoute)
+        }
+
+        settlePendingProjectAfterCreate(pendingProject, stored)
+
+        // A tile lives in its OWN worktree, so it must not run the full
+        // foreground composer publish. A CENTER tile is the focused surface,
+        // though, and the Files pane still keys off the global `$currentCwd` —
+        // so the right rail kept showing the previous session's tree when a
+        // Project "+" created a session while the main chat was occupied
+        // (#76696). Split/side tiles deliberately stay isolated.
+        const tileOwner = runtimeOwner(capturedRoute, requestedProfile)
+        const runtimeInfo = applyRuntimeInfo(created.info, backgroundRuntimeOptions(capturedRoute, requestedProfile))
+        updateSessionState(
+          created.session_id,
+          state => ({ ...state, ...(runtimeInfo ?? {}), owner: tileOwner ?? state.owner }),
+          stored
+        )
+
+        openSessionTile(stored, dir, options?.anchor, options?.before, workspaceScope)
+        patchSessionTile(stored, { runtimeId: created.session_id })
+
+        if (dir === 'center' && runtimeInfo?.cwd) {
+          setCurrentCwdTransient(runtimeInfo.cwd)
+          setWorkspaceCwdOwner(stored)
+        }
+
+        focusOpenSession(stored, workspaceScope)
+
+        if (listed) {
+          broadcastSessionsChanged()
+        }
+      } catch (error) {
+        notifyError(error, copy.createSessionFailed)
+      }
+    },
     [copy, requestGateway, updateSessionState]
   )
 
@@ -937,14 +1098,10 @@ export function useSessionActions({
   }, [navigate])
 
   const closeSettings = useCallback(() => {
-    if (selectedStoredSessionId) {
-      navigate(sessionRoute(selectedStoredSessionId))
-
-      return
-    }
-
-    navigate(NEW_CHAT_ROUTE)
-  }, [navigate, selectedStoredSessionId])
+    void navigate(
+      closeSettingsRoute(selectedStoredSessionId, activeSessionIdRef.current, runtimeIdByStoredSessionIdRef.current, sessionStateByRuntimeIdRef.current, rememberedOwnerForResume)
+    )
+  }, [activeSessionIdRef, navigate, runtimeIdByStoredSessionIdRef, selectedStoredSessionId, sessionStateByRuntimeIdRef])
 
   const resumeSession = useCallback(
     async (
@@ -965,7 +1122,10 @@ export function useSessionActions({
       const requestId = resumeRequestRef.current + 1
       const routeToken = getRouteToken()
       resumeRequestRef.current = requestId
-      const resumedSameSelectedSession = selectedStoredSessionIdRef.current === storedSessionId
+      const resumedSameSelectedSession = isSameSelectedSession(
+        selectedStoredSessionIdRef.current, storedSessionId, activeSessionIdRef.current,
+        runtimeIdByStoredSessionIdRef.current.get(storedSessionId), sessionStateByRuntimeIdRef.current, capturedOwner
+      )
 
       // A route change is drift only when it leads AWAY from this session. A
       // caller that navigates and resumes in one tick (branch → child) starts
@@ -1023,32 +1183,9 @@ export function useSessionActions({
       clearResumeLatches(storedSessionId)
 
       // A warm cache entry is only trustworthy when it still BELONGS to the
-      // session being resumed. A pooled profile backend that gets idle-reaped
-      // and respawned (pruneSecondaryGateways) re-mints runtime ids, so a
-      // recycled id can resolve to a live-but-DIFFERENT session's cache entry.
-      // The session.activate 404 guard below only catches a fully-DEAD id — a
-      // recycled-live id 200s, so an unchecked hit paints the wrong transcript
-      // under the current route (the "open chat A, chat B loads" bug). On a
-      // mismatch the mapping is cross-wired: purge both sides and report a miss
-      // so the caller falls through to a full resume that rebinds a correct id.
-      const takeWarmCache = (): { runtimeId: string; state: ClientSessionState } | null => {
-        const runtimeId = runtimeIdByStoredSessionIdRef.current.get(storedSessionId)
-        const state = runtimeId ? sessionStateByRuntimeIdRef.current.get(runtimeId) : undefined
-
-        if (!runtimeId || !state) {
-          return null
-        }
-
-        if (state.storedSessionId !== storedSessionId) {
-          runtimeIdByStoredSessionIdRef.current.delete(storedSessionId)
-          sessionStateByRuntimeIdRef.current.delete(runtimeId)
-          dropSessionState(runtimeId)
-
-          return null
-        }
-
-        return { runtimeId, state }
-      }
+      // session and owner being resumed (#89696 / twin stored ids across owners).
+      const takeWarmCache = () =>
+        takeWarmSessionCache(storedSessionId, runtimeIdByStoredSessionIdRef.current, sessionStateByRuntimeIdRef.current, capturedOwner)
 
       // The selection moved above, but a warm runtime is only (re)bound after
       // the awaits below. Until then the foreground may stay on a runtime only
@@ -1096,7 +1233,9 @@ export function useSessionActions({
       )
 
       const listedStored = ownerLookupSessionRows().find(session => sessionMatchesStoredId(session, storedSessionId))
-
+      const hoistedColdPrefetch = startHoistedTranscriptPrefetch(storedSessionId, transcriptRestScope(ownerRoute, listedStored, ambientConnectionId), {
+        authoritativeSnapshot: options?.authoritativeSnapshot, warmAtEntry: warmAtEntry !== null, watchWindow: isWatchWindow()
+      })
       if (ownerRoute || listedStored?.profile) {
         provisional.paint(transcriptRestScope(ownerRoute, listedStored, ambientConnectionId))
       }
@@ -1357,23 +1496,18 @@ export function useSessionActions({
                   ? reconcileAuthoritativeMessages(activated.messages, cachedViewState.messages, activated)
                   : cachedViewState.messages
 
-              // #70449: never let the activate snapshot's stale running:false
-              // rewind a turn that started while the RPC was in flight — read
-              // the freshest cache entry, not the pre-await cachedViewState.
+              // #70449 / #159809: preserve a turn that started while `session.activate`
+              // was in flight, without letting a stale pre-disconnect `busy: true`
+              // override an authoritative `running: false` from the server.
               const latestCachedState = sessionStateByRuntimeIdRef.current.get(cachedRuntimeId)
-
-              const busyChangedWhileActivating = Boolean(
-                latestCachedState?.busy &&
-                (latestCachedState.turnStartedAt !== activateBaselineState.turnStartedAt ||
-                  (latestCachedState.turnLive && !activateBaselineState.turnLive))
-              )
+              const busyChangedWhileActivating = busyChangedDuringResume(latestCachedState, activateBaselineState)
 
               const running =
                 (pendingClarifyState.cleared || staleClarifyAtActivateStart) &&
                 activated.running === false &&
                 !busyChangedWhileActivating
                   ? false
-                  : resolveResumedBusy(activated.running ?? cachedViewState.busy, Boolean(latestCachedState?.busy))
+                  : resolveResumedBusy(activated.running ?? cachedViewState.busy, busyChangedWhileActivating)
 
               restoreSessionTodosFromSnapshot(cachedRuntimeId, activated.todo_state, running)
 
@@ -1410,11 +1544,12 @@ export function useSessionActions({
                 state => ({
                   ...state,
                   ...(runtimeInfo ?? {}),
+                  owner: sessionOwner ?? state.owner,
                   busy: running,
                   awaitingResponse: running && !pendingClarify,
                   // Resumed onto an already-running turn — that IS backend
                   // proof the turn is live (no message.start will replay).
-                  turnLive: state.turnLive || running,
+                  turnLive: running,
                   needsInput:
                     pendingApproval ||
                     Boolean(pendingClarify) ||
@@ -1423,9 +1558,10 @@ export function useSessionActions({
                   // Adopting someone else's turn: we'll stream its reply
                   // without ever having received its prompt, so the settle
                   // path must not take the "I saw it all" shortcut.
-                  adoptedRunningTurn: state.adoptedRunningTurn || running,
+                  adoptedRunningTurn: running ? state.adoptedRunningTurn || running : false,
                   turnAdmissionId: activatedTurnAdmission(state, activateBaselineState, activated.pending),
                   turnStartedAt: running ? (activatedTurnStartedAt ?? state.turnStartedAt ?? Date.now()) : null,
+                  ...(running ? {} : { streamId: null }),
                   ...(earlyClarifyProjection
                     ? {
                         messages: earlyClarifyMessages ?? state.messages,
@@ -1596,11 +1732,11 @@ export function useSessionActions({
                 pendingConnection
               )
 
-              const visibleActivatedMessages =
-                pendingConnectionProjection?.messages ??
-                pendingClarifyProjection?.messages ??
-                clearedClarifyProjection?.messages ??
-                activatedMessages
+              const visibleActivatedMessages = resumedViewMessages(activatedMessages, running, [
+                pendingConnectionProjection,
+                pendingClarifyProjection,
+                clearedClarifyProjection
+              ])
 
               if (!running) {
                 restoreSessionTodosFromSnapshot(
@@ -1775,10 +1911,7 @@ export function useSessionActions({
         // max(prefetch, resume) instead of their sum. The prefetch paints the
         // transcript as soon as it lands; the RPC binds the runtime id.
         // Watch windows skip the prefetch — lazy resume attaches the live mirror.
-        const prefetchPromise =
-          watchWindow || options?.authoritativeSnapshot
-            ? null
-            : getLatestSessionMessages(storedSessionId, sessionRestScope)
+        const prefetchPromise = coldTranscriptPrefetch(storedSessionId, hoistedColdPrefetch, sessionRestScope, { authoritativeSnapshot: options?.authoritativeSnapshot, watchWindow })
 
         let resumeRuntimeBaselineMessages: ChatMessage[] = []
         const resumeStartedAt = Date.now() / 1000
@@ -1947,13 +2080,15 @@ export function useSessionActions({
           currentRuntimeMessages
         )
 
-        // #70449: same stale-snapshot guard as the warm path — a turn that
-        // started while the resume RPC was in flight has already marked the
-        // rebound runtime busy via gateway events; the snapshot must not
-        // rewind it to idle just because the user opened the chat.
+        // #70449 / #159809: preserve a turn that started while `session.resume`
+        // was in flight, without letting a stale pre-disconnect `busy: true` on
+        // the same parked runtime override an authoritative `running: false`.
         resumedRunning = resolveResumedBusy(
           (resumed as { running?: boolean }).running,
-          Boolean(sessionStateByRuntimeIdRef.current.get(resumed.session_id)?.busy)
+          busyChangedDuringResume(
+            sessionStateByRuntimeIdRef.current.get(resumed.session_id),
+            statesAtResumeStart.get(resumed.session_id)
+          )
         )
 
         restoreSessionTodosFromSnapshot(resumed.session_id, resumed.todo_state, resumedRunning)
@@ -1972,7 +2107,8 @@ export function useSessionActions({
         // snapshot cannot carry, and nothing once the owner's pending list shows the journaled turn finished.
         const inFlightRecovery = recoverInFlightTurnJournal(storedSessionId, preferredWithRuntimeChanges, {
           keepPending: resumedRunning,
-          owner: reread.owner
+          owner: reread.owner,
+          turnStartedAt: resumed.turn_started_at
         })
 
         recoveredInFlightTail = inFlightRecovery.applied
@@ -2063,13 +2199,12 @@ export function useSessionActions({
           pendingConnection
         )
 
-        const visibleMessagesForView =
-          pendingConnectionProjection?.messages ??
-          pendingClarifyProjection?.messages ??
-          clearedClarifyProjection?.messages ??
-          messagesForView
+        const projections = [pendingConnectionProjection, pendingClarifyProjection, clearedClarifyProjection]
+        const visibleMessagesForView = resumedViewMessages(messagesForView, resumedRunning, projections)
 
-        // Persisted REST provenance lets a warm switch paint without a runtime-tail hold.
+        // The eagerly painted REST page is persisted-display authority: stamp
+        // its provenance so the next warm switch to this session paints it
+        // immediately instead of holding it as an unproven runtime tail.
         const transcriptProvenance =
           prefetchApplied && prefetchMatchesResumedSession && stored
             ? createPersistedDisplayTranscriptProvenance({
@@ -2084,20 +2219,21 @@ export function useSessionActions({
           state => ({
             // The deferred build reports the session's own effort later (#79807).
             ...markReasoningEffortPending({ ...state, ...(runtimeInfo ?? {}) }),
-            boundOwner: sessionOwner,
+            owner: sessionOwner ?? state.owner,
             runtimeStartedAt,
             messages: visibleMessagesForView,
             transcriptProvenance,
             busy: resumedRunning,
             awaitingResponse: resumedRunning && !recoveredInFlightTail,
             // Backend reported this turn running at resume time — live proof.
-            turnLive: state.turnLive || resumedRunning,
+            turnLive: resumedRunning,
             needsInput:
               pendingApproval ||
               Boolean(pendingClarify) ||
               Boolean(pendingConnection) ||
               (clarifyAuthoritativelyAbsent ? false : state.needsInput),
-            adoptedRunningTurn: state.adoptedRunningTurn || resumedRunning,
+            adoptedRunningTurn: resumedRunning ? state.adoptedRunningTurn || resumedRunning : false,
+            ...(resumedRunning ? {} : { streamId: null }),
             ...recoveredTurnFields(inFlightRecovery, resumed, resumedRunning, state, statesAtResumeStart),
             ...livePromptStreamId(pendingConnectionProjection, pendingClarifyProjection),
             ...(clearedClarifyProjection
@@ -2162,16 +2298,14 @@ export function useSessionActions({
             ? preserveLocalPendingTurnMessages(viewMessagesForReconcile(), resumeStartMessages)
             : viewMessagesForReconcile()
 
-          // Resume failed, so there is no live projection — the journal is the
-          // only carrier of a crashed turn's progress on this path.
-          const fallbackRecovery = recoverInFlightTurnJournal(
-            storedSessionId,
-            reconcileAuthoritativeMessages(fallback.messages, previousMessages)
+          const fallbackRecovery = await recoverFallbackInFlightTurn(
+            storedSessionId, sessionRestScope,
+            fallback,
+            reconcileAuthoritativeMessages(fallback.messages, previousMessages),
+            isCurrentResume, () => $messages.get()
           )
-
-          // The eager prefetch paint above may already show this transcript.
-          if (!chatMessageArraysEquivalent($messages.get(), fallbackRecovery.messages)) {
-            setMessages(fallbackRecovery.messages)
+          if (!paintFallbackRecovery(isCurrentResume, fallbackRecovery, () => $messages.get(), setMessages)) {
+            return
           }
         } catch (e) {
           // Fallback also failed: nothing to paint. Leave whatever messages are
@@ -2512,13 +2646,15 @@ export function useSessionActions({
           preview,
           parentStoredId,
           parent ? parent.last_active || parent.started_at : undefined,
-          ownerRoute ?? null
+          ownerRoute ?? null, effectiveBranchMessages.filter(({ source }) => !source.hidden).length
         )
         ensureSessionState(branched.session_id, routedSessionId)
+        const branchOwner = runtimeOwner(ownerRoute, profile)
         updateSessionState(
           branched.session_id,
           state => ({
             ...state,
+            owner: branchOwner ?? state.owner,
             runtimeStartedAt,
             messages: effectiveBranchMessages.map(({ source }) => source),
             busy: false,
@@ -2541,8 +2677,8 @@ export function useSessionActions({
         // unconditionally). resumeSession reuses the runtime warm-cached above
         // (ensureSessionState/updateSessionState) instead of an extra resume RPC.
         if (parentStoredId !== null && selectedStoredSessionIdRef.current === parentStoredId) {
-          navigate(sessionRoute(routedSessionId), { replace: true })
-          await resumeSession(routedSessionId)
+          void navigate(sessionRoute(routedSessionId, sessionRouteOwnerForWindow(ownerRoute)), { replace: true })
+          await resumeSession(routedSessionId, false, ownerRoute)
         } else {
           // Carry the exact owner onto the tile: its persisted ownerRoute is
           // what pins the owning backend's socket in the gateway keep-set
@@ -2620,6 +2756,7 @@ export function useSessionActions({
       cwd,
       messageId,
       messages,
+      owner,
       runtimeId,
       storedSessionId
     }: BranchLoadedSessionOptions) => {
@@ -2640,13 +2777,25 @@ export function useSessionActions({
       // backend reads the durable display projection without materializing it in
       // the renderer.
       let authoritativeMessages: ChatMessage[] | null = null
-      const profile = await resolveSessionProfile(storedSessionId)
 
-      // The open chat's exact owner, when its row carries a connection tag.
-      // Same contract as branchStoredSession: the transcript read and the
-      // branch RPC must both land on the backend that owns the parent, not on
-      // whichever socket is active.
-      const ownerRoute = storedSessionId ? sessionOwnerRouteFromRow(cachedSessionRow(storedSessionId)) : undefined
+      // The parent's exact owner. Same contract as branchStoredSession: the
+      // transcript read and the branch RPC must both land on the backend that
+      // owns the parent, not on whichever socket is active. The initiating
+      // pane's captured owner wins: the same stored id can live on two
+      // machines, and the cached row names only one of them.
+      const ownerRoute = isSessionOwnerRoute(owner)
+        ? owner
+        : storedSessionId
+          ? sessionOwnerRouteFromRow(cachedSessionRow(storedSessionId))
+          : undefined
+
+      // A captured owner also names the profile; the row lookup by a stored id
+      // shared across machines could answer with the other machine's profile.
+      const profile = isSessionOwnerRoute(owner)
+        ? (owner.targetProfile ?? owner.profile)
+        : typeof owner === 'string' && owner
+          ? owner
+          : await resolveSessionProfile(storedSessionId)
 
       if (messageId && storedSessionId) {
         try {
@@ -2695,8 +2844,26 @@ export function useSessionActions({
   )
 
   // Branch the open chat — optionally from a specific message — off its live transcript.
+  // `target` names the chat a composer resolved its command against. A split
+  // tile's `/branch` runs here while the foreground refs name the OTHER visible
+  // chat (often another profile); without it the fork copied the wrong history
+  // into the wrong profile.
   const branchCurrentSession = useCallback(
-    (messageId?: string): Promise<boolean> => {
+    (messageId?: string, target?: BranchTarget): Promise<boolean> => {
+      if (target && target.runtimeId !== activeSessionIdRef.current) {
+        const state = sessionStateByRuntimeIdRef.current.get(target.runtimeId)
+
+        return branchLoadedSession({
+          busy: state?.busy ?? false,
+          cwd: state?.cwd,
+          messageId,
+          messages: state?.messages ?? [],
+          owner: target.owner,
+          runtimeId: target.runtimeId,
+          storedSessionId: target.storedSessionId ?? state?.storedSessionId ?? null
+        })
+      }
+
       const runtimeId = activeSessionIdRef.current
       const storedSessionId = selectedStoredSessionIdRef.current
       const routeToken = getRouteToken()
@@ -2728,14 +2895,21 @@ export function useSessionActions({
         storedSessionId
       })
     },
-    [activeSessionIdRef, branchLoadedSession, busyRef, getRouteToken, selectedStoredSessionIdRef]
+    [
+      activeSessionIdRef,
+      branchLoadedSession,
+      busyRef,
+      getRouteToken,
+      selectedStoredSessionIdRef,
+      sessionStateByRuntimeIdRef
+    ]
   )
 
   // Branch any listed session, not just the open one. Reads the target's stored
   // transcript directly (no resume/active-session dependency), so it works on
   // right-click and nests under its parent.
   const branchStoredSession = useCallback(
-    async (storedSessionId: string, sessionProfile?: string | null): Promise<boolean> => {
+    async (storedSessionId: string, sessionProfile?: string | null, ownerRow?: SessionInfo): Promise<boolean> => {
       clearNotifications()
 
       // Right-clicking a session outside the paginated sidebar window is a cache
@@ -2745,7 +2919,9 @@ export function useSessionActions({
       // project tree, and prefers the self-describing row — an ownerless legacy
       // Recents copy of the same id must not mask the row carrying the owner.
       const stored =
-        cachedSessionRow(storedSessionId) ?? (sessionProfile ? undefined : await resolveStoredSession(storedSessionId))
+        ownerRow ??
+        cachedSessionRow(storedSessionId) ??
+        (sessionProfile ? undefined : await resolveStoredSession(storedSessionId))
 
       const profile = sessionProfile ?? stored?.profile
 
@@ -2781,18 +2957,18 @@ export function useSessionActions({
   )
 
   const removeSession = useCallback(
-    async (storedSessionId: string) => {
-      clearNotifications()
+    async (storedSessionId: string, ownerRow?: SessionInfo) => {
+      clearNotificationsForDeletion()
+      const deletion = sessionDeletionPolicy()
 
       // The row may live in the main list, the messaging/cron sidebar slices,
       // OR the archived view's own store (archived rows are excluded from
       // $sessions by design). Resolve from all of them so deleting a
       // messaging/cron row (or from the Archived filter) evicts the row
       // instead of leaving a ghost that resumes into a dead id.
-      const listed = findListedSession(storedSessionId)
+      const candidate = findListedSession(storedSessionId)
 
-      const removed =
-        listed?.session ?? $archivedSessions.get().find(session => sessionMatchesStoredId(session, storedSessionId))
+      const removed = deletion.row(storedSessionId, ownerRow, candidate?.session)
 
       // Messaging/cron rows frequently arrive without an inline profile; fall
       // back to the stored-session ownership lookup so their DELETE routes to
@@ -2803,7 +2979,7 @@ export function useSessionActions({
       // Listed profile-less row + multiple profiles + unresolved owner:
       // never fall through to the primary backend (fake already_absent).
       if (
-        listed &&
+        (ownerRow || candidate) &&
         !stampedProfile &&
         !profile?.trim() &&
         $profiles.get().filter(item => item.name.trim()).length > 1
@@ -2813,50 +2989,46 @@ export function useSessionActions({
         return
       }
 
+      const removedOwner = deletion.route(removed, profile)
+      const promptScope = secretScopeForOwner(removedOwner)
+
+      const deletionOwner = deletion.owner(removedOwner, profile, candidate, id => [
+        selectedStoredSessionIdRef.current === id ? activeSessionIdRef.current : null,
+        runtimeIdByStoredSessionIdRef.current.get(id)
+      ])
+
+      const { canClearId, ownsRuntime } = deletionOwner
+
       // Selection and runtime refs are updated synchronously at routing
       // boundaries. React props can still describe the previous render when a
       // delete lands in the same tick, which used to leave the doomed route in
       // place and let the generic 4001 recovery rebind it.
-      const wasSelected = selectedStoredSessionIdRef.current === storedSessionId
+      const wasSelected =
+        selectedStoredSessionIdRef.current === storedSessionId &&
+        ownsRuntime(activeSessionIdRef.current, storedSessionId)
 
       // Resolve the doomed session's live runtime from the SELECTION or the
       // stored→runtime map. Deleting a NON-selected (sidebar/background) session
       // used to skip this entirely, so its in-flight turn kept running and could
       // surface an approval/clarify prompt for a conversation that no longer
       // exists (#75587).
+      const mappedRuntimeId = runtimeIdByStoredSessionIdRef.current.get(storedSessionId)
+
       const closingRuntimeId =
         (wasSelected ? activeSessionIdRef.current : null) ??
-        runtimeIdByStoredSessionIdRef.current.get(storedSessionId) ??
-        null
+        (mappedRuntimeId && ownsRuntime(mappedRuntimeId, storedSessionId) ? mappedRuntimeId : null)
 
       const previousMessages = $messages.get()
-      const previousPinned = $pinnedSessionIds.get()
-
-      const removedOwner: SessionOwnerScope =
-        knownOwnerForSession(storedSessionId) ?? sessionOwnerRouteFromRow(removed) ?? profile
-
-      const promptScope = secretScopeForOwner(removedOwner)
-      const previousArchived = $archivedSessions.get()
-      // Pins are keyed on the durable lineage-root id; the stored id may be the
-      // live tip after compression. Drop both so the pin can't linger.
-      const removedPinId = removed ? sessionPinId(removed) : storedSessionId
-      const removedIds = [storedSessionId, removed?.id, removed?._lineage_root_id]
-
-      dropListedSession(storedSessionId)
-      $archivedSessions.set(previousArchived.filter(session => !sessionMatchesStoredId(session, storedSessionId)))
-      // Evict from the project tree's optimistic layer too (the backend snapshot
-      // still lists it until its next refresh), so grouped + flat views drop the
-      // row in lockstep. Pin the tombstone against the projects.tree prune while
-      // the delete RPC is in flight, so a racing refresh can't flash it back.
-      tombstoneSessions(removedIds)
-      beginSessionMutation(removedIds)
-      $pinnedSessionIds.set(previousPinned.filter(id => id !== storedSessionId && id !== removedPinId))
+      const removal = deletionOwner.removeRows(storedSessionId, removed)
+      const { removedIds, mutationIds } = removal
 
       // Tear down before awaiting so the route effect can't resume the
       // doomed session via the stale /<sid> URL.
       if (wasSelected) {
         startFreshSessionDraft(true)
       }
+
+      const canRestoreDraft = deletion.captureDraft(getRouteToken, selectedStoredSessionIdRef, activeSessionIdRef)
 
       try {
         if (closingRuntimeId) {
@@ -2885,17 +3057,22 @@ export function useSessionActions({
             // deletion cannot safely continue: restore the live state and let the
             // outer rollback put the conversation back in the sidebar.
             if (!isSessionGoneError(error)) {
-              updateSessionState(closingRuntimeId, state =>
-                previousInterruptState ? { ...state, ...previousInterruptState } : state
-              )
+              if (ownsRuntime(closingRuntimeId, storedSessionId)) {
+                updateSessionState(closingRuntimeId, state =>
+                  previousInterruptState ? { ...state, ...previousInterruptState } : state
+                )
+              }
+
               throw error
             }
           }
 
           // Catch a blocking-input request already queued before the interrupted
           // flag became visible to this renderer.
-          clearAllPrompts(closingRuntimeId, 'all', false, promptScope)
-          clearClarifyRequest(undefined, closingRuntimeId)
+          if (ownsRuntime(closingRuntimeId, storedSessionId) && canClearId(closingRuntimeId)) {
+            clearAllPrompts(closingRuntimeId, 'all', false, promptScope)
+            clearClarifyRequest(undefined, closingRuntimeId)
+          }
 
           await requestForSessionProfile(removedOwner, requestGateway, 'session.close', {
             session_id: closingRuntimeId
@@ -2904,78 +3081,32 @@ export function useSessionActions({
 
         await deleteSession(storedSessionId, removedOwner)
 
-        dropTranscriptTailEverywhere(storedSessionId)
-        // Only after the RPC lands — the optimistic eviction above can roll
-        // back, and a rolled-back row must keep its watermark/marker.
-        forgetSessionUnread(removedIds, profile)
-        clearQueuedPrompts(storedSessionId)
-        // The journaled in-flight tail holds this session's prompt and tool
-        // calls in localStorage; a deleted session must not leave that copy
-        // behind to age out on its own. Purge after the RPC lands (same
-        // rollback argument as the unread watermark above), passing every id
-        // the delete holds: the stored tip, the row id, the lineage root, and
-        // the closing runtime id — the journal keys on the stored id.
-        purgeInFlightTurnJournals([...removedIds, closingRuntimeId])
-
-        // Preview tabs are session-owned: drop them with the session (pinned
-        // tabs survive — they belong to the workspace, not the session).
-        for (const id of removedIds) {
-          if (id) {
-            prunePreviewTabsForSession(id)
-          }
-        }
-
-        if (closingRuntimeId) {
-          clearQueuedPrompts(closingRuntimeId)
-          clearSessionControl(closingRuntimeId)
-        }
-
-        // A tiled copy of this session must not outlive it: collapse the pane
-        // and evict its mirrored runtime state so nothing submits to (or renders)
-        // a deleted session.
-        const tiledRuntimeId = runtimeIdByStoredSessionIdRef.current.get(storedSessionId)
-        closeSessionTile(storedSessionId)
-
-        if (tiledRuntimeId) {
-          runtimeIdByStoredSessionIdRef.current.delete(storedSessionId)
-          sessionStateByRuntimeIdRef.current.delete(tiledRuntimeId)
-          dropSessionState(tiledRuntimeId)
-        }
-
-        // Live per-session stores (the same four the stop paths clear) key on
-        // the gateway event's session_id, i.e. the runtime id. When the deleted
-        // row is selected, closingRuntimeId is the foreground runtime, which can
-        // differ from the stored→runtime mapping (cached/tiled runtime), so
-        // clear the stored id and both runtime ids — once per distinct id.
-        for (const sid of new Set([storedSessionId, closingRuntimeId, tiledRuntimeId].filter(Boolean) as string[])) {
-          clearSessionSubagents(sid)
-          clearSessionTodos(sid)
-          clearSessionGoal(sid)
-          resetSessionBackground(sid)
-        }
+        deletionOwner.cleanup({
+          storedSessionId,
+          removedIds,
+          mutationIds,
+          closingRuntimeId,
+          mappedRuntimeId,
+          runtimeByStoredId: runtimeIdByStoredSessionIdRef.current,
+          statesByRuntimeId: sessionStateByRuntimeIdRef.current
+        })
       } catch (err) {
-        if (listed?.session) {
-          restoreListedSession(listed.session, listed.slice)
-        }
+        const stored = removal.rollback()
 
-        // Restore the archived-view row too (no-op when it wasn't archived).
-        $archivedSessions.set(previousArchived)
-
-        untombstoneSessions(removedIds)
-        $pinnedSessionIds.set(previousPinned)
-
-        if (wasSelected) {
+        if (wasSelected && canRestoreDraft()) {
           setFreshDraftReady(false)
           setSelectedStoredSessionId(storedSessionId)
           selectedStoredSessionIdRef.current = storedSessionId
-          const stored = findListedSession(storedSessionId)?.session
 
           if (stored) {
             applyStoredUsage(stored)
           }
 
           setMessages(previousMessages)
-          navigate(sessionRoute(storedSessionId), { replace: true })
+          void navigate(
+            sessionRoute(storedSessionId, sessionRouteOwnerForWindow(sessionOwnerRouteFromScope(removedOwner))),
+            { replace: true }
+          )
 
           if (closingRuntimeId) {
             setActiveSessionId(closingRuntimeId)
@@ -2988,12 +3119,13 @@ export function useSessionActions({
         // Release the tombstone to the normal projects.tree prune now the RPC has
         // settled (kept on success — the backend has deleted it; cleared on the
         // rollback above on failure).
-        endSessionMutation(removedIds)
+        endSessionMutation(mutationIds)
       }
     },
     [
       activeSessionIdRef,
       copy,
+      getRouteToken,
       navigate,
       requestGateway,
       runtimeIdByStoredSessionIdRef,
@@ -3005,11 +3137,11 @@ export function useSessionActions({
   )
 
   const archiveSession = useCallback(
-    async (storedSessionId: string) => {
+    async (storedSessionId: string, ownerRow?: SessionInfo) => {
       clearNotifications()
 
       const listed = findListedSession(storedSessionId)
-      const archived = listed?.session
+      const archived = ownerRow ?? listed?.session
       const stampedProfile = archived?.profile?.trim()
       const profile = stampedProfile || (await resolveSessionProfile(storedSessionId))
 
@@ -3042,7 +3174,7 @@ export function useSessionActions({
       }
 
       try {
-        await setSessionArchived(storedSessionId, true, profile)
+        await setSessionArchived(storedSessionId, true, sessionOwnerRouteFromRow(archived) ?? profile)
         // Archived rows never reach the sidebar, so their persisted unread can
         // only rot. Dropped after the RPC so a failed archive keeps it.
         forgetSessionUnread(archivedIds, profile)
@@ -3083,14 +3215,14 @@ export function useSessionActions({
   // Like Settings → Archived Chats: flip the flag off, drop the archived-view
   // row, and resurface the session in the sidebar without a full refresh.
   const unarchiveSession = useCallback(
-    async (storedSessionId: string, row?: SessionInfo) => {
+    async (storedSessionId: string, ownerRow?: SessionInfo) => {
       clearNotifications()
 
-      const archived = $archivedSessions.get().find(s => sessionMatchesStoredId(s, storedSessionId)) ?? row
+      const archived = ownerRow ?? $archivedSessions.get().find(s => sessionMatchesStoredId(s, storedSessionId))
       const profile = archived?.profile?.trim() || (await resolveSessionProfile(storedSessionId))
 
       try {
-        await setSessionArchived(storedSessionId, false, profile)
+        await setSessionArchived(storedSessionId, false, sessionOwnerRouteFromRow(archived) ?? profile)
 
         // Drop the archived-view row first so the view reflects the restore
         // even when the session cannot be re-listed below (e.g. it belongs to

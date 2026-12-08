@@ -1,8 +1,10 @@
-import { DisclosureCaret, host, RowButton, useI18n, useValue } from '@hermes/plugin-sdk'
+import { host, useI18n, useValue } from '@hermes/plugin-sdk'
 import { useEffect, useRef, useState } from 'react'
 
 import { BotRow } from './bot-row'
 import {
+  $botChatFocused,
+  $botsPaneVisible,
   $focusedBotOwner,
   $openBotChat,
   $rosterHydrated,
@@ -42,18 +44,14 @@ import { $showHiddenBots, isBotHidden } from './hidden-bots'
 import { useBots } from './i18n'
 import { $activityToasts } from './roster-actions'
 import { renderRosterContent } from './roster-pane-content'
-import {
-  deriveRosterPresentation,
-  deriveRosterRows,
-  type RosterGroupRow,
-  sortRosterBots
-} from './roster-pane-derivation'
+import { deriveRosterPresentation, deriveRosterRows, type RosterGroupRow, sortRosterBots } from './roster-pane-derivation'
 import { renderRosterDialogs } from './roster-pane-dialogs'
 import { RosterGroupRowView } from './roster-pane-groups'
 import { $lastSources, usePublishRosterSnapshot } from './roster-pane-lifecycle'
 import { rosterSectionRenderers } from './roster-pane-sections'
 import { renderRosterToolbar } from './roster-pane-toolbar'
 import { botNeedsHandleLabel, rosterGatewayOptions } from './roster-sections'
+import { botWorkspaceOwnerKey, setBotsWorkspaceOwner } from './routing'
 import { activeBots, useTurnBusy } from './row-helpers'
 import type { BotMeta, GatewaySource, GroupMember, RosterActivityFilter, RosterKindFilter, RosterRow } from './types'
 import {
@@ -151,32 +149,27 @@ function reconcileRosterSelection(roster: RosterRow[], sources: GatewaySource[],
   }
 }
 
-/** Ownership comes from the working tile, never the navigation roster. The
- * transient canonical-open claim also covers older SDKs and the focus-before-
- * claim publication edge. Its ids are observations, not canonical identity. */
+/** True when a session owns the main workspace. Prefers the focused STORED
+ *  session (tab focus moves without swapping the gateway socket); bare test
+ *  harnesses with neither atom drive $botChatFocused directly. */
+export function sessionOwnsWorkspace(): boolean {
+  const focused = host.state?.focusedStoredSessionId?.get?.()
+
+  if (focused !== undefined) {
+    return Boolean(focused)
+  }
+
+  const active = host.state?.activeSessionId?.get?.()
+
+  return active === undefined ? $botChatFocused.get() : Boolean(active)
+}
+
+/** A real bot chat owns the center. Cronjobs are BOT-scoped, so this — not
+ *  mere Bot Mode visibility — is what may seat the Cronjobs tile: beside a
+ *  group chat it would describe whichever profile the socket happens to be
+ *  homed on. */
 export function botChatOwnsWorkspace(): boolean {
-  const pane = host.state.focusedPaneId?.get?.()
-
-  const chatPane = pane === 'workspace' || pane?.startsWith('session-tile:')
-
-  if (pane?.startsWith('plugin-workspace:') || ($groupChatWorkspace.get() && !chatPane)) {
-    return false
-  }
-
-  if (host.state.focusedSessionWorkspace?.get?.()?.workspaceMode === 'bots') {
-    return true
-  }
-
-  const open = $openBotChat.get()
-
-  if (!open) {
-    return false
-  }
-
-  const focused = host.state.focusedStoredSessionId?.get?.()
-  const owned = [open.openedSessionId, open.openedRegistryId].filter(Boolean)
-
-  return owned.length ? owned.includes(String(focused || '')) : !focused
+  return $botsPaneVisible.get() && !$groupChatWorkspace.get() && Boolean($openBotChat.get() || sessionOwnsWorkspace())
 }
 
 /** An opened bot chat stops owning the center once focus leaves it (closed,
@@ -229,40 +222,16 @@ function useReconcileRosterOwner(
 
     if (selectionHydrated) {
       reconcileRosterSelection(roster, sourceSnapshot, allMeta)
+      const selected = selectedRosterBot(roster, $selectedRosterKey.get())
+
+      if ($botsPaneVisible.get() && !$groupChatWorkspace.get() && selected) {
+        setBotsWorkspaceOwner(botWorkspaceOwnerKey(selected), selected)
+      }
     }
   }, [data, error, selectionHydrated, roster, sourceSnapshot, allMeta])
 }
 
-const EMBEDDED_EXPANDED_STORAGE_KEY = 'hermes.plugin.hermes-bots.embedded-expanded'
-
-function readEmbeddedExpanded(): boolean {
-  try {
-    const raw = globalThis.localStorage?.getItem(EMBEDDED_EXPANDED_STORAGE_KEY)
-
-    if (raw === 'false') {
-      return false
-    }
-
-    if (raw === 'true') {
-      return true
-    }
-
-    return true
-  } catch {
-    return true
-  }
-}
-
-function writeEmbeddedExpanded(expanded: boolean): void {
-  try {
-    globalThis.localStorage?.setItem(EMBEDDED_EXPANDED_STORAGE_KEY, String(expanded))
-  } catch {
-    // Ignore storage quota or access errors.
-  }
-}
-
-export function BotsPane({ embedded = false }: { embedded?: boolean }) {
-  const [expanded, setExpanded] = useState(() => (embedded ? readEmbeddedExpanded() : true))
+export function BotsPane() {
   const { t } = useI18n()
   const b = useBots()
   const { data, error, isLoading, refetch } = useRoster()
@@ -458,9 +427,7 @@ export function BotsPane({ embedded = false }: { embedded?: boolean }) {
   const groupChatMembers = groupChatName ? groupChatMemberBots(groupChatName, roster, allMeta) : []
 
   if (shouldRenderGroupChatInPane(groupChatName) && groupChatMembers.length) {
-    return (
-      <GroupChatWorkspace group={groupChatName} members={groupChatMembers} origin={groupOpenOrigin(groupChatName)} />
-    )
+    return <GroupChatWorkspace group={groupChatName} members={groupChatMembers} origin={groupOpenOrigin(groupChatName)} />
   }
 
   const renderBotRow = (bot: RosterRow, keyPrefix = '') => (
@@ -478,30 +445,29 @@ export function BotsPane({ embedded = false }: { embedded?: boolean }) {
   // Move up / down reorders Desktop rooms; gateway rooms keep recency order.
   const desktopGroupRows = sortedGroupRows.filter(row => !row.gateway)
 
-  const renderGroupRow = ({ gateway, ...row }: RosterGroupRow) =>
-    gateway ? (
-      <CanonicalGroupRow
-        active={groupChatName === gateway.key}
-        key={gateway.key}
-        onOpen={() => openGroupChat(bindGatewayGroupRoom(gateway), 'key')}
-        room={gateway}
-      />
-    ) : (
-      <RosterGroupRowView
-        active={groupChatName === row.name}
-        b={b}
-        group={row.name}
-        groupClarify={groupClarify}
-        groupNeedsYou={groupNeedsYou}
-        groupRooms={groupRooms}
-        key={`group:${row.name}`}
-        members={row.members}
-        onDisband={setDeletingGroup}
-        onNewSection={target => setSectionDialog({ group: target, mode: 'create' })}
-        onOpen={group => openGroupChat(group, 'name')}
-        sortedGroupRows={desktopGroupRows}
-      />
-    )
+  const renderGroupRow = ({ gateway, ...row }: RosterGroupRow) => gateway ? (
+    <CanonicalGroupRow
+      active={groupChatName === gateway.key}
+      key={gateway.key}
+      onOpen={() => openGroupChat(bindGatewayGroupRoom(gateway), 'key')}
+      room={gateway}
+    />
+  ) : (
+    <RosterGroupRowView
+      active={groupChatName === row.name}
+      b={b}
+      group={row.name}
+      groupClarify={groupClarify}
+      groupNeedsYou={groupNeedsYou}
+      groupRooms={groupRooms}
+      key={`group:${row.name}`}
+      members={row.members}
+      onDisband={setDeletingGroup}
+      onNewSection={target => setSectionDialog({ group: target, mode: 'create' })}
+      onOpen={group => openGroupChat(group, 'name')}
+      sortedGroupRows={desktopGroupRows}
+    />
+  )
 
   const { renderUserSections, renderGatewaySection, renderGroupChatSection, renderHiddenGatewaySection } =
     rosterSectionRenderers({
@@ -520,76 +486,59 @@ export function BotsPane({ embedded = false }: { embedded?: boolean }) {
     })
 
   return (
-    <div className={embedded ? 'flex min-h-0 shrink-0 flex-col pb-2' : 'flex h-full flex-col'}>
-      {embedded && (
-        <RowButton
-          aria-expanded={expanded}
-          className="flex w-full items-center gap-1 px-3 py-1.5 text-xs font-medium text-(--ui-text-tertiary)"
-          onClick={() => {
-            const next = !expanded
-            setExpanded(next)
-            writeEmbeddedExpanded(next)
-          }}
-        >
-          <DisclosureCaret open={expanded} />
-          {t.common.bots}
-        </RowButton>
-      )}
-      <div className={embedded ? (expanded ? 'flex min-h-0 flex-col' : 'hidden') : 'flex min-h-0 flex-1 flex-col'}>
-        {renderRosterToolbar({
-          b,
-          activityToasts,
-          activeSourceRoster,
-          roster,
-          setCreateOpen,
-          setGroupCreateOpen,
-          setSectionDialog,
-          showRosterTools,
-          showRosterSearch,
-          showRosterFilters,
-          query,
-          setQuery,
-          activeFilterCount,
-          gatewayOptions,
-          rowKindFilter,
-          setRowKindFilter,
-          activityFilter,
-          setActivityFilter,
-          gatewayFilter,
-          setGatewayFilter
-        })}
-        {renderRosterContent({
-          embedded,
-          b,
-          staleNotice,
-          isLoading,
-          initialRosterLoading,
-          listedCount: roster.length + gatewayRooms.length,
-          error,
-          gatewayUp,
-          refetch,
-          allBotsHidden,
-          hiddenExpanded,
-          rosterRows,
-          matchingHiddenBots,
-          query,
-          selectedGateway,
-          showGatewaySections,
-          sortedGroupRows,
-          gatewaySections,
-          showHiddenSection,
-          hiddenSectionRef,
-          hasRosterConstraint,
-          hiddenBots,
-          showHiddenRows,
-          hiddenGatewaySections,
-          renderBotRow,
-          renderGroupChatSection,
-          renderGatewaySection,
-          renderUserSections,
-          renderHiddenGatewaySection
-        })}
-      </div>
+    <div className="flex h-full flex-col">
+      {renderRosterToolbar({
+        b,
+        activityToasts,
+        activeSourceRoster,
+        roster,
+        setCreateOpen,
+        setGroupCreateOpen,
+        setSectionDialog,
+        showRosterTools,
+        showRosterSearch,
+        showRosterFilters,
+        query,
+        setQuery,
+        activeFilterCount,
+        gatewayOptions,
+        rowKindFilter,
+        setRowKindFilter,
+        activityFilter,
+        setActivityFilter,
+        gatewayFilter,
+        setGatewayFilter
+      })}
+      {renderRosterContent({
+        b,
+        staleNotice,
+        isLoading,
+        initialRosterLoading,
+        listedCount: roster.length + gatewayRooms.length,
+        error,
+        gatewayUp,
+        refetch,
+        allBotsHidden,
+        hiddenExpanded,
+        rosterRows,
+        matchingHiddenBots,
+        query,
+        selectedGateway,
+        showGatewaySections,
+        sortedGroupRows,
+        gatewaySections,
+        showHiddenSection,
+        hiddenSectionRef,
+        hasRosterConstraint,
+        hiddenBots,
+        showHiddenRows,
+        hiddenGatewaySections,
+        renderBotRow,
+        renderGroupChatSection,
+        renderGatewaySection,
+        renderUserSections,
+        renderHiddenGatewaySection
+      })}
       {renderRosterDialogs({
         b,
         t,

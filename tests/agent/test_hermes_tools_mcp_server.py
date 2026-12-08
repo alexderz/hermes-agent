@@ -86,7 +86,7 @@ def test_stateless_call_does_not_wait_for_socket(monkeypatch, tmp_path):
     def _handle(name, args):
         return "search-ok"
 
-    monkeypatch.setattr("model_tools.handle_function_call", _handle)
+    monkeypatch.setattr("tools.calls.handle_function_call", _handle)
     server = server_mod._build_server()
     started = time.monotonic()
     result = asyncio.run(server.call_tool("web_search", {"query": "hermes"}))
@@ -447,7 +447,7 @@ def test_stateless_handler_strips_harness_tool_summary_and_rejects_non_string(mo
         seen.append((name, dict(args)))
         return json.dumps({"ok": True})
 
-    monkeypatch.setattr("model_tools.handle_function_call", _fake_handle)
+    monkeypatch.setattr("tools.calls.handle_function_call", _fake_handle)
     handler = server_mod._stateless_handler("skill_view")
 
     # String and None harness toolSummary are stripped cleanly.

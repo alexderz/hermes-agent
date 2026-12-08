@@ -15,7 +15,6 @@ import { RowButton } from '@/components/ui/row-button'
 import { OverflowTip, Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
-import { CANONICAL_BOT_CHAT_TITLE, hasBotChatTitle } from '@/lib/bot-chat'
 import { sessionTitle } from '@/lib/chat-runtime'
 import { pathLeaf } from '@/lib/display-path'
 import { triggerHaptic } from '@/lib/haptics'
@@ -32,8 +31,10 @@ import { normalizeProfileKey } from '@/store/profile'
 import { $projects } from '@/store/projects'
 import { $pullRequestsByBranch, sessionPrKey } from '@/store/pull-requests'
 import { sessionPinId } from '@/store/session'
-import { $sessionDotStateById, hasLiveTurn, showsRunningArc } from '@/store/session-dot-state'
+import { $sessionDotStateById, hasLiveTurn } from '@/store/session-dot-state'
 import { $sessionListDensity } from '@/store/session-list-density'
+import { canOpenSessionOwner } from '@/store/session-owner-open'
+import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $openStoredSessionIds } from '@/store/session-states'
 import { sessionCostUsd } from '@/store/sidebar-archive'
 import { $todoProgressBySession } from '@/store/todos'
@@ -153,18 +154,16 @@ function SidebarSessionRowImpl({
   const { cancelPrewarm, notePointerMove, startPrewarm } = useProfilePrewarm(session.profile)
   const title = sessionTitle(session)
   const density = useStore($sessionListDensity)
-  const fmt = t.sidebar
 
   const details = sessionRowDetails(session, {
-    messageCount: fmt.messageCount,
-    toolCallCount: fmt.toolCallCount
+    messageCount: t.sidebar.messageCount,
+    toolCallCount: t.sidebar.toolCallCount
   })
 
   const timestamp = session.last_active || session.started_at
   const age = formatAge(timestamp, r)
   const timestampDate = new Date(timestamp * 1000)
   const absoluteAge = formatMessageTimestamp(timestampDate, t.assistant.thread)
-  const handleLabel = `Reorder ${title}`
   // Opt-in row metadata from the sidebar's filter menu. Read from the store
   // rather than threaded as props: the subscription re-renders past the memo
   // below, and a toggle should repaint every row at once anyway.
@@ -172,15 +171,10 @@ function SidebarSessionRowImpl({
   // Pinned metadata occupies the actions slot and swaps out for the kebab on
   // hover, so the row reserves the same width either way and never reflows.
   const pinnedAge = rowMeta.includes('updated')
-  const isBotChat = hasBotChatTitle(session)
   // The default profile has no mark worth spending a row slot on — a chip on
-  // every row that says "the normal one" is noise. Named profiles only, except
-  // canonical Bot Chat rows which always carry both a Bot badge and their
-  // owning profile chip (including default's home glyph) so each profile's Bot
-  // Chat stays distinguishable at a glance when Bot Mode is off.
+  // every row that says "the normal one" is noise. Named profiles only.
   const hasProfileTag = normalizeProfileKey(session.profile) !== 'default'
   const pinnedProfile = hasProfileTag && rowMeta.includes('profile')
-  const showProfileTag = isBotChat || ((showProfile || pinnedProfile) && hasProfileTag)
   // The branch's PR, if the row was asked to show one. A selector, not a plain
   // useStore: a repo's PRs land as a single map write, and only the rows on
   // those branches should repaint.
@@ -211,25 +205,7 @@ function SidebarSessionRowImpl({
   // to the left of the kebab's own column: never flush right, never swapping.
   const trailing: { key: string; node: React.ReactNode }[] = []
 
-  if (isBotChat) {
-    trailing.push({
-      key: 'bot-chat',
-      node: (
-        <Tip label={CANONICAL_BOT_CHAT_TITLE}>
-          <span
-            aria-label={CANONICAL_BOT_CHAT_TITLE}
-            className="grid size-4 shrink-0 place-items-center rounded-[3px] bg-(--ui-control-hover-background) text-(--ui-text-tertiary)"
-            data-slot="bot-chat-badge"
-            role="img"
-          >
-            <Codicon name="agent" size="0.72rem" />
-          </span>
-        </Tip>
-      )
-    })
-  }
-
-  if (showProfileTag) {
+  if ((showProfile || pinnedProfile) && hasProfileTag) {
     trailing.push({ key: 'profile', node: <ProfileTag profile={session.profile} /> })
   }
 
@@ -341,10 +317,9 @@ function SidebarSessionRowImpl({
     >
       {trailing.map(({ key, node }, index) => (
         <span
-          className={cn(
-            'inline-flex items-center',
-            chipEndsSlot && index === trailing.length - 1 && ['justify-end', TAIL_HIDES]
-          )}
+          className={
+            chipEndsSlot && index === trailing.length - 1 ? cn('inline-flex justify-end', TAIL_HIDES) : undefined
+          }
           key={key}
         >
           {node}
@@ -357,9 +332,9 @@ function SidebarSessionRowImpl({
         onDelete={onDelete}
         onPin={onPin}
         onToggleUnread={onToggleUnread}
+        ownerRoute={sessionOwnerRouteFromRow(session)}
         pinned={isPinned}
         profile={session.profile}
-        renameable={!isBotChat}
         sessionId={session.id}
         title={title}
         unread={unread}
@@ -389,9 +364,9 @@ function SidebarSessionRowImpl({
       onDelete={onDelete}
       onPin={onPin}
       onToggleUnread={onToggleUnread}
+      ownerRoute={sessionOwnerRouteFromRow(session)}
       pinned={isPinned}
       profile={session.profile}
-      renameable={!isBotChat}
       sessionId={session.id}
       title={title}
       unread={unread}
@@ -457,7 +432,6 @@ function SidebarSessionRowImpl({
         style={style}
         {...rest}
       >
-        {showsRunningArc(dotState) && <span aria-hidden="true" className="arc-border arc-row" />}
         {/* #38072 finding 3: the row's body is a DIV, not a button — the
             reorder grabber (dnd-kit role="button" + tabIndex, kept for
             keyboard reorder, #83617) and the ⋯ trigger must be SIBLINGS of
@@ -487,7 +461,9 @@ function SidebarSessionRowImpl({
           // Middle-click = open in a new tab (browser muscle memory).
           {...middleClickHandlers(() => {
             triggerHaptic('selection')
-            openSession(session.id, () => undefined, 'tab')
+            openSession(session.id, () => undefined, 'tab', {
+              workspaceMode: 'sessions', ownerRoute: sessionOwnerRouteFromRow(session)
+            })
           })}
           onClick={event => {
             // Modifier-click gestures on a row (see `resolveSessionRowClick`):
@@ -503,7 +479,9 @@ function SidebarSessionRowImpl({
             const action = resolveSessionRowClick(event, { canOpenWindow: true })
 
             if (action === 'resume') {
-              onResume()
+              if (canOpenSessionOwner(session.id, sessionOwnerRouteFromRow(session))) {
+                onResume()
+              }
 
               return
             }
@@ -517,15 +495,19 @@ function SidebarSessionRowImpl({
             } else if (action === 'pin') {
               onPin()
             } else if (action === 'newTab') {
-              openSession(session.id, () => undefined, 'tab')
+              openSession(session.id, () => undefined, 'tab', {
+                workspaceMode: 'sessions', ownerRoute: sessionOwnerRouteFromRow(session)
+              })
             } else {
-              openSession(session.id, () => undefined, 'window')
+              openSession(session.id, () => undefined, 'window', {
+                workspaceMode: 'sessions', ownerRoute: sessionOwnerRouteFromRow(session)
+              })
             }
           }}
         >
           {(() => {
             const leadNode = reorderable ? (
-              <SidebarRowGrab ariaLabel={handleLabel} dragging={dragging} dragHandleProps={dragHandleProps}>
+              <SidebarRowGrab ariaLabel={`Reorder ${title}`} dragging={dragging} dragHandleProps={dragHandleProps}>
                 {lead ?? (
                   <SessionStatusDot
                     branchStem={branchStem}

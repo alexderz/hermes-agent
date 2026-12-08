@@ -16,7 +16,7 @@ import path from 'node:path'
 import { writeEnvFile, writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
 import { type MockServerOptions, startMockServer } from '../../../tests-js/scripts/mock-server'
 
-import { buildAppEnv, createSandbox, enableBotsPlugin, launchDesktop, type MockBackendFixture, waitForAppReady } from './fixtures'
+import { buildAppEnv, createSandbox, launchDesktop, type MockBackendFixture, waitForAppReady } from './fixtures'
 import { allowErrorBanners, expect, test } from './test'
 
 type Page = MockBackendFixture['page']
@@ -280,7 +280,6 @@ test('gateway-owned room: working, settled, failure', async () => {
     }
   }, true)
   await waitForAppReady(fixture, 120_000)
-  await enableBotsPlugin(fixture, 120_000)
   await sizeWindow()
   const page = fixture.page
   const room = 'Builder, Critic, Scout'
@@ -353,7 +352,6 @@ test('gateway-owned room: a failure in one thread stays while another thread wor
     }
   }, true)
   await waitForAppReady(fixture, 120_000)
-  await enableBotsPlugin(fixture, 120_000)
   await sizeWindow()
   const page = fixture.page
   const room = 'Builder, Critic, Scout'
@@ -392,7 +390,6 @@ test('legacy Desktop-driven room: working and settled', async () => {
     groupScripts: { 'review the retry patch': 'E2E_TOOL(programmer)[terminal:echo LEGACY_$((6*7))] E2E_SAY(programmer)[Patch is ready for review: retries now back off **exponentially**.]' }
   }, false)
   await waitForAppReady(fixture, 120_000)
-  await enableBotsPlugin(fixture, 120_000)
   await sizeWindow()
   const page = fixture.page
   // Current gateways own every this-device room; answer the capability probe the way a

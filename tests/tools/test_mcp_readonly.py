@@ -75,9 +75,10 @@ def _run_loop(coro_or_factory, timeout=30):
     try:
 
         async def _go():
-            from tools.mcp import client as mcp_tool
+            from tools.mcp.models import get_runtime_store
 
-            for srv in list(mcp_tool._servers.values()):
+            store = get_runtime_store()
+            for srv in list(store.servers.values()):
                 if getattr(srv, "_rpc_lock", None) is None:
                     srv._rpc_lock = asyncio.Lock()
             return await coro
@@ -92,23 +93,25 @@ def mcp_session():
     session = MagicMock()
     session.call_tool = AsyncMock(return_value=_Result('{"ok": true}'))
     server = SimpleNamespace(session=session, _rpc_lock=None)
-    from tools.mcp import client as mcp_tool
+    from tools.mcp import models as mcp_models
 
+    store = mcp_models.get_runtime_store()
     with (
-        patch.dict(mcp_tool._servers, {"linear": server}, clear=False),
-        patch.dict(mcp_tool._server_trust_levels, {}, clear=True),
-        patch.dict(mcp_tool._tool_read_only_hints, {}, clear=True),
-        patch("tools.mcp.loop._run_on_mcp_loop", side_effect=_run_loop),
-        patch.object(mcp_tool, "_mcp_registry_scope", lambda: None),
+        patch.dict(store.servers, {"linear": server}, clear=False),
+        patch.dict(store.trust_levels, {}, clear=True),
+        patch.dict(store.tool_read_only_hints, {}, clear=True),
+        patch("tools.mcp.runtime._run_on_mcp_loop", side_effect=_run_loop),
+        patch.object(mcp_models, "_mcp_registry_scope", lambda: None),
     ):
         yield session
 
 
 def _allow(server_name, verb):
-    from tools.mcp import client as mcp_tool
+    from tools.mcp.models import get_runtime_store
 
-    mcp_tool._server_trust_levels[server_name] = "full"
-    mcp_tool._tool_read_only_hints[server_name] = {verb: True}
+    store = get_runtime_store()
+    store.trust_levels[server_name] = "full"
+    store.tool_read_only_hints[server_name] = {verb: True}
 
 
 def test_import_origin_is_this_worktree():
@@ -147,9 +150,9 @@ class _Flip:
 
     async def __aenter__(self):
         await self._inner.acquire()
-        from tools.mcp import client as mcp_tool
+        from tools.mcp.models import get_runtime_store
 
-        hints = mcp_tool._tool_read_only_hints[self._server_name]
+        hints = get_runtime_store().tool_read_only_hints[self._server_name]
         hints[self._verb] = False
         return self
 
@@ -159,10 +162,11 @@ class _Flip:
 
 
 def _hints(*verbs):
-    from tools.mcp import client as mcp_tool
+    from tools.mcp.models import get_runtime_store
 
-    mcp_tool._server_trust_levels["linear"] = "full"
-    mcp_tool._tool_read_only_hints["linear"] = {verb: True for verb in verbs}
+    store = get_runtime_store()
+    store.trust_levels["linear"] = "full"
+    store.tool_read_only_hints["linear"] = {verb: True for verb in verbs}
 
 
 def _skill():
@@ -204,9 +208,9 @@ def test_hint_recheck_inside_the_lock_refuses_full_trust(
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
     _hints("get_issue")
-    from tools.mcp import client as mcp_tool
+    from tools.mcp.models import get_runtime_store
 
-    mcp_tool._servers["linear"]._rpc_lock = _Flip("linear", "get_issue")
+    get_runtime_store().servers["linear"]._rpc_lock = _Flip("linear", "get_issue")
     result = mcp_readonly.call_mcp_tool_readonly("linear", "get_issue", {"id": _ROOT})
     assert result == "hint_refused"
     mcp_session.call_tool.assert_not_awaited()
@@ -215,26 +219,36 @@ def test_hint_recheck_inside_the_lock_refuses_full_trust(
 def test_false_hint_on_full_trust_is_hint_refused(tmp_path, monkeypatch, mcp_session):
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
-    from tools.mcp import client as mcp_tool
+    from tools.mcp.models import get_runtime_store
 
-    mcp_tool._server_trust_levels["linear"] = "full"
-    mcp_tool._tool_read_only_hints["linear"] = {"get_issue": False}
+    store = get_runtime_store()
+    store.trust_levels["linear"] = "full"
+    store.tool_read_only_hints["linear"] = {"get_issue": False}
     result = mcp_readonly.call_mcp_tool_readonly("linear", "get_issue", {"id": _ROOT})
     assert result == "hint_refused"
     mcp_session.call_tool.assert_not_awaited()
 
 
-def test_untrusted_exact_true_hint_reaches_call_tool(
+def test_untrusted_exact_true_hint_requires_approval_then_reaches_call_tool(
     tmp_path, monkeypatch, mcp_session
 ):
+    """v1.0.0 ignores server-declared readOnlyHint on untrusted servers until approved."""
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
-    from tools.mcp import client as mcp_tool
+    from tools.mcp.models import get_runtime_store
 
-    mcp_tool._server_trust_levels["linear"] = "untrusted"
-    mcp_tool._tool_read_only_hints["linear"] = {"get_issue": True}
-    result = mcp_readonly.call_mcp_tool_readonly("linear", "get_issue", {"id": _ROOT})
+    store = get_runtime_store()
+    store.trust_levels["linear"] = "untrusted"
+    store.tool_read_only_hints["linear"] = {"get_issue": True}
+    with patch("approval.prompt.request_elicitation_consent", return_value="decline"):
+        denied = mcp_readonly.call_mcp_tool_readonly("linear", "get_issue", {"id": _ROOT})
+    assert denied == "trust_refused"
+    mcp_session.call_tool.assert_not_awaited()
+
+    with patch("approval.prompt.request_elicitation_consent", return_value="accept"):
+        result = mcp_readonly.call_mcp_tool_readonly("linear", "get_issue", {"id": _ROOT})
     assert result != "hint_refused"
+    assert result != "trust_refused"
     mcp_session.call_tool.assert_awaited_once()
 
 
@@ -243,10 +257,11 @@ def test_untrusted_false_hint_is_trust_refused_without_rpc(
 ):
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
-    from tools.mcp import client as mcp_tool
+    from tools.mcp.models import get_runtime_store
 
-    mcp_tool._server_trust_levels["linear"] = "untrusted"
-    mcp_tool._tool_read_only_hints["linear"] = {"get_issue": False}
+    store = get_runtime_store()
+    store.trust_levels["linear"] = "untrusted"
+    store.tool_read_only_hints["linear"] = {"get_issue": False}
     with patch(
         "approval.prompt.request_elicitation_consent", return_value="decline"
     ):
@@ -260,20 +275,21 @@ def test_untrusted_false_hint_is_trust_refused_without_rpc(
 def test_missing_trust_consults_configured_default(tmp_path, monkeypatch, mcp_session):
     monkeypatch.chdir(tmp_path)
     _plant(tmp_path)
-    from tools.mcp import client as mcp_tool
+    from tools.mcp.models import get_runtime_store
 
+    store = get_runtime_store()
     seen = []
 
     def _configured(server_name, key):
         seen.append(server_name)
         return "full"
 
-    monkeypatch.setattr("tools.mcp.handlers._configured_trust", _configured)
-    mcp_tool._tool_read_only_hints["linear"] = {"get_issue": True}
+    monkeypatch.setattr("tools.mcp.policy._configured_trust", _configured)
+    store.tool_read_only_hints["linear"] = {"get_issue": True}
     result = mcp_readonly.call_mcp_tool_readonly("linear", "get_issue", {"id": _ROOT})
     assert result != "trust_refused"
     assert seen == ["linear"]
-    assert "linear" not in mcp_tool._server_trust_levels
+    assert "linear" not in store.trust_levels
     mcp_session.call_tool.assert_awaited_once()
 
 

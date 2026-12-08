@@ -40,7 +40,7 @@ const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
   // and the only state the user is required to do something about.
   'needs-input': {
     ariaLabel: r => r.needsInput,
-    className: `${DOT_BASE} bg-amber-500`,
+    className: `${DOT_BASE} bg-ds-warning`,
     role: 'status',
     title: r => r.waitingForAnswer
   },
@@ -59,6 +59,13 @@ const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
     role: 'status',
     title: r => r.sessionRunning
   },
+  // Brand-accent dashed ring — parent turn finished while background subagents keep running.
+  delegating: {
+    ariaLabel: r => r.backgroundRunning,
+    className: `${DOT_BASE} border border-dashed border-(--ui-accent)`,
+    role: 'status',
+    title: r => r.backgroundRunning
+  },
   // Hollow muted — a terminal(background=true) process outlived the turn. An
   // outline reads as "still open" without claiming the model is working; a
   // filled grey dot read as finished, the opposite of what this means.
@@ -68,7 +75,6 @@ const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
     role: 'status',
     title: r => r.backgroundRunning
   },
-  // Emerald — the turn finished while the user was looking elsewhere. The
   // color is theme-derived (`--ui-success`, a success green rotated toward the
   // accent) so eight finished dots can't sit in the sidebar fighting a palette
   // they don't belong to. Under a green accent it stays emerald.
@@ -100,6 +106,12 @@ const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
  *  render a session — the sidebar's status filter, say. Idle carries no color
  *  of its own (it inherits the project's), so callers supply one. */
 export const sessionDotClassName = (state: SessionDotState): string => DOT_VARIANTS[state].className
+
+/** What a state's mark announces — for a surface that draws its own glyph (the portal
+ *  sidebar's running spinner) but must say what every other status surface says. A portal
+ *  row's running states say what its status label shows instead (`rowRunningStatusText`). */
+export const sessionDotLabel = (state: SessionDotState, r: Translations['sidebar']['row']): string | undefined =>
+  DOT_VARIANTS[state].ariaLabel?.(r)
 
 export interface SessionStatusDotProps {
   /** The STORED session id — the key every live-state atom (working /
@@ -202,11 +214,40 @@ function LeadSlotChain({
   )
 }
 
-export function SessionStatusDot({ storedSessionId, session, branchStem, className }: SessionStatusDotProps) {
-  const { t } = useI18n()
-  const r = t.sidebar.row
+export interface SessionRowLeadSlotProps {
+  dotState: SessionDotState
+  fallback: ReactNode
+  projectColor: null | string
+  sessionId: null | string | undefined
+  statusLabel: string | undefined
+}
+
+/** Runs `SESSION_ROW_AREAS.lead` contributions around a fallback mark. Shared by
+ *  classic `SessionStatusDotView` and Portal's `SessionRowMark`. */
+export function SessionRowLeadSlot({
+  dotState,
+  fallback,
+  projectColor,
+  sessionId,
+  statusLabel
+}: SessionRowLeadSlotProps): ReactNode {
   const leadContributions = useContributions(SESSION_ROW_AREAS.lead)
 
+  if (leadContributions.length === 0 || !sessionId) {
+    return fallback
+  }
+
+  return (
+    <LeadSlotChain
+      contributions={leadContributions}
+      fallback={fallback}
+      index={0}
+      leadProps={{ dotState, projectColor, sessionId, statusLabel }}
+    />
+  )
+}
+
+export function SessionStatusDot({ storedSessionId, session, branchStem, className }: SessionStatusDotProps) {
   // Subscribe to the shared color map for reactivity; sessionColorFor falls
   // back to the resolver for a session outside the recents page.
   useStore($sessionColorById)
@@ -218,9 +259,40 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
     storedSessionId ? (states[storedSessionId] ?? 'idle') : 'draft'
   )
 
+  const durableSessionId = session ? sessionPinId(session) : storedSessionId
+
+  return (
+    <SessionStatusDotView
+      branchStem={branchStem}
+      className={className}
+      color={color}
+      sessionId={durableSessionId}
+      state={dotState}
+    />
+  )
+}
+
+export interface SessionStatusDotViewProps extends Pick<SessionStatusDotProps, 'branchStem' | 'className'> {
+  state: SessionDotState
+  /** The idle dot's resolved color (override → project); the live states paint their own. */
+  color?: null | string
+  /** Optional durable session id so `SESSION_ROW_AREAS.lead` contributions can replace the dot. */
+  sessionId?: null | string
+}
+
+/** The dot for a state the caller already resolved — what `SessionStatusDot` paints, for a
+ *  surface that holds the state itself (a portal chat row, a folded header's loudest chat). */
+export function SessionStatusDotView({
+  state: dotState,
+  color,
+  branchStem,
+  className,
+  sessionId
+}: SessionStatusDotViewProps) {
+  const { t } = useI18n()
+  const r = t.sidebar.row
   const variant = DOT_VARIANTS[dotState]
   const statusLabel = variant.ariaLabel?.(r)
-  const durableSessionId = session ? sessionPinId(session) : storedSessionId
 
   const defaultDot =
     dotState === 'idle' ? (
@@ -232,17 +304,15 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
       <span aria-label={statusLabel} className={variant.className} role={variant.role} title={variant.title?.(r)} />
     )
 
-  const glyph =
-    leadContributions.length > 0 && durableSessionId ? (
-      <LeadSlotChain
-        contributions={leadContributions}
-        fallback={defaultDot}
-        index={0}
-        leadProps={{ dotState, projectColor: color, sessionId: durableSessionId, statusLabel }}
-      />
-    ) : (
-      defaultDot
-    )
+  const glyph = (
+    <SessionRowLeadSlot
+      dotState={dotState}
+      fallback={defaultDot}
+      projectColor={color ?? null}
+      sessionId={sessionId}
+      statusLabel={statusLabel}
+    />
+  )
 
   return (
     <span className={cn('flex items-center gap-0.5', className)}>

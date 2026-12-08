@@ -4,7 +4,7 @@ import {
   TOOL_THEN_FAILURE_TRIGGER
 } from '../../../tests-js/scripts/mock-server'
 
-import { enableBotsPlugin, type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
+import { type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
 import { expect, test } from './test'
 
 // #92760 "thinks then never speaks": when a member's backend fails the turn
@@ -66,7 +66,6 @@ async function createRoom(page: MockBackendFixture['page']) {
 test.beforeEach(async () => {
   fixture = await setupMockBackend()
   await waitForAppReady(fixture, 120_000)
-  await enableBotsPlugin(fixture, 120_000)
 })
 
 test.afterEach(async () => {

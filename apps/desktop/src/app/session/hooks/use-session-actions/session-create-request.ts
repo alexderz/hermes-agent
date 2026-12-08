@@ -1,4 +1,4 @@
-import { requestGatewayForAgent, requestGatewayForProfile } from '@/store/gateway'
+import { activeGatewayConnectionId, requestGatewayForAgent } from '@/store/gateway'
 import {
   $activeGatewayProfile,
   $newChatProfile,
@@ -13,7 +13,9 @@ import {
   $currentFastMode,
   $currentReasoningEffort,
   $currentServiceTier,
-  getComposerModelSelection
+  composerScopeForOwner,
+  getComposerModelSelection,
+  getComposerSelectionScope
 } from '@/store/session'
 import type { SessionCreateResponse } from '@/types/hermes'
 
@@ -28,14 +30,60 @@ type RequestGateway = <T>(method: string, params?: Record<string, unknown>) => P
  *  Matched on the stable prefix, not `isOutOfSyncRpcParams`: v0.21.3 already
  *  rejects but predates the "out of sync" suffix.
  *  Delete a field once no supported backend predates it. */
-const DROPPABLE_CREATE_FIELDS = ['cwd_explicit', 'service_tier'] as const
+const DROPPABLE_CREATE_FIELDS = ['cwd_explicit', 'service_tier', 'project_id'] as const
 
-function rejectedField(params: Record<string, unknown>, error: unknown): string | undefined {
+export type DroppableCreateField = (typeof DROPPABLE_CREATE_FIELDS)[number]
+
+function rejectedField(params: Record<string, unknown>, error: unknown): DroppableCreateField | undefined {
   const message = error instanceof Error ? error.message : String(error)
 
-  return DROPPABLE_CREATE_FIELDS.find(
-    field => field in params && message.includes(`invalid params for session.create: ${field}:`)
+  // Never drop `project_id` on an `invalid_project` refusal (unknown/archived project on a capable backend).
+  if (/\binvalid_project\b/.test(message)) {
+    return undefined
+  }
+
+  const legacy = DROPPABLE_CREATE_FIELDS.find(
+    field =>
+      field in params &&
+      (message.includes(`invalid params for session.create: ${field}:`) ||
+        (message.includes('invalid_params') &&
+          message.includes(field) &&
+          /unknown create field|extra_forbidden|extra inputs are not permitted/i.test(message)))
   )
+
+  if (legacy) {
+    return legacy
+  }
+
+  const data = (error as { data?: { reason?: unknown; fields?: unknown } } | null)?.data
+
+  if (data?.reason === 'invalid_params' && data.fields) {
+    if (Array.isArray(data.fields)) {
+      for (const entry of data.fields) {
+        const field = (entry as { field?: unknown })?.field
+        const detail = String((entry as { detail?: unknown })?.detail ?? '')
+
+        if (
+          typeof field === 'string' &&
+          field in params &&
+          (DROPPABLE_CREATE_FIELDS as readonly string[]).includes(field) &&
+          /unknown|extra/i.test(detail)
+        ) {
+          return field as DroppableCreateField
+        }
+      }
+    } else if (typeof data.fields === 'object') {
+      const record = data.fields as Record<string, unknown>
+
+      for (const field of DROPPABLE_CREATE_FIELDS) {
+        if (field in params && Object.hasOwn(record, field) && /unknown|extra/i.test(String(record[field] ?? ''))) {
+          return field
+        }
+      }
+    }
+  }
+
+  return undefined
 }
 
 /** `session.create` on the captured owner route (or the window's gateway). */
@@ -43,7 +91,7 @@ export async function createGatewaySession(
   route: AgentProfileRoute | null,
   params: Record<string, unknown>,
   requestGateway: RequestGateway,
-  options?: { profileFallback?: string }
+  options?: { onFieldDropped?: (field: DroppableCreateField) => void }
 ): Promise<SessionCreateResponse> {
   const send = (requestParams: Record<string, unknown>) =>
     route
@@ -56,18 +104,9 @@ export async function createGatewaySession(
           undefined,
           { spawnPriority: 'foreground' }
         )
-      : options?.profileFallback
-        ? requestGatewayForProfile<SessionCreateResponse>(
-            options.profileFallback,
-            'session.create',
-            requestParams,
-            undefined,
-            undefined,
-            { spawnPriority: 'foreground' }
-          )
-        : requestGateway<SessionCreateResponse>('session.create', requestParams)
+      : requestGateway<SessionCreateResponse>('session.create', requestParams)
 
-  // One resend per dropped field: a backend predating both rejects them one at a time.
+  // One resend per dropped field: a backend predating them rejects them one at a time.
   const create = async (requestParams: Record<string, unknown>): Promise<SessionCreateResponse> => {
     try {
       return await send(requestParams)
@@ -78,6 +117,7 @@ export async function createGatewaySession(
         throw error
       }
 
+      options?.onFieldDropped?.(field)
       const { [field]: _dropped, ...compatible } = requestParams
 
       return create(compatible)
@@ -85,6 +125,24 @@ export async function createGatewaySession(
   }
 
   return create(params)
+}
+
+// Snapshot the destination owner's saved composer pick before Send awaits
+// gateway activation (or when a multiplexed profile rides the primary socket).
+function composerPickForCreate(capturedRoute: AgentProfileRoute | null) {
+  if (!capturedRoute) {
+    return getComposerModelSelection()
+  }
+
+  const targetProfile = normalizeProfileKey(capturedRoute.profile)
+  const targetScope = composerScopeForOwner(capturedRoute.connectionId, targetProfile)
+  const activeScope = getComposerSelectionScope()
+  const activeMatchesTarget =
+    capturedRoute.connectionId === activeGatewayConnectionId() &&
+    targetProfile === normalizeProfileKey($activeGatewayProfile.get()) &&
+    (activeScope === '' || activeScope === targetScope)
+
+  return getComposerModelSelection(activeMatchesTarget ? undefined : targetScope)
 }
 
 // `session.create` params from the current profile + sticky-UI model/effort/fast,
@@ -99,52 +157,12 @@ export async function createGatewaySession(
 // profile to None). Effort/fast still ride as per-session overrides. Model and
 // provider only ride when the composer source is 'manual' — a default-sourced
 // value is a mirror of Settings → Model and must not pin the new chat.
-async function ensureCreateTargetGateway(
-  capturedRoute: AgentProfileRoute | null,
-  profile: string,
-  legacyProfileIntent: boolean
-): Promise<void> {
-  if (capturedRoute) {
-    await ensureGatewayAgent(capturedRoute.connectionId, profile)
-
-    return
-  }
-
-  if (legacyProfileIntent) {
-    await ensureGatewayProfile(profile, { forceLegacyRoute: true })
-
-    return
-  }
-
-  await ensureGatewayProfile(profile)
-}
-
-function buildComposerSelectionParams(selection: {
-  effort: string
-  fast: boolean
-  model: string
-  provider: string
-  serviceTier: string
-}): Record<string, unknown> {
-  return {
-    ...(selection.model
-      ? { model: selection.model, ...(selection.provider ? { provider: selection.provider } : {}) }
-      : {}),
-    ...(selection.effort ? { reasoning_effort: selection.effort } : {}),
-    fast: selection.fast,
-    // Only Ultrafast needs the tier: `fast` already pins Priority/normal, and a
-    // pre-Ultrafast backend rejects the field (createGatewaySession drops it).
-    ...(selection.serviceTier === 'ultrafast' ? { service_tier: 'ultrafast' } : {})
-  }
-}
-
 export async function desktopSessionCreateParams(
   cwd: string,
   capturedRoute = resolveNewChatOwnerRoute(),
   requestedProfile?: string,
   legacyProfileIntent = false,
-  includeComposerSelection = true,
-  options?: { activateGateway?: boolean }
+  includeComposerSelection = true
 ): Promise<Record<string, unknown>> {
   // Treat Send as the linearization point for the user's sticky selection. The
   // profile handshake below can yield long enough for background config/model
@@ -154,7 +172,7 @@ export async function desktopSessionCreateParams(
   // the live agent (applySavedMainModel) and only flips the source to 'default'.
   // Shipping that stale value as an override pins every new chat to the old
   // model. Omit model/provider unless the source is 'manual'.
-  const picked = getComposerModelSelection()
+  const picked = composerPickForCreate(capturedRoute)
   const isManualSelection = picked.source === 'manual'
 
   const selection = {
@@ -165,13 +183,18 @@ export async function desktopSessionCreateParams(
     provider: isManualSelection ? picked.provider.trim() : ''
   }
 
-  const activeProfile = normalizeProfileKey($activeGatewayProfile.get())
-  const profile = capturedRoute?.profile || requestedProfile || $newChatProfile.get() || activeProfile
-  const targetProfileKey = normalizeProfileKey(capturedRoute?.targetProfile || profile)
-  const shipComposerSelection = includeComposerSelection && targetProfileKey === activeProfile
+  const profile =
+    capturedRoute?.profile ||
+    requestedProfile ||
+    $newChatProfile.get() ||
+    normalizeProfileKey($activeGatewayProfile.get())
 
-  if (options?.activateGateway ?? true) {
-    await ensureCreateTargetGateway(capturedRoute, profile, legacyProfileIntent)
+  if (capturedRoute) {
+    await ensureGatewayAgent(capturedRoute.connectionId, profile)
+  } else if (legacyProfileIntent) {
+    await ensureGatewayProfile(profile, { forceLegacyRoute: true })
+  } else {
+    await ensureGatewayProfile(profile)
   }
 
   return {
@@ -182,6 +205,17 @@ export async function desktopSessionCreateParams(
     // workspace must not override the target profile's configured terminal.cwd.
     ...(cwd && { cwd_explicit: $currentCwdExplicit.get() }),
     ...(profile ? { profile: capturedRoute?.targetProfile || profile } : {}),
-    ...(shipComposerSelection ? buildComposerSelectionParams(selection) : {})
+    ...(includeComposerSelection
+      ? {
+          ...(selection.model
+            ? { model: selection.model, ...(selection.provider ? { provider: selection.provider } : {}) }
+            : {}),
+          ...(selection.effort ? { reasoning_effort: selection.effort } : {}),
+          fast: selection.fast,
+          // Only Ultrafast needs the tier: `fast` already pins Priority/normal, and a
+          // pre-Ultrafast backend rejects the field (createGatewaySession drops it).
+          ...(selection.serviceTier === 'ultrafast' ? { service_tier: 'ultrafast' } : {})
+        }
+      : {})
   }
 }

@@ -7,6 +7,7 @@ import { group, split } from '@/components/pane-shell/tree/model'
 import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/store'
 import { SidebarProvider } from '@/components/ui/sidebar'
 import { registry } from '@/contrib/registry'
+import { en } from '@/i18n/en'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import {
   $pinnedSessionIds,
@@ -126,65 +127,6 @@ describe('ChatSidebar navigation activity', () => {
     noteActiveTreeGroup(null)
   })
 
-  it('shows contributed bot roster beside ordinary sessions and when sessions are empty', () => {
-    const dispose = registry.register({
-      area: 'sidebar.sections',
-      id: 'test-bots',
-      render: () => <div>Bot roster fixture</div>
-    })
-
-    renderSidebar('/chat', 'chat')
-    expect(screen.getByText('Bot roster fixture')).toBeTruthy()
-    expect(screen.getByText('Tile one')).toBeTruthy()
-    act(() => $sessions.set([]))
-    expect(screen.getByText('Bot roster fixture')).toBeTruthy()
-    dispose()
-  })
-
-  it('leaves no Bots header or spacer when hermes-bots is absent and renders unhidden Bot Chat rows across profiles', () => {
-    $profiles.set([
-      { is_default: true, name: 'default' },
-      { is_default: false, name: 'scout' }
-    ] as typeof $profiles.value)
-    setShowAllProfiles(true)
-    $sessions.set([
-      makeSessionInfo({ id: 'normal-default', last_active: 30, profile: 'default', started_at: 30, title: 'Tile one' }),
-      makeSessionInfo({
-        hidden: false,
-        id: 'bot-default',
-        last_active: 20,
-        profile: 'default',
-        started_at: 20,
-        title: 'Bot Chat'
-      }),
-      makeSessionInfo({
-        hidden: false,
-        id: 'bot-scout',
-        last_active: 10,
-        profile: 'scout',
-        started_at: 10,
-        title: 'Bot Chat'
-      })
-    ])
-
-    try {
-      const { container } = renderSidebar('/chat', 'chat')
-
-      expect(screen.queryByText('Bots')).toBeNull()
-      expect(container.querySelectorAll('[data-slot="bot-chat-badge"]')).toHaveLength(2)
-      expect(screen.getByRole('img', { name: 'Profile: default' })).toBeTruthy()
-      expect(screen.getByRole('img', { name: 'Profile: scout' })).toBeTruthy()
-
-      const normalRow = screen.getByText('Tile one').closest('.group.row-hover') as HTMLElement
-
-      expect(normalRow.querySelector('[data-slot="bot-chat-badge"]')).toBeNull()
-      expect(within(normalRow).queryByRole('img', { name: /^Profile:/ })).toBeNull()
-    } finally {
-      setShowAllProfiles(false)
-      $profiles.set([])
-    }
-  })
-
   it('keeps navigation and session activity coherent with the focused pane', () => {
     renderSidebar('/kanban', 'extension')
     expectOnlyCurrent('Kanban')
@@ -219,7 +161,7 @@ describe('ChatSidebar navigation activity', () => {
       ['/capabilities', 'capabilities', 'Capabilities'],
       ['/messaging', 'messaging', 'Messaging'],
       ['/artifacts', 'artifacts', 'Artifacts'],
-      ['/cron', 'cron', 'Scheduled jobs']
+      ['/cron', 'cron', en.cron.title]
     ] as const) {
       cleanup()
       focus('workspace-group')
@@ -623,7 +565,7 @@ describe('ChatSidebar messaging owners', () => {
     expect(titlesIn(telegramGroups()[1])).toEqual(['work-1', 'work-2'])
     expect(screen.queryByRole('button', { name: /^Load \d+ more$/ })).toBeNull()
 
-    fireEvent.click(within(telegramGroups()[0]).getByRole('button', { name: 'Hide default sessions' }))
+    fireEvent.click(within(telegramGroups()[0]).getByRole('button', { name: 'Hide Hermes sessions' }))
 
     expect(screen.queryByText('default-1')).toBeNull()
     expect(screen.getByText('desk')).toBeTruthy()
@@ -637,7 +579,7 @@ describe('ChatSidebar messaging owners', () => {
     const row = (title: string) => screen.getByText(title).closest('.group.row-hover') as HTMLElement
 
     expect(telegramGroups()).toHaveLength(0)
-    expect(within(row('work-1')).getByRole('img', { name: 'Profile: work' })).toBeTruthy()
+    expect(within(row('work-1')).getByRole('img', { name: en.sidebar.row.ownedByProfile('work') })).toBeTruthy()
 
     cleanup()
     setSidebarGrouping('profile')
@@ -646,6 +588,6 @@ describe('ChatSidebar messaging owners', () => {
 
     expect(telegramGroups()).toHaveLength(0)
     expect(screen.queryByText('work-1')).toBeNull()
-    expect(within(row('default-1')).queryByRole('img', { name: /^Profile:/ })).toBeNull()
+    expect(within(row('default-1')).queryByRole('img', { name: en.sidebar.row.ownedByProfile('default') })).toBeNull()
   })
 })

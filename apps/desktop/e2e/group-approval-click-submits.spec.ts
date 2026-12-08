@@ -1,6 +1,6 @@
 import { APPROVAL_COMMAND_TRIGGER, MOCK_REPLY } from '../../../tests-js/scripts/mock-server'
 
-import { enableBotsPlugin, type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
+import { type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
 import { expect, test } from './test'
 
 // #91706: a command-approval card in a Bot Mode group room could highlight
@@ -61,7 +61,6 @@ async function createRoom(page: MockBackendFixture['page']) {
 test.beforeEach(async () => {
   fixture = await setupMockBackend({ extraConfig: 'approvals:\n  mode: "manual"\n' })
   await waitForAppReady(fixture, 120_000)
-  await enableBotsPlugin(fixture, 120_000)
 })
 
 test.afterEach(async () => {

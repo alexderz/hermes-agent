@@ -1,16 +1,18 @@
 import { ActionBarPrimitive, BranchPickerPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
-import { createContext, type FC, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { type FC, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 
-import { DirectiveContent } from '@/components/assistant-ui/directive-text'
+import { $widthClass } from '@/app/redesign/breakpoints'
+import { DirectiveContent, isMediaAttachmentRef } from '@/components/assistant-ui/directive-content'
 import { isAttachmentRef } from '@/components/assistant-ui/reference-kinds'
 import { inboundGist } from '@/components/assistant-ui/thread/agent-gist'
+import { useClampLineDirection } from '@/components/assistant-ui/thread/clamp-line-direction'
 import {
   messageAttachmentRefs,
   messageContentText,
   PROCESS_NOTIFICATION_RE
 } from '@/components/assistant-ui/thread/content'
-import { InlineNoticeTimestamp, MessageHoverTime } from '@/components/assistant-ui/thread/message-hover-time'
+import { MessageHoverTime } from '@/components/assistant-ui/thread/message-hover-time'
 import { ReactionBadge, ReactionPicker } from '@/components/assistant-ui/thread/message-reactions'
 import { BackgroundResult } from '@/components/assistant-ui/thread/system-message'
 import { threadUserOrdinal } from '@/components/assistant-ui/thread/thread-message-index'
@@ -29,8 +31,10 @@ import { LruCache } from '@/lib/lru-cache'
 import { $touchPointer, isTouchInteraction } from '@/lib/touch-interaction'
 import { cn } from '@/lib/utils'
 import { $gateway } from '@/store/gateway'
+import { togglePromptPinned, usePromptPinActive } from '@/store/prompt-pin'
+import { usePortalShell } from '@/store/shell-variant'
 import { notifyThreadEditOpen } from '@/store/thread-scroll'
-import { isWatchWindow } from '@/store/windows'
+import { isSecondaryWindow, isWatchWindow } from '@/store/windows'
 
 /** True when the user has a live text highlight (drag-select / triple-click). */
 export function hasTextSelection(): boolean {
@@ -39,25 +43,18 @@ export function hasTextSelection(): boolean {
   return Boolean(selection && !selection.isCollapsed && selection.toString().length > 0)
 }
 
-const StickyHumanPinnedContext = createContext(true)
-
-export function StickyHumanPinnedProvider({ children, pinned }: { children: ReactNode; pinned: boolean }) {
-  return <StickyHumanPinnedContext.Provider value={pinned}>{children}</StickyHumanPinnedContext.Provider>
-}
-
 export function StickyHumanMessageContainer({
   attachments,
   children,
-  messageId,
-  pinned = true,
-  rowId
+  messageId
 }: {
   attachments?: ReactNode
   children: ReactNode
   messageId?: string
-  pinned?: boolean
-  rowId?: number
 }) {
+  // Unpinned (store/prompt-pin.ts), the prompt stays in flow and scrolls away with its turn.
+  const pinned = usePromptPinActive()
+
   return (
     // Fragment, not a wrapper: a wrapping element becomes the sticky's
     // containing block (it'd stick within its own height = never). The bubble
@@ -66,13 +63,13 @@ export function StickyHumanMessageContainer({
     <>
       <div
         className={cn(
-          'group/user-message -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible px-4 pb-(--conversation-turn-gap) pt-1',
-          pinned && 'sticky z-40'
+          pinned ? 'sticky' : 'relative',
+          'group/user-message z-40 -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible px-4 pb-(--conversation-turn-gap) pt-1'
         )}
         data-message-id={messageId}
+        data-prompt-unpinned={pinned ? undefined : ''}
         data-role="user"
         data-slot="aui_user-message-root"
-        data-transcript-row={rowId}
       >
         {children}
       </div>
@@ -85,14 +82,20 @@ export function StickyHumanMessageContainer({
 // edit composer render the same bubble surface (rounded glass card);
 // they only differ in border weight, cursor, and padding-right (the
 // read-only view reserves room for the restore icon).
-//
-// no-drag: sticky bubbles park at --sticky-human-top (~4px), sliding under the
-// titlebar's [-webkit-app-region:drag] strips (app-shell.tsx). Electron resolves
-// drag regions at the compositor level — z-index and pointer-events don't help —
-// so without the carve-out, clicking a stuck bubble drags the window instead of
-// opening the edit composer.
 export const USER_BUBBLE_BASE_CLASS =
-  'composer-human-message standalone-glass relative flex w-full min-w-0 max-w-full flex-col gap-1.5 overflow-y-auto rounded-xl border bg-(--dt-user-bubble) px-3 py-2 text-left [-webkit-app-region:no-drag]'
+  'composer-human-message standalone-glass relative flex w-full min-w-0 max-w-full flex-col gap-1.5 overflow-y-auto rounded-xl border bg-(--dt-user-bubble) px-3 py-2 text-left'
+
+/**
+ * A secondary window floats its titlebar strip OVER the transcript
+ * (`SecondaryTitlebarStrip`), so its bubbles must carve that strip's drag
+ * region out or a stuck bubble moves the window instead of opening the editor.
+ * The main shell's titlebar is in flow above the transcript: a `no-drag` rect
+ * there only folds over that titlebar when the transcript scrolls and cancels
+ * its drag region (Electron 44 inherits window-drag; electron#27528). Keep the
+ * carve-out where it is real.
+ */
+export const userBubbleDragClass = (secondaryWindow: boolean): string =>
+  secondaryWindow ? '[-webkit-app-region:no-drag]' : ''
 
 export const USER_ACTION_ICON_BUTTON_CLASS =
   'grid place-items-center rounded-md bg-transparent text-(--ui-text-secondary) transition-colors hover:bg-(--ui-control-active-background) hover:text-foreground disabled:cursor-default disabled:text-(--ui-text-quaternary) disabled:opacity-70'
@@ -237,10 +240,9 @@ const AgentMessageNote: FC<{ text: string }> = ({ text }) => {
         className="flex max-w-[min(86%,44rem)] flex-col gap-0.5 self-center px-2 py-0.5 text-[0.6875rem] leading-5 text-muted-foreground/60"
         data-slot="aui_agent-message-note"
       >
-        <span className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0">
+        <span className="flex items-center justify-center gap-1.5">
           {glyph}
           <span className="wrap-anywhere">{name}</span>
-          <InlineNoticeTimestamp />
         </span>
         <details className="self-center">
           <summary className="mx-auto flex w-full max-w-[36rem] cursor-pointer list-none items-start justify-center gap-1 text-center select-none [&::-webkit-details-marker]:hidden">
@@ -267,10 +269,9 @@ const AgentMessageNote: FC<{ text: string }> = ({ text }) => {
       className="flex max-w-[min(86%,44rem)] flex-col gap-0.5 self-center px-2 py-0.5 text-[0.6875rem] leading-5 text-muted-foreground/60"
       data-slot="aui_agent-message-note"
     >
-      <span className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0">
+      <span className="flex items-center justify-center gap-1.5">
         {glyph}
         <span className="wrap-anywhere">Message from {sender}</span>
-        <InlineNoticeTimestamp />
       </span>
       {body && (
         <details className="self-center">
@@ -295,8 +296,12 @@ const ProcessNotificationNote: FC<{ text: string }> = ({ text }) => {
   return <BackgroundResult process report={detail} text={headline} />
 }
 
-export function isChipOnlyTurn(hasBody: boolean, attachmentRefs: readonly string[]): boolean {
-  return !hasBody && attachmentRefs.length > 0 && attachmentRefs.every(isAttachmentRef)
+function isChipOnlyTurn(hasBody: boolean, attachmentRefs: readonly string[]): boolean {
+  return (
+    !hasBody &&
+    attachmentRefs.length > 0 &&
+    attachmentRefs.every(ref => isAttachmentRef(ref) && !isMediaAttachmentRef(ref))
+  )
 }
 
 interface UserBubbleActionsProps {
@@ -332,18 +337,18 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
   return (
     <div
       className={cn(
-        'pointer-events-none absolute z-10 flex items-center gap-1 rounded-md bg-(--dt-user-bubble) pl-1 transition-opacity',
-        touch ? 'right-1 bottom-1' : 'right-2 bottom-2',
+        'pointer-events-none absolute right-2 bottom-2 z-10 flex items-center gap-1 rounded-md bg-(--dt-user-bubble) pl-1 transition-opacity',
         touch
           ? 'opacity-100'
-          : 'opacity-0 group-hover/user-message:opacity-100 group-hover/user-message:transition-none group-focus-within/user-message:opacity-100 has-[[data-slot$=message-time][aria-expanded=true]]:opacity-100'
+          : 'opacity-0 group-hover/user-message:opacity-100 group-hover/user-message:transition-none group-focus-within/user-message:opacity-100'
       )}
+      data-slot="aui_user-bubble-tail"
     >
       {!touch && <MessageHoverTime className={cn(!showStop && !showRestore && 'pr-0.5')} />}
       {showStop ? (
         <button
           aria-label={copy.stop}
-          className={cn('pointer-events-auto', touch ? 'size-8' : 'size-5', USER_ACTION_ICON_BUTTON_CLASS)}
+          className={cn('pointer-events-auto', touch ? 'size-11' : 'size-5', USER_ACTION_ICON_BUTTON_CLASS)}
           onClick={event => {
             event.preventDefault()
             event.stopPropagation()
@@ -357,7 +362,7 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
         <Tip label={copy.restoreFromHere}>
           <button
             aria-label={copy.restoreCheckpoint}
-            className={cn('pointer-events-auto', touch ? 'size-8' : 'size-6', USER_ACTION_ICON_BUTTON_CLASS)}
+            className={cn('pointer-events-auto', touch ? 'size-11' : 'size-6', USER_ACTION_ICON_BUTTON_CLASS)}
             onClick={event => {
               event.preventDefault()
               event.stopPropagation()
@@ -388,15 +393,16 @@ interface TouchUserBubbleProps {
   expandable: boolean
   expanded: boolean
   onToggleExpanded: () => void
+  pinnable: boolean
   showRestore: boolean
   showStop: boolean
 }
 
 /** Touch bubble: the prose stays plain selectable text, so a long press keeps
- *  the platform's selection handles and Copy. A tap on a clamped prompt expands
- *  or collapses it (never edits). Edit is a small button in the bubble's top-right
- *  corner and Stop/Restore sits in its bottom-right corner, both inside a reserved
- *  right gutter, so the pinned prompt costs no extra row below the bubble. */
+ *  the platform's selection handles and Copy, and editing is an explicit button
+ *  below it instead of a tap on the bubble. A clamped prompt gets an explicit
+ *  expand toggle in the same row. The row leaves room for the Stop/Restore
+ *  cluster pinned over its end. */
 function TouchUserBubble({
   children,
   className,
@@ -404,62 +410,113 @@ function TouchUserBubble({
   expandable,
   expanded,
   onToggleExpanded,
+  pinnable,
   showRestore,
   showStop
 }: TouchUserBubbleProps) {
   const copy = useI18n().t.assistant.thread
 
-  const corner = editable || showStop || showRestore
-
   return (
-    <div
-      aria-expanded={expandable ? expanded : undefined}
-      aria-label={expandable ? copy.expandMessage : undefined}
-      className={cn(
-        className,
-        'cursor-text',
-        corner && '!pr-10',
-        corner && (editable && (showStop || showRestore) ? 'min-h-[4.25rem]' : 'min-h-10')
-      )}
-      data-selectable-text="true"
-      onClick={event => {
-        // Expand / collapse on a plain tap; a selection, a link or a button wins.
-        if (!expandable || hasTextSelection() || (event.target as Element).closest('a,button')) {
-          return
-        }
-
-        triggerHaptic('selection')
-        onToggleExpanded()
-      }}
-      onKeyDown={event => {
-        if (expandable && event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
-          event.preventDefault()
-          onToggleExpanded()
-        }
-      }}
-      role={expandable ? 'button' : undefined}
-      tabIndex={expandable ? 0 : undefined}
-    >
-      {children}
-      {editable && (
-        <ActionBarPrimitive.Edit asChild>
+    <>
+      <div className={cn(className, 'cursor-text')} data-selectable-text="true">
+        {children}
+      </div>
+      <div className={cn('flex justify-end', (showStop || showRestore) && 'pr-11')}>
+        {pinnable && <PromptPinButton touch />}
+        {expandable && (
           <Button
-            aria-label={copy.editMessage}
-            className="absolute top-1 right-1 size-8"
-            data-slot="aui_user-touch-edit"
-            onClick={event => {
-              event.stopPropagation()
-              notifyThreadEditOpen()
+            aria-expanded={expanded}
+            aria-label={copy.expandMessage}
+            data-slot="aui_user-touch-expand"
+            onClick={() => {
+              triggerHaptic('selection')
+              onToggleExpanded()
             }}
             size="icon"
             variant="ghost"
           >
-            <Codicon name="edit" />
+            <Codicon name={expanded ? 'chevron-up' : 'chevron-down'} />
           </Button>
-        </ActionBarPrimitive.Edit>
-      )}
-    </div>
+        )}
+        {editable && (
+          <ActionBarPrimitive.Edit asChild>
+            <Button
+              aria-label={copy.editMessage}
+              data-slot="aui_user-touch-edit"
+              onClick={notifyThreadEditOpen}
+              size="icon"
+              variant="ghost"
+            >
+              <Codicon name="edit" />
+            </Button>
+          </ActionBarPrimitive.Edit>
+        )}
+      </div>
+    </>
   )
+}
+
+/** Where the prompt's pin is offered: in the redesigned shell (the only one that
+ *  reads the preference), at the compact width, where a pinned prompt takes the
+ *  most of the reply's room, and anywhere once prompts are unpinned, so the way
+ *  back is always on screen. */
+function usePromptPinOffered(): boolean {
+  const portal = usePortalShell()
+  const compact = useStore($widthClass) === 'compact'
+  const pinned = usePromptPinActive()
+
+  return portal && (compact || !pinned)
+}
+
+/** Pins or unpins every prompt (store/prompt-pin.ts). The name stays put and
+ *  `aria-pressed` carries the state. On a mouse the tooltip says what a click
+ *  does, and the button shows on hover in the bubble's own end corner, which
+ *  the bubble keeps clear of text (redesign.css): a narrow column has no room
+ *  for the time/restore cluster's seat beside the bubble. */
+function PromptPinButton({ touch = false }: { touch?: boolean }) {
+  const copy = useI18n().t.assistant.thread
+  const pinned = usePromptPinActive()
+  const icon = <Codicon name={pinned ? 'pinned' : 'pin'} size={touch ? undefined : '0.875rem'} />
+
+  const toggle = () => {
+    triggerHaptic('selection')
+    togglePromptPinned()
+  }
+
+  return touch ? (
+    <Button
+      aria-label={copy.pinPrompts}
+      aria-pressed={pinned}
+      data-slot="aui_user-touch-pin"
+      onClick={toggle}
+      size="icon"
+      variant="ghost"
+    >
+      {icon}
+    </Button>
+  ) : (
+    <Tip label={pinned ? copy.unpinPrompts : copy.pinPrompts}>
+      <button
+        aria-label={copy.pinPrompts}
+        aria-pressed={pinned}
+        className={cn(
+          'pointer-events-auto absolute end-1 top-1.5 z-10 size-6 opacity-0 transition-opacity group-hover/user-message:opacity-100 group-hover/user-message:transition-none group-focus-within/user-message:opacity-100',
+          USER_ACTION_ICON_BUTTON_CLASS
+        )}
+        data-slot="aui_user-prompt-pin"
+        onClick={toggle}
+        type="button"
+      >
+        {icon}
+      </button>
+    </Tip>
+  )
+}
+
+/** A mouse's pin, in the bubble's own end corner; touch keeps its pin in the
+ *  bubble's row (TouchUserBubble). */
+function CornerPromptPin({ offered, touch }: { offered: boolean; touch: boolean }) {
+  return offered && !touch ? <PromptPinButton /> : null
 }
 
 /** Sticky human bubbles clamp with a soft fade so a long prompt doesn't
@@ -477,9 +534,13 @@ function useUserBubbleClamp(readOnly: boolean, touch: boolean) {
   const lastClampHeightRef = useRef(-1)
   const clampHeightRef = useRef(0)
   const [expanded, setExpanded] = useState(false)
-  const clampActive = !(expanded && (readOnly || touch))
+  // The clamp keeps a pinned prompt from covering the reply; an unpinned one
+  // scrolls away with its turn, so it shows whole. syncClamp still learns the
+  // limit while unpinned, so pinning again needs no new measurement.
+  const pinned = usePromptPinActive()
+  const clampActive = pinned && !(expanded && (readOnly || touch))
 
-  const measureClamp = useCallback((entries: readonly ResizeObserverEntry[]) => {
+  const syncClamp = useCallback((measuredHeight?: number, force = false) => {
     const inner = clampInnerRef.current
     const outer = inner?.parentElement
 
@@ -487,26 +548,27 @@ function useUserBubbleClamp(readOnly: boolean, touch: boolean) {
       return
     }
 
-    // Prefer the size the ResizeObserver already computed — reading
-    // `scrollHeight` outside RO timing forces a synchronous layout, and with
-    // many user bubbles observed at once those reads interleave with the
-    // style write below into a read-write-read reflow cascade.
-    const entryHeight = entries.find(entry => entry.target === inner)?.borderBoxSize?.[0]?.blockSize
-    const fullHeight = Math.ceil(entryHeight ?? inner.scrollHeight)
+    // Read `scrollHeight` only when no observed size came in (see measureClamp).
+    const fullHeight = Math.ceil(measuredHeight ?? (inner.scrollHeight || Math.max(0, lastClampHeightRef.current)))
 
-    if (fullHeight === lastClampHeightRef.current) {
+    if (!force && fullHeight === lastClampHeightRef.current) {
       return
     }
 
     lastClampHeightRef.current = fullHeight
 
-    // The clamp height is stable for the life of the bubble (font settings
-    // don't change under it), so read it from the stylesheet once, while the
-    // clamp class is on. Without a resolved max-height (jsdom) fall back to
-    // two lines of the wrapper's line-height.
+    // The clamp height is stable within a width class (font settings don't
+    // change under it), so read it from the stylesheet once per width class.
+    // An expanded bubble has the clamp class off; put it back for the read (no
+    // paint in between) so a width-class change still learns the collapsed
+    // limit. Without a resolved max-height (jsdom) fall back to two lines of
+    // the wrapper's line-height.
     if (!clampHeightRef.current) {
-      const styles = getComputedStyle(outer)
-      const max = parseFloat(styles.maxHeight)
+      const clamped = outer.classList.contains('sticky-human-clamp')
+
+      outer.classList.add('sticky-human-clamp')
+      const max = parseFloat(getComputedStyle(outer).maxHeight)
+      outer.classList.toggle('sticky-human-clamp', clamped)
       const lineHeight = parseFloat(getComputedStyle(inner).lineHeight) || 20
 
       clampHeightRef.current = Number.isFinite(max) ? max : lineHeight * 2
@@ -516,9 +578,37 @@ function useUserBubbleClamp(readOnly: boolean, touch: boolean) {
     setBodyClamped(fullHeight > clampHeightRef.current + 1)
   }, [])
 
+  const measureClamp = useCallback(
+    (entries: readonly ResizeObserverEntry[]) => {
+      const inner = clampInnerRef.current
+      // Prefer the size the ResizeObserver already computed — reading
+      // `scrollHeight` outside RO timing forces a synchronous layout, and with
+      // many user bubbles observed at once those reads interleave with the
+      // style write below into a read-write-read reflow cascade.
+      const entryHeight = inner
+        ? entries.find(entry => entry.target === inner)?.borderBoxSize?.[0]?.blockSize
+        : undefined
+
+      syncClamp(entryHeight)
+    },
+    [syncClamp]
+  )
+
   useResizeObserver(measureClamp, clampInnerRef)
 
-  return { bodyClamped, clampActive, clampInnerRef, expanded, setExpanded }
+  // Compact (< 640px) clamps to 1 line vs desktop's 4 lines; drop the cached
+  // max-height on width-class transitions so 3–4 line prompts update their
+  // fade and touch expand toggle across 639 <-> 640 resizes.
+  useEffect(
+    () =>
+      $widthClass.listen(() => {
+        clampHeightRef.current = 0
+        syncClamp(undefined, true)
+      }),
+    [syncClamp]
+  )
+
+  return { bodyClamped: pinned && bodyClamped, clampActive, clampInnerRef, expanded, setExpanded }
 }
 
 export const UserMessage: FC<{
@@ -527,14 +617,8 @@ export const UserMessage: FC<{
 }> = ({ onCancel, onRequestRestoreConfirm }) => {
   const { t } = useI18n()
   const copy = t.assistant.thread
-  const pinned = useContext(StickyHumanPinnedContext)
   const touch = useStore($touchPointer)
   const messageId = useAuiState(s => s.message.id)
-  const transcriptRowId = useAuiState(s => {
-    const value = s.message.metadata?.custom?.rowId
-
-    return typeof value === 'number' ? value : undefined
-  })
   const content = useAuiState(s => s.message.content)
   const messageText = messageContentText(content)
   const threadRunning = useAuiState(s => s.thread.isRunning)
@@ -575,6 +659,8 @@ export const UserMessage: FC<{
   // toggles the 2-line clamp so long prompts are still fully readable.
   const readOnly = isWatchWindow()
   const { bodyClamped, clampActive, clampInnerRef, expanded, setExpanded } = useUserBubbleClamp(readOnly, touch)
+  useClampLineDirection(clampInnerRef)
+  const pinnable = usePromptPinOffered()
 
   // Injected background-process notification, not a human prompt — render the
   // compact system-style notice (after all hooks above have run).
@@ -614,6 +700,7 @@ export const UserMessage: FC<{
 
   const bubbleClassName = cn(
     USER_BUBBLE_BASE_CLASS,
+    userBubbleDragClass(isSecondaryWindow()),
     'cursor-pointer pr-9 text-[length:var(--conversation-text-font-size)] leading-(--dt-line-height) text-foreground/95 transition-colors',
     'border-(--ui-stroke-tertiary) hover:border-(--ui-stroke-secondary)'
   )
@@ -660,8 +747,6 @@ export const UserMessage: FC<{
           ) : null
         }
         messageId={messageId}
-        pinned={pinned}
-        rowId={transcriptRowId}
       >
         <ActionBarPrimitive.Root className="relative w-full max-w-full" data-slot="aui_user-bubble-actions">
           <div className="human-message-with-todos-wrapper flex w-full flex-col gap-0">
@@ -702,6 +787,7 @@ export const UserMessage: FC<{
                     expandable={bodyClamped}
                     expanded={expanded}
                     onToggleExpanded={() => setExpanded(value => !value)}
+                    pinnable={pinnable}
                     showRestore={showRestore}
                     showStop={showStop}
                   >
@@ -759,6 +845,7 @@ export const UserMessage: FC<{
                     </button>
                   </ActionBarPrimitive.Edit>
                 )}
+                <CornerPromptPin offered={pinnable} touch={touch} />
                 <UserBubbleActions
                   fullText={messageText}
                   messageId={messageId}
@@ -774,21 +861,11 @@ export const UserMessage: FC<{
             {/* Below the bubble, same register as the assistant action row:
                 same emoji size, same vertical padding, right-aligned to the
                 sent bubble. Overlaying the corner read badly in practice. */}
-            {touch && shownReactions.length > 0 ? (
-              <div className="flex items-center justify-end gap-2 py-1 pr-1.5" data-slot="aui_user-touch-meta">
-                <ReactionBadge className="gap-1.5" onRetract={() => react(null)} reactions={shownReactions} />
-                <MessageHoverTime className="leading-4" />
-              </div>
-            ) : (
-              <>
-                <ReactionBadge
-                  className="justify-end gap-1.5 py-1.5 pr-1.5"
-                  onRetract={() => react(null)}
-                  reactions={shownReactions}
-                />
-                {touch && <MessageHoverTime className="self-end pr-1.5 pt-0.5 leading-4" />}
-              </>
-            )}
+            <ReactionBadge
+              className="justify-end gap-1.5 py-1.5 pr-1.5"
+              onRetract={() => react(null)}
+              reactions={shownReactions}
+            />
             <MessageTimelineTimestamp className="self-end pr-1.5" />
             <BranchPickerPrimitive.Root
               className={cn(

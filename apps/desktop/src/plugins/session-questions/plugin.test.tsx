@@ -448,7 +448,7 @@ describe('register', () => {
     const slot = env.registrations.get('sessionRow.leading\u0000sidebar-marker')
 
     expect(slot).toBeTruthy()
-    const renderSlot = (slot?.data as { render: (props: { sessionId: string }) => ReactNode }).render
+    const renderSlot = (slot!.data as { render: (props: { sessionId: string }) => ReactNode }).render
 
     function MarkerProbe({ sessionId }: { sessionId: string }) {
       return <>{renderSlot({ sessionId })}</>

@@ -2,13 +2,10 @@ import { useStore } from '@nanostores/react'
 import { useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router'
 
-import { searchSessionTranscript, type SessionTranscriptHit } from '@/api/sessions'
-import { routeSessionId } from '@/app/routes'
 import { appViewForPath, isOverlayView } from '@/app/routes'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { findBarKeyAction, formatMatchLabel } from '@/lib/find-in-page'
-import { jumpToTranscriptRow } from '@/lib/transcript-jump'
 import { cn } from '@/lib/utils'
 import {
   $findInPage,
@@ -16,9 +13,9 @@ import {
   findNext,
   findPrevious,
   initFindInPageListener,
-  initOpenFindBarListener,
   setFindQuery
 } from '@/store/find-in-page'
+import { usePortalShell } from '@/store/shell-variant'
 
 /**
  * Find-in-page overlay (⌘F).
@@ -45,15 +42,7 @@ export function FindBar() {
   const [localQuery, setLocalQuery] = useState('')
   const [filesPaneRight, setFilesPaneRight] = useState<number | null>(null)
   const { pathname } = useLocation()
-  const sessionId = routeSessionId(pathname)
-  const [includeTools, setIncludeTools] = useState(false)
-  const [hits, setHits] = useState<SessionTranscriptHit[]>([])
-  const [hitTotal, setHitTotal] = useState(0)
-  const [activeIndex, setActiveIndex] = useState(0)
-  const [serverUnavailable, setServerUnavailable] = useState(false)
-  const searchGeneration = useRef(0)
-  const flight = useRef<AbortController | null>(null)
-  const serverMode = Boolean(sessionId) && !serverUnavailable
+  const portal = usePortalShell()
 
   // Navigating away (opening another session, a settings page, …) closes the
   // bar and clears the native highlight. Electron's findInPage selection is
@@ -178,17 +167,12 @@ export function FindBar() {
   // results for an in-flight search must still land if the bar just closed.
   useEffect(() => initFindInPageListener(), [])
 
-  // Mirror the find-results listener for the main-process Ctrl/Cmd+F
-  // forward — on Pop!_OS / GNOME the GTK compositor grabs the chord at
-  // the windowing layer (#81727).
-  useEffect(() => initOpenFindBarListener(), [])
-
   // Debounce search — fire findInPage 200ms after the user stops typing.
   useEffect(() => {
     const requestId = ++nativeSearchRequestRef.current
     const input = inputRef.current
 
-    if (!active || !localQuery || serverMode) {
+    if (!active || !localQuery) {
       if (input?.inert) {
         input.inert = false
       }
@@ -232,94 +216,7 @@ export function FindBar() {
     // Cleanup covers every exit: another keystroke, the bar closing, and
     // unmount. Nothing can fire a find after the bar is gone.
     return () => clearTimeout(id)
-  }, [active, localQuery, serverMode])
-
-  useEffect(() => {
-    setServerUnavailable(false)
-    setHits([])
-    setActiveIndex(0)
-  }, [sessionId])
-
-  // eslint-disable-next-line no-restricted-syntax -- abort the in-flight transcript search, not an atom mirror
-  useEffect(() => {
-    if (!active || !serverMode || !sessionId) {
-      return undefined
-    }
-
-    const generation = ++searchGeneration.current
-    const controller = new AbortController()
-    flight.current?.abort()
-    flight.current = controller
-    const query = localQuery.trim()
-
-    if (!query) {
-      setHits([])
-      setHitTotal(0)
-      setActiveIndex(0)
-
-      return () => {
-        controller.abort()
-        searchGeneration.current += 1
-      }
-    }
-
-    const timer = window.setTimeout(() => {
-      void searchSessionTranscript(sessionId, query, { includeTools, limit: 50, signal: controller.signal })
-        .then(page => {
-          if (controller.signal.aborted || searchGeneration.current !== generation) {
-            return
-          }
-
-          setHits(page.results)
-          setHitTotal(page.total)
-          setActiveIndex(0)
-          const first = page.results[0]
-
-          if (first) {
-            void jumpToTranscriptRow(first.row_id, controller.signal)
-          }
-        })
-        .catch((error: unknown) => {
-          if (controller.signal.aborted || searchGeneration.current !== generation) {
-            return
-          }
-
-          const status = error && typeof error === 'object' && 'status' in error ? Number((error as { status: number }).status) : 0
-
-          if (status === 404 || String(error).includes('404')) {
-            setServerUnavailable(true)
-            void setFindQuery(query)
-          } else {
-            setHits([])
-          }
-        })
-    }, 200)
-
-    return () => {
-      window.clearTimeout(timer)
-      controller.abort()
-      searchGeneration.current += 1
-    }
-  }, [active, includeTools, localQuery, serverMode, sessionId])
-
-  const stepHit = (forward: boolean) => {
-    if (serverMode && hits.length) {
-      const next = (activeIndex + (forward ? 1 : -1) + hits.length) % hits.length
-      setActiveIndex(next)
-      flight.current?.abort()
-      const controller = new AbortController()
-      flight.current = controller
-      void jumpToTranscriptRow(hits[next].row_id, controller.signal)
-
-      return
-    }
-
-    if (forward) {
-      findNext()
-    } else {
-      findPrevious()
-    }
-  }
+  }, [active, localQuery])
 
   // Global accelerators while the bar is open: Escape closes, ⌘G / ⌘⇧G step.
   // Capture-phase so they win regardless of which element inside the shell
@@ -346,16 +243,16 @@ export function FindBar() {
       if (action === 'close') {
         closeFindBar()
       } else if (action === 'next') {
-        stepHit(true)
+        findNext()
       } else {
-        stepHit(false)
+        findPrevious()
       }
     }
 
     window.addEventListener('keydown', onKeyDown, { capture: true })
 
     return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
-  }, [active, activeIndex, hits, serverMode])
+  }, [active])
 
   if (!active || isOverlayView(appViewForPath(pathname))) {
     return null
@@ -384,39 +281,36 @@ export function FindBar() {
     event.preventDefault()
 
     if (action === 'next') {
-      stepHit(true)
+      findNext()
     } else {
-      stepHit(false)
+      findPrevious()
     }
   }
 
-  const matchLabel = serverMode
-    ? (hits.length ? `${activeIndex + 1} / ${hitTotal > hits.length ? hitTotal : hits.length}` : localQuery ? '0 / 0' : '')
-    : formatMatchLabel(query, matchOrdinal, matchCount)
-
-  const activeHit = serverMode ? hits[activeIndex] : undefined
+  const matchLabel = formatMatchLabel(query, matchOrdinal, matchCount)
 
   const barStyle = filesPaneRight != null ? { right: `calc(${filesPaneRight}px + 0.75rem)` } : undefined
 
   return (
     <div
       className={cn(
-        // Floats BELOW the titlebar band. The bar mounts at the overlay root,
-        // outside the app-shell subtree that defines --titlebar-height, so the
-        // fallback must be the real titlebar height (34px, matching
-        // floating-hud.ts / notifications.tsx) — a 0px fallback parks the bar
-        // inside the titlebar strip, underneath the native min/max/close
-        // window-controls overlay on Windows/Linux.
-        'pointer-events-auto fixed right-3 top-[calc(var(--titlebar-height,34px)+0.5rem)] z-50',
-        'flex max-w-[calc(100vw-1.5rem)] flex-wrap items-center gap-2 overflow-hidden rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-surface-background) px-2 py-1.5 shadow-md'
+        // Floats BELOW the titlebar band (the root --titlebar-band-height: the
+        // bar mounts outside the shell subtree that scopes --titlebar-height).
+        // Inside the band it would sit under the native min/max/close overlay
+        // on Windows/Linux.
+        'pointer-events-auto fixed right-4 top-[calc(var(--titlebar-band-height)+0.5rem)] z-50',
+        // The redesign's taller band can still reach it with a drag region; no-drag keeps it clickable.
+        portal && '[-webkit-app-region:no-drag]',
+        'flex items-center gap-2 rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-surface-background) px-2 py-1.5 shadow-md'
       )}
+      data-slot="find-bar"
       role="search"
       style={barStyle}
     >
       <input
         aria-label={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
         autoComplete="off"
-        className="h-6 w-40 max-w-full min-w-0 bg-transparent text-xs text-(--ui-text-primary) placeholder:text-(--ui-text-tertiary) focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        className="h-6 w-40 bg-transparent text-xs text-(--ui-text-primary) placeholder:text-(--ui-text-tertiary) focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         onChange={onInput}
         onKeyDown={onKeyDown}
         placeholder={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
@@ -424,23 +318,6 @@ export function FindBar() {
         type="search"
         value={localQuery}
       />
-
-      {serverMode && (
-        <button
-          aria-label={t.assistant.thread.tools}
-          aria-pressed={includeTools}
-          className={cn(
-            'min-h-8 rounded-full border px-2.5 text-[0.6875rem]',
-            includeTools
-              ? 'border-(--ui-stroke-secondary) bg-(--ui-control-hover-background) text-(--ui-text-primary)'
-              : 'border-(--ui-stroke-tertiary) text-(--ui-text-tertiary)'
-          )}
-          onClick={() => setIncludeTools(value => !value)}
-          type="button"
-        >
-          {t.assistant.thread.tools}
-        </button>
-      )}
 
       {matchLabel && (
         <span aria-live="polite" className="min-w-[3rem] text-center text-[0.6875rem] text-(--ui-text-tertiary)">
@@ -452,7 +329,7 @@ export function FindBar() {
         <button
           aria-label={t.findInPage.previous}
           className="flex h-7 w-7 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-          onClick={() => stepHit(false)}
+          onClick={findPrevious}
           type="button"
         >
           <svg height="14" viewBox="0 0 16 16" width="14">
@@ -465,7 +342,7 @@ export function FindBar() {
         <button
           aria-label={t.findInPage.next}
           className="flex h-7 w-7 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-          onClick={() => stepHit(true)}
+          onClick={findNext}
           type="button"
         >
           <svg height="14" viewBox="0 0 16 16" width="14">
@@ -473,10 +350,6 @@ export function FindBar() {
           </svg>
         </button>
       </Tip>
-
-      {activeHit?.snippet ? (
-        <span className="basis-full truncate text-[0.6875rem] text-(--ui-text-tertiary)">{activeHit.snippet}</span>
-      ) : null}
 
       <button
         aria-label={t.common.close}

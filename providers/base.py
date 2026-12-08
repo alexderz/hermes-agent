@@ -698,7 +698,7 @@ class ProviderProfile:
         return None
 
     def runtime_base_url(self, *, api_key: str, default: str, env_url: str) -> str | None:
-        """Runtime base URL derived from the credential (e.g. an account endpoint); None = env or default."""
+        """Credential-derived endpoint; None defers to bundled, then generic."""
         return None
 
     def prepare_pool_entry(self, entry: Any, api_key: str) -> str:
@@ -788,6 +788,11 @@ class ProviderProfile:
     # (hosts, endpoints, instance maps) folded into that same fingerprint, so a config change invalidates
     # the cached model list. Return only non-secret configuration; it is not persisted verbatim.
     catalog_fingerprint: Callable[[], str] | None = field(default=None, kw_only=True)
+    # True: the catalog source (``picker_catalog``, else ``fetch_models``) runs even when ``model.base_url``
+    # differs from ``base_url`` (a plan/regional host), instead of core's relay probe. The source then owns
+    # the relay rule: list what that endpoint serves, and for a host the provider does not run, return its
+    # curated list or None without sending the credential to the vendor's own host.
+    relay_aware_catalog: bool = field(default=False, kw_only=True)
 
     def probe_models(
         self, *, base_url: str, api_key: str | None = None, timeout: float = 5.0,

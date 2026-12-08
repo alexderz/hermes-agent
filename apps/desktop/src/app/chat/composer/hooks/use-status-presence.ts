@@ -5,8 +5,10 @@ import { statusRowPresent, subscribeStatusRows } from '@/app/chat/composer/statu
 import { registry } from '@/contrib/registry'
 import { $composerActionsBySession } from '@/store/composer-actions'
 import { $statusItemsBySession } from '@/store/composer-status'
+import { $durableStatusItemsByStoredSession } from '@/store/composer-status-durable'
 import { $previewStatusBySession } from '@/store/preview-status'
 import { $sessionControlBySession } from '@/store/session-control'
+import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
 import { $retainedTodosBySession } from '@/store/todos'
 
 /** Structural view of the per-session feeds — they hold different item
@@ -16,7 +18,12 @@ interface PresenceFeed {
   listen(listener: () => void): () => void
 }
 
-const FEEDS: PresenceFeed[] = [$statusItemsBySession, $composerActionsBySession, $previewStatusBySession]
+const FEEDS: PresenceFeed[] = [
+  $statusItemsBySession,
+  $durableStatusItemsByStoredSession,
+  $composerActionsBySession,
+  $previewStatusBySession
+]
 
 // Contributed rows are the one non-store feed: the answer moves when a row
 // registers, when one of its subscriptions fires, or (re-registered or not)
@@ -30,6 +37,7 @@ const subscribe = (onChange: () => void, refresh: () => void) => {
   const offs = [
     ...FEEDS.map(feed => feed.listen(onChange)),
     $sessionControlBySession.listen(onChange),
+    $sessionSubagentSummaryById.listen(onChange),
     $retainedTodosBySession.listen(onChange)
   ]
 
@@ -56,7 +64,11 @@ const subscribe = (onChange: () => void, refresh: () => void) => {
  * OTHER sessions. The boolean snapshot bails out of all of that, re-rendering
  * only on the actual show/hide transition.
  */
-export function useSessionStatusPresence(sessionId: string | null, busy = false): boolean {
+export function useSessionStatusPresence(
+  sessionId: string | null,
+  busy = false,
+  durableSessionId: null | string = null
+): boolean {
   // A contributed row can appear between renders, and React may reuse this
   // commit's snapshot cache after the registry notified (it supports several
   // stores now), so each edition reads once more. No-op for the plain toggles.
@@ -72,12 +84,25 @@ export function useSessionStatusPresence(sessionId: string | null, busy = false)
       return true
     }
 
-    if (!sessionId) {
-      return false
+    if (sessionId && FEEDS.some(feed => (feed.get()[sessionId]?.length ?? 0) > 0)) {
+      return true
     }
 
-    if (FEEDS.some(feed => (feed.get()[sessionId]?.length ?? 0) > 0)) {
-      return true
+    // The durable stored-id projection paints the tray before the runtime
+    // rebinds; presence must agree with it or the styling edge flickers one
+    // frame behind the stack.
+    if (durableSessionId) {
+      if (($durableStatusItemsByStoredSession.get()[durableSessionId]?.length ?? 0) > 0) {
+        return true
+      }
+
+      if (($sessionSubagentSummaryById.get()[durableSessionId]?.activeCount ?? 0) > 0) {
+        return true
+      }
+    }
+
+    if (!sessionId) {
+      return false
     }
 
     if (!busy && ($retainedTodosBySession.get()[sessionId]?.length ?? 0) > 0) {
@@ -91,7 +116,7 @@ export function useSessionStatusPresence(sessionId: string | null, busy = false)
       (control?.snapshot &&
         (control.snapshot.goal !== null || control.snapshot.loop !== null || control.snapshot.heartbeat !== null))
     )
-  }, [busy, edition, sessionId])
+  }, [busy, durableSessionId, edition, sessionId])
 
   return useSyncExternalStore(onChange => subscribe(onChange, refresh), snapshot)
 }

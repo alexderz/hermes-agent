@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { RENDER_WEIGHT_CHARS } from '@/lib/render-weight'
 
-import { boundRetainedTranscript } from './transcript-retention'
 import {
   advanceSessionTranscriptWindow,
   advanceTranscriptWindow,
@@ -399,27 +398,5 @@ describe('opening user message is the first rendered message (light transcript)'
 
     expect(state.window.windowed).toBe(false)
     expect(state.window.messages[0]).toBe(messages[0])
-  })
-})
-
-describe('retracting pages', () => {
-  it('re-cuts to the tail so retained history older than the fresh window can be released', () => {
-    const messages = transcript(80, RENDER_WEIGHT_CHARS * 40).map((row, index) => ({ ...row, rowId: index + 1 }))
-    const expanded = advanceTranscriptWindow(null, messages, 3)
-    const retracted = advanceTranscriptWindow(expanded, messages, 1)
-
-    expect(retracted.pages).toBe(1)
-    expect(retracted.window.messages.length).toBeLessThan(expanded.window.messages.length)
-    expect(retracted.window.messages.at(-1)).toBe(messages.at(-1))
-
-    const retention = boundRetainedTranscript(messages, retracted.anchorId)
-
-    expect(retention.released).toBe(true)
-
-    if (retention.released) {
-      expect(retention.messages.at(-1)).toBe(messages.at(-1))
-      expect(retention.messages.some(row => row.id === retracted.anchorId)).toBe(true)
-      expect(retention.releasedRows).toBeGreaterThan(0)
-    }
   })
 })

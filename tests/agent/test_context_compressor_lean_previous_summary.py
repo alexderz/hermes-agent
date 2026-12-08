@@ -56,7 +56,7 @@ def test_lean_rounds_keep_fresh_sections_in_the_transcript_only():
     compressor = _compressor()
     seen = []
 
-    def fake_summary(messages, _started):
+    def fake_summary(messages, _started, *_args):
         seen.append("\n".join(message.get("content") or "" for message in messages))
         return "## Goal\nShip the widget.\n"
 
@@ -87,7 +87,7 @@ def test_echoed_mechanical_sections_do_not_suppress_a_fresh_transcript():
         f"{_LEAN_RECOVERY_HEADING}\nSTALE RECOVERY\n"
     )
 
-    def fake_summary(_messages, _started):
+    def fake_summary(_messages, _started, *_args):
         return echoed
 
     with patch.object(compressor, "_call_summary_llm", side_effect=fake_summary):
@@ -163,7 +163,7 @@ def test_inline_and_fenced_mentions_do_not_suppress_fresh_anchor_section():
         "## Decisions\nKeep the cache.\n"
     )
 
-    def fake_summary(_messages, _started):
+    def fake_summary(_messages, _started, *_args):
         return echoed
 
     with patch.object(compressor, "_call_summary_llm", side_effect=fake_summary):

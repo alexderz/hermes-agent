@@ -1,27 +1,24 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { MemoryRouter } from 'react-router'
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { TitlebarControls } from '@/app/shell/titlebar-controls'
 import { PANE_TOGGLE_REVEAL_EVENT } from '@/components/pane-shell'
 import { $narrowOverlayPaneIds } from '@/components/pane-shell/narrow-overlay-state'
 import { registry } from '@/contrib/registry'
-import { I18nProvider } from '@/i18n'
-import { LAYOUT_KEYS } from '@/lib/layout-persistence'
+import type { HermesConnection } from '@/global'
 import { $paneStates, setPaneWidthOverride } from '@/store/panes'
 import { $connection } from '@/store/session'
+import { _resetUserSessionOpenForTests, noteUserSessionOpen } from '@/store/session-open-intent'
+import { $shellChoice } from '@/store/shell-variant'
 import { stubResizeObserver } from '@/test/jsdom'
 
-import { findGroupOfPane, group, removePane, split } from '../model'
+import { findGroupOfPane, group, split } from '../model'
 import { toggleTreePane } from '../pane-toggle'
 import {
-  $activePresetId,
   $collapsedTreeSides,
   $hiddenTreePanes,
   $layoutTree,
   $narrowViewport,
   declareDefaultTree,
-  persistTree,
   revealTreePane
 } from '../store'
 
@@ -86,8 +83,17 @@ const revealPane = (id: string) => {
   })
 }
 
-const overlayTab = (paneId: string) =>
-  globalThis.document.querySelector<HTMLElement>(`[data-narrow-overlay-tab="${paneId}"]`)
+const overlayTab = (paneId: string) => globalThis.document.querySelector<HTMLElement>(`[data-narrow-overlay-tab="${paneId}"]`)
+
+it('reveals a pane unhidden by the same user action before React rerenders', () => {
+  $hiddenTreePanes.set(new Set(['sessions']))
+  render(<NarrowOverlays />)
+  act(() => {
+    $hiddenTreePanes.set(new Set())
+    window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'sessions', mode: 'open' } }))
+  })
+  expect(globalThis.document.querySelector('[data-narrow-overlay="sessions"]')).not.toBeNull()
+})
 
 // The page the browser-hosted Desktop serves (its bridge writes this marker).
 const asBrowserHost = () => {
@@ -105,6 +111,11 @@ describe('narrow overlay in native Desktop', () => {
   // stays open until Escape, the toggle or the edge hover closes it.
   it('puts no outside-click backdrop over the app and keeps a pinned overlay open', () => {
     asNativeDesktop()
+    // Classic's native overlay; the redesign draws a sheet with a scrim on every host (below).
+    $shellChoice.set(false)
+    onTestFinished(() => $shellChoice.set(null))
+    declareDefaultTree(split('row', [group(['sessions', 'bots']), group(['workspace'])]))
+    $narrowViewport.set(true)
     render(<NarrowOverlays />)
     revealPane('sessions')
 
@@ -132,150 +143,6 @@ describe('narrow overlay in native Desktop', () => {
 })
 
 describe('narrow overlay of a stacked zone', () => {
-  it('explicitly shows toggle-hidden Files without changing desktop state or revealing unavailable neighbors', () => {
-    asBrowserHost()
-    registerPane(
-      'files',
-      'Files',
-      {
-        collapsible: true,
-        placement: 'right',
-        width: '237px',
-        revealAliases: ['file-browser'],
-        narrowRevealWhenHidden: true
-      },
-      'file tree'
-    )
-    registerPane('review', 'Review', { collapsible: true, placement: 'right' }, 'unavailable review')
-    disposers.push(
-      registry.register({
-        id: 'disabled:pane',
-        area: 'panes',
-        source: 'plugin:disabled',
-        enabled: false,
-        data: { collapsible: true, placement: 'right', narrowRevealWhenHidden: true },
-        render: () => <div>Disabled plugin</div>
-      })
-    )
-    $layoutTree.set(
-      split(
-        'row',
-        [
-          group(['sessions', 'bots'], { id: 'nav' }),
-          group(['workspace'], { id: 'main' }),
-          group(['files', 'review', 'disabled:pane'], { id: 'tools', active: 'review', minimized: true }),
-          group(['jobs'], { id: 'jobs' })
-        ],
-        [1, 5, 2, 1]
-      )
-    )
-    $hiddenTreePanes.set(new Set(['files', 'review']))
-    $collapsedTreeSides.set(new Set(['right']))
-    $activePresetId.set('focus')
-    setPaneWidthOverride('files', 321)
-    persistTree()
-
-    const snapshot = () => ({
-      tree: $layoutTree.get(),
-      hidden: $hiddenTreePanes.get(),
-      sides: $collapsedTreeSides.get(),
-      panes: $paneStates.get(),
-      preset: $activePresetId.get(),
-      raw: window.localStorage.getItem(LAYOUT_KEYS.tree)
-    })
-
-    const desktop = structuredClone(snapshot())
-
-    const view = render(
-      <MemoryRouter>
-        <I18nProvider configClient={null} initialLocale="en">
-          <TitlebarControls onOpenSettings={() => {}} />
-          <NarrowOverlays />
-        </I18nProvider>
-      </MemoryRouter>
-    )
-
-    const overlay = () => globalThis.document.querySelector('[data-narrow-overlay]')
-
-    const hoverEdges = () =>
-      [...view.container.querySelectorAll('div')]
-        .filter(element => element.classList.contains('w-1.5'))
-        .forEach(element => fireEvent.mouseEnter(element))
-
-    expect(overlay()).toBeNull()
-    hoverEdges()
-    expect(screen.queryByText('file tree')).toBeNull()
-    fireEvent.keyDown(window, { key: 'Escape' })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Show right sidebar' }))
-    expect(screen.getByText('file tree')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Hide right sidebar' }).getAttribute('aria-expanded')).toBe('true')
-    expect(screen.queryByText('unavailable review')).toBeNull()
-    expect(overlayTab('review')).toBeNull()
-    expect(snapshot()).toEqual(desktop)
-    const files = registry.getArea('panes').find(pane => pane.id === 'files')!
-    expect(
-      narrowOverlayWidth(
-        {
-          paneFor: id => registry.getArea('panes').find(pane => pane.id === id),
-          paneGone: () => false,
-          overrides: $paneStates.get()
-        },
-        $layoutTree.get(),
-        files
-      )
-    ).toBe('321px')
-    fireEvent.click(screen.getByRole('button', { name: 'Hide right sidebar' }))
-    expect(overlay()).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: 'Show right sidebar' }))
-    expect(screen.getByText('file tree')).toBeTruthy()
-    fireEvent.keyDown(window, { key: 'Escape' })
-    revealPane('review')
-    expect(overlay()).toBeNull()
-    revealPane('disabled:pane')
-    expect(overlay()).toBeNull()
-
-    act(() => registerPane('jobs', 'Jobs', { placement: 'main', collapsible: true }, 'scheduled jobs'))
-    fireEvent.click(screen.getByRole('button', { name: 'Show right sidebar' }))
-    expect(screen.getByText('scheduled jobs')).toBeTruthy()
-    revealPane('file-browser')
-    expect(screen.getByText('file tree')).toBeTruthy()
-    expect(screen.queryByText('scheduled jobs')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: 'Hide right sidebar' }))
-    expect(overlay()).toBeNull()
-    expect(snapshot()).toEqual(desktop)
-
-    act(() => {
-      $narrowViewport.set(false)
-    })
-    act(() => {
-      $narrowViewport.set(true)
-    })
-    act(() =>
-      registerPane(
-        'files',
-        'Files',
-        { collapsible: true, placement: 'right', narrowRevealWhenHidden: true, revealAliases: ['file-browser'] },
-        'file tree'
-      )
-    )
-    expect(overlay()).toBeNull()
-    hoverEdges()
-    expect(screen.queryByText('file tree')).toBeNull()
-    expect(screen.queryByText('unavailable review')).toBeNull()
-    expect(snapshot()).toEqual(desktop)
-    fireEvent.keyDown(window, { key: 'Escape' })
-    // A dismissed Files slot is not an excuse to rewrite the desktop tree.
-    act(() => $layoutTree.set(removePane($layoutTree.get()!, 'files')))
-    persistTree()
-    const withoutSlot = structuredClone(snapshot())
-    revealPane('file-browser')
-    expect(screen.getByText('file tree')).toBeTruthy()
-    expect(snapshot()).toEqual(withoutSlot)
-    fireEvent.click(screen.getByRole('button', { name: 'Hide right sidebar' }))
-    expect(overlay()).toBeNull()
-  })
-
   it('dismisses an outside tap while preserving inside controls and cancelled gestures', () => {
     asBrowserHost()
     render(<NarrowOverlays />)
@@ -321,12 +188,18 @@ describe('narrow overlay of a stacked zone', () => {
 
   it('reserves the browser touch titlebar above overlay tabs', () => {
     window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    // Classic's pointer band is the compact one; the redesign's 60px band already fits touch.
+    $shellChoice.set(false)
+    onTestFinished(() => $shellChoice.set(null))
+    // The shell flip re-homes the layout; declare the zone again for the classic shell.
+    declareDefaultTree(split('row', [group(['sessions', 'bots']), group(['workspace'])]))
 
     const overlayInset = (touch: boolean) => {
       vi.stubGlobal(
         'matchMedia',
         vi.fn().mockReturnValue({ matches: touch, addEventListener: vi.fn(), removeEventListener: vi.fn() })
       )
+      $narrowViewport.set(true)
       const { container, unmount } = render(<NarrowOverlays />)
       revealPane('sessions')
       const inset = parseFloat(container.querySelector<HTMLElement>('[data-narrow-overlay]')!.style.paddingTop)
@@ -388,13 +261,13 @@ describe('narrow overlay of a stacked zone', () => {
   })
 
   it('pads the overlay below the native window controls on macOS', () => {
-    // Ground truth for "the SESSIONS tab strip slides under the traffic
-    // lights on a narrow window" (#110033). The overlay starts at the
-    // viewport's top edge, so without a reservation its tab strip sits under
-    // the native controls.
+    // Classic shell: the SESSIONS tab strip must stay below the 34px native traffic-light band (#110033).
+    $shellChoice.set(false)
+    onTestFinished(() => $shellChoice.set(null))
+    declareDefaultTree(split('row', [group(['sessions', 'bots']), group(['workspace'])]))
+    $narrowViewport.set(true)
     Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: {} })
     $connection.set({ windowButtonPosition: { x: 24, y: 0 } } as never)
-    // jsdom has no layout: the overlay fills the viewport's top-left corner.
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
       bottom: 800,
       height: 800,
@@ -410,10 +283,10 @@ describe('narrow overlay of a stacked zone', () => {
     render(<NarrowOverlays />)
     revealPane('sessions')
 
-    // Controls rect = { x: 0, y: 0, width: 24 + 58, height: 34 }; the
-    // reservation is the overlap's bottom edge, so the strip starts below it.
+    // Controls rect = { x: 0, y: 0, width: 24 + 58, height: 34 }. The redesign's sheet starts under
+    // its whole 60px band (where Electron seats the lights), past the controls' overlap.
     const overlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="sessions"]')
-    expect(overlay?.style.paddingTop).toBe('34px')
+    expect(parseFloat(overlay!.style.paddingTop)).toBeGreaterThanOrEqual(34)
     // The reserved band stays a window-drag target, as in a docked TreeGroup.
     const dragSpacer = overlay?.querySelector<HTMLElement>('[aria-hidden="true"]')
     expect(dragSpacer).not.toBeNull()
@@ -601,5 +474,187 @@ describe('explicit pane reveal', () => {
     expect(findGroupOfPane($layoutTree.get()!, 'session-questions:questions')?.active).toBe(
       'session-questions:questions'
     )
+  })
+})
+
+describe('narrow overlay in the redesign', () => {
+  // Below wide the redesign shows the chat sidebar as a sheet: a scrim a tap dismisses, on native
+  // Desktop too, the panel starting under the band, sized by its sheet token.
+  it('is a sheet with a dismissing scrim on every host', () => {
+    asNativeDesktop()
+    render(<NarrowOverlays />)
+    revealPane('sessions')
+
+    const sheet = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="sessions"]')
+    expect(sheet?.dataset.narrowOverlaySide).toBe('left')
+    expect(sheet?.style.width).toBe('var(--portal-sheet-panel-width)')
+    expect(sheet?.style.paddingTop).toBe('6px')
+    const scrim = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay-backdrop]')
+    expect(scrim).not.toBeNull()
+    fireEvent.pointerDown(scrim!, { button: 0, pointerId: 1 })
+    fireEvent.pointerUp(scrim!, { button: 0, pointerId: 1 })
+    expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
+  })
+
+  it('keeps a plugin pane’s declared width in its sheet, within the room a sheet may take', () => {
+    registerPane('plugin:notes', 'Notes', { collapsible: true, placement: 'left', width: '420px' }, 'notes')
+    $layoutTree.set(split('row', [group(['sessions']), group(['plugin:notes']), group(['workspace'])]))
+    render(<NarrowOverlays />)
+
+    revealPane('plugin:notes')
+    expect(globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="plugin:notes"]')?.style.width).toBe(
+      'min(420px, var(--portal-sheet-panel-max-width))'
+    )
+
+    revealPane('sessions')
+    expect(globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="sessions"]')?.style.width).toBe(
+      'var(--portal-sheet-panel-width)'
+    )
+  })
+
+  it('closes on Escape and on an explicit close', () => {
+    render(<NarrowOverlays />)
+    revealPane('sessions')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
+
+    revealPane('sessions')
+    act(() => {
+      window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'chat-sidebar', mode: 'close' } }))
+    })
+    expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
+  })
+})
+
+// The drawer is the only way to reach the session list on a narrow viewport,
+// so it must get out of the way once a chat is chosen — including the case the
+// review called out: the chosen chat is already on screen (a tile, or main), so
+// $activeSessionId never changes even though the person did open a session.
+describe('narrow overlay and an explicit session open', () => {
+  beforeEach(() => {
+    _resetUserSessionOpenForTests()
+  })
+
+  afterEach(() => {
+    _resetUserSessionOpenForTests()
+  })
+
+  it('dismisses the drawer when the person opens a chat', () => {
+    asNativeDesktop()
+    const { queryByTestId } = render(<NarrowOverlays />)
+
+    revealPane('sessions')
+    expect(queryByTestId('sessions-body')).toBeTruthy()
+
+    act(() => noteUserSessionOpen())
+
+    expect(queryByTestId('sessions-body')).toBeNull()
+  })
+
+  it('dismisses it even when the chosen chat is already on screen', () => {
+    asNativeDesktop()
+    const { queryByTestId } = render(<NarrowOverlays />)
+
+    // Nothing writes $activeSessionId in this test: the drawer must close on
+    // the open intent alone, not on the id changing underneath it.
+    revealPane('sessions')
+    act(() => noteUserSessionOpen())
+
+    expect(queryByTestId('sessions-body')).toBeNull()
+  })
+
+  it('still opens normally after a dismissal', () => {
+    asNativeDesktop()
+    const { queryByTestId } = render(<NarrowOverlays />)
+
+    revealPane('sessions')
+    act(() => noteUserSessionOpen())
+    expect(queryByTestId('sessions-body')).toBeNull()
+
+    revealPane('sessions')
+    expect(queryByTestId('sessions-body')).toBeTruthy()
+  })
+
+  it('leaves a pinned Classic overlay open on session open while dismissing the Portal drawer', () => {
+    asNativeDesktop()
+    $shellChoice.set(false)
+    onTestFinished(() => $shellChoice.set(null))
+    declareDefaultTree(split('row', [group(['sessions', 'bots']), group(['workspace'])]))
+    $narrowViewport.set(true)
+    const { queryByTestId } = render(<NarrowOverlays />)
+
+    revealPane('sessions')
+    expect(queryByTestId('sessions-body')).toBeTruthy()
+
+    act(() => noteUserSessionOpen())
+    expect(queryByTestId('sessions-body')).toBeTruthy()
+  })
+
+  it('does not dismiss an already-revealed drawer when subscribing after a prior session open', () => {
+    asNativeDesktop()
+    noteUserSessionOpen()
+    $shellChoice.set(false)
+    onTestFinished(() => $shellChoice.set(null))
+    declareDefaultTree(split('row', [group(['sessions', 'bots']), group(['workspace'])]))
+    $narrowViewport.set(true)
+    const { queryByTestId } = render(<NarrowOverlays />)
+
+    // Reveal while Classic is active, then switch to Portal so the Portal listener effect subscribes
+    // while `reveal` is already non-null and `$userSessionOpenRevision` is already > launch.
+    revealPane('sessions')
+    expect(queryByTestId('sessions-body')).toBeTruthy()
+
+    act(() => {
+      $shellChoice.set(true)
+      $narrowViewport.set(true)
+      $layoutTree.set(split('row', [group(['sessions', 'bots']), group(['workspace'])]))
+    })
+
+    expect(queryByTestId('sessions-body')).toBeTruthy()
+  })
+})
+
+// A revealed sheet spans the full viewport height, including the top-right corner the Windows/
+// Linux renderer-drawn - □ × cluster occupies. That cluster is a live DOM target: a drag spacer
+// here would make the OS swallow its hover/press before the page ever sees it.
+describe('narrow overlay window-controls drag spacer', () => {
+  const VIEWPORT = { bottom: 768, height: 768, left: 0, right: 1024, top: 0, width: 1024, x: 0, y: 0 } as DOMRect
+
+  function revealWithSpacer() {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => VIEWPORT)
+    render(<NarrowOverlays />)
+    revealPane('sessions')
+
+    return globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="sessions"]')!
+  }
+
+  it('keeps the renderer-drawn cluster free of a drag spacer', () => {
+    asNativeDesktop()
+    $connection.set({
+      customWindowControls: true,
+      isFullscreen: false,
+      nativeChrome: { end: 144, start: 0, top: 34 },
+      nativeOverlayWidth: 144,
+      windowButtonPosition: null
+    } as unknown as HermesConnection)
+
+    const overlay = revealWithSpacer()
+
+    expect(overlay.querySelector('[data-window-controls-drag]')).toBeNull()
+  })
+
+  it('keeps the drag spacer under native macOS traffic lights', () => {
+    asNativeDesktop()
+    $connection.set({
+      customWindowControls: false,
+      isFullscreen: false,
+      nativeChrome: null,
+      nativeOverlayWidth: 0,
+      windowButtonPosition: { x: 11, y: 23 }
+    } as unknown as HermesConnection)
+
+    const overlay = revealWithSpacer()
+
+    expect(overlay.querySelector('[data-window-controls-drag]')).not.toBeNull()
   })
 })

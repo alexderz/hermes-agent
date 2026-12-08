@@ -37,6 +37,7 @@ function view(): SessionView {
     $reasoningEffortWire: atom(''),
     $runtimeId: atom(SESSION_ID),
     $storedId: atom(STORED_ID),
+    $transcriptStoredId: atom<string | null>(STORED_ID),
     $turnStartedAt: atom(null),
     kind: 'primary'
   }

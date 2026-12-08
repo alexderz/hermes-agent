@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { INLINE_TABLE_SCRIPT_SOURCE, TABLE_PREVIEW_ROWS } from './inline-preview-tables'

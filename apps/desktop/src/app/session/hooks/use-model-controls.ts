@@ -38,8 +38,7 @@ import {
   setCurrentReasoningEffortWire,
   setCurrentServiceTier
 } from '@/store/session'
-import { isSessionOwnerRoute, requestForSessionProfile, type SessionOwnerScope } from '@/store/session-request-router'
-import { $sessionStates, knownOwnerForSession, sessionTileDelegate } from '@/store/session-states'
+import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
 
 import {
   type AuthoritativeModelState,
@@ -209,74 +208,48 @@ function receiptFromSwitchResult(selection: ModelSelection, result: ModelSwitchR
   }
 }
 
-function resolveModelSelectScope(params: {
-  cacheOwnerConnectionId: string | undefined
-  cacheProfile: string | undefined
-  liveSessionId: null | string
-  primaryRuntimeId: null | string
-}) {
-  const { cacheOwnerConnectionId, cacheProfile, liveSessionId, primaryRuntimeId } = params
-  const ambientProfile = ($activeGatewayProfile.get() || '').trim() || 'default'
-  const baseProfile = cacheProfile || ambientProfile
-  const isPrimarySession = Boolean(liveSessionId && liveSessionId === primaryRuntimeId)
-  const liveOwner = isPrimarySession ? knownOwnerForSession(liveSessionId) : undefined
+const isManualComposerPick = (): boolean => Boolean($currentModel.get()) && getCurrentModelSource() === 'manual'
 
-  if (isPrimarySession && liveOwner) {
-    if (isSessionOwnerRoute(liveOwner)) {
-      const ownerProfile = (liveOwner.targetProfile || liveOwner.profile || '').trim() || 'default'
-      const crossConnection = Boolean(cacheOwnerConnectionId && liveOwner.connectionId !== cacheOwnerConnectionId)
-
-      if (ownerProfile !== ambientProfile || crossConnection) {
-        return {
-          crossProfileOwner: liveOwner as SessionOwnerScope,
-          effectiveOwnerConnectionId: liveOwner.connectionId,
-          effectiveProfile: ownerProfile,
-          touchesPrimary: false
-        }
-      }
-    } else if (typeof liveOwner === 'string' && liveOwner.trim() && liveOwner.trim() !== ambientProfile) {
-      const ownerProfile = liveOwner.trim()
-
-      return {
-        crossProfileOwner: ownerProfile as SessionOwnerScope,
-        effectiveOwnerConnectionId: undefined,
-        effectiveProfile: ownerProfile,
-        touchesPrimary: false
-      }
-    }
+// A manual pick is sticky, with two narrow reseeding exceptions:
+// - the virtual `moa` provider once no preset is enabled (#90244),
+// - a bare provider slug migrated to `custom:<key>` in config.yaml (#81922).
+function classifyComposerModelRefresh(force: boolean): 'check_moa' | 'fetch' | 'skip' {
+  if (force || !isManualComposerPick()) {
+    return 'fetch'
   }
 
-  return {
-    crossProfileOwner: undefined as SessionOwnerScope,
-    effectiveOwnerConnectionId: cacheOwnerConnectionId,
-    effectiveProfile: baseProfile,
-    touchesPrimary: !liveSessionId || isPrimarySession
+  const provider = ($currentProvider.get() || '').trim()
+
+  if (provider.toLowerCase() === 'moa') {
+    return 'check_moa'
   }
+
+  return provider !== '' && !provider.includes(':') ? 'fetch' : 'skip'
 }
 
-function buildModelSwitchRequest(params: {
-  crossProfileOwner: SessionOwnerScope
-  isSessionOnlyPreset: boolean
-  liveSessionId: string
-  requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
-  selection: ModelSelection
-  touchesPrimary: boolean
-}) {
-  const { crossProfileOwner, isSessionOnlyPreset, liveSessionId, requestGateway, selection, touchesPrimary } = params
-  const scope = touchesPrimary && !isSessionOnlyPreset && !crossProfileOwner ? '' : ' --session'
-
-  return (confirmExpensiveModel = false) => {
-    const requestParams = {
-      session_id: liveSessionId,
-      key: 'model',
-      value: `${selection.model} --provider ${selection.provider}${scope}`,
-      ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
-    }
-
-    return crossProfileOwner
-      ? requestForSessionProfile<ModelSwitchResponse>(crossProfileOwner, requestGateway, 'config.set', requestParams)
-      : requestGateway<ModelSwitchResponse>('config.set', requestParams)
+function shouldDiscardModelRefresh(opts: {
+  epochChanged: boolean
+  force: boolean
+  reseedStaleMoa: boolean
+  resultProvider: string
+  selectionGeneration: number
+  selectionScope: null | string
+}): boolean {
+  if (
+    opts.epochChanged ||
+    $activeSessionId.get() ||
+    getComposerSelectionGeneration() !== opts.selectionGeneration ||
+    getComposerSelectionScope() !== opts.selectionScope
+  ) {
+    return true
   }
+
+  return (
+    isManualComposerPick() &&
+    !opts.force &&
+    !opts.reseedStaleMoa &&
+    !customDefaultSupersedesPick($currentProvider.get(), opts.resultProvider)
+  )
 }
 
 export function useModelControls({
@@ -372,38 +345,16 @@ export function useModelControls({
           return
         }
 
-        // A manual pick is sticky. It is never diffed against the catalog: rows
-        // are hints, and a custom slug the row lacks is still the user's choice
-        // (the gateway validates it on switch). ONE exception, narrower than a
-        // catalog diff: a pick pointing at the virtual `moa` provider, whose row
-        // the catalog omits entirely once no preset is enabled — that absence is
-        // authoritative, and without the exception the pill reads
-        // `Model · moa: default` forever (#90244).
-        const manualPick = () => Boolean($currentModel.get()) && getCurrentModelSource() === 'manual'
+        const refreshMode = classifyComposerModelRefresh(force)
 
-        const pickProvider = () => ($currentProvider.get() || '').trim()
-
-        const staleMoaPick = () => !force && manualPick() && pickProvider().toLowerCase() === 'moa'
-
-        // A SECOND exception: a bare provider slug can be a stale spelling of a
-        // `custom:<key>` profile default (#87035 aliases the two spellings for
-        // one endpoint). Shipping the bare form resolves the NATIVE provider and
-        // silently drops the entry's `extra_body` (#81922), so the pick must
-        // reseed. Only a bare slug qualifies — a pick that already names a
-        // provider class is a distinct choice and stays sticky — and the profile
-        // default is a backend fact, so this needs the same `getGlobalModelInfo`
-        // fetch the empty / default-sourced path already makes.
-        const maybeSupersededPick = () =>
-          !force && manualPick() && pickProvider() !== '' && !pickProvider().includes(':')
-
-        if (manualPick() && !force && !staleMoaPick() && !maybeSupersededPick()) {
+        if (refreshMode === 'skip') {
           return
         }
 
-        // Snapshot the selection generation before awaiting so a picker click
-        // that lands while getGlobalModelInfo is in flight wins over this older
-        // default — value comparisons alone miss re-selecting the same row.
+        // Snapshot the selection generation and owner scope before awaiting so a
+        // picker click or owner switch that lands in flight wins over this default.
         const selectionGeneration = getComposerSelectionGeneration()
+        const selectionScope = getComposerSelectionScope()
 
         // Judge the moa pick against the catalog: peek the picker's own cache
         // first and only fetch (deduped with the in-flight UI query) when it is
@@ -412,7 +363,7 @@ export function useModelControls({
         // absence of the preset.
         let reseedStaleMoa = false
 
-        if (staleMoaPick()) {
+        if (refreshMode === 'check_moa') {
           const catalogProfile = cacheProfile || profile
           const catalogKey = modelOptionsQueryKey(catalogProfile, null, cacheOwnerConnectionId)
 
@@ -434,13 +385,14 @@ export function useModelControls({
         const result = await getGlobalModelInfo(profile)
 
         if (
-          profileRefreshEpochRef.current !== profileRefreshEpoch ||
-          $activeSessionId.get() ||
-          getComposerSelectionGeneration() !== selectionGeneration ||
-          (manualPick() &&
-            !force &&
-            !reseedStaleMoa &&
-            !customDefaultSupersedesPick($currentProvider.get(), result.provider ?? ''))
+          shouldDiscardModelRefresh({
+            epochChanged: profileRefreshEpochRef.current !== profileRefreshEpoch,
+            force,
+            reseedStaleMoa,
+            resultProvider: result.provider ?? '',
+            selectionGeneration,
+            selectionScope
+          })
         ) {
           return
         }
@@ -491,14 +443,7 @@ export function useModelControls({
     async (selection: ModelSelection): Promise<boolean> => {
       const primaryRuntimeId = $activeSessionId.get()
       const liveSessionId = 'sessionId' in selection ? (selection.sessionId ?? null) : primaryRuntimeId
-
-      const { crossProfileOwner, effectiveOwnerConnectionId, effectiveProfile, touchesPrimary } =
-        resolveModelSelectScope({
-          cacheOwnerConnectionId,
-          cacheProfile,
-          liveSessionId,
-          primaryRuntimeId
-        })
+      const touchesPrimary = !liveSessionId || liveSessionId === primaryRuntimeId
 
       const readSnapshot = (): ModelPickSnapshot => {
         // The slice is the rollback baseline, not the composer globals: the pill
@@ -524,7 +469,7 @@ export function useModelControls({
       const before = readSnapshot()
       const baseRevision = liveSessionId ? $sessionStates.get()[liveSessionId]?.revision : undefined
       const composerScope = getComposerSelectionScope()
-      const liveGatewayProfile = effectiveProfile
+      const liveGatewayProfile = cacheProfile || $activeGatewayProfile.get()
 
       const paintSelection = () => {
         if (touchesPrimary) {
@@ -543,14 +488,7 @@ export function useModelControls({
       }
 
       const cacheSelection = (provider: string, model: string) => {
-        updateModelOptionsCache(
-          liveSessionId,
-          provider,
-          model,
-          touchesPrimary && !liveSessionId,
-          liveGatewayProfile,
-          effectiveOwnerConnectionId
-        )
+        updateModelOptionsCache(liveSessionId, provider, model, touchesPrimary && !liveSessionId, liveGatewayProfile)
       }
 
       const restoreSnapshot = (
@@ -590,13 +528,13 @@ export function useModelControls({
       // No live session yet: session.create snapshots the persisted composer pick
       // (not the runtime display) and applies it as that session's override.
       if (!liveSessionId) {
-        bumpModelPickEpoch(modelPickKey('draft', effectiveOwnerConnectionId, liveGatewayProfile))
+        bumpModelPickEpoch(modelPickKey('draft', cacheOwnerConnectionId, liveGatewayProfile))
 
         return true
       }
 
       // Per owner: another owner can hold a session with the same id (imports).
-      const pickKey = modelPickKey(liveSessionId, effectiveOwnerConnectionId, liveGatewayProfile)
+      const pickKey = modelPickKey(liveSessionId, cacheOwnerConnectionId, liveGatewayProfile)
       const pickToken = beginModelPick(pickKey, before, readSnapshot(), baseRevision)
 
       const handleApplied = (token: number, result?: ModelSwitchResponse) => {
@@ -719,15 +657,15 @@ export function useModelControls({
       //  - MoA (mixture-of-agents) presets: a transient orchestration choice
       //    that must never become the persisted global gateway default.
       const isSessionOnlyPreset = (selection.provider || '').toLowerCase() === 'moa'
+      const scope = touchesPrimary && !isSessionOnlyPreset ? '' : ' --session'
 
-      const requestSwitch = buildModelSwitchRequest({
-        crossProfileOwner,
-        isSessionOnlyPreset,
-        liveSessionId,
-        requestGateway,
-        selection,
-        touchesPrimary
-      })
+      const requestSwitch = (confirmExpensiveModel = false) =>
+        requestGateway<ModelSwitchResponse>('config.set', {
+          session_id: liveSessionId,
+          key: 'model',
+          value: `${selection.model} --provider ${selection.provider}${scope}`,
+          ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
+        })
 
       const finishSwitch = (result: ModelSwitchResponse | undefined, token: number) => {
         noteQueuedLaunchPick(liveSessionId, touchesPrimary && result?.deferred ? selection : null, composerScope, token)
@@ -739,7 +677,7 @@ export function useModelControls({
         // re-syncs every surface.
         if (!result?.deferred) {
           void queryClient.invalidateQueries({
-            queryKey: modelOptionsQueryKey(liveGatewayProfile, liveSessionId, effectiveOwnerConnectionId)
+            queryKey: modelOptionsQueryKey(liveGatewayProfile, liveSessionId, cacheOwnerConnectionId)
           })
         } else {
           notify({

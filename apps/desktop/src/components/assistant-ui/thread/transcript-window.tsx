@@ -17,14 +17,14 @@ export interface TranscriptWindowValue {
    * A remote page resolves false on failure; callers can retry without growing
    * an empty render window or holding the reader still during network I/O. */
   expandWindow: (beforePrepend?: () => void) => void | Promise<boolean>
-  /** Drop expanded pages back to the live tail. No-op when the window is already one page. */
-  retractWindow?: () => void
+  /** Pull the next newer page for an open historical window. */
+  expandNewerWindow?: () => void | Promise<boolean>
 }
 
 const DEFAULT_TRANSCRIPT_WINDOW: Required<TranscriptWindowValue> = {
   olderAvailable: false,
   expandWindow: () => {},
-  retractWindow: () => {},
+  expandNewerWindow: async () => false,
   revealRow: async () => null,
   returnToLatest: () => {},
   isHistorical: false,
@@ -103,46 +103,33 @@ export function shouldAutoShowEarlier({
   return wheelDeltaY === undefined || wheelDeltaY < 0
 }
 
-export type PromptJumpMountPlan = { kind: 'ready' } | { kind: 'mount'; budget: number } | { kind: 'history' }
+/** Slack (px) within which a historical reader counts as "at the bottom edge". */
+export const BOTTOM_EDGE_PX = 48
+
+export interface ShouldAutoShowNewerInput {
+  newerAvailable: boolean
+  loadSettled: boolean
+  restorePending: boolean
+  remaining: number
+  /** Present only for `wheel` events; omitted for `scroll`. */
+  wheelDeltaY?: number
+}
 
 /**
- * Nearby hops may mount one extra pane. A jump whose target is farther than
- * that belongs on a bounded history page, not a render budget that mounts
- * every row from the target to the tail.
+ * Whether reading at the bottom of an open historical window should page newer
+ * rows in automatically instead of hitting a hard stop.
  */
-export function planPromptJumpMount(input: {
-  boundedPage?: boolean
-  hiddenCount: number
-  paneBudget: number
-  renderBudget: number
-  targetIndex: number
-  weights: readonly number[]
-}): PromptJumpMountPlan {
-  const { boundedPage = false, hiddenCount, paneBudget, renderBudget, targetIndex, weights } = input
-
-  if (targetIndex < 0 || targetIndex >= weights.length) {
-    return { kind: 'history' }
+export function shouldAutoShowNewer({
+  newerAvailable,
+  loadSettled,
+  restorePending,
+  remaining,
+  wheelDeltaY
+}: ShouldAutoShowNewerInput): boolean {
+  if (!newerAvailable || !loadSettled || restorePending || remaining > BOTTOM_EDGE_PX) {
+    return false
   }
 
-  const hidden = targetIndex < hiddenCount
-  const needsPredecessor = hiddenCount > 0 && targetIndex === hiddenCount && targetIndex > 0
-
-  if (!hidden && !needsPredecessor) {
-    return { kind: 'ready' }
-  }
-
-  const from = hidden ? targetIndex : targetIndex - 1
-  let needed = 0
-
-  for (let index = from; index < weights.length; index += 1) {
-    needed += weights[index] ?? 0
-  }
-
-  // A fetched around-page is already size-capped. Mount the neighborhood that
-  // contains the target instead of fetching that same page again.
-  if (boundedPage || needed <= renderBudget + Math.max(1, paneBudget)) {
-    return needed <= renderBudget ? { kind: 'ready' } : { kind: 'mount', budget: needed }
-  }
-
-  return { kind: 'history' }
+  // A wheel at the clamped bottom is intent only when it points down.
+  return wheelDeltaY === undefined || wheelDeltaY > 0
 }

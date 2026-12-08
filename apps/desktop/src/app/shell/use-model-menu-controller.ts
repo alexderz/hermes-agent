@@ -51,20 +51,11 @@ export interface ModelSelection {
 }
 
 export interface ModelMenuHostProps {
-  /** Isolated draft reasoning/speed values (cross-profile primary blank draft). */
-  draftPresetOverride?: { effort?: string; fast?: boolean; serviceTier?: string } | null
   gateway?: HermesGateway
-  /** When true, primary-view model/preset edits must never touch the active
-   *  gateway profile's sticky composer globals (cross-profile primary chats). */
-  isolatePrimary?: boolean
-  onPatchDraftPreset?: (patch: ModelPreset) => void
   ownerConnectionId?: string
   onSelectModel: (selection: ModelSelection) => Promise<boolean> | void
   profile?: string
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
-  /** Explicit selection override for an isolated cross-profile primary draft so
-   *  the menu never highlights or mutates the active profile's sticky model. */
-  selectedOverride?: { model: string; provider: string } | null
 }
 
 /**
@@ -75,15 +66,11 @@ export interface ModelMenuHostProps {
  * pills edit the same session through one code path.
  */
 export function useModelMenuController({
-  draftPresetOverride,
   gateway,
-  isolatePrimary = false,
-  onPatchDraftPreset,
   onSelectModel,
   ownerConnectionId,
   profile = 'default',
-  requestGateway,
-  selectedOverride
+  requestGateway
 }: ModelMenuHostProps) {
   const { t } = useI18n()
   // Bind to THIS surface's SessionView (primary or tile) so each pane's menu
@@ -100,7 +87,7 @@ export function useModelMenuController({
   const currentReasoningEffortPending = useStore(view.$reasoningEffortPending)
   const modelPresets = useStore($modelPresets)
   const defaultEffort = useStore($defaultReasoningEffort) || DEFAULT_REASONING_EFFORT
-  const touchesPrimary = view.kind === 'primary' && !isolatePrimary && selectedOverride === undefined
+  const touchesPrimary = view.kind === 'primary'
 
   // Subscribe to the SAME query the menu runs (identical key ⇒ React Query
   // dedupes, no second fetch). It must be a live subscription, not a cache
@@ -113,13 +100,8 @@ export function useModelMenuController({
       requestModelOptions({ gateway, profile, request: requestGateway, sessionId: activeSessionId })
   })
 
-  const effectiveSelection =
-    selectedOverride !== undefined
-      ? (selectedOverride ?? { model: '', provider: '' })
-      : { model: currentModel, provider: currentProvider }
-
   const { model: optionsModel, provider: optionsProvider } = currentPickerSelection(
-    effectiveSelection,
+    { model: currentModel, provider: currentProvider },
     modelOptions.data
   )
 
@@ -193,12 +175,6 @@ export function useModelMenuController({
     )
 
     setModelPreset(row.provider, row.model, patch)
-
-    if (onPatchDraftPreset && !activeSessionId) {
-      onPatchDraftPreset(patch)
-
-      return
-    }
 
     if (touchesPrimary) {
       markComposerSelectionManual()
@@ -292,11 +268,11 @@ export function useModelMenuController({
     beginSelect: () => ++nextSelectCallId,
 
     current: {
-      effort: draftPresetOverride ? (draftPresetOverride.effort ?? '') : currentReasoningEffort,
-      effortPending: draftPresetOverride ? false : currentReasoningEffortPending,
-      effortWire: draftPresetOverride ? '' : currentReasoningEffortWire,
-      fast: draftPresetOverride ? Boolean(draftPresetOverride.fast) : currentFastMode,
-      serviceTier: draftPresetOverride ? (draftPresetOverride.serviceTier ?? '') : currentServiceTier,
+      effort: currentReasoningEffort,
+      effortPending: currentReasoningEffortPending,
+      effortWire: currentReasoningEffortWire,
+      fast: currentFastMode,
+      serviceTier: currentServiceTier,
       model: optionsModel,
       provider: optionsProvider
     },

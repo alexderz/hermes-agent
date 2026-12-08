@@ -7,7 +7,6 @@ import { startMockServer } from '../../../tests-js/scripts/mock-server'
 import {
   buildAppEnv,
   createSandbox,
-  enableBotsPlugin,
   launchDesktop,
   type MockBackendFixture,
   waitForAppReady
@@ -233,7 +232,6 @@ test.beforeAll(async () => {
     }
   }
   await waitForAppReady(fixture, 120_000)
-  await enableBotsPlugin(fixture, 120_000)
 })
 
 test.afterAll(async () => {

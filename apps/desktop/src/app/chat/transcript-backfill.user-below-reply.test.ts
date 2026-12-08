@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { graftRefreshedTailOntoBackfill } from '@/app/chat/transcript-backfill'
+import { graftRefreshedTailOntoBackfill, mergeOlderTranscriptPage } from '@/app/chat/transcript-backfill'
 import {
   preserveLocalPendingTurnMessages,
   reconcileDurableHistory
@@ -145,10 +145,12 @@ const storedReply = [
 
 describe('a refresh that lands while the latest prompt is still local', () => {
   describe.each(Object.entries(compositions))('through %s', (_label, refresh) => {
-    it('keeps the prompt above tools and thinking when a long page starts after the stored user', () => {
+    it('does not append the unbound optimistic prompt below tools and thinking when a long page starts after the stored user, and restores it once above on backfill', () => {
       // Newest-page limit is 120 stored rows. A tool-heavy turn fills that page
-      // with assistant and tool rows, so the stored prompt is not on it. The
-      // live bubble is still `user-<submissionId>` and its text matches.
+      // with assistant and tool rows, so the stored prompt is not on it.
+      // Per HADESK-541, the truncated newest page must not append the unbound
+      // optimistic prompt below the committed tools, and backfilling the older
+      // page must restore the single stored prompt above tools and thinking.
       const rounds: SessionMessage[] = []
 
       for (let index = 0; index < 80; index += 1) {
@@ -169,15 +171,35 @@ describe('a refresh that lands while the latest prompt is still local', () => {
 
       const merged = refresh(page, window)
 
-      expectPromptAboveReply(merged, 'user-sub-live', NARRATION)
+      // Never appended below the committed reply on the prompt-omitted page.
+      expect(merged.some(message => message.id === 'user-sub-live'), roles(merged)).toBe(false)
+
+      // Backfilling the older rows restores the stored prompt once above tools and thinking.
+      const backfilled = mergeOlderTranscriptPage(merged, toChatMessages(stored.slice(0, stored.length - 120)))
+
       expect(
-        merged.findIndex(message => message.id === 'user-sub-live'),
-        roles(merged)
-      ).toBeLessThan(merged.findIndex(message => message.parts.some(part => part.type === 'tool-call')))
-      expect(
-        merged.findIndex(message => message.id === 'user-sub-live'),
-        roles(merged)
-      ).toBeLessThan(merged.findIndex(message => message.parts.some(part => part.type === 'reasoning' && part.text === THINKING)))
+        backfilled.filter(message => message.role === 'user' && chatMessageText(message).includes(PROMPT)),
+        roles(backfilled)
+      ).toHaveLength(1)
+
+      const promptIndex = backfilled.findIndex(
+        message => message.role === 'user' && chatMessageText(message).includes(PROMPT)
+      )
+
+      expect(promptIndex, roles(backfilled)).toBeGreaterThanOrEqual(0)
+      expect(promptIndex, roles(backfilled)).toBeLessThan(
+        backfilled.findIndex(message =>
+          message.parts.some(part => part.type === 'tool-call' && part.toolCallId === 'call-0')
+        )
+      )
+      expect(promptIndex, roles(backfilled)).toBeLessThan(
+        backfilled.findIndex(message =>
+          message.parts.some(part => part.type === 'tool-call' && part.toolCallId === 'call-79')
+        )
+      )
+      expect(promptIndex, roles(backfilled)).toBeLessThan(
+        backfilled.findIndex(message => message.parts.some(part => part.type === 'reasoning' && part.text === THINKING))
+      )
     })
 
     it('keeps a submission-id prompt above the reply when a receipt row id does not overlap the stored prompt', () => {

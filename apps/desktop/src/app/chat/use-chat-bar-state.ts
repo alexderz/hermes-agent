@@ -17,14 +17,6 @@ interface ChatBarStateOptions {
   currentProvider: string
   gateway: HermesGateway | null
   gatewayOpen: boolean
-  isolatedDraftModel?: {
-    effort?: string
-    fast?: boolean
-    model: string
-    pinned: boolean
-    provider: string
-    serviceTier?: string
-  } | null
   modelMenuContent?: React.ReactNode
   modelOptionsOwnerConnectionId?: string
   modelOptionsProfile?: string
@@ -42,7 +34,6 @@ export function useChatBarState({
   currentProvider,
   gateway,
   gatewayOpen,
-  isolatedDraftModel,
   modelMenuContent,
   modelOptionsOwnerConnectionId,
   modelOptionsProfile,
@@ -65,42 +56,25 @@ export function useChatBarState({
     enabled: gatewayOpen
   })
 
-  const effectiveModel = isolatedDraftModel
-    ? isolatedDraftModel.model || modelOptionsQuery.data?.model || ''
-    : currentModel
-
-  const effectiveProvider = isolatedDraftModel
-    ? isolatedDraftModel.provider || modelOptionsQuery.data?.provider || ''
-    : currentProvider
-
   const quickModels = useMemo(
-    () => quickModelOptions(modelOptionsQuery.data, effectiveProvider, effectiveModel),
-    [effectiveModel, effectiveProvider, modelOptionsQuery.data]
+    () => quickModelOptions(modelOptionsQuery.data, currentProvider, currentModel),
+    [currentModel, currentProvider, modelOptionsQuery.data]
   )
 
-  const caps = currentModelCapabilities(modelOptionsQuery.data, effectiveProvider, effectiveModel)
+  const caps = currentModelCapabilities(modelOptionsQuery.data, currentProvider, currentModel)
   const supportsReasoning = caps?.reasoning
   const supportsFast = caps ? Boolean(caps.fast) : undefined
   const supportsUltrafast = caps ? Boolean(caps.ultrafast) : undefined
+  const contextWindow = caps?.context_window
 
   return useMemo<ChatBarState>(
     () => ({
       model: {
-        model: effectiveModel,
-        provider: effectiveProvider,
+        model: currentModel,
+        provider: currentProvider,
         canSwitch: gatewayOpen,
-        ...(isolatedDraftModel
-          ? {
-              isolatedDraft: true,
-              isolatedDraftOptions: {
-                effort: isolatedDraftModel.effort ?? '',
-                fast: isolatedDraftModel.fast ?? false,
-                serviceTier: isolatedDraftModel.serviceTier ?? ''
-              },
-              pinned: isolatedDraftModel.pinned
-            }
-          : {}),
-        loading: !gatewayOpen || (!effectiveModel && !effectiveProvider),
+        contextWindow,
+        loading: !gatewayOpen || (!currentModel && !currentProvider),
         modelMenuContent,
         quickModels,
         reasoningMenuContent,
@@ -120,10 +94,10 @@ export function useChatBarState({
     }),
     [
       contextSuggestions,
-      effectiveModel,
-      effectiveProvider,
+      contextWindow,
+      currentModel,
+      currentProvider,
       gatewayOpen,
-      isolatedDraftModel,
       modelMenuContent,
       quickModels,
       reasoningMenuContent,

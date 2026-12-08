@@ -7,6 +7,7 @@ Exact replay is decided in the admit write, before this gate.
 
 from __future__ import annotations
 
+from gateway.session_contract import SUBSCRIPTION_REQUIRED
 from gateway.session_persistence import authority_persistence
 from persistence.authority.admissions import CloseAwareAdmit, GateRefusal
 from persistence.core.errors import AuthorityRefusal
@@ -30,7 +31,7 @@ def place_submission(connection, ref, *, close_aware: bool):
     """
     if not close_aware:
         if ref.session_id not in connection.subscriptions:
-            raise AuthorityRefusal('permission_denied')
+            raise AuthorityRefusal('permission_denied', **SUBSCRIPTION_REQUIRED)
         return ref
     canonical = canonical_submit_ref(connection.authority, connection.actor, ref)
     chain = authority_persistence(connection.authority).lineage.lineage(canonical.session_id)
@@ -38,7 +39,7 @@ def place_submission(connection, ref, *, close_aware: bool):
         raise AuthorityRefusal('owner_unreachable', field='session')
     subscribed = connection.subscriptions
     if ref.session_id not in subscribed and canonical.session_id not in subscribed:
-        raise AuthorityRefusal('permission_denied')
+        raise AuthorityRefusal('permission_denied', **SUBSCRIPTION_REQUIRED)
     return canonical
 
 

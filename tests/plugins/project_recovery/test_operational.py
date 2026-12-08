@@ -102,7 +102,7 @@ def _fences(monkeypatch, tmp_path, _hermetic_environment):
         "plugins.project_recovery.readers.call_mcp_tool_readonly", _refuse_mcp
     )
     monkeypatch.setattr(
-        "tools.mcp_tool_discovery.discover_mcp_tools",
+        "tools.mcp.manager.discover_mcp_tools",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("live discovery")),
     )
     monkeypatch.setattr(

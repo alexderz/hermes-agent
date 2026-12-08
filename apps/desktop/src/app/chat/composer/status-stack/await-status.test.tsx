@@ -7,7 +7,7 @@ import { formatElapsed } from '@/components/chat/activity-timer'
 import type { ComposerStatusItem } from '@/store/composer-status'
 import { $backgroundStatusBySession } from '@/store/composer-status'
 import { $gateway } from '@/store/gateway'
-import { $interfaceMode } from '@/store/interface-mode'
+import { setInterfaceMode } from '@/store/interface-mode'
 import { $previewStatusBySession } from '@/store/preview-status'
 import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
 
@@ -45,7 +45,7 @@ function renderRow(
 
 function renderStack() {
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={['/settings']}>
       <div style={{ height: 480, width: 390 }}>
         <ComposerStatusStack queue={null} sessionId={SID} />
       </div>
@@ -59,7 +59,7 @@ afterEach(() => {
   $previewStatusBySession.set({})
   $subagentsBySession.set({})
   $gateway.set(null as never)
-  $interfaceMode.set('advanced')
+  setInterfaceMode('advanced')
   vi.clearAllTimers()
   vi.useRealTimers()
   vi.clearAllMocks()
@@ -176,7 +176,7 @@ describe('ComposerStatusStack simple mode', () => {
   })
 
   it('shows the background row in Simple mode and keeps subagents advanced-only', () => {
-    $interfaceMode.set('simple')
+    setInterfaceMode('simple')
     $backgroundStatusBySession.set({
       [SID]: [
         backgroundItem({
@@ -207,7 +207,7 @@ describe('ComposerStatusStack simple mode', () => {
   })
 
   it('shows subagents again in advanced mode', () => {
-    $interfaceMode.set('advanced')
+    setInterfaceMode('advanced')
     $backgroundStatusBySession.set({ [SID]: [backgroundItem({})] })
     upsertSubagent(SID, { goal: 'Worker task', subagent_id: 'worker' })
 
@@ -229,7 +229,7 @@ describe('ComposerStatusStack simple mode', () => {
       $backgroundStatusBySession.set({ [SID]: [backgroundItem({ state: 'running', title: 'vite' })] })
     })
     view.rerender(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={['/settings']}>
         <ComposerStatusStack queue={null} sessionId={SID} />
       </MemoryRouter>
     )

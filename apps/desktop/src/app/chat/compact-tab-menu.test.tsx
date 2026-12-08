@@ -3,12 +3,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 
+import { ConfirmHost } from '@/components/confirm-host'
 import { group } from '@/components/pane-shell/tree/model'
 import { TreeGroup } from '@/components/pane-shell/tree/renderer/tree-group'
 import { $layoutTree, $narrowViewport } from '@/components/pane-shell/tree/store'
 import { registry } from '@/contrib/registry'
+import { $confirmRequest } from '@/store/confirm'
 import { $selectedStoredSessionId, $sessions } from '@/store/session'
-import { $botChatScopes, $sessionTiles, type SessionTileDelegate, setSessionTileDelegate } from '@/store/session-states'
+import { $sessionTiles, type SessionTileDelegate, setSessionTileDelegate } from '@/store/session-states'
+import { $shellChoice } from '@/store/shell-variant'
 import { stubMenuDomApis, stubResizeObserver } from '@/test/jsdom'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -45,7 +48,12 @@ let disposeWorkspace = () => {}
 function Host() {
   const node = useStore($layoutTree)
 
-  return <MemoryRouter>{node?.type === 'group' && <TreeGroup node={node} />}</MemoryRouter>
+  return (
+    <MemoryRouter>
+      {node?.type === 'group' && <TreeGroup node={node} />}
+      <ConfirmHost />
+    </MemoryRouter>
+  )
 }
 
 /** Opens the phone picker, then the given tab's own menu from its row. */
@@ -61,6 +69,8 @@ beforeAll(() => {
 })
 
 beforeEach(() => {
+  // The phone tab picker belongs to the explicit classic rollback.
+  $shellChoice.set(false)
   stubResizeObserver()
   stubMenuDomApis()
   vi.stubGlobal('CSS', { escape: (value: string) => value })
@@ -86,11 +96,12 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  $confirmRequest.set(null)
+  $shellChoice.set(null)
   disposeWorkspace()
   $layoutTree.set(null)
   $narrowViewport.set(false)
   $selectedStoredSessionId.set(null)
-  $botChatScopes.set({})
   delete globalThis.document.documentElement.dataset.hermesDesktopHost
   vi.clearAllMocks()
   vi.unstubAllGlobals()
@@ -144,42 +155,7 @@ it('hands focus back to the picker when a tab menu closes without a dialog', asy
   render(<Host />)
 
   openTabMenu('Trip plan')
-  fireEvent.keyDown((await screen.findByRole('menuitem', { name: 'Archive' })).closest('[role=menu]')!, {
-    key: 'Escape'
-  })
+  fireEvent.keyDown((await screen.findByRole('menuitem', { name: 'Archive' })).closest('[role=menu]')!, { key: 'Escape' })
 
   await waitFor(() => expect(globalThis.document.activeElement).toBe(screen.getByRole('button', { name: /^3 tabs/ })))
-})
-
-it('omits Rename on a canonical Bot Chat tab even in ordinary sessions mode', async () => {
-  $sessions.set([row('s1', 'Main chat'), row('s2', 'Bot Chat'), row('s3', 'Old draft')])
-
-  render(<Host />)
-
-  openTabMenu('Bot Chat')
-  await screen.findByRole('menu')
-  expect(screen.queryByRole('menuitem', { name: /rename/i })).toBeNull()
-  expect(screen.getByRole('menuitem', { name: 'Archive' })).toBeTruthy()
-})
-
-it('reactively omits Rename on the main tab when $botChatScopes populates after mount', async () => {
-  $sessions.set([row('s2', 'Trip plan'), row('s3', 'Old draft')])
-  $selectedStoredSessionId.set('s1')
-
-  render(<Host />)
-
-  openTabMenu('Main chat')
-  expect(await screen.findByRole('menuitem', { name: 'Rename…' })).toBeTruthy()
-  fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
-
-  act(() =>
-    $botChatScopes.set({
-      s1: { workspaceMode: 'bots', workspaceOwnerKey: 'local::scout', workspaceTabTitle: 'Bot Chat' }
-    })
-  )
-
-  openTabMenu('Main chat')
-  await screen.findByRole('menu')
-  expect(screen.queryByRole('menuitem', { name: /rename/i })).toBeNull()
-  expect(screen.getByRole('menuitem', { name: 'Archive' })).toBeTruthy()
 })

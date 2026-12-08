@@ -76,6 +76,7 @@ export interface SessionCompressResponse {
   status?: string
   summary?: {
     aborted?: boolean
+    blocked_by_data_policy?: boolean
     headline?: string
     noop?: boolean
     note?: null | string
@@ -151,8 +152,7 @@ export interface PersistedDisplayTranscriptProvenance {
 
 export interface ClientSessionState {
   storedSessionId: string | null
-  /** Owner captured by the RPC that bound this runtime, not a later resume hint. */
-  boundOwner?: SessionOwnerScope
+  owner?: SessionOwnerScope
   transcriptAuthorityEpoch?: number
   transcriptProvenance?: PersistedDisplayTranscriptProvenance
   messages: ChatMessage[]

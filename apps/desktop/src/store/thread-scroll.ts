@@ -268,42 +268,6 @@ export function shouldReapplyFrozenThreadScrollOffset(
   return target.kind === 'bottom' ? after > before : after !== before
 }
 
-/**
- * True when the visible viewport shrank (e.g. a mobile soft keyboard opening)
- * while the reader was parked at the bottom before the shrink. Ignores
- * zero-height layouts (hidden/unmeasured panes) and scrolled-up readers.
- */
-export function shouldPinThreadViewportShrink(
-  previous: Pick<ThreadScrollRestoreResizeMetrics, 'clientHeight' | 'scrollHeight'>,
-  next: Pick<ThreadScrollRestoreResizeMetrics, 'clientHeight'>,
-  scrollTop: number
-): boolean {
-  return (
-    previous.clientHeight > 0 &&
-    next.clientHeight > 0 &&
-    next.clientHeight < previous.clientHeight &&
-    threadScrollStateFromMetrics({ ...previous, scrollTop }).kind === 'bottom'
-  )
-}
-
-/**
- * True when the visible viewport grew (e.g. a mobile soft keyboard closing)
- * while the reader was parked at the bottom and stays clamped at the new
- * bottom. Distinguishes browser scrollTop clamping from a user scroll-up.
- */
-export function shouldPreserveBottomOnViewportGrow(
-  previous: Pick<ThreadScrollRestoreResizeMetrics, 'clientHeight'>,
-  next: ThreadScrollMetrics,
-  previousState: ThreadScrollState
-): boolean {
-  return (
-    previous.clientHeight > 0 &&
-    next.clientHeight > previous.clientHeight &&
-    previousState.kind === 'bottom' &&
-    threadScrollStateFromMetrics(next).kind === 'bottom'
-  )
-}
-
 // Storage is scoped per profile with the same `.profile.<encoded>` suffix the
 // app's other persisted session state uses (session.ts profileNavigationKey),
 // so two profiles can never read or evict each other's reading positions.

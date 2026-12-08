@@ -44,6 +44,8 @@ export const $selectedBot = atom('default')
 export const $selectedRosterKey = atom('')
 export const $selectedRosterHydrated = atom(false)
 export const $rosterHydrated = atom(false)
+/** Mirrors host.paneVisibility('hermes-bots:pane') — wired in register(). */
+export const $botsPaneVisible = atom(false)
 /** An explicit open landed: {key, openedRegistryId, openedSessionId}. The
  *  registry id is empty for the legacy newChat draft fallback and for a click
  *  that came back to the bot's already-open tabs (only openedSessionId set — no
@@ -51,8 +53,9 @@ export const $rosterHydrated = atom(false)
  *  identity preference. */
 export const $openBotChat = atom<{ key: string; openedRegistryId: string; openedSessionId?: string } | null>(null)
 export { $pendingBotOpen } from './shared'
-/** A bot-owned chat is the working conversation, independent of sidebar
- * visibility. The roster highlight and Routines lifecycle share this signal. */
+/** A session owns the main workspace. The roster highlight and the Cronjobs
+ *  lifecycle both key off this rather than reading host.state conditionally
+ *  from render. */
 export const $botChatFocused = atom(false)
 
 export function saveSelectedRosterBot(bot: RosterRow) {

@@ -101,12 +101,10 @@ def _reads_process_home(profile_home) -> bool:
         return False
 
 
-def _live_work_owners(profile_home=None):
-    """``(kind, owner candidates)`` for every live top-level child and running background process in this
-    process. A child names its durable conversation (``owner_agent_session_id``, the spine completion delivery
-    routes by). A process names the conversation that spawned it (``parent_session_id``, from
-    ``HERMES_SESSION_ID``) and its routing ``session_key``, which on the gateway path is a route
-    (``agent:main:local:dm:...``), never a stored id.
+def _live_work_snapshot(profile_home=None):
+    """Immutable snapshot of live top-level children and open background processes/service receipts.
+    Children carry their stamped ``owner_profile_home`` and ``goal_preview`` (computed at registration
+    outside the registry lock); background processes carry ``(parent_session_id, session_key)``.
 
     ``profile_home`` is the requested profile directory. Omitted, it is this process's home.
     Pending service receipts are read from that directory only. Disk rows from the process
@@ -120,8 +118,19 @@ def _live_work_owners(profile_home=None):
     )
 
     with _active_subagents_lock:
-        owners = [("subagents", (str(r.get("owner_agent_session_id") or ""), ""))
-                  for r in _active_subagents.values() if not r.get("depth")]
+        children = [
+            (
+                str(r.get("owner_agent_session_id") or ""),
+                r.get("owner_profile_home") if isinstance(r.get("owner_profile_home"), str) else None,
+                str(r.get("subagent_id") or sid),
+                r.get("goal_preview") if isinstance(r.get("goal_preview"), str) else "",
+                r.get("status"),
+                float(r["started_at"]),
+            )
+            for sid, r in _active_subagents.items()
+            if not r.get("depth")
+        ]
+    processes = []
     seen = set()
     process_home = _reads_process_home(profile_home)
     for entry in process_registry.list_sessions(include_service_receipts=True):
@@ -137,13 +146,21 @@ def _live_work_owners(profile_home=None):
         owner = _roster_owner(entry, proc)
         if owner is None:
             continue
-        owners.append(("background", owner))
+        processes.append(owner)
     home = profile_home if profile_home is not None else get_hermes_home()
     for session_id, parent, route in pending_service_obligation_owners(home):
         if session_id in seen:
             continue
         seen.add(session_id)
-        owners.append(("background", (parent, route)))
+        processes.append((parent, route))
+    return children, processes
+
+
+def _live_work_owners(profile_home=None):
+    """Flat ``(kind, (owner_id, route))`` view over :func:`_live_work_snapshot`."""
+    children, processes = _live_work_snapshot(profile_home)
+    owners = [("subagents", (owner_sid, "")) for owner_sid, *_ in children]
+    owners.extend(("background", owner) for owner in processes)
     return owners
 
 
@@ -181,8 +198,11 @@ def _(rid, params):
     """App-wide sidebar feed: which conversations still have children or background processes running.
     ``subagent.list`` needs the conversation's live, transport-attached session record, so it cannot answer
     for a row that is not open or for any row right after a renderer reload; this read needs neither. One
-    process hosts several profiles, so only conversations stored in the requested profile's state.db are
-    returned — a caller never learns another profile's session ids."""
+    process hosts several profiles, so only conversations stored in the requested profile's state.db (and
+    children positively owned by that profile's home) are returned — a caller never learns another profile's
+    session ids or task labels."""
+    from persistence_assembly import store_home_key
+
     scope = params if isinstance(params, dict) else {}
     if not str(scope.get("profile") or "").strip():
         # A legacy-fallback socket ticketed to a non-launch profile answers for that profile only.
@@ -190,17 +210,34 @@ def _(rid, params):
         if home := connection_profile_home():
             scope = {"profile": Path(home).name}
     profile_home = _profile_home(scope.get("profile"))
-    owners = _live_work_owners(profile_home or _hermes_home)
-    if not owners:
+    children, processes = _live_work_snapshot(profile_home or _hermes_home)
+    if not children and not processes:
         return _ok(rid, {"sessions": []})
     counts = {}
     namespaces = _route_namespaces(profile_home)
     with _profile_db(scope) as db:
         if db is None:
             return _ok(rid, {"sessions": []})
-        for kind, owner_ids in owners:
+        target_key = store_home_key(db)
+        if target_key is not None:
+            for owner_sid, owner_home, sub_id, goal_preview, status, started_at in children:
+                if not owner_home or owner_home != target_key:
+                    continue
+                if sid := _stored_owner(db, (owner_sid, ""), namespaces):
+                    row = counts.setdefault(sid, {"subagents": 0, "background": 0, "tasks": []})
+                    row["subagents"] += 1
+                    row["tasks"].append({
+                        "subagent_id": sub_id,
+                        "goal": goal_preview,
+                        "status": status,
+                        "started_at": started_at,
+                    })
+        for owner_ids in processes:
             if sid := _stored_owner(db, owner_ids, namespaces):
-                counts.setdefault(sid, {"subagents": 0, "background": 0})[kind] += 1
+                row = counts.setdefault(sid, {"subagents": 0, "background": 0, "tasks": []})
+                row["background"] += 1
+    for row in counts.values():
+        row["tasks"].sort(key=lambda t: (t["started_at"], t["subagent_id"]))
     return _ok(rid, {"sessions": [{"session_id": sid, **c} for sid, c in counts.items()]})
 
 

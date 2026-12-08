@@ -107,7 +107,7 @@ def _flat_reply(goal: str = "Ship the flat summary.") -> str:
 
 
 def _run(compressor: ContextCompressor, turns, reply: str, *, seen: list | None = None) -> str:
-    def fake_summary(messages, _started):
+    def fake_summary(messages, _started, *_args):
         if seen is not None:
             seen.append("\n".join(message.get("content") or "" for message in messages))
         return reply

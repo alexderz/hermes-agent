@@ -4,7 +4,6 @@ import { freshDraftScope, requestComposerDraftSync, takeSessionDraft } from '@/s
 import { $queuedPromptsBySession } from '@/store/composer-queue'
 import {
   $activeGatewayProfile,
-  $newChatKeepGateway,
   $newChatProfile,
   type AgentProfileRoute,
   normalizeProfileKey,
@@ -53,18 +52,7 @@ function ownedByDefault(routes: AgentProfileRoute[], legacyProfile: string): boo
   const target = defaultNewSessionTarget()
 
   if (!target) {
-    // An in-place keep-gateway retarget belongs only to that primary blank draft;
-    // generic "+" / ⌘T still targets the active gateway profile instead of
-    // fronting a cross-profile draft as ambient or duplicating it.
-    const ambientProfile = normalizeProfileKey(
-      ($newChatKeepGateway.get() ? null : $newChatProfile.get()) || $activeGatewayProfile.get()
-    )
-
-    if (routes.length > 0) {
-      return routes.some(owner => normalizeProfileKey(owner.targetProfile || owner.profile) === ambientProfile)
-    }
-
-    return normalizeProfileKey(legacyProfile) === ambientProfile
+    return true
   }
 
   if (target.route) {
@@ -88,14 +76,12 @@ export function isUntouchedDraftTile(tile: SessionTile): boolean {
   }
 
   const state = $sessionStates.get()[tile.runtimeId]
-  const hints = getSessionOwnerHints(tile.storedSessionId)
-  const routes = tile.ownerRoute ? [tile.ownerRoute, ...hints] : hints
 
   return (
     Boolean(state) &&
     state.messages.length === 0 &&
     !state.busy &&
-    ownedByDefault(routes, tile.ownerProfile || 'default') &&
+    ownedByDefault(getSessionOwnerHints(tile.storedSessionId), tile.ownerProfile || 'default') &&
     !$sessions.get().some(session => sessionMatchesStoredId(session, tile.storedSessionId)) &&
     draftIsEmpty(`tile:${tile.storedSessionId}`, tile.storedSessionId) &&
     !hasQueued(tile.storedSessionId, tile.runtimeId)

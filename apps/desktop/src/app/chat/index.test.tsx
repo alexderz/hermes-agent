@@ -1,11 +1,10 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useState } from 'react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { assistantTextPart, type ChatMessage } from '@/lib/chat-messages'
-import { $projectTree } from '@/store/project-tree'
 import {
   $activeSessionId,
   $awaitingResponse,
@@ -20,10 +19,8 @@ import {
   $selectedStoredSessionId,
   $sessions
 } from '@/store/session'
-import { $botChatScopes, $sessionTiles } from '@/store/session-states'
 
 const threadRenderCount = vi.hoisted(() => ({ current: 0 }))
-const headerMenuProps = vi.hoisted(() => vi.fn())
 
 vi.mock('@/components/assistant-ui/thread', async () => {
   const React = await import('react')
@@ -60,11 +57,8 @@ vi.mock('./sidebar/session-actions-menu', async () => {
   const React = await import('react')
 
   return {
-    SessionActionsMenu: (props: { children: React.ReactNode; renameable?: boolean; title?: string }) => {
-      headerMenuProps(props)
-
-      return React.createElement('div', { 'data-testid': 'session-actions-menu' }, props.children)
-    }
+    SessionActionsMenu: ({ children }: { children: React.ReactNode }) =>
+      React.createElement('div', { 'data-testid': 'session-actions-menu' }, children)
   }
 })
 
@@ -93,9 +87,6 @@ describe('ChatView render isolation', () => {
     $messages.set([assistantMessage('assistant-1', 'Stable historical answer')])
     $selectedStoredSessionId.set('stored-1')
     $sessions.set([{ id: 'stored-1', message_count: 1, title: 'Stable chat' } as never])
-    $projectTree.set([])
-    $sessionTiles.set([])
-    $botChatScopes.set({})
   })
 
   afterEach(() => {
@@ -113,9 +104,6 @@ describe('ChatView render isolation', () => {
     $messages.set([])
     $selectedStoredSessionId.set(null)
     $sessions.set([])
-    $projectTree.set([])
-    $sessionTiles.set([])
-    $botChatScopes.set({})
   })
 
   it('does not re-render chat history when an unrelated parent idle tick updates', () => {
@@ -173,153 +161,5 @@ describe('ChatView render isolation', () => {
     // memo(ChatView) with stable props must absorb the parent's idle tick —
     // the transcript (Thread) must not re-render. This is PR #38470's contract.
     expect(threadRenderCount.current).toBe(1)
-  })
-
-  it('passes renameable=false to ChatHeader SessionActionsMenu for canonical Bot Chat sessions', () => {
-    headerMenuProps.mockClear()
-    $sessions.set([{ id: 'stored-1', message_count: 1, title: 'Bot Chat' } as never])
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } }
-    })
-
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/stored-1']}>
-          <ChatView
-            gateway={null}
-            maxVoiceRecordingSeconds={120}
-            onAddContextRef={vi.fn()}
-            onAddUrl={vi.fn()}
-            onAttachDroppedItems={vi.fn()}
-            onAttachImageBlob={vi.fn()}
-            onBranchInNewChat={vi.fn()}
-            onCancel={vi.fn()}
-            onDeleteSelectedSession={vi.fn()}
-            onEdit={vi.fn()}
-            onPasteClipboardImage={vi.fn()}
-            onPickFiles={vi.fn()}
-            onPickFolders={vi.fn()}
-            onPickImages={vi.fn()}
-            onReload={vi.fn()}
-            onRemoveAttachment={vi.fn()}
-            onRetryResume={vi.fn()}
-            onSteer={vi.fn()}
-            onSubmit={vi.fn()}
-            onThreadMessagesChange={vi.fn()}
-            onToggleSelectedPin={vi.fn()}
-            onTranscribeAudio={vi.fn()}
-          />
-        </MemoryRouter>
-      </QueryClientProvider>
-    )
-
-    expect(headerMenuProps).toHaveBeenCalledWith(expect.objectContaining({ renameable: false, title: 'Bot Chat' }))
-  })
-
-  it('passes renameable=false to ChatHeader for hidden Bot Chats tracked only in $botChatScopes', () => {
-    headerMenuProps.mockClear()
-    $sessions.set([])
-    $botChatScopes.set({
-      'stored-1': { workspaceMode: 'bots', workspaceOwnerKey: 'local::scout', workspaceTabTitle: 'Bot Chat' }
-    })
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } }
-    })
-
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/stored-1']}>
-          <ChatView
-            gateway={null}
-            maxVoiceRecordingSeconds={120}
-            onAddContextRef={vi.fn()}
-            onAddUrl={vi.fn()}
-            onAttachDroppedItems={vi.fn()}
-            onAttachImageBlob={vi.fn()}
-            onBranchInNewChat={vi.fn()}
-            onCancel={vi.fn()}
-            onDeleteSelectedSession={vi.fn()}
-            onEdit={vi.fn()}
-            onPasteClipboardImage={vi.fn()}
-            onPickFiles={vi.fn()}
-            onPickFolders={vi.fn()}
-            onPickImages={vi.fn()}
-            onReload={vi.fn()}
-            onRemoveAttachment={vi.fn()}
-            onRetryResume={vi.fn()}
-            onSteer={vi.fn()}
-            onSubmit={vi.fn()}
-            onThreadMessagesChange={vi.fn()}
-            onToggleSelectedPin={vi.fn()}
-            onTranscribeAudio={vi.fn()}
-          />
-        </MemoryRouter>
-      </QueryClientProvider>
-    )
-
-    expect(headerMenuProps).toHaveBeenLastCalledWith(expect.objectContaining({ renameable: false }))
-
-    // Clearing the bot scope reactively restores renameable=true for an ordinary session.
-    act(() => $botChatScopes.set({}))
-    expect(headerMenuProps).toHaveBeenLastCalledWith(expect.objectContaining({ renameable: true }))
-  })
-
-  it('passes renameable=false to ChatHeader for out-of-recents Bot Chats resolved from $projectTree', () => {
-    headerMenuProps.mockClear()
-    $sessions.set([])
-    $projectTree.set([
-      {
-        id: 'proj-1',
-        name: 'Workspace',
-        repos: [
-          {
-            groups: [
-              {
-                sessions: [{ id: 'stored-1', message_count: 1, title: 'Bot Chat' } as never]
-              }
-            ]
-          }
-        ]
-      } as never
-    ])
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } }
-    })
-
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/stored-1']}>
-          <ChatView
-            gateway={null}
-            maxVoiceRecordingSeconds={120}
-            onAddContextRef={vi.fn()}
-            onAddUrl={vi.fn()}
-            onAttachDroppedItems={vi.fn()}
-            onAttachImageBlob={vi.fn()}
-            onBranchInNewChat={vi.fn()}
-            onCancel={vi.fn()}
-            onDeleteSelectedSession={vi.fn()}
-            onEdit={vi.fn()}
-            onPasteClipboardImage={vi.fn()}
-            onPickFiles={vi.fn()}
-            onPickFolders={vi.fn()}
-            onPickImages={vi.fn()}
-            onReload={vi.fn()}
-            onRemoveAttachment={vi.fn()}
-            onRetryResume={vi.fn()}
-            onSteer={vi.fn()}
-            onSubmit={vi.fn()}
-            onThreadMessagesChange={vi.fn()}
-            onToggleSelectedPin={vi.fn()}
-            onTranscribeAudio={vi.fn()}
-          />
-        </MemoryRouter>
-      </QueryClientProvider>
-    )
-
-    expect(headerMenuProps).toHaveBeenLastCalledWith(expect.objectContaining({ renameable: false, title: 'Bot Chat' }))
   })
 })

@@ -125,24 +125,21 @@ def process_rows(now: float | None = None) -> list:
         if not open_row and not pending and now - exited_at > RETAIN_SECONDS:
             continue
         end = exited_at or now
-        rows.append(
-            {
-                "kind": "process",
-                "key": proc.id,
-                "id": proc.id,
-                "command": " ".join((proc.command or "").split())
-                or t("cli.dock.process_goal_label"),
-                "status": status,
-                "exit_code": proc.exit_code,
-                "elapsed": max(0, int(end - proc.started_at)),
-                "since_exit": max(0, int(now - exited_at)) if exited_at else 0,
-                "detail": _last_output_line(proc.output_buffer),
-            }
-        )
+        rows.append({
+            "kind": "process",
+            "key": proc.id,
+            "id": proc.id,
+            "command": " ".join((proc.command or "").split()) or t("cli.dock.process_goal_label"),
+            "status": status,
+            "exit_code": proc.exit_code,
+            "elapsed": max(0, int(end - proc.started_at)),
+            "since_exit": max(0, int(now - exited_at)) if exited_at else 0,
+            "detail": _last_output_line(proc.output_buffer),
+        })
     rows.sort(
         key=lambda r: (
             not process_is_open(r["status"]),
-            -r["elapsed"] if process_is_open(r["status"]) else r["since_exit"],
+            -int(r["elapsed"]) if process_is_open(r["status"]) else int(r["since_exit"]),
         )
     )
     return rows

@@ -46,75 +46,26 @@ export interface PackageOrigin {
 // lets an opt-in plugin ship off-by-default: absence ≠ enabled anymore.
 const DECISIONS_KEY = 'hermes.desktop.pluginDecisions.v2'
 const LEGACY_DISABLED_KEY = 'hermes.desktop.disabledPlugins.v1'
-const BOTS_DEFAULT_OFF_MIGRATION_KEY = 'hermes.desktop.pluginDecisions.botsDefaultOffMigrated.v1'
-const BOTS_PLUGIN_ID = 'hermes-bots'
-
-function parseStoredDecisions(raw: string): Record<string, boolean> {
-  const parsed: unknown = JSON.parse(raw)
-
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return {}
-  }
-
-  const next: Record<string, boolean> = {}
-
-  for (const [key, value] of Object.entries(parsed)) {
-    if (typeof value === 'boolean') {
-      next[key] = value
-    }
-  }
-
-  return next
-}
-
-function parseLegacyDisabled(raw: string): Record<string, boolean> {
-  const parsed: unknown = JSON.parse(raw)
-
-  if (!Array.isArray(parsed)) {
-    return {}
-  }
-
-  return Object.fromEntries(parsed.filter((id): id is string => typeof id === 'string').map(id => [id, false]))
-}
 
 function loadDecisions(): Record<string, boolean> {
-  let decisions: Record<string, boolean> = {}
-
   try {
     const raw = window.localStorage.getItem(DECISIONS_KEY)
 
     if (raw) {
-      decisions = parseStoredDecisions(raw)
-    } else {
-      // Migrate the v1 disabled-set: each disabled id becomes an explicit `false`.
-      const legacy = window.localStorage.getItem(LEGACY_DISABLED_KEY)
+      return JSON.parse(raw) as Record<string, boolean>
+    }
 
-      if (legacy) {
-        decisions = parseLegacyDisabled(legacy)
-      }
+    // Migrate the v1 disabled-set: each disabled id becomes an explicit `false`.
+    const legacy = window.localStorage.getItem(LEGACY_DISABLED_KEY)
+
+    if (legacy) {
+      return Object.fromEntries((JSON.parse(legacy) as string[]).map(id => [id, false]))
     }
   } catch {
     // Nonfatal — fall through to no choices.
-    decisions = {}
   }
 
-  // One-time browser migration: hermes-bots switched to defaultEnabled: false,
-  // so clear any stale pre-existing `true` toggle once while preserving sibling
-  // plugin decisions and honoring any intentional opt-in made afterward.
-  try {
-    if (window.localStorage.getItem(BOTS_DEFAULT_OFF_MIGRATION_KEY) !== '1') {
-      if (decisions[BOTS_PLUGIN_ID] === true) {
-        delete decisions[BOTS_PLUGIN_ID]
-        window.localStorage.setItem(DECISIONS_KEY, JSON.stringify(decisions))
-      }
-
-      window.localStorage.setItem(BOTS_DEFAULT_OFF_MIGRATION_KEY, '1')
-    }
-  } catch {
-    // Nonfatal — restricted storage never throws.
-  }
-
-  return decisions
+  return {}
 }
 
 export const $pluginDecisions = atom<Record<string, boolean>>(loadDecisions())
@@ -132,10 +83,6 @@ function saveDecisions(next: Record<string, boolean>) {
 
   try {
     window.localStorage.setItem(DECISIONS_KEY, JSON.stringify(next))
-
-    if (BOTS_PLUGIN_ID in next) {
-      window.localStorage.setItem(BOTS_DEFAULT_OFF_MIGRATION_KEY, '1')
-    }
   } catch {
     // Nonfatal.
   }

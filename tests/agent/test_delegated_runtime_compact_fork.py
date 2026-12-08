@@ -680,7 +680,7 @@ def test_tool_progress_is_relayed_on_the_api_run_stream():
         status_callback=None, interim_assistant_callback=None)
     authority = SimpleNamespace(sessions={"sid": SimpleNamespace(
         event_stream=SimpleNamespace(lock=nullcontext(), execution={}))})
-    authority.check_approval_generation = lambda _sid, _gen: None
+    authority.with_running_generation = lambda _sid, _gen, fn: fn()
     wire_api_observers(agent, (authority, "sid", 1), False)
     agent.tool_progress_callback("tool.progress", "read_file", "40%", None, tool_call_id="call-1")
     assert observed and observed[-1][0][0] == "tool.progress"

@@ -1,9 +1,12 @@
+// @vitest-environment jsdom
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { STATUS_STACK_AREAS } from '@/app/chat/composer/contrib'
 import { registry } from '@/contrib/registry'
 import { $composerActionsBySession } from '@/store/composer-actions'
+import { resetDurableStatusCache } from '@/store/composer-status-durable'
+import { $liveWorkRoster, setLiveWorkRosterSource } from '@/store/live-work-roster'
 import { $previewStatusBySession } from '@/store/preview-status'
 import { $sessionControlBySession, type SessionControlEntry } from '@/store/session-control'
 import { $todosBySession } from '@/store/todos'
@@ -33,6 +36,8 @@ describe('useSessionStatusPresence', () => {
     $composerActionsBySession.set({})
     $previewStatusBySession.set({})
     $sessionControlBySession.set({})
+    $liveWorkRoster.set({})
+    resetDurableStatusCache()
   })
 
   afterEach(() => {
@@ -41,6 +46,8 @@ describe('useSessionStatusPresence', () => {
     $composerActionsBySession.set({})
     $previewStatusBySession.set({})
     $sessionControlBySession.set({})
+    $liveWorkRoster.set({})
+    resetDurableStatusCache()
   })
 
   it('returns false when session is null or empty', () => {
@@ -315,6 +322,26 @@ describe('useSessionStatusPresence', () => {
         })
       })
     })
+
+    expect(result.current).toBe(true)
+  })
+
+  it('returns true when the stored summary has active subagents and no background rows', () => {
+    setLiveWorkRosterSource('ambient', [{ background: 0, session_id: 'presence-subagents', subagents: 2 }], 1_000, [
+      'presence-subagents'
+    ])
+
+    const { result } = renderHook(() => useSessionStatusPresence(null, false, 'presence-subagents'))
+
+    expect(result.current).toBe(true)
+  })
+
+  it('returns true for durable stored-id rows before the runtime binds', () => {
+    setLiveWorkRosterSource('ambient', [{ background: 1, session_id: 'presence-durable', subagents: 0 }], 1_000, [
+      'presence-durable'
+    ])
+
+    const { result } = renderHook(() => useSessionStatusPresence(null, false, 'presence-durable'))
 
     expect(result.current).toBe(true)
   })

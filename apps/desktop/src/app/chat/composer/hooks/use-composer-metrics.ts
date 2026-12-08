@@ -9,8 +9,8 @@ import {
   setSurfaceVar
 } from '@/app/chat/surface-vars'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
+import { browserUiScale } from '@/lib/browser-zoom'
 import { hostHas } from '@/lib/host-capabilities'
-import { useShortViewport } from '@/lib/short-viewport'
 
 import {
   COMPOSER_COMPACT_PILL_PX,
@@ -81,8 +81,6 @@ function composerFit(composer: HTMLElement, width: number): ComposerFit {
 }
 
 interface UseComposerMetricsResult extends ComposerFit {
-  /** Short viewport (phone keyboard up): the composer keeps one row of chrome. */
-  short: boolean
   stacked: boolean
 }
 
@@ -102,9 +100,6 @@ export function useComposerMetrics({
 }: UseComposerMetricsArgs): UseComposerMetricsResult {
   const [expanded, setExpanded] = useState(false)
   const [fit, setFit] = useState<ComposerFit>(ROOMY)
-  // Keyboard up on a phone: keep the composer to one row (the input scrolls inside
-  // its one-line cap, see styles.css) and fold the voice button into the menu.
-  const short = useShortViewport()
 
   // Edge signals, not the live text: these only re-render when emptiness / the
   // presence of a non-trailing newline actually flips, so typing within a line
@@ -164,9 +159,13 @@ export function useComposerMetrics({
       return
     }
 
-    const { height } = dock.getBoundingClientRect()
-    const { width } = composer.getBoundingClientRect()
-    const surfaceHeight = composerSurfaceRef.current?.getBoundingClientRect().height
+    const dockBox = dock.getBoundingClientRect()
+    const height = dockBox.height / browserUiScale(dock, dockBox)
+    const composerBox = composer.getBoundingClientRect()
+    const width = composerBox.width / browserUiScale(composer, composerBox)
+    const surface = composerSurfaceRef.current
+    const surfaceBox = surface?.getBoundingClientRect()
+    const surfaceHeight = surface && surfaceBox ? surfaceBox.height / browserUiScale(surface, surfaceBox) : undefined
 
     if (width > 0) {
       const nextFit = composerFit(composer, width)
@@ -185,7 +184,11 @@ export function useComposerMetrics({
     // oscillating across the wrap boundary as the input switches widths.
     const editor = editorRef.current
 
-    if (editor && editor.scrollHeight > COMPOSER_SINGLE_LINE_MAX_PX) {
+    // A skin's taller writing area is not wrapped text; otherwise an empty
+    // draft repeatedly expands here and collapses in the emptiness effect.
+    const baseline = editor ? parseFloat(getComputedStyle(editor).minHeight) || 0 : 0
+
+    if (editor && editor.scrollHeight > Math.max(COMPOSER_SINGLE_LINE_MAX_PX, baseline)) {
       setExpanded(true)
     }
 
@@ -229,7 +232,9 @@ export function useComposerMetrics({
     syncComposerMetrics()
   }, [poppedOut, syncComposerMetrics])
 
-  // eslint-disable-next-line no-restricted-syntax -- resets a publish-dedupe cache in cleanup, not a mirrored atom
+  useEffect(() => window.hermesDesktop?.zoom?.onChanged?.(syncComposerMetrics), [syncComposerMetrics])
+
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- resets a publish-dedupe cache in cleanup, not a mirrored atom
   useEffect(() => {
     // Resolve the owning surface while the composer is still attached; the
     // unmount cleanup runs after React detached the node, where closest() can
@@ -266,13 +271,10 @@ export function useComposerMetrics({
   // is always compact by the time the row stacks, and the voice controls are
   // always folded before minimal drops them.
   return {
-    compactPill: fit.compactPill || fit.tight || short,
-    foldVoice: fit.foldVoice || fit.minimal || short,
+    compactPill: fit.compactPill || fit.tight,
+    foldVoice: fit.foldVoice || fit.minimal,
     minimal: fit.minimal,
-    // A short viewport never grows the input onto its own row: wrapped text
-    // scrolls inside the one-line input instead of pushing the transcript away.
-    short,
-    stacked: !short && (expanded || fit.tight),
+    stacked: expanded || fit.tight,
     tight: fit.tight,
     singleColumn: fit.singleColumn
   }

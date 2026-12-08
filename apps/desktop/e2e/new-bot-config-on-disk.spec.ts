@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { enableBotsPlugin, type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
+import { type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
 import { expect, test } from './test'
 
 // A bot created from the New Bot dialog WITHOUT a clone source (the "inherited
@@ -28,10 +28,7 @@ async function openBots(page: Page): Promise<void> {
 test.beforeAll(async () => {
   fixture = await setupMockBackend()
   await waitForAppReady(fixture, 120_000)
-  await enableBotsPlugin(fixture, 120_000)
 })
-
-// eslint-disable-next-line no-empty-pattern
 test.afterEach(async ({}, info) => {
   if (!fixture) {
     return

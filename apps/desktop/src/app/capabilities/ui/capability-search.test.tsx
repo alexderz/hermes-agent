@@ -1,45 +1,40 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useState } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
+
+import { $shellChoice } from '@/store/shell-variant'
 
 import { CapabilitySearch } from './capability-search'
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  $shellChoice.set(null)
+})
 
-describe('capability search with management actions', () => {
-  it('keeps scoped search and clear independent of management actions', () => {
-    const action = vi.fn()
-    function Harness() {
-      const [query, setQuery] = useState('')
-      return (
-        <CapabilitySearch
-          actions={<button onClick={action}>Install from Git</button>}
-          hints={['Try memory']}
-          onChange={setQuery}
-          placeholder="Search plugins"
-          scope="Plugins"
-          value={query}
-        />
-      )
-    }
-    render(<Harness />)
-    const input = screen.getByRole<HTMLInputElement>('textbox', { name: 'Search plugins' })
-    expect(screen.getByText('Plugins')).toBeTruthy()
-    fireEvent.change(input, { target: { value: 'memory' } })
-    expect(input.value).toBe('memory')
-    fireEvent.click(screen.getByRole('button', { name: 'Install from Git' }))
-    expect(action).toHaveBeenCalledOnce()
-    expect(input.value).toBe('memory')
-    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
-    expect(input.value).toBe('')
-    expect(action).toHaveBeenCalledOnce()
-  })
+it.each([false, true])('keeps search, clear, and catalog actions independent (V2=%s)', enabled => {
+  $shellChoice.set(enabled)
+  const install = vi.fn()
 
-  it('supports search without an action toolbar', () => {
-    const onChange = vi.fn()
-    render(<CapabilitySearch onChange={onChange} placeholder="Search tools" scope="Tools" value="" />)
-    fireEvent.change(screen.getByRole('textbox', { name: 'Search tools' }), { target: { value: 'files' } })
-    expect(onChange).toHaveBeenCalledExactlyOnceWith('files')
-    expect(screen.queryByRole('button')).toBeNull()
-  })
+  function Search() {
+    const [value, setValue] = useState('')
+
+    return (
+      <CapabilitySearch
+        actions={<button onClick={install}>Install from Git</button>}
+        onChange={setValue}
+        placeholder="Search plugins"
+        scope="Plugins"
+        value={value}
+      />
+    )
+  }
+
+  render(<Search />)
+  const input = screen.getByRole<HTMLInputElement>('textbox', { name: 'Search plugins' })
+  fireEvent.change(input, { target: { value: 'memory' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Install from Git' }))
+  expect(install).toHaveBeenCalledOnce()
+  expect(input.value).toBe('memory')
+  fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
+  expect(input.value).toBe('')
 })

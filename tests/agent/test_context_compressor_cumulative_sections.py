@@ -161,7 +161,7 @@ def test_the_previous_summary_handed_to_the_llm_is_still_stripped():
     compressor = _compressor()
     seen: list[str] = []
 
-    def fake_summary(messages, _started):
+    def fake_summary(messages, _started, *_args):
         seen.append("\n".join(message.get("content") or "" for message in messages))
         return "## Goal\nBody.\n"
 
@@ -198,7 +198,7 @@ def test_a_spliced_prepared_summary_keeps_the_carried_sections():
 def test_three_epochs_keep_the_first_epoch_anchors_and_order_the_user_quotes():
     compressor = _compressor()
 
-    def fake_summary(messages, _started):
+    def fake_summary(messages, _started, *_args):
         return "## Goal\nBody.\n"
 
     with patch.object(compressor, "_call_summary_llm", side_effect=fake_summary):
@@ -327,7 +327,7 @@ def test_anchor_index_survives_epochs_with_an_over_budget_carried_files_line():
     compressor._record_summary_success(
         f"## Goal\nSeed.\n\n{_LEAN_ANCHOR_HEADING}\nfiles: {congested}{_ANCHOR_NOTE}")
 
-    def fake_summary(messages, _started):
+    def fake_summary(messages, _started, *_args):
         return "## Goal\nBody.\n"
 
     anchors = ""

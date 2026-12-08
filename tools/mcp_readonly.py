@@ -451,11 +451,11 @@ def _canonical(scope: _Scope, raw: str):
 
 
 def _invoke(scope: _Scope, verb: str, outgoing: dict, timeout: float):
-    from tools.mcp import client as mcp_tool
-    from tools.mcp.discovery import _get_connected_server_for_call
-    from tools.mcp.handlers import _render_call_tool_result, _trust_gate_check
-    from tools.mcp.loop import _run_on_mcp_loop
-    from tools.mcp.scope import _resolve_server_key
+    from tools.mcp.handlers import _render_call_tool_result
+    from tools.mcp.manager import _get_connected_server_for_call
+    from tools.mcp.models import _resolve_server_key, get_runtime_store
+    from tools.mcp.policy import _trust_gate_check
+    from tools.mcp.runtime import _run_on_mcp_loop
 
     error = _trust_gate_check(scope.server, verb, [], outgoing)
     if error is not None:
@@ -464,13 +464,14 @@ def _invoke(scope: _Scope, verb: str, outgoing: dict, timeout: float):
     if server is None or getattr(server, "session", None) is None:
         return _sanitize("server unavailable")
     hint_key = _resolve_server_key(scope.server)
+    store = get_runtime_store()
 
     async def _call():
         lock = getattr(server, "_rpc_lock", None)
         if lock is None:
             return "hint_refused"
         async with lock:
-            hints = mcp_tool._tool_read_only_hints.get(hint_key, {})
+            hints = store.tool_read_only_hints.get(hint_key, {})
             if hints.get(verb) is not True:
                 return "hint_refused"
             if verb == "get_user":

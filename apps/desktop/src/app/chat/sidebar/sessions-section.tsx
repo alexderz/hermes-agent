@@ -50,16 +50,8 @@ import { VirtualSessionList } from './virtual-session-list'
 
 export const VIRTUALIZE_THRESHOLD = 25
 
-export interface MessagingSection {
-  sourceId: string
-  label: string
-  sessions: SessionInfo[]
-  total: number
-  hasMore: boolean
-}
-
 interface SidebarSectionHeaderProps {
-  label: string
+  label?: string
   open: boolean
   onToggle: () => void
   action?: React.ReactNode
@@ -80,6 +72,10 @@ function SidebarSectionHeader({
   icon,
   collapsible = true
 }: SidebarSectionHeaderProps) {
+  if (label === undefined) {
+    return null
+  }
+
   const labelBody = (
     <>
       {icon}
@@ -117,17 +113,17 @@ function SidebarSectionHeader({
 }
 
 interface SidebarSessionsSectionProps {
-  label: string
+  label?: string
   open: boolean
   onToggle: () => void
   sessions: SessionInfo[]
   activeSessionId: null | string
   onResumeSession: (sessionId: string, session?: SessionInfo) => void
-  onDeleteSession: (sessionId: string) => void
+  onDeleteSession: (sessionId: string, session?: SessionInfo) => void
   /** `session` is the clicked row: its `archived` flag is what the menu
    *  showed, so it decides Archive vs Unarchive. */
   onArchiveSession: (sessionId: string, session?: SessionInfo) => void
-  onBranchSession?: (sessionId: string, profile?: string) => void
+  onBranchSession?: (sessionId: string, profile?: string, session?: SessionInfo) => void
   onTogglePin: (sessionId: string) => void
   onToggleUnread: (sessionId: string) => void
   onNewSessionInWorkspace?: (path: null | string, owner?: AgentProfileRoute) => void
@@ -161,6 +157,7 @@ interface SidebarSessionsSectionProps {
   // The entered project's flattened content: main-checkout sessions render
   // directly (no redundant repo/branch header); only linked worktrees nest.
   projectContent?: SidebarProjectTree
+  projectContentPaging?: { hasMore: boolean; loadingMore: boolean; loadOlder: () => void }
   // Live git lanes (`git worktree list`) for repos in the entered project —
   // a VISUAL enhancer only (empty lanes), never session membership.
   projectRepoWorktrees?: Record<string, HermesGitWorktree[]>
@@ -207,8 +204,6 @@ interface SidebarSessionsSectionProps {
   // grouping is active — the flat recents list opts in; dense tree surfaces
   // (pinned, projects, messaging) keep the one-line row.
   card?: boolean
-  /** Optional outer sidebar scroll container shared with virtualized flat lists. */
-  scrollElement?: HTMLElement | null
 }
 
 export function SidebarSessionsSection({
@@ -240,6 +235,7 @@ export function SidebarSessionsSection({
   projectsLoading = false,
   onEnterProject,
   projectContent,
+  projectContentPaging,
   projectRepoWorktrees,
   liveSessions,
   removedSessionIds,
@@ -256,8 +252,7 @@ export function SidebarSessionsSection({
   showProfileTags = false,
   grouping = 'none',
   preserveOrder = pinned,
-  card = false,
-  scrollElement
+  card = false
 }: SidebarSessionsSectionProps) {
   const { t } = useI18n()
   const showAllSessions = useStore($sidebarShowAllSessions)
@@ -301,8 +296,8 @@ export function SidebarSessionsSection({
         isPinned: pinned,
         isSelected: session.id === activeSessionId,
         onArchive: () => onArchiveSession(session.id, session),
-        onBranch: onBranchSession ? () => onBranchSession(session.id, session.profile) : undefined,
-        onDelete: () => onDeleteSession(session.id),
+        onBranch: onBranchSession ? () => onBranchSession(session.id, session.profile, session) : undefined,
+        onDelete: () => onDeleteSession(session.id, session),
         onPin: () => onTogglePin(sessionPinId(session)),
         onToggleUnread: () => onToggleUnread(session.id),
         onResume: () => onResumeSession(session.id, session),
@@ -507,9 +502,7 @@ export function SidebarSessionsSection({
   if (showProjectsSkeleton) {
     inner = <SidebarSessionSkeletons />
   } else if (projectContent) {
-    // Entered a project: the back row is always present, then either the
-    // (overlay-aware) content or a clean empty state — never a bare spinner or a
-    // blank pane while lanes hydrate.
+    // Entered a project: back row + overlay-aware content or empty state.
     inner = (
       <>
         {projectBackRow}
@@ -518,14 +511,13 @@ export function SidebarSessionsSection({
             liveSessions={liveSessions}
             onNewSession={onNewSessionInWorkspace}
             onNewSessionSplit={onNewSessionSplit}
+            paging={projectContentPaging}
             project={projectContent}
             removedSessionIds={removedSessionIds}
             renderRows={renderRowsDated}
             repoWorktrees={projectRepoWorktrees}
           />
-        ) : (
-          emptyState
-        )}
+        ) : emptyState}
       </>
     )
   } else if (showEmptyState) {
@@ -602,7 +594,7 @@ export function SidebarSessionsSection({
       <VirtualSessionList
         activeSessionId={activeSessionId}
         card={card}
-        className={scrollElement === undefined ? contentClassName : undefined}
+        className={contentClassName}
         dividerAction={dividerAction}
         dividerToggle={dividerToggle}
         onArchiveSession={onArchiveSession}
@@ -613,7 +605,6 @@ export function SidebarSessionsSection({
         onToggleUnread={onToggleUnread}
         pinned={pinned}
         rows={visibleRows}
-        scrollElement={scrollElement}
         showProfileTags={showProfileTags}
         sortable={sessionsDraggable}
       />

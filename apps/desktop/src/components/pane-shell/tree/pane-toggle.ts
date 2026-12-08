@@ -1,6 +1,6 @@
 import { findGroupOfPane } from './model'
-import { $narrowViewport, requestNarrowToggle } from './narrow-reveal'
-import { $layoutTree, adoptContributedPanes, togglePaneVisible, undismissTreePanes } from './store'
+import { requestNarrowToggle } from './narrow-reveal'
+import { $layoutTree, $narrowViewport, adoptContributedPanes, togglePaneVisible, undismissTreePanes } from './store'
 
 /**
  * Explicit user toggle for a contributed pane: on narrow viewports flip the
@@ -19,7 +19,7 @@ export function toggleTreePane(paneId: string): void {
 
     const settledTree = $layoutTree.get()
 
-    requestNarrowToggle(Boolean(settledTree && findGroupOfPane(settledTree, paneId)), paneId)
+    requestNarrowToggle(Boolean(settledTree && findGroupOfPane(settledTree, paneId)), paneId, true)
 
     return
   }

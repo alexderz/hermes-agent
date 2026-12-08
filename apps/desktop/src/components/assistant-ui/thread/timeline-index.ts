@@ -29,8 +29,8 @@ export const cachedTimelineIndex = (key: string) => cache.get(key)
  * One bounded metadata page per request; never fetch tool or assistant bodies.
  * A complete index is final only up to the turns that existed when it was
  * read: `beyondRowId` names a prompt the caller has seen (the live tail's
- * newest, a jump anchor). A newer anchor refreshes the latest page with no
- * cursor. `before_row_id` walks at or older than the cached minimum.
+ * newest, a jump anchor), and a complete index that does not reach it pages
+ * forward from its own cursor instead of answering from the cache.
  */
 export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?: number): Promise<TimelineIndex> {
   const key = timelineIndexKey(id, scope)
@@ -59,26 +59,14 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
     ...sessionReadOwnerPin(id, scope)
   }
 
-  const query = new URLSearchParams({ limit: '500', order: 'latest' })
+  const query = new URLSearchParams({ limit: '500' })
 
   if (route.profile) {
     query.set('profile', route.profile)
   }
 
-  const cachedMax = previous?.entries.reduce((max, entry) => Math.max(max, entry.rowId ?? 0), 0) ?? 0
-  const cachedMin = previous?.entries.reduce(
-    (min, entry) => (entry.rowId !== undefined ? Math.min(min, entry.rowId) : min),
-    Number.POSITIVE_INFINITY
-  ) ?? Number.POSITIVE_INFINITY
-  const refreshHead = Boolean(previous && beyondRowId !== undefined && beyondRowId > cachedMax)
-  const walkOlder = Boolean(
-    previous?.cursor !== undefined &&
-    !refreshHead &&
-    (beyondRowId === undefined ? !previous.complete : beyondRowId <= cachedMin)
-  )
-
-  if (walkOlder && previous?.cursor !== undefined) {
-    query.set('before_row_id', String(previous.cursor))
+  if (previous?.cursor !== undefined) {
+    query.set('after_row_id', String(previous.cursor))
   }
 
   const request = hermesApi<TimelinePage>({
@@ -93,12 +81,10 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
         merged.set(entry.row_id, { id: `history:${entry.row_id}`, rowId: entry.row_id, preview: entry.preview })
       }
 
-      const overlap = Boolean(previous?.entries.some(entry => page.entries.some(hit => hit.row_id === entry.rowId)))
-      const keptHead = refreshHead && Boolean(previous?.complete) && overlap
       const value = {
-        entries: [...merged.values()].sort((a, b) => (a.rowId ?? 0) - (b.rowId ?? 0)),
-        complete: keptHead || !page.pagination.has_more,
-        cursor: keptHead ? previous?.cursor : (page.pagination.next_cursor ?? previous?.cursor),
+        entries: [...merged.values()],
+        complete: !page.pagination.has_more,
+        cursor: page.pagination.next_cursor ?? previous?.cursor,
         expires: Date.now() + TTL
       }
 
@@ -118,8 +104,18 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
   return request
 }
 
-/** Marks are chronological, so the greatest id below the anchor is its predecessor. */
+/**
+ * The mark before the anchor, in the index's own order: compaction leaves row ids out of display
+ * order (a protected head copied into a newer segment sorts above older middle prompts). An anchor
+ * the loaded marks don't list yet falls back to the greatest smaller id.
+ */
 function promptBefore(entries: readonly TimelineEntry[], rowId: number): number | null {
+  const at = entries.findIndex(entry => entry.rowId === rowId)
+
+  if (at >= 0) {
+    return entries.slice(0, at).findLast(entry => entry.rowId !== undefined)?.rowId ?? null
+  }
+
   let previous: number | null = null
 
   for (const entry of entries) {
@@ -134,6 +130,48 @@ function promptBefore(entries: readonly TimelineEntry[], rowId: number): number 
 /** Whether the loaded marks reach the anchor, i.e. `promptBefore` is its neighbour. */
 const marksReach = (entries: readonly TimelineEntry[], rowId: number) =>
   entries.some(entry => entry.rowId !== undefined && entry.rowId >= rowId)
+
+export interface WindowMarks {
+  /** The last of the window's user rows that the index lists as a prompt. */
+  last: number | null
+  /** The mark after `last`, in the index's own order. */
+  next: number | null
+  /** Whether the index had loaded every mark when it answered. */
+  complete: boolean
+}
+
+/**
+ * The prompt marks a history window ends on, for paging past it. `rowIds` are
+ * the window's user rows, oldest first. Only a row the index lists can anchor
+ * an around-read (a background notice renders as a user row but is not a
+ * prompt), and the next mark is taken in the index's order, not by comparing
+ * ids, which compaction leaves out of display order.
+ */
+export async function windowMarks(id: string, scope: ProfileScope, rowIds: readonly number[]): Promise<WindowMarks> {
+  const held = new Set(rowIds)
+  let marks: WindowMarks = { last: null, next: null, complete: false }
+  let known = -1
+
+  for (let page = 0; page < MAX_INDEX_PAGES_PER_LOOKUP && held.size > 0; page++) {
+    const index = await fetchTimelineIndex(id, scope, Math.max(...held) + 1)
+    const at = index.entries.findLastIndex(entry => entry.rowId !== undefined && held.has(entry.rowId))
+
+    marks = {
+      last: at < 0 ? null : (index.entries[at].rowId ?? null),
+      next: at < 0 ? null : (index.entries[at + 1]?.rowId ?? null),
+      complete: index.complete
+    }
+
+    // A complete index that gained nothing has no more marks to load.
+    if (marks.next !== null || (index.complete && index.entries.length === known)) {
+      return marks
+    }
+
+    known = index.entries.length
+  }
+
+  return marks
+}
 
 /**
  * The prompt mark immediately before `rowId` on the shared timeline range — the
@@ -160,12 +198,9 @@ export async function previousPromptRowId(
 
     previous = promptBefore(index.entries, rowId)
 
-    // Newest-first pages load high ids first. A mark at or above the anchor is
-    // not enough: the predecessor may still be on an older page. Stop only when
-    // that neighbour is loaded, or the index is complete.
-    const coversAnchor = marksReach(index.entries, rowId)
-
-    if ((coversAnchor && previous !== null) || index.complete || (index.complete && index.entries.length === known)) {
+    // A complete index that gained nothing cannot name the anchor (an unpersisted
+    // or non-prompt row); stop rather than re-read the tail page.
+    if (previous === null || marksReach(index.entries, rowId) || (index.complete && index.entries.length === known)) {
       return previous
     }
 

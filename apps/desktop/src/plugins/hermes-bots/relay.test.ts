@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * The cross-connection bot relay — the Desktop-as-router loops that let a bot
  * on one gateway reach a bot on another (Aug 2026 ruling: connections ARE the
@@ -154,7 +155,7 @@ const PLUGIN_DECISIONS_KEY = 'hermes.desktop.pluginDecisions.v2'
 beforeEach(() => {
   vi.useFakeTimers()
   vi.clearAllMocks()
-  window.localStorage.setItem(PLUGIN_DECISIONS_KEY, JSON.stringify({ 'hermes-bots': true }))
+  window.localStorage.removeItem(PLUGIN_DECISIONS_KEY)
   hostMock.onEvent = vi.fn(() => vi.fn())
   hostMock.profileRoutes = vi.fn(async () => [route('a'), route('b')])
   hostMock.requestProfile = vi.fn(async () => ({}))
@@ -344,40 +345,6 @@ describe('the 30s drain does not open a gateway socket with nothing to deliver (
     await pushAndSettle(1, { connectionId: 'a' })
 
     expect(calls.filter(call => call.method === 'bot_relay.outbox.drain').map(call => call.connectionId)).toEqual(['a'])
-
-    stopBotRelay()
-  })
-
-  it('does not dial when Bot Mode is absent from pluginDecisions (default-off), and runs once explicitly enabled', async () => {
-    window.localStorage.removeItem(PLUGIN_DECISIONS_KEY)
-
-    const calls = respondWith(call => {
-      if (call.method === 'profiles.list') {
-        return { profiles: [{ name: call.connectionId === 'a' ? 'default' : 'ops' }] }
-      }
-
-      if (call.method === 'bot_relay.outbox.drain') {
-        return { envelopes: [] }
-      }
-
-      return {}
-    })
-
-    const { startBotRelay, stopBotRelay } = await loadRelay()
-
-    startBotRelay()
-    await vi.advanceTimersByTimeAsync(0)
-    await pushAndSettle(1, { connectionId: 'a' })
-    await vi.advanceTimersByTimeAsync(RELAY_DRAIN_INTERVAL_MS)
-
-    expect(calls).toHaveLength(0)
-
-    window.localStorage.setItem(PLUGIN_DECISIONS_KEY, JSON.stringify({ 'hermes-bots': true }))
-    await pushAndSettle(1, { connectionId: 'a' })
-    await vi.advanceTimersByTimeAsync(60_000)
-
-    expect(calls.filter(call => call.method === 'bot_relay.outbox.drain').map(call => call.connectionId)).toEqual(['a'])
-    expect(calls.filter(call => call.method === 'bot_relay.roster.sync')).toHaveLength(2)
 
     stopBotRelay()
   })
@@ -1410,5 +1377,51 @@ describe('the drain loop does not let one delivery hold every other gateway’s 
     ])
 
     stopBotRelay()
+  })
+
+  it('does not start the cross-connection relay inside a relayed browser pop-out window', async () => {
+    document.documentElement.dataset.hermesDesktopHost = 'browser'
+    window.history.replaceState(null, '', '/?win=secondary&connectionId=mini&profile=default#/m1')
+    hostMock.profileRoutes = vi.fn(async () => [
+      { connectionId: 'local', profile: 'default' },
+      { connectionId: 'mini', profile: 'default' }
+    ])
+    hostMock.requestProfile = vi.fn(async () => ({}))
+
+    try {
+      const { startBotRelay, stopBotRelay } = await loadRelay()
+      startBotRelay()
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      expect(hostMock.profileRoutes).not.toHaveBeenCalled()
+      expect(hostMock.requestProfile).not.toHaveBeenCalled()
+      expect(hostMock.onEvent).not.toHaveBeenCalled()
+      stopBotRelay()
+    } finally {
+      delete document.documentElement.dataset.hermesDesktopHost
+      window.history.replaceState(null, '', '/#/')
+    }
+  })
+
+  it('keeps the cross-connection relay running in native Electron secondary session windows', async () => {
+    delete document.documentElement.dataset.hermesDesktopHost
+    window.history.replaceState(null, '', '/?win=secondary&connectionId=mini&profile=default#/m1')
+    hostMock.profileRoutes = vi.fn(async () => [
+      { connectionId: 'local', profile: 'default' },
+      { connectionId: 'mini', profile: 'default' }
+    ])
+    hostMock.requestProfile = vi.fn(async () => ({}))
+
+    try {
+      const { startBotRelay, stopBotRelay } = await loadRelay()
+      startBotRelay()
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      expect(hostMock.profileRoutes).toHaveBeenCalled()
+      expect(hostMock.onEvent).toHaveBeenCalledWith('bot_relay.outbox.pending', expect.any(Function))
+      stopBotRelay()
+    } finally {
+      window.history.replaceState(null, '', '/#/')
+    }
   })
 })

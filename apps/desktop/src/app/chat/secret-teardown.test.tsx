@@ -76,8 +76,15 @@ async function action(kind: string) {
     return
   }
 
+  // Listed SessionInfo rows carry the backend profile directly (`targetProfile ?? profile`);
+  // align the hints for this owner-scoped deletion path so `sameSessionOwner` recognizes it.
+  const closeOwner = { connectionId: ownerA.connectionId, profile: ownerA.targetProfile }
+  _resetSessionOwnerHintsForTests({ storage: true })
+  setSessionOwnerHint('stored', closeOwner)
+  setSessionOwnerHint(RUNTIME_SESSION_ID, closeOwner)
+
   const row: SessionInfo = {
-    id: 'stored', connection_id: ownerA.connectionId, profile: ownerA.profile, title: 'Fixture', is_active: true,
+    id: 'stored', connection_id: closeOwner.connectionId, profile: closeOwner.profile, title: 'Fixture', is_active: true,
     ended_at: null, input_tokens: 0, output_tokens: 0, last_active: 1, message_count: 1, model: null,
     preview: null, source: 'desktop', started_at: 1, tool_call_count: 0
   }

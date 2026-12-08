@@ -49,13 +49,11 @@ import { runImportProfileFlow } from '@/store/profile-share'
 
 import { CreateProfileDialog } from '../../profiles/create-profile-dialog'
 import { PROFILES_ROUTE } from '../../routes'
-import { openNewSessionInProfile, resolveCrossProfileRoute } from '../draft-profile-state'
 
 import { FleetGatewayMenuGroup } from './fleet-gateway-menu-group'
 import { buildRestGroups, type FleetAgent, fleetRouteKey } from './fleet-rail'
 import { useLocalDeviceSwitch } from './local-device-switch'
 import { ProfileLaunchContextMenu } from './profile-launch-menu'
-import { ProfileNewSessionButton } from './profile-new-session-button'
 import { ProfileRowGlyph, UnservedProfileNote, useUnservedProfiles } from './unserved-profiles'
 import { useFleetRoster } from './use-fleet-roster'
 import { useProfilePrewarm } from './use-profile-prewarm'
@@ -84,9 +82,8 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
   const activeConnectionId = useStore($activeConnectionId)
   const roster = useStore($fleetRoster)
   const [createOpen, setCreateOpen] = useState(false)
-  const [menuOpen, setMenuOpen] = useState(false)
   const [pendingRoute, setPendingRoute] = useState<null | string>(null)
-  const { dialog: localDeviceDialog, request: requestLocalDevice } = useLocalDeviceSwitch()
+  const { request: requestLocalDevice } = useLocalDeviceSwitch()
 
   useFleetRoster(multipleConnections)
   const unserved = useUnservedProfiles(profiles)
@@ -101,7 +98,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
   const createRequest = useStore($profileCreateRequest)
   const lastCreateRef = useRef(createRequest)
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (createRequest === lastCreateRef.current) {
       return
@@ -176,11 +173,6 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
     })
   }
 
-  const startNewSession = (name: string) => {
-    setMenuOpen(false)
-    void openNewSessionInProfile(name, resolveCrossProfileRoute(name, activeConnectionId))
-  }
-
   const triggerLabel = showAll ? p.allProfiles : active ? profileLabel(active) : p.title
 
   return (
@@ -191,7 +183,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
       data-slot="profile-switcher"
       role="group"
     >
-      <DropdownMenu onOpenChange={setMenuOpen} open={menuOpen}>
+      <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
             aria-label={`${p.title}: ${triggerLabel}`}
@@ -233,7 +225,6 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
                 label={profileLabel(profile)}
                 launchMenu={browserHost}
                 name={profile.name}
-                onNewSession={startNewSession}
                 unserved={unserved.has(normalizeProfileKey(profile.name))}
               />
             ))}
@@ -295,7 +286,6 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
         open={createOpen}
         profiles={profiles}
       />
-      {localDeviceDialog}
     </div>
   )
 }
@@ -308,41 +298,28 @@ interface ProfileItemProps {
   /** Wrap the row in the rail's right-click launch menu (the Webapp's picker). */
   launchMenu: boolean
   name: string
-  onNewSession: (name: string) => void
   /** Listed by its gateway but not served (the Webapp): shown, never picked, since the pick is refused. */
   unserved: boolean
 }
 
-function ProfileItem({
-  color,
-  connectionId,
-  isDefault,
-  label,
-  launchMenu,
-  name,
-  onNewSession,
-  unserved
-}: ProfileItemProps) {
+function ProfileItem({ color, connectionId, isDefault, label, launchMenu, name, unserved }: ProfileItemProps) {
   const { cancelPrewarm, notePointerMove, startPrewarm } = useProfilePrewarm(name, prewarmProfilePick)
 
   const row = (
-    <div className="flex min-w-0 items-center gap-0.5">
-      <DropdownMenuRadioItem
-        className="min-w-0 flex-1"
-        disabled={unserved}
-        onPointerEnter={startPrewarm}
-        onPointerLeave={cancelPrewarm}
-        onPointerMove={notePointerMove}
-        value={name}
-      >
-        <span className="flex min-w-0 items-center gap-1.5">
-          <ProfileRowGlyph color={color} isDefault={isDefault} name={name} unserved={unserved} />
-          <span className="truncate">{label}</span>
-        </span>
-        {unserved && <UnservedProfileNote />}
-      </DropdownMenuRadioItem>
-      {!unserved && <ProfileNewSessionButton label={label} onNewSession={() => onNewSession(name)} />}
-    </div>
+    <DropdownMenuRadioItem
+      className="min-w-0"
+      disabled={unserved}
+      onPointerEnter={startPrewarm}
+      onPointerLeave={cancelPrewarm}
+      onPointerMove={notePointerMove}
+      value={name}
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <ProfileRowGlyph color={color} isDefault={isDefault} name={name} unserved={unserved} />
+        <span className="truncate">{label}</span>
+      </span>
+      {unserved && <UnservedProfileNote />}
+    </DropdownMenuRadioItem>
   )
 
   return launchMenu ? (

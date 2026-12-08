@@ -1,7 +1,6 @@
 import { LOCAL_CONNECTION_ID, registryBackendScopeKey } from '@hermes/shared'
 import { atom, batch, computed } from 'nanostores'
 
-import { clearDraftModelOverride } from '@/app/chat/draft-profile-state'
 import type { HermesConnection } from '@/global'
 import { getProfiles, hermesApi, setApiRequestProfile, STARTUP_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { hostHas } from '@/lib/host-capabilities'
@@ -20,6 +19,7 @@ import {
 } from '@/lib/storage'
 import { withTimeout } from '@/lib/with-timeout'
 import { registryConnectionKind } from '@/store/connection-registry-state'
+import { beginProfilePick } from '@/store/default-profile'
 import {
   $gateway,
   activeGatewayConnectionId,
@@ -33,6 +33,7 @@ import { notifyError } from '@/store/notifications'
 import { notifyRemoteOverrideAuthFailure } from '@/store/profile-remote-override'
 import { dismissProfileSwitchFailure, invalidateProfileSwitch, trackProfileSwitch } from '@/store/profile-switch-state'
 import { exitProjectScope } from '@/store/project-scope'
+import { refreshServedAgent } from '@/store/served-agent-refresh'
 import {
   $connection,
   $selectedStoredSessionId,
@@ -44,6 +45,8 @@ import type { SessionOwnerRoute } from '@/store/session-request-router'
 import { reloadOpenStarmapGraph, resetStarmapGraph } from '@/store/starmap'
 import type { ProfileInfo } from '@/types/hermes'
 
+import { $sessionListSpansProfiles } from './shell-policy'
+
 // Canonical key for a profile: trimmed, empty → "default". Used everywhere we
 // compare a session's owning profile against the live gateway's profile.
 export function normalizeProfileKey(name: string | null | undefined): string {
@@ -52,11 +55,23 @@ export function normalizeProfileKey(name: string | null | undefined): string {
   return value || 'default'
 }
 
+/** What the canonical `default` profile is called in the UI. The id itself
+ *  stays `default` everywhere (RPC, storage, keys). */
+export const DEFAULT_AGENT_DISPLAY_NAME = 'Hermes'
+
+/** Presentation-only name for an agent/profile: the default profile reads as
+ *  `Hermes`, every other name is returned untouched (including whitespace —
+ *  callers that care trim first). Never use the result as an identity. */
+export function defaultAgentDisplayName(name: string): string {
+  return name.trim().toLowerCase() === 'default' ? DEFAULT_AGENT_DISPLAY_NAME : name
+}
+
 // Presentation-only label: the display_name from profile.yaml when set (e.g. a
-// renamed default profile), else the canonical name. Never used for
-// comparison or routing — canonical `name` remains the identity everywhere.
+// renamed default profile), else the canonical name — with the untouched
+// default profile reading as "Hermes". Never used for comparison or routing —
+// canonical `name` remains the identity everywhere.
 export function profileLabel(profile: Pick<ProfileInfo, 'display_name' | 'name'>): string {
-  return (profile.display_name ?? '').trim() || profile.name
+  return (profile.display_name ?? '').trim() || defaultAgentDisplayName(profile.name)
 }
 
 // The profile the running local backend is actually scoped to (mirrors
@@ -342,12 +357,6 @@ export const $newChatRoute = atom<AgentProfileRoute | null>(null)
 // profile pick on the explicit `local` source — see profilePickConnectionId).
 export const $newChatConnectionId = atom<null | string>(null)
 
-// True when the primary blank draft was explicitly retargeted to a profile
-// without swapping the active foreground gateway (e.g. via DraftProfilePill or
-// a profile "+" action), so the eventual session.create preserves open tabs and
-// $showAllProfiles instead of moving $activeGatewayProfile.
-export const $newChatKeepGateway = atom<boolean>(false)
-
 // A saved null default explicitly chooses the legacy profile door even while
 // a remote source is still active. Ordinary profile picks retain their existing
 // source policy; only this pinned intent suppresses the ambient fallback.
@@ -362,51 +371,17 @@ export function currentNewChatIntent(): number {
   return newChatIntentRevision
 }
 
-function revokeNewChatIntentOnly(): void {
-  newChatIntentRevision += 1
-  $newChatKeepGateway.set(false)
-  invalidateProfileSwitch()
-}
-
-/** Clear an in-place cross-profile primary draft target (`$newChatKeepGateway`)
- *  so its profile/route/model override never leaks past a send, session switch,
- *  or plain "New session" action. No-op for ordinary gateway-activating pins. */
-export function clearKeepGatewayDraftTarget(): void {
-  if (!$newChatKeepGateway.get()) {
-    return
-  }
-
-  newChatIntentRevision += 1
-  $newChatKeepGateway.set(false)
-  $newChatProfile.set(null)
-  $newChatRoute.set(null)
-  $newChatConnectionId.set(null)
-  legacyNewChatProfile = null
-  clearDraftModelOverride()
-}
-
-/** Clear any pending per-profile new-chat pin (both keep-gateway and legacy
- *  profile/route pins) so plain "New session" / ⌘N lands on the active gateway. */
-export function resetNewChatTarget(): void {
-  clearKeepGatewayDraftTarget()
-  $newChatProfile.set(null)
-  $newChatRoute.set(null)
-  $newChatConnectionId.set(null)
-  legacyNewChatProfile = null
-  clearDraftModelOverride()
-}
-
-/** Revoke delayed draft work and drop any keep-gateway primary draft target. */
+/** Revoke delayed draft work without changing the draft's captured destination. */
 export function invalidateNewChatIntent(): void {
-  clearKeepGatewayDraftTarget()
-  revokeNewChatIntentOnly()
+  newChatIntentRevision += 1
+  invalidateProfileSwitch()
 }
 
 /** Capture the registry source a new-chat profile intent lands on — by
  *  default the active one; callers that dial a different door (a profile
  *  pick, see profilePickConnectionId) pass the source that door uses. */
 export function captureNewChatSource(connectionId: null | string = activeGatewayConnectionId()): void {
-  revokeNewChatIntentOnly()
+  invalidateNewChatIntent()
   legacyNewChatProfile = null
   $newChatConnectionId.set(connectionId)
 }
@@ -514,19 +489,44 @@ export function resolveActiveSourceOwnerRoute(profile: string): AgentProfileRout
 // currently-open session (store/projects). The chat controller subscribes and
 // resets to the intro draft, so we never strand the user in an orphaned view.
 export const $freshSessionRequest = atom(0)
+export const $freshSessionRequestOptions = atom<{ preserveRoute?: boolean }>({})
 
-export function requestFreshSession(): void {
+export function requestFreshSession(options: { preserveRoute?: boolean } = {}): void {
   invalidateNewChatIntent()
+  $freshSessionRequestOptions.set(options)
   $freshSessionRequest.set($freshSessionRequest.get() + 1)
 }
 
-// Opening a stored conversation also leaves the failed draft's retry and any
-// keep-gateway primary draft target behind.
+// The last request the chat controller served: it reset to the fresh draft,
+// which also drops ordinary notices.
+const $freshSessionServed = atom(0)
+
+export function markFreshSessionServed(request: number): void {
+  $freshSessionServed.set(Math.max($freshSessionServed.get(), request))
+}
+
+/** Resolves once the chat controller has served fresh-draft `request` (the
+ *  latest by default), so a notice shown after it is not wiped by the reset. */
+export function freshSessionServed(request = $freshSessionRequest.get()): Promise<void> {
+  if ($freshSessionServed.get() >= request) {
+    return Promise.resolve()
+  }
+
+  return new Promise(resolve => {
+    const stop = $freshSessionServed.listen(served => {
+      if (served >= request) {
+        stop()
+        resolve()
+      }
+    })
+  })
+}
+
+// Opening a stored conversation also leaves the failed draft's retry behind.
 // Selection can be an automatic launch resume, not a new draft intent.
 $selectedStoredSessionId.listen(storedId => {
   if (storedId) {
     invalidateProfileSwitch()
-    clearKeepGatewayDraftTarget()
   }
 })
 
@@ -787,7 +787,7 @@ export async function ensureGatewayProfile(
     // created a moment ago: bring it up to date before either lookup below, so
     // the descriptor and the shared-primary route both see the new profile on
     // the tab's socket. No-op elsewhere, and for a profile the set already has.
-    await window.hermesDesktop?.refreshServedProfile?.(target).catch(() => undefined)
+    await refreshServedAgent(null, target)
 
     // ensureGatewayForProfile opens (or reuses) the target's socket and points
     // the active gateway at it — without closing the profile you came from.
@@ -988,6 +988,13 @@ export async function ensureGatewayAgent(
       return
     }
 
+    // Picked as an agent: an agent created a moment ago is not refused on the set from before.
+    await refreshServedAgent(connection, target)
+
+    if (signal?.aborted) {
+      return
+    }
+
     if (beforeActivate && !beforeActivate()) {
       return
     }
@@ -1077,6 +1084,11 @@ export const $profileScope = computed([$showAllProfiles, $activeGatewayProfile],
   showAll ? ALL_PROFILES : normalizeProfileKey(gateway)
 )
 
+// Browsing every agent must not change the owner of project or settings operations.
+export const $sessionListProfileScope = computed([$profileScope, $sessionListSpansProfiles], (scope, spans) =>
+  spans ? ALL_PROFILES : scope
+)
+
 // Switch the active context to `name`: leave "All profiles" mode, point new
 // chats at it, and swap the single live gateway onto its backend (which moves
 // $activeGatewayProfile → name, so $profileScope follows).
@@ -1086,6 +1098,9 @@ export function selectProfile(name: string): void {
   // fresh; re-tapping the profile you're already in leaves your session be.
   const switching = $showAllProfiles.get() || target !== normalizeProfileKey($activeGatewayProfile.get())
   $showAllProfiles.set(false)
+  // Until this switch lands the window has not moved, so New session keeps the
+  // default meanwhile (and after a failure) instead of the profile it may never reach.
+  const commitPick = beginProfilePick()
   $newChatProfile.set(target)
   $newChatRoute.set(null)
   // Clearing the agent route must NOT discard the registry identity: the pick
@@ -1113,6 +1128,9 @@ export function selectProfile(name: string): void {
   const shouldRememberStartupProfile = remembersProfilePick(target)
 
   runRailSwitch(target, `Failed to switch to profile "${target}"`, async () => {
+    // The switch landed: the window now works in `target`.
+    commitPick()
+
     if (await shouldRememberStartupProfile) {
       await window.hermesDesktop?.profile?.remember(target)
     }
@@ -1217,11 +1235,13 @@ export function pinNewChatProfile(name: string): string {
 // is in. Points new chats at the profile and opens its backend so the next
 // message lands in the right place.
 export function newSessionInProfile(name: string): void {
+  // The pick counts once the profile opened (a Retry that lands included).
+  const commitPick = beginProfilePick()
   const target = pinNewChatProfile(name)
   leaveForeignProjectScope(target)
   requestFreshSession()
   // #81094: surface the failed dial instead of failing silently.
-  runRailSwitch(target, `Failed to open profile "${target}"`)
+  runRailSwitch(target, `Failed to open profile "${target}"`, async () => commitPick())
 }
 
 /** Pin the next new chat to an exact registry agent; session.create reads this route. */
@@ -1244,32 +1264,21 @@ export function pinNewChatRoute(route: AgentProfileRoute): AgentProfileRoute {
   return captured
 }
 
-/** Retarget the primary blank draft to `profile`/`route` WITHOUT activating or
- *  swapping the foreground gateway, clearing `$showAllProfiles`, or wiping
- *  open tabs. Typed composer text is untouched. */
-export function pinNewChatDraftTarget(profile: string, route: AgentProfileRoute | null): void {
-  const target = normalizeProfileKey(profile)
-
-  if (route) {
-    pinNewChatRoute(route)
-  } else {
-    pinLegacyNewChatProfile(target)
-  }
-
-  $newChatKeepGateway.set(true)
-}
-
 /** Start a draft owned by a specific registry agent. Foreground activation is
  * only a presentation step; the route stays attached to the draft for the
  * eventual session.create request. */
 export function newSessionInAgent(route: AgentProfileRoute): void {
+  // The pick counts once the agent's backend opened.
+  const commitPick = beginProfilePick()
   const captured = pinNewChatRoute(route)
   leaveForeignProjectScope(captured.profile, captured.connectionId)
   requestFreshSession()
   // #81094: surface the failed dial instead of failing silently.
-  void ensureGatewayAgent(captured.connectionId, captured.profile).catch((error: unknown) => {
-    notifyError(error, `Failed to open profile "${captured.profile}"`)
-  })
+  void ensureGatewayAgent(captured.connectionId, captured.profile, { rejectIfNotActivated: true })
+    .then(commitPick)
+    .catch((error: unknown) => {
+      notifyError(error, `Failed to open profile "${captured.profile}"`)
+    })
 }
 
 export function setShowAllProfiles(value: boolean): void {

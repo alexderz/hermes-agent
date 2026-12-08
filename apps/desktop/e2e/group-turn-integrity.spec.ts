@@ -4,7 +4,7 @@ import path from 'node:path'
 import { writeEnvFile } from '../../../tests-js/scripts/mock-provider-config'
 import { MOCK_REPLY } from '../../../tests-js/scripts/mock-server'
 
-import { enableBotsPlugin, type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
+import { type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
 import { expect, test } from './test'
 
 const SHOTS = path.join(os.tmpdir(), 'botmode-campaign')
@@ -108,7 +108,6 @@ test.beforeEach(async () => {
   // member turn is refused ("No API key for custom provider 'Mock'").
   writeEnvFile(fixture.sandbox.hermesHome, 'e2e-mock-key', fixture.mockUrl)
   await waitForAppReady(fixture, 120_000)
-  await enableBotsPlugin(fixture, 120_000)
 })
 
 test.afterEach(async () => {

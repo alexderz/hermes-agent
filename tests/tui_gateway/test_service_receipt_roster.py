@@ -389,7 +389,7 @@ def test_disk_only_pending_receipt_stays_in_the_roster_without_an_owner(cold_ros
     collide_sid = case["collide_sid"]
     launch_route = case["launch_route"]
     roster = case["roster"]
-    one = {"subagents": 0, "background": 1}
+    one = {"subagents": 0, "background": 1, "tasks": []}
 
     assert os.environ.get("HERMES_SESSION_ID", "") == ""
     for sid in (launch_sid, bot2_sid, failed_sid, lost_sid, collide_sid):

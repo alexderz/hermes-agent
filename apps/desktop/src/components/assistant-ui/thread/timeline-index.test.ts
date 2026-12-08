@@ -47,8 +47,7 @@ describe('timeline metadata index', () => {
     const result = await fetchTimelineIndex('session', 'default')
     expect(result.entries.map(e => e.rowId)).toEqual([1, 2])
     expect(result.complete).toBe(true)
-    expect(api.mock.calls[1][0].path).toContain('before_row_id=1')
-    expect(api.mock.calls[0][0].path).toContain('order=latest')
+    expect(api.mock.calls[1][0].path).toContain('after_row_id=1')
     await fetchTimelineIndex('session', 'default')
     expect(api).toHaveBeenCalledTimes(2)
   })
@@ -104,70 +103,24 @@ describe('timeline metadata index', () => {
     expect(api).toHaveBeenCalledTimes(5)
   })
 
-  it('pages older prompts with order=latest so a session past 500 prompts has no middle gap', async () => {
-    const newest = Array.from({ length: 500 }, (_, index) => ({ row_id: 1355 - index, preview: `Prompt ${1355 - index}` }))
-    const older = Array.from({ length: 500 }, (_, index) => ({ row_id: 855 - index, preview: `Prompt ${855 - index}` }))
-    api
-      .mockResolvedValueOnce({
-        entries: newest,
-        pagination: { next_cursor: 856, has_more: true }
-      })
-      .mockResolvedValueOnce({
-        entries: older,
-        pagination: { next_cursor: 356, has_more: true }
-      })
-    const { fetchTimelineIndex, previousPromptRowId } = await import('./timeline-index')
-    await fetchTimelineIndex('long', 'default')
-    expect(api.mock.calls[0][0].path).toContain('order=latest')
-    expect(api.mock.calls[0][0].path).toContain('limit=500')
-    expect(await previousPromptRowId('long', 'default', 400)).toBe(399)
-    expect(api.mock.calls[1][0].path).toContain('before_row_id=856')
-    const { cachedTimelineIndex, timelineIndexKey } = await import('./timeline-index')
-    const index = cachedTimelineIndex(timelineIndexKey('long', 'default'))
-    expect(index?.entries.some(entry => entry.rowId === 1355)).toBe(true)
-    expect(index?.entries.some(entry => entry.rowId === 400)).toBe(true)
-    expect(index?.entries.at(-1)?.rowId).toBe(1355)
-  })
+  it('names the predecessor in index order when compaction leaves row ids out of display order', async () => {
+    // A rotation copies the protected head (A, B) into the child, so their ids sort above the
+    // parent's middle prompt C, which the lineage timeline lists between B and D.
+    api.mockResolvedValueOnce({
+      entries: [
+        { row_id: 9, preview: 'A' },
+        { row_id: 11, preview: 'B' },
+        { row_id: 5, preview: 'C' },
+        { row_id: 14, preview: 'D' }
+      ],
+      pagination: { next_cursor: null, has_more: false }
+    })
+    const { previousPromptRowId } = await import('./timeline-index')
 
-  it('refreshes the newest page when a live prompt is newer than the cached head', async () => {
-    api
-      .mockResolvedValueOnce({
-        entries: [
-          { row_id: 20, preview: 'Prompt 20' },
-          { row_id: 10, preview: 'Prompt 10' }
-        ],
-        pagination: { next_cursor: 10, has_more: true }
-      })
-      .mockResolvedValueOnce({
-        entries: [
-          { row_id: 30, preview: 'Prompt 30' },
-          { row_id: 20, preview: 'Prompt 20' }
-        ],
-        pagination: { next_cursor: 20, has_more: true }
-      })
-    const { fetchTimelineIndex } = await import('./timeline-index')
-    await fetchTimelineIndex('growing', 'default')
-    const refreshed = await fetchTimelineIndex('growing', 'default', 30)
-    expect(api.mock.calls[1][0].path).toContain('order=latest')
-    expect(api.mock.calls[1][0].path).not.toContain('before_row_id')
-    expect(refreshed.entries.map(entry => entry.rowId)).toEqual([10, 20, 30])
-  })
-
-  it('walks older when the anchor is the oldest cached mark and more prompts remain', async () => {
-    const newest = Array.from({ length: 500 }, (_, index) => ({ row_id: 1355 - index, preview: `Prompt ${1355 - index}` }))
-    api
-      .mockResolvedValueOnce({
-        entries: newest,
-        pagination: { next_cursor: 856, has_more: true }
-      })
-      .mockResolvedValueOnce({
-        entries: [{ row_id: 855, preview: 'Prompt 855' }],
-        pagination: { next_cursor: 855, has_more: true }
-      })
-    const { fetchTimelineIndex, previousPromptRowId } = await import('./timeline-index')
-    await fetchTimelineIndex('edge', 'default')
-    expect(await previousPromptRowId('edge', 'default', 856)).toBe(855)
-    expect(api.mock.calls[1][0].path).toContain('order=latest')
-    expect(api.mock.calls[1][0].path).toContain('before_row_id=856')
+    expect(await previousPromptRowId('rotated', 'default', 11)).toBe(9)
+    expect(await previousPromptRowId('rotated', 'default', 5)).toBe(11)
+    expect(await previousPromptRowId('rotated', 'default', 14)).toBe(5)
+    expect(await previousPromptRowId('rotated', 'default', 9)).toBeNull()
+    expect(api).toHaveBeenCalledTimes(1)
   })
 })
