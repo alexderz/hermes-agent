@@ -38,7 +38,7 @@ import {
   setCurrentReasoningEffortWire,
   setCurrentServiceTier
 } from '@/store/session'
-import { isSessionOwnerRoute, requestForSessionProfile } from '@/store/session-request-router'
+import { isSessionOwnerRoute, requestForSessionProfile, type SessionOwnerScope } from '@/store/session-request-router'
 import { $sessionStates, knownOwnerForSession, sessionTileDelegate } from '@/store/session-states'
 
 import {
@@ -209,46 +209,73 @@ function receiptFromSwitchResult(selection: ModelSelection, result: ModelSwitchR
   }
 }
 
-function resolveModelSwitchDispatch(params: {
+function resolveModelSelectScope(params: {
   cacheOwnerConnectionId: string | undefined
+  cacheProfile: string | undefined
+  liveSessionId: null | string
+  primaryRuntimeId: null | string
+}) {
+  const { cacheOwnerConnectionId, cacheProfile, liveSessionId, primaryRuntimeId } = params
+  const ambientProfile = ($activeGatewayProfile.get() || '').trim() || 'default'
+  const baseProfile = cacheProfile || ambientProfile
+  const isPrimarySession = Boolean(liveSessionId && liveSessionId === primaryRuntimeId)
+  const liveOwner = isPrimarySession ? knownOwnerForSession(liveSessionId) : undefined
+
+  if (isPrimarySession && liveOwner) {
+    if (isSessionOwnerRoute(liveOwner)) {
+      const ownerProfile = (liveOwner.targetProfile || liveOwner.profile || '').trim() || 'default'
+      const crossConnection = Boolean(cacheOwnerConnectionId && liveOwner.connectionId !== cacheOwnerConnectionId)
+
+      if (ownerProfile !== ambientProfile || crossConnection) {
+        return {
+          crossProfileOwner: liveOwner as SessionOwnerScope,
+          effectiveOwnerConnectionId: liveOwner.connectionId,
+          effectiveProfile: ownerProfile,
+          touchesPrimary: false
+        }
+      }
+    } else if (typeof liveOwner === 'string' && liveOwner.trim() && liveOwner.trim() !== ambientProfile) {
+      const ownerProfile = liveOwner.trim()
+
+      return {
+        crossProfileOwner: ownerProfile as SessionOwnerScope,
+        effectiveOwnerConnectionId: undefined,
+        effectiveProfile: ownerProfile,
+        touchesPrimary: false
+      }
+    }
+  }
+
+  return {
+    crossProfileOwner: undefined as SessionOwnerScope,
+    effectiveOwnerConnectionId: cacheOwnerConnectionId,
+    effectiveProfile: baseProfile,
+    touchesPrimary: !liveSessionId || isPrimarySession
+  }
+}
+
+function buildModelSwitchRequest(params: {
+  crossProfileOwner: SessionOwnerScope
   isSessionOnlyPreset: boolean
-  liveGatewayProfile: string
   liveSessionId: string
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
   selection: ModelSelection
   touchesPrimary: boolean
 }) {
-  const { cacheOwnerConnectionId, isSessionOnlyPreset, liveGatewayProfile, liveSessionId, requestGateway, selection } =
-    params
+  const { crossProfileOwner, isSessionOnlyPreset, liveSessionId, requestGateway, selection, touchesPrimary } = params
+  const scope = touchesPrimary && !isSessionOnlyPreset && !crossProfileOwner ? '' : ' --session'
 
-  const liveOwner = !cacheOwnerConnectionId ? knownOwnerForSession(liveSessionId) : undefined
-  const liveOwnerRoute = isSessionOwnerRoute(liveOwner) ? liveOwner : undefined
-  const activeProfile = $activeGatewayProfile.get().trim() || 'default'
-
-  const crossProfileRoute =
-    liveOwnerRoute && (liveOwnerRoute.targetProfile || liveOwnerRoute.profile) !== activeProfile
-      ? liveOwnerRoute
-      : undefined
-
-  const scope = params.touchesPrimary && !isSessionOnlyPreset && !crossProfileRoute ? '' : ' --session'
-
-  return {
-    invalidationConn: crossProfileRoute ? crossProfileRoute.connectionId : cacheOwnerConnectionId,
-    invalidationProfile: crossProfileRoute
-      ? crossProfileRoute.targetProfile || crossProfileRoute.profile
-      : liveGatewayProfile,
-    requestSwitch: (confirmExpensiveModel = false) => {
-      const requestParams = {
-        session_id: liveSessionId,
-        key: 'model',
-        value: `${selection.model} --provider ${selection.provider}${scope}`,
-        ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
-      }
-
-      return crossProfileRoute
-        ? requestForSessionProfile<ModelSwitchResponse>(crossProfileRoute, requestGateway, 'config.set', requestParams)
-        : requestGateway<ModelSwitchResponse>('config.set', requestParams)
+  return (confirmExpensiveModel = false) => {
+    const requestParams = {
+      session_id: liveSessionId,
+      key: 'model',
+      value: `${selection.model} --provider ${selection.provider}${scope}`,
+      ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
     }
+
+    return crossProfileOwner
+      ? requestForSessionProfile<ModelSwitchResponse>(crossProfileOwner, requestGateway, 'config.set', requestParams)
+      : requestGateway<ModelSwitchResponse>('config.set', requestParams)
   }
 }
 
@@ -464,7 +491,14 @@ export function useModelControls({
     async (selection: ModelSelection): Promise<boolean> => {
       const primaryRuntimeId = $activeSessionId.get()
       const liveSessionId = 'sessionId' in selection ? (selection.sessionId ?? null) : primaryRuntimeId
-      const touchesPrimary = !liveSessionId || liveSessionId === primaryRuntimeId
+
+      const { crossProfileOwner, effectiveOwnerConnectionId, effectiveProfile, touchesPrimary } =
+        resolveModelSelectScope({
+          cacheOwnerConnectionId,
+          cacheProfile,
+          liveSessionId,
+          primaryRuntimeId
+        })
 
       const readSnapshot = (): ModelPickSnapshot => {
         // The slice is the rollback baseline, not the composer globals: the pill
@@ -490,7 +524,7 @@ export function useModelControls({
       const before = readSnapshot()
       const baseRevision = liveSessionId ? $sessionStates.get()[liveSessionId]?.revision : undefined
       const composerScope = getComposerSelectionScope()
-      const liveGatewayProfile = cacheProfile || $activeGatewayProfile.get()
+      const liveGatewayProfile = effectiveProfile
 
       const paintSelection = () => {
         if (touchesPrimary) {
@@ -509,7 +543,14 @@ export function useModelControls({
       }
 
       const cacheSelection = (provider: string, model: string) => {
-        updateModelOptionsCache(liveSessionId, provider, model, touchesPrimary && !liveSessionId, liveGatewayProfile)
+        updateModelOptionsCache(
+          liveSessionId,
+          provider,
+          model,
+          touchesPrimary && !liveSessionId,
+          liveGatewayProfile,
+          effectiveOwnerConnectionId
+        )
       }
 
       const restoreSnapshot = (
@@ -549,13 +590,13 @@ export function useModelControls({
       // No live session yet: session.create snapshots the persisted composer pick
       // (not the runtime display) and applies it as that session's override.
       if (!liveSessionId) {
-        bumpModelPickEpoch(modelPickKey('draft', cacheOwnerConnectionId, liveGatewayProfile))
+        bumpModelPickEpoch(modelPickKey('draft', effectiveOwnerConnectionId, liveGatewayProfile))
 
         return true
       }
 
       // Per owner: another owner can hold a session with the same id (imports).
-      const pickKey = modelPickKey(liveSessionId, cacheOwnerConnectionId, liveGatewayProfile)
+      const pickKey = modelPickKey(liveSessionId, effectiveOwnerConnectionId, liveGatewayProfile)
       const pickToken = beginModelPick(pickKey, before, readSnapshot(), baseRevision)
 
       const handleApplied = (token: number, result?: ModelSwitchResponse) => {
@@ -679,10 +720,9 @@ export function useModelControls({
       //    that must never become the persisted global gateway default.
       const isSessionOnlyPreset = (selection.provider || '').toLowerCase() === 'moa'
 
-      const { invalidationConn, invalidationProfile, requestSwitch } = resolveModelSwitchDispatch({
-        cacheOwnerConnectionId,
+      const requestSwitch = buildModelSwitchRequest({
+        crossProfileOwner,
         isSessionOnlyPreset,
-        liveGatewayProfile,
         liveSessionId,
         requestGateway,
         selection,
@@ -699,7 +739,7 @@ export function useModelControls({
         // re-syncs every surface.
         if (!result?.deferred) {
           void queryClient.invalidateQueries({
-            queryKey: modelOptionsQueryKey(invalidationProfile, liveSessionId, invalidationConn)
+            queryKey: modelOptionsQueryKey(liveGatewayProfile, liveSessionId, effectiveOwnerConnectionId)
           })
         } else {
           notify({

@@ -17,7 +17,14 @@ interface ChatBarStateOptions {
   currentProvider: string
   gateway: HermesGateway | null
   gatewayOpen: boolean
-  isolatedDraftModel?: { model: string; pinned: boolean; provider: string } | null
+  isolatedDraftModel?: {
+    effort?: string
+    fast?: boolean
+    model: string
+    pinned: boolean
+    provider: string
+    serviceTier?: string
+  } | null
   modelMenuContent?: React.ReactNode
   modelOptionsOwnerConnectionId?: string
   modelOptionsProfile?: string
@@ -82,7 +89,17 @@ export function useChatBarState({
         model: effectiveModel,
         provider: effectiveProvider,
         canSwitch: gatewayOpen,
-        ...(isolatedDraftModel ? { isolatedDraft: true, pinned: isolatedDraftModel.pinned } : {}),
+        ...(isolatedDraftModel
+          ? {
+              isolatedDraft: true,
+              isolatedDraftOptions: {
+                effort: isolatedDraftModel.effort ?? '',
+                fast: isolatedDraftModel.fast ?? false,
+                serviceTier: isolatedDraftModel.serviceTier ?? ''
+              },
+              pinned: isolatedDraftModel.pinned
+            }
+          : {}),
         loading: !gatewayOpen || (!effectiveModel && !effectiveProvider),
         modelMenuContent,
         quickModels,

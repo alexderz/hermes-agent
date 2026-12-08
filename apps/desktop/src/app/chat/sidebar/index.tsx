@@ -80,14 +80,14 @@ import {
 } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
 import {
-  $newChatProfile,
   $profileColors,
   $profiles,
   $profileScope,
   type AgentProfileRoute,
   ALL_PROFILES,
   messagingTotalsKey,
-  normalizeProfileKey
+  normalizeProfileKey,
+  resetNewChatTarget
 } from '@/store/profile'
 import { $profileRailVisible } from '@/store/profile-rail-prefs'
 import { $projectScope, ALL_PROJECTS, exitProjectScope } from '@/store/project-scope'
@@ -1566,7 +1566,7 @@ export function ChatSidebar({
                           // no swap. The switcher header is the single place to
                           // change which profile that is.
                           if (isNewSession) {
-                            $newChatProfile.set(null)
+                            resetNewChatTarget()
                           }
 
                           if (item.keybindActionId) {
@@ -1590,7 +1590,7 @@ export function ChatSidebar({
                           }
 
                           startNewSessionDrag(placement => {
-                            $newChatProfile.set(null)
+                            resetNewChatTarget()
                             onNewSessionSplit(placement.dir, { anchor: placement.anchor, before: placement.before })
                           }, event)
                         }}

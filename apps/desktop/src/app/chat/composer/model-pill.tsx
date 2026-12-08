@@ -48,18 +48,24 @@ function resolveModelPillDisplay(
   model: ChatBarState['model'],
   viewModel: string,
   viewProvider: string,
+  viewFast: boolean,
+  viewServiceTier: string,
+  viewReasoningEffort: string,
   viewKind: 'primary' | 'tile',
   runtimeId: null | string,
   modelSource: string
 ) {
   const currentModel = model.isolatedDraft ? model.model : model.model || viewModel
   const currentProvider = model.isolatedDraft ? model.provider : model.provider || viewProvider
+  const fastMode = model.isolatedDraft ? (model.isolatedDraftOptions?.fast ?? false) : viewFast
+  const serviceTier = model.isolatedDraft ? (model.isolatedDraftOptions?.serviceTier ?? '') : viewServiceTier
+  const reasoningEffort = model.isolatedDraft ? (model.isolatedDraftOptions?.effort ?? '') : viewReasoningEffort
 
   const pinnedOverride = model.isolatedDraft
     ? Boolean(model.pinned && currentModel.trim())
     : viewKind === 'primary' && !runtimeId && modelSource === 'manual' && Boolean(currentModel.trim())
 
-  return { currentModel, currentProvider, pinnedOverride }
+  return { currentModel, currentProvider, fastMode, pinnedOverride, reasoningEffort, serviceTier }
 }
 
 /**
@@ -92,20 +98,24 @@ export function ModelPill({
   // to the live SessionView atoms so a mid-flight session.info still paints.
   const viewModel = useStore(view.$model)
   const viewProvider = useStore(view.$provider)
-  const fastMode = useStore(view.$fast)
-  const serviceTier = useStore(view.$serviceTier ?? UNKNOWN_TIER)
-  const reasoningEffort = useStore(view.$reasoningEffort)
+  const viewFast = useStore(view.$fast)
+  const viewServiceTier = useStore(view.$serviceTier ?? UNKNOWN_TIER)
+  const viewReasoningEffort = useStore(view.$reasoningEffort)
   const modelSource = useStore($currentModelSource)
   const runtimeId = useStore(view.$runtimeId)
 
-  const { currentModel, currentProvider, pinnedOverride } = resolveModelPillDisplay(
-    model,
-    viewModel,
-    viewProvider,
-    view.kind,
-    runtimeId,
-    modelSource
-  )
+  const { currentModel, currentProvider, fastMode, pinnedOverride, reasoningEffort, serviceTier } =
+    resolveModelPillDisplay(
+      model,
+      viewModel,
+      viewProvider,
+      viewFast,
+      viewServiceTier,
+      viewReasoningEffort,
+      view.kind,
+      runtimeId,
+      modelSource
+    )
 
   const [open, setOpen] = useState(false)
   useEffect(() => () => $composerModelMenuOpen.set(false), [])

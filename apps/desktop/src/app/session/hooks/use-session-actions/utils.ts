@@ -60,7 +60,7 @@ import { $sessionStates, runtimeSessionOwner, sessionTileOwnerRoute } from '@/st
 // Re-exported for the many session-actions/tile call sites that already import
 // it from here; the canonical definition lives in @/store/session.
 export { sessionMatchesStoredId }
-import { sessionOwnerRouteFromRow, type SessionOwnerScope } from '@/store/session-request-router'
+import { isSessionOwnerRoute, sessionOwnerRouteFromRow, type SessionOwnerScope } from '@/store/session-request-router'
 import { reportBackendContract, reportInstallMethodWarning } from '@/store/updates'
 import type { SessionCreateResponse, SessionInfo, SessionResumeResult, SessionRuntimeInfo } from '@/types/hermes'
 
@@ -1716,11 +1716,11 @@ export function upsertOptimisticSession(
   preview: string | null = null,
   parentSessionId: string | null = null,
   lastActive?: number,
-  owner?: null | SessionProfileRoute
+  owner?: SessionOwnerScope
 ) {
   const session = buildOptimisticSession(created, id, title, preview, parentSessionId, lastActive, owner)
 
-  if (owner) {
+  if (isSessionOwnerRoute(owner)) {
     setSessionOwnerHint(id, owner)
   }
 
@@ -1740,18 +1740,14 @@ export function upsertOptimisticSession(
  * the owner-lookup path, never the sidebar render path. A later real row for
  * the same id shadows it; the first send replaces it outright.
  */
-export function upsertUnlistedSessionOwner(
-  created: SessionCreateResponse,
-  id: string,
-  owner?: null | SessionProfileRoute
-) {
+export function upsertUnlistedSessionOwner(created: SessionCreateResponse, id: string, owner?: SessionOwnerScope) {
   const stub = buildOptimisticSession(created, id, null, null, null, undefined, owner)
   setSessionOwnerHintForStub(id, owner)
   setUnlistedSessionOwnerRows(prev => [stub, ...prev.filter(s => s.id !== id)])
 }
 
-function setSessionOwnerHintForStub(id: string, owner?: null | SessionProfileRoute): void {
-  if (owner) {
+function setSessionOwnerHintForStub(id: string, owner?: SessionOwnerScope): void {
+  if (isSessionOwnerRoute(owner)) {
     setSessionOwnerHint(id, owner)
   }
 }
@@ -1763,7 +1759,7 @@ function buildOptimisticSession(
   preview: string | null = null,
   parentSessionId: string | null = null,
   lastActive?: number,
-  owner?: null | SessionProfileRoute
+  owner?: SessionOwnerScope
 ): SessionInfo {
   const now = lastActive ?? Date.now() / 1000
   // Stamp the profile the session was just created on so the scoped sidebar
@@ -1776,8 +1772,9 @@ function buildOptimisticSession(
   // a concurrent source switch can move the active gateway before this row is
   // inserted), so a row stamped `default` then misroutes every session-scoped
   // RPC that resolves its owner off the row ("session not found" on turn two).
-  const profileKey = normalizeProfileKey(owner ? owner.targetProfile || owner.profile : $activeGatewayProfile.get())
-  const connectionId = owner?.connectionId.trim() || ''
+  const ownerProfile = isSessionOwnerRoute(owner) ? owner.targetProfile || owner.profile : owner || undefined
+  const profileKey = normalizeProfileKey(ownerProfile || $activeGatewayProfile.get())
+  const connectionId = isSessionOwnerRoute(owner) ? owner.connectionId.trim() : ''
 
   const session: SessionInfo = {
     // Seed cwd so the grouped sidebar can place the new row in its repo/worktree

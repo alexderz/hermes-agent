@@ -34,9 +34,9 @@ const PILL = cn(
 export function ReasoningPill({ disabled, model }: { disabled: boolean; model: ChatBarState['model'] }) {
   const copy = useI18n().t.shell.modelOptions
   const view = useSessionView()
-  const reasoningEffort = useStore(view.$reasoningEffort)
-  const reasoningEffortWire = useStore(view.$reasoningEffortWire)
-  const pending = useStore(view.$reasoningEffortPending)
+  const viewEffort = useStore(view.$reasoningEffort)
+  const viewEffortWire = useStore(view.$reasoningEffortWire)
+  const viewPending = useStore(view.$reasoningEffortPending)
   const defaultEffort = useStore($defaultReasoningEffort)
   const [open, setOpen] = useState(false)
 
@@ -44,6 +44,9 @@ export function ReasoningPill({ disabled, model }: { disabled: boolean; model: C
     return null
   }
 
+  const reasoningEffort = model.isolatedDraft ? (model.isolatedDraftOptions?.effort ?? '') : viewEffort
+  const reasoningEffortWire = model.isolatedDraft ? '' : viewEffortWire
+  const pending = model.isolatedDraft ? false : viewPending
   const effort = reasoningEffort || defaultEffort || DEFAULT_REASONING_EFFORT
   // A clamped pick (`ultra` → `max`) keeps the pill compact ("Ultra→Max") and
   // spells out the CLI's wording in the tooltip, so Ultra is never shown as a

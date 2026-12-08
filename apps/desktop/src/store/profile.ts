@@ -1,6 +1,7 @@
 import { LOCAL_CONNECTION_ID, registryBackendScopeKey } from '@hermes/shared'
 import { atom, batch, computed } from 'nanostores'
 
+import { clearDraftModelOverride } from '@/app/chat/draft-profile-state'
 import type { HermesConnection } from '@/global'
 import { getProfiles, hermesApi, setApiRequestProfile, STARTUP_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { hostHas } from '@/lib/host-capabilities'
@@ -361,18 +362,51 @@ export function currentNewChatIntent(): number {
   return newChatIntentRevision
 }
 
-/** Revoke delayed draft work without changing the draft's captured destination. */
-export function invalidateNewChatIntent(): void {
+function revokeNewChatIntentOnly(): void {
   newChatIntentRevision += 1
   $newChatKeepGateway.set(false)
   invalidateProfileSwitch()
+}
+
+/** Clear an in-place cross-profile primary draft target (`$newChatKeepGateway`)
+ *  so its profile/route/model override never leaks past a send, session switch,
+ *  or plain "New session" action. No-op for ordinary gateway-activating pins. */
+export function clearKeepGatewayDraftTarget(): void {
+  if (!$newChatKeepGateway.get()) {
+    return
+  }
+
+  newChatIntentRevision += 1
+  $newChatKeepGateway.set(false)
+  $newChatProfile.set(null)
+  $newChatRoute.set(null)
+  $newChatConnectionId.set(null)
+  legacyNewChatProfile = null
+  clearDraftModelOverride()
+}
+
+/** Clear any pending per-profile new-chat pin (both keep-gateway and legacy
+ *  profile/route pins) so plain "New session" / ⌘N lands on the active gateway. */
+export function resetNewChatTarget(): void {
+  clearKeepGatewayDraftTarget()
+  $newChatProfile.set(null)
+  $newChatRoute.set(null)
+  $newChatConnectionId.set(null)
+  legacyNewChatProfile = null
+  clearDraftModelOverride()
+}
+
+/** Revoke delayed draft work and drop any keep-gateway primary draft target. */
+export function invalidateNewChatIntent(): void {
+  clearKeepGatewayDraftTarget()
+  revokeNewChatIntentOnly()
 }
 
 /** Capture the registry source a new-chat profile intent lands on — by
  *  default the active one; callers that dial a different door (a profile
  *  pick, see profilePickConnectionId) pass the source that door uses. */
 export function captureNewChatSource(connectionId: null | string = activeGatewayConnectionId()): void {
-  invalidateNewChatIntent()
+  revokeNewChatIntentOnly()
   legacyNewChatProfile = null
   $newChatConnectionId.set(connectionId)
 }
@@ -486,11 +520,13 @@ export function requestFreshSession(): void {
   $freshSessionRequest.set($freshSessionRequest.get() + 1)
 }
 
-// Opening a stored conversation also leaves the failed draft's retry behind.
+// Opening a stored conversation also leaves the failed draft's retry and any
+// keep-gateway primary draft target behind.
 // Selection can be an automatic launch resume, not a new draft intent.
 $selectedStoredSessionId.listen(storedId => {
   if (storedId) {
     invalidateProfileSwitch()
+    clearKeepGatewayDraftTarget()
   }
 })
 
@@ -1217,7 +1253,7 @@ export function pinNewChatDraftTarget(profile: string, route: AgentProfileRoute 
   if (route) {
     pinNewChatRoute(route)
   } else {
-    pinNewChatProfile(target)
+    pinLegacyNewChatProfile(target)
   }
 
   $newChatKeepGateway.set(true)

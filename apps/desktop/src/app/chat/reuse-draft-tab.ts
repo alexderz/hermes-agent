@@ -4,6 +4,7 @@ import { freshDraftScope, requestComposerDraftSync, takeSessionDraft } from '@/s
 import { $queuedPromptsBySession } from '@/store/composer-queue'
 import {
   $activeGatewayProfile,
+  $newChatKeepGateway,
   $newChatProfile,
   type AgentProfileRoute,
   normalizeProfileKey,
@@ -52,7 +53,12 @@ function ownedByDefault(routes: AgentProfileRoute[], legacyProfile: string): boo
   const target = defaultNewSessionTarget()
 
   if (!target) {
-    const ambientProfile = normalizeProfileKey($newChatProfile.get() || $activeGatewayProfile.get())
+    // An in-place keep-gateway retarget belongs only to that primary blank draft;
+    // generic "+" / ⌘T still targets the active gateway profile instead of
+    // fronting a cross-profile draft as ambient or duplicating it.
+    const ambientProfile = normalizeProfileKey(
+      ($newChatKeepGateway.get() ? null : $newChatProfile.get()) || $activeGatewayProfile.get()
+    )
 
     if (routes.length > 0) {
       return routes.some(owner => normalizeProfileKey(owner.targetProfile || owner.profile) === ambientProfile)

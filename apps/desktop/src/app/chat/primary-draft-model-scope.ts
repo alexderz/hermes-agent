@@ -1,12 +1,15 @@
 import { useStore } from '@nanostores/react'
 import { useMemo } from 'react'
 
+import type { ModelMenuHostProps } from '@/app/shell/use-model-menu-controller'
 import { $activeConnectionId } from '@/store/connections'
+import { type ModelPreset, modelPresetServiceTier } from '@/store/model-presets'
 import {
   $activeGatewayProfile,
   $newChatProfile,
   $newChatRoute,
   type AgentProfileRoute,
+  currentNewChatIntent,
   normalizeProfileKey
 } from '@/store/profile'
 import { $sessions } from '@/store/session'
@@ -17,7 +20,8 @@ import {
   $draftModelOverride,
   clearDraftModelOverride,
   type DraftModelOverride,
-  draftOwnerKey
+  draftOwnerKey,
+  isMatchingDraftOverride
 } from './draft-profile-state'
 import type { SessionView } from './session-view'
 import { useChatBarState } from './use-chat-bar-state'
@@ -30,6 +34,7 @@ export interface PrimaryDraftModelScope {
   kind: 'draft' | 'live'
   override?: DraftModelOverride | null
   ownerScope: SessionOwnerScope
+  patchDraftPreset?: (patch: ModelPreset) => void
   profile: string
   selectDraftModel?: (selection: { model: string; provider: string }) => Promise<boolean>
 }
@@ -46,6 +51,28 @@ export function routeModelRequestForOwner(
     requestForSessionProfile<T>(ownerScope, fallbackRequest, method, params)
 }
 
+function mergeDraftOverride(ownerKey: string, patch: Partial<DraftModelOverride>): void {
+  const intentRevision = currentNewChatIntent()
+  const prev = isMatchingDraftOverride($draftModelOverride.get(), ownerKey, intentRevision)
+
+  $draftModelOverride.set({
+    ...(prev ?? { ownerKey }),
+    ...patch,
+    intentRevision,
+    ownerKey
+  })
+}
+
+function applyDraftPresetPatch(ownerKey: string, patch: ModelPreset): void {
+  const tier = modelPresetServiceTier(patch)
+  const fast = tier === undefined ? undefined : tier !== 'normal'
+
+  mergeDraftOverride(ownerKey, {
+    ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+    ...(tier !== undefined ? { fast, serviceTier: tier } : {})
+  })
+}
+
 function resolveUncreatedPrimaryModelScope(params: {
   activeConnectionId: null | string
   activeProfileKey: string
@@ -59,7 +86,7 @@ function resolveUncreatedPrimaryModelScope(params: {
     newChatRoute?.targetProfile || newChatRoute?.profile || newChatProfile || activeProfileKey
   )
 
-  const draftConnectionId = newChatRoute?.connectionId || activeConnectionId || undefined
+  const draftConnectionId = newChatRoute ? newChatRoute.connectionId : undefined
 
   const crossConnection = Boolean(
     newChatRoute && activeConnectionId && newChatRoute.connectionId !== activeConnectionId
@@ -70,7 +97,7 @@ function resolveUncreatedPrimaryModelScope(params: {
   }
 
   const ownerKey = draftOwnerKey(draftProfile, draftConnectionId)
-  const matchingOverride = draftModelOverride && draftModelOverride.ownerKey === ownerKey ? draftModelOverride : null
+  const matchingOverride = isMatchingDraftOverride(draftModelOverride, ownerKey, currentNewChatIntent())
 
   return {
     clearDraftModel: clearDraftModelOverride,
@@ -78,13 +105,10 @@ function resolveUncreatedPrimaryModelScope(params: {
     kind: 'draft',
     override: matchingOverride,
     ownerScope: newChatRoute ?? draftProfile,
+    patchDraftPreset: patch => applyDraftPresetPatch(ownerKey, patch),
     profile: draftProfile,
     selectDraftModel: selection => {
-      $draftModelOverride.set({
-        model: selection.model,
-        ownerKey,
-        provider: selection.provider
-      })
+      mergeDraftOverride(ownerKey, { model: selection.model, provider: selection.provider })
 
       return Promise.resolve(true)
     }
@@ -98,23 +122,38 @@ function resolveLivePrimaryModelScope(params: {
 }): null | PrimaryDraftModelScope {
   const owner = knownOwnerForSession(params.sessionId)
 
-  if (!isSessionOwnerRoute(owner)) {
+  if (!owner) {
     return null
   }
 
-  const ownerProfile = normalizeProfileKey(owner.targetProfile || owner.profile)
+  if (isSessionOwnerRoute(owner)) {
+    const ownerProfile = normalizeProfileKey(owner.targetProfile || owner.profile)
 
-  if (
-    ownerProfile === params.activeProfileKey &&
-    (!params.activeConnectionId || owner.connectionId === params.activeConnectionId)
-  ) {
+    if (
+      ownerProfile === params.activeProfileKey &&
+      (!params.activeConnectionId || owner.connectionId === params.activeConnectionId)
+    ) {
+      return null
+    }
+
+    return {
+      connectionId: owner.connectionId,
+      kind: 'live',
+      ownerScope: owner,
+      profile: ownerProfile
+    }
+  }
+
+  const ownerProfile = normalizeProfileKey(owner)
+
+  if (ownerProfile === params.activeProfileKey) {
     return null
   }
 
   return {
-    connectionId: owner.connectionId,
+    connectionId: undefined,
     kind: 'live',
-    ownerScope: owner,
+    ownerScope: ownerProfile,
     profile: ownerProfile
   }
 }
@@ -176,6 +215,45 @@ export function usePrimaryDraftModelScope(view: SessionView): null | PrimaryDraf
   ])
 }
 
+export function applyPrimaryModelScopeToMenuProps(
+  props: ModelMenuHostProps,
+  primaryModelScope: null | PrimaryDraftModelScope,
+  routedRequestGateway: GatewayRequestFn
+): ModelMenuHostProps {
+  if (!primaryModelScope) {
+    return props
+  }
+
+  const isDraft = primaryModelScope.kind === 'draft'
+  const override = primaryModelScope.override
+
+  return {
+    ...props,
+    ...(isDraft
+      ? {
+          draftPresetOverride: {
+            effort: override?.effort ?? '',
+            fast: override?.fast ?? false,
+            serviceTier: override?.serviceTier ?? ''
+          },
+          onPatchDraftPreset: primaryModelScope.patchDraftPreset
+        }
+      : {}),
+    gateway: undefined,
+    isolatePrimary: true,
+    onSelectModel:
+      isDraft && primaryModelScope.selectDraftModel ? primaryModelScope.selectDraftModel : props.onSelectModel,
+    ownerConnectionId: primaryModelScope.connectionId,
+    profile: primaryModelScope.profile,
+    requestGateway: routedRequestGateway,
+    selectedOverride: isDraft
+      ? override?.model
+        ? { model: override.model, provider: override.provider ?? '' }
+        : null
+      : props.selectedOverride
+  }
+}
+
 export function usePrimaryScopedChatBarState(view: SessionView, params: Parameters<typeof useChatBarState>[0]) {
   const primaryModelScope = usePrimaryDraftModelScope(view)
 
@@ -196,9 +274,16 @@ export function usePrimaryScopedChatBarState(view: SessionView, params: Paramete
       return null
     }
 
-    return primaryModelScope.override
-      ? { model: primaryModelScope.override.model, pinned: true, provider: primaryModelScope.override.provider }
-      : { model: '', pinned: false, provider: '' }
+    const override = primaryModelScope.override
+
+    return {
+      effort: override?.effort ?? '',
+      fast: override?.fast ?? false,
+      model: override?.model ?? '',
+      pinned: Boolean(override?.model),
+      provider: override?.provider ?? '',
+      serviceTier: override?.serviceTier ?? ''
+    }
   }, [params.isolatedDraftModel, primaryModelScope])
 
   const effectiveProfile = primaryModelScope?.profile ?? params.modelOptionsProfile

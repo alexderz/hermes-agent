@@ -1,4 +1,4 @@
-import { $activeGatewayProfile } from '@/store/profile'
+import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import { $connection } from '@/store/session'
 import {
   requestForSessionProfile,
@@ -66,17 +66,24 @@ export function captureSubmissionDestination(
 
   const connection = $connection.get()
 
+  const crossProfileStringOwner =
+    typeof owner === 'string' && owner.trim().length > 0 && normalizeProfileKey(owner) !== normalizeProfileKey(profile)
+      ? normalizeProfileKey(owner)
+      : null
+
   const scopeKey = JSON.stringify(
     owner && typeof owner === 'object'
       ? [owner.connectionId, owner.profile]
-      : [connection?.connectionId ?? connection?.baseUrl ?? null, profile]
+      : crossProfileStringOwner
+        ? [null, crossProfileStringOwner]
+        : [connection?.connectionId ?? connection?.baseUrl ?? null, profile]
   )
 
   const destination = Object.freeze({
     scopeKey,
     owner,
     requestGateway: <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) =>
-      typeof owner === 'object' && owner !== null
+      (typeof owner === 'object' && owner !== null) || crossProfileStringOwner
         ? requestForSessionProfile<T>(owner, guardedRequest, method, params, timeoutMs)
         : guardedRequest<T>(method, params, timeoutMs)
   })

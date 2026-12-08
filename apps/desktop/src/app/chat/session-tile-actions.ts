@@ -26,11 +26,7 @@ import { notify, notifyError } from '@/store/notifications'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { clearAllPrompts, secretScopeForOwner } from '@/store/prompts'
 import { $sessions, knownSessionOwner, ownerLookupSessionRows, sessionMatchesStoredId } from '@/store/session'
-import {
-  requestForSessionProfile,
-  type SessionOwnerScope,
-  type SessionProfileRoute
-} from '@/store/session-request-router'
+import { requestForSessionProfile, type SessionOwnerScope } from '@/store/session-request-router'
 import {
   $sessionStates,
   $sessionTiles,
@@ -117,8 +113,12 @@ export function listTileSessionRow(deps: {
   const knownOwner =
     sessionTileOwnerRoute(deps.storedSessionId) ?? knownSessionOwner(deps.sessions, deps.storedSessionId)
 
-  const ownerRoute: SessionProfileRoute | undefined =
-    knownOwner && typeof knownOwner === 'object' ? knownOwner : undefined
+  const tileExplicitProfile = $sessionTiles
+    .get()
+    .find(tile => tile.storedSessionId === deps.storedSessionId)?.ownerProfile
+
+  const owner: SessionOwnerScope =
+    knownOwner && typeof knownOwner === 'object' ? knownOwner : tileExplicitProfile || undefined
 
   upsertOptimisticSession(
     { info: { cwd: deps.cwd, model: deps.model }, session_id: deps.runtimeId, stored_session_id: deps.storedSessionId },
@@ -127,7 +127,7 @@ export function listTileSessionRow(deps: {
     preview,
     null,
     undefined,
-    ownerRoute
+    owner
   )
   broadcastSessionsChanged()
 
@@ -198,10 +198,16 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       const knownOwner: SessionOwnerScope =
         sessionTileOwnerRoute(storedIdRef.current) ?? knownSessionOwner(ownerLookupSessionRows(), storedIdRef.current)
 
-      // A bare profile is the legacy/unknown tile shape. Preserve its ambient
-      // behavior; only a composite route is strong enough to retarget a tile
-      // across same-named sources.
-      const owner: SessionOwnerScope = knownOwner && typeof knownOwner === 'object' ? knownOwner : undefined
+      const tileExplicitProfile = $sessionTiles
+        .get()
+        .find(tile => tile.storedSessionId === storedIdRef.current)?.ownerProfile
+
+      // A bare profile from a session row carries no connection, so preserve its
+      // ambient behavior; a composite route OR an explicit profile-only tile
+      // (`ownerProfile`, e.g. legacy Electron / per-profile remote override)
+      // routes to its owning profile.
+      const owner: SessionOwnerScope =
+        knownOwner && typeof knownOwner === 'object' ? knownOwner : tileExplicitProfile || undefined
 
       return requestForSessionProfile<T>(owner, requestGateway, method, params ?? {}, timeoutMs, signal)
     },
@@ -378,7 +384,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
     clearSessionSubagents(sessionId)
     resetSessionBackground(sessionId)
     setSessionDraftingTool(sessionId, '')
-    const owner = sessionTileOwnerRoute(storedIdRef.current) ?? knownSessionOwner(ownerLookupSessionRows(), storedIdRef.current)
+
+    const owner =
+      sessionTileOwnerRoute(storedIdRef.current) ?? knownSessionOwner(ownerLookupSessionRows(), storedIdRef.current)
+
     clearAllPrompts(sessionId, 'all', false, secretScopeForOwner(owner))
     clearClarifyRequest(undefined, sessionId)
 

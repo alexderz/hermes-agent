@@ -7,20 +7,40 @@ import type { AgentProfileRoute } from '@/store/profile'
 import { $profileRemoteOverrides } from '@/store/profile-remote-override'
 
 export interface DraftModelOverride {
-  model: string
+  effort?: string
+  fast?: boolean
+  intentRevision?: number
+  model?: string
   ownerKey: string
-  provider: string
+  provider?: string
+  serviceTier?: string
 }
 
 const normProfile = (name: null | string | undefined): string => (name ?? '').trim() || 'default'
 
-/** Explicit model pick made on a cross-profile primary blank draft so picking
- *  a model on another profile never overwrites the active profile's sticky
- *  composer model in localStorage. */
+/** Explicit model/reasoning/speed picks made on a cross-profile primary blank
+ *  draft so editing the draft never overwrites the active profile's sticky
+ *  composer state in localStorage. */
 export const $draftModelOverride = atom<DraftModelOverride | null>(null)
 
 export function draftOwnerKey(profile: string, connectionId?: null | string): string {
   return `${(connectionId ?? '').trim()}::${normProfile(profile)}`
+}
+
+export function isMatchingDraftOverride(
+  override: DraftModelOverride | null,
+  ownerKey: string,
+  intentRevision: number
+): DraftModelOverride | null {
+  if (!override || override.ownerKey !== ownerKey) {
+    return null
+  }
+
+  if (override.intentRevision !== undefined && override.intentRevision !== intentRevision) {
+    return null
+  }
+
+  return override
 }
 
 export function clearDraftModelOverride(): void {

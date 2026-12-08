@@ -1,6 +1,11 @@
 import { randomUuid } from '@hermes/shared'
 
-import { $draftModelOverride, draftOwnerKey } from '@/app/chat/draft-profile-state'
+import {
+  $draftModelOverride,
+  type DraftModelOverride,
+  draftOwnerKey,
+  isMatchingDraftOverride
+} from '@/app/chat/draft-profile-state'
 import { defaultNewSessionTarget } from '@/app/session/new-session-route'
 import type { ClientSessionState } from '@/app/types'
 import { migrateSessionDraft } from '@/store/composer'
@@ -17,6 +22,7 @@ import {
   $newChatProfile,
   $profiles,
   type AgentProfileRoute,
+  currentNewChatIntent,
   isLegacyNewChatProfile,
   normalizeProfileKey,
   resolveActiveSourceOwnerRoute,
@@ -25,12 +31,13 @@ import {
 import { projectProfile, resolveNewSessionCwd } from '@/store/projects'
 import {
   $connection,
+  forgetSessionOwnerHintsForSession,
   setCurrentCwdExplicit,
   setCurrentCwdTransient,
   setSessionOwnerHint,
   setWorkspaceCwdOwner
 } from '@/store/session'
-import { requestForSessionProfile } from '@/store/session-request-router'
+import { requestForSessionProfile, type SessionOwnerScope } from '@/store/session-request-router'
 import {
   focusOpenSession,
   holdSessionOwnerUntilForeground,
@@ -99,6 +106,19 @@ export async function retainCreateTargetLease(
   return () => undefined
 }
 
+function draftOverrideCreateFields(override: DraftModelOverride | null): Record<string, unknown> {
+  if (!override) {
+    return {}
+  }
+
+  return {
+    ...(override.model ? { model: override.model, ...(override.provider ? { provider: override.provider } : {}) } : {}),
+    ...(override.effort ? { reasoning_effort: override.effort } : {}),
+    ...(override.fast !== undefined ? { fast: override.fast } : {}),
+    ...(override.serviceTier === 'ultrafast' ? { service_tier: 'ultrafast' } : {})
+  }
+}
+
 export async function prepareSendCreateRequest(cwd: string, createIntent: string) {
   const capturedRoute = resolveNewChatOwnerRoute()
   const activeProfile = normalizeProfileKey($activeGatewayProfile.get())
@@ -107,9 +127,13 @@ export async function prepareSendCreateRequest(cwd: string, createIntent: string
   const activateGateway = !$newChatKeepGateway.get()
   const targetProfileKey = normalizeProfileKey(capturedRoute?.targetProfile || capturedProfile)
   const crossProfile = targetProfileKey !== activeProfile
-  const draftModel = $draftModelOverride.get()
-  const expectedOwnerKey = draftOwnerKey(targetProfileKey, capturedRoute?.connectionId ?? activeGatewayConnectionId())
-  const explicitDraftModel = draftModel && draftModel.ownerKey === expectedOwnerKey ? draftModel : null
+  const expectedOwnerKey = draftOwnerKey(targetProfileKey, capturedRoute ? capturedRoute.connectionId : undefined)
+
+  const explicitDraftModel = isMatchingDraftOverride(
+    $draftModelOverride.get(),
+    expectedOwnerKey,
+    currentNewChatIntent()
+  )
 
   const baseParams = await desktopSessionCreateParams(
     cwd,
@@ -120,36 +144,27 @@ export async function prepareSendCreateRequest(cwd: string, createIntent: string
     { activateGateway }
   )
 
-  const modelOverride = explicitDraftModel
-    ? {
-        model: explicitDraftModel.model,
-        ...(explicitDraftModel.provider ? { provider: explicitDraftModel.provider } : {})
-      }
-    : {}
-
   const profileFallback = !capturedRoute && !activateGateway && crossProfile ? capturedProfile : undefined
 
   return {
     capturedProfile,
     capturedRoute,
-    params: { ...baseParams, ...modelOverride, request_id: createIntent },
+    crossProfile,
+    params: { ...baseParams, ...draftOverrideCreateFields(explicitDraftModel), request_id: createIntent },
     profileFallback
   }
 }
 
-export function routeSessionRequest(
-  capturedRoute: AgentProfileRoute | null,
-  requestGateway: RequestGateway
-): RequestGateway {
-  if (!capturedRoute) {
+export function routeSessionRequest(ownerScope: SessionOwnerScope, requestGateway: RequestGateway): RequestGateway {
+  if (!ownerScope) {
     return requestGateway
   }
 
   return <T>(method: string, requestParams?: Record<string, unknown>) =>
-    requestForSessionProfile<T>(capturedRoute, requestGateway, method, requestParams)
+    requestForSessionProfile<T>(ownerScope, requestGateway, method, requestParams)
 }
 
-async function closeOrphanedSession(
+export async function closeOrphanedSession(
   capturedRoute: AgentProfileRoute | null,
   profileFallback: string | undefined,
   sessionId: string,
@@ -166,11 +181,40 @@ async function closeOrphanedSession(
   await closeCreated.catch(() => undefined)
 }
 
+export function recordCreatedSessionOwnerHold(
+  stored: null | string | undefined,
+  capturedRoute: AgentProfileRoute | null,
+  fallbackOwner: string | undefined
+): void {
+  if (!stored) {
+    return
+  }
+
+  if (capturedRoute) {
+    setSessionOwnerHint(stored, capturedRoute)
+    holdSessionOwnerUntilForeground(stored, capturedRoute)
+
+    return
+  }
+
+  if (fallbackOwner) {
+    holdSessionOwnerUntilForeground(stored, fallbackOwner)
+  }
+}
+
+function activeAmbientRoute(activeProfile: string): AgentProfileRoute | null {
+  const connectionId = (activeGatewayConnectionId() ?? '').trim()
+
+  return connectionId ? { connectionId, profile: activeProfile } : null
+}
+
 function resolveTileCapturedRoute(
   options: OpenNewSessionTileOptions | undefined,
   defaultTarget: ReturnType<typeof defaultNewSessionTarget>,
   projectOwnerProfile: string | undefined,
-  optionProfile: string | undefined
+  optionProfile: string | undefined,
+  ignoreKeepGatewayDraft: boolean,
+  activeProfile: string
 ): AgentProfileRoute | null {
   if (options?.route !== undefined) {
     return options.route
@@ -188,6 +232,10 @@ function resolveTileCapturedRoute(
     return resolveActiveSourceOwnerRoute(projectOwnerProfile)
   }
 
+  if (ignoreKeepGatewayDraft) {
+    return activeAmbientRoute(activeProfile)
+  }
+
   return resolveNewChatOwnerRoute(optionProfile)
 }
 
@@ -196,7 +244,7 @@ function resolveLegacyTileOwnerProfile(
   capturedRoute: AgentProfileRoute | null,
   requestedProfile: string
 ): string | undefined {
-  if (options?.route !== undefined || capturedRoute || requestedProfile === 'default') {
+  if (options?.route != null || capturedRoute || requestedProfile === 'default') {
     return undefined
   }
 
@@ -228,16 +276,16 @@ function resolveTileCwd(
 function buildTileWorkspaceScope(
   options: OpenNewSessionTileOptions | undefined,
   capturedRoute: AgentProfileRoute | null,
-  legacyOwnerProfile: string | undefined
+  ownerProfile: string | undefined
 ): SessionTileWorkspaceScope {
   return {
     ...(options?.workspaceScope ?? { workspaceMode: 'sessions' }),
     ...(capturedRoute && !options?.workspaceScope?.ownerRoute ? { ownerRoute: capturedRoute } : {}),
-    ...(legacyOwnerProfile ? { ownerProfile: legacyOwnerProfile } : {})
+    ...(ownerProfile && !options?.workspaceScope?.ownerProfile ? { ownerProfile } : {})
   }
 }
 
-function resolveTileCreateTarget(options: OpenNewSessionTileOptions | undefined, activateGateway: boolean) {
+function resolveTileTargetInputs(options: OpenNewSessionTileOptions | undefined, activeProfile: string) {
   const projectOwnerProfile =
     options?.profile === undefined && typeof options?.cwd === 'string' ? (projectProfile() ?? undefined) : undefined
 
@@ -247,20 +295,39 @@ function resolveTileCreateTarget(options: OpenNewSessionTileOptions | undefined,
     optionProfile !== undefined || options?.cwd !== undefined || options?.workspaceScope?.ownerRoute !== undefined
 
   const defaultTarget = options?.route === undefined && !explicitTarget ? defaultNewSessionTarget() : null
-  const capturedRoute = resolveTileCapturedRoute(options, defaultTarget, projectOwnerProfile, optionProfile)
-  const activeProfile = normalizeProfileKey($activeGatewayProfile.get())
 
-  const requestedProfile = normalizeProfileKey(
-    optionProfile || defaultTarget?.profile || $newChatProfile.get() || activeProfile
+  const ignoreKeepGatewayDraft =
+    options?.route === undefined && !explicitTarget && !defaultTarget && $newChatKeepGateway.get()
+
+  const capturedRoute = resolveTileCapturedRoute(
+    options,
+    defaultTarget,
+    projectOwnerProfile,
+    optionProfile,
+    ignoreKeepGatewayDraft,
+    activeProfile
   )
 
+  const ambientNewChatProfile = ignoreKeepGatewayDraft ? null : $newChatProfile.get()
+
+  const requestedProfile = normalizeProfileKey(
+    optionProfile || defaultTarget?.profile || ambientNewChatProfile || activeProfile
+  )
+
+  return { capturedRoute, defaultTarget, requestedProfile }
+}
+
+function resolveTileCreateTarget(options: OpenNewSessionTileOptions | undefined, activateGateway: boolean) {
+  const activeProfile = normalizeProfileKey($activeGatewayProfile.get())
+  const { capturedRoute, defaultTarget, requestedProfile } = resolveTileTargetInputs(options, activeProfile)
   const legacyOwnerProfile = resolveLegacyTileOwnerProfile(options, capturedRoute, requestedProfile)
-  const workspaceScope = buildTileWorkspaceScope(options, capturedRoute, legacyOwnerProfile)
-  const cwd = resolveTileCwd(options?.cwd, capturedRoute, requestedProfile)
-  const includeComposerSelection = options?.includeComposerSelection ?? workspaceScope.workspaceMode !== 'bots'
 
   const profileFallback =
     !capturedRoute && !activateGateway && requestedProfile !== activeProfile ? requestedProfile : undefined
+
+  const workspaceScope = buildTileWorkspaceScope(options, capturedRoute, legacyOwnerProfile || profileFallback)
+  const cwd = resolveTileCwd(options?.cwd, capturedRoute, requestedProfile)
+  const includeComposerSelection = options?.includeComposerSelection ?? workspaceScope.workspaceMode !== 'bots'
 
   return {
     capturedRoute,
@@ -274,47 +341,38 @@ function resolveTileCreateTarget(options: OpenNewSessionTileOptions | undefined,
   }
 }
 
-function recordCreatedTileOwnerHold(
-  stored: string | undefined,
-  capturedRoute: AgentProfileRoute | null,
-  fallbackOwner: string | undefined
-): void {
-  if (!stored) {
-    return
-  }
-
-  if (capturedRoute) {
-    setSessionOwnerHint(stored, capturedRoute)
-    holdSessionOwnerUntilForeground(stored, capturedRoute)
-
-    return
-  }
-
-  if (fallbackOwner) {
-    holdSessionOwnerUntilForeground(stored, fallbackOwner)
-  }
-}
-
 function mountCreatedSessionTile(params: {
   capturedRoute: AgentProfileRoute | null
   created: SessionCreateResponse
   dir: TileDock
   listed: boolean
   options: OpenNewSessionTileOptions | undefined
+  profileFallback: string | undefined
   requestedProfile: string
   stored: string
   updateSessionState: OpenNewSessionTileDeps['updateSessionState']
   workspaceScope: SessionTileWorkspaceScope
 }): void {
-  const { capturedRoute, created, dir, listed, options, requestedProfile, stored, updateSessionState, workspaceScope } =
-    params
+  const {
+    capturedRoute,
+    created,
+    dir,
+    listed,
+    options,
+    profileFallback,
+    requestedProfile,
+    stored,
+    updateSessionState,
+    workspaceScope
+  } = params
 
+  const rowOwner: SessionOwnerScope = capturedRoute ?? profileFallback
   markSessionCreatedThisRun(stored)
 
   if (listed) {
-    upsertOptimisticSession(created, stored, null, null, null, undefined, capturedRoute)
+    upsertOptimisticSession(created, stored, null, null, null, undefined, rowOwner)
   } else {
-    upsertUnlistedSessionOwner(created, stored, capturedRoute)
+    upsertUnlistedSessionOwner(created, stored, rowOwner)
   }
 
   const runtimeInfo = applyRuntimeInfo(created.info, backgroundRuntimeOptions(capturedRoute, requestedProfile))
@@ -375,7 +433,7 @@ export async function runOpenNewSessionTile(
         profileFallback: target.profileFallback
       })
       stored = created.stored_session_id
-      recordCreatedTileOwnerHold(stored, target.capturedRoute, target.legacyOwnerProfile || target.profileFallback)
+      recordCreatedSessionOwnerHold(stored, target.capturedRoute, target.legacyOwnerProfile || target.profileFallback)
     } finally {
       releaseCreateLease()
     }
@@ -392,6 +450,7 @@ export async function runOpenNewSessionTile(
       !(await options.beforeOpen({ runtimeId: created.session_id, storedSessionId: stored }))
     ) {
       await closeOrphanedSession(target.capturedRoute, target.profileFallback, created.session_id, requestGateway)
+      forgetSessionOwnerHintsForSession(stored)
       releaseSessionOwnerHold(stored)
 
       return null
@@ -403,6 +462,7 @@ export async function runOpenNewSessionTile(
       dir,
       listed,
       options,
+      profileFallback: target.profileFallback,
       requestedProfile: target.requestedProfile,
       stored,
       updateSessionState,

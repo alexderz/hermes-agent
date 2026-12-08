@@ -3,7 +3,11 @@ import { useStore } from '@nanostores/react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 
-import { routeModelRequestForOwner, usePrimaryDraftModelScope } from '@/app/chat/primary-draft-model-scope'
+import {
+  applyPrimaryModelScopeToMenuProps,
+  routeModelRequestForOwner,
+  usePrimaryDraftModelScope
+} from '@/app/chat/primary-draft-model-scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { Codicon } from '@/components/ui/codicon'
 import { DropdownMenuItem, dropdownMenuRow } from '@/components/ui/dropdown-menu'
@@ -47,25 +51,7 @@ export function ModelMenuPanel({ onFollowDefaultModel, pinnedDraft: pinnedDraftP
     [primaryModelScope, props.requestGateway]
   )
 
-  const effectiveProps: ModelMenuHostProps = primaryModelScope
-    ? {
-        ...props,
-        gateway: undefined,
-        onSelectModel:
-          primaryModelScope.kind === 'draft' && primaryModelScope.selectDraftModel
-            ? primaryModelScope.selectDraftModel
-            : props.onSelectModel,
-        ownerConnectionId: primaryModelScope.connectionId,
-        profile: primaryModelScope.profile,
-        requestGateway: effectiveRequestGateway,
-        selectedOverride:
-          primaryModelScope.kind === 'draft'
-            ? primaryModelScope.override
-              ? { model: primaryModelScope.override.model, provider: primaryModelScope.override.provider }
-              : null
-            : props.selectedOverride
-      }
-    : props
+  const effectiveProps = applyPrimaryModelScopeToMenuProps(props, primaryModelScope, effectiveRequestGateway)
 
   const { gateway, ownerConnectionId, profile = 'default', requestGateway } = effectiveProps
 
@@ -79,7 +65,7 @@ export function ModelMenuPanel({ onFollowDefaultModel, pinnedDraft: pinnedDraftP
   const pinnedDraft =
     pinnedDraftProp ??
     (primaryModelScope?.kind === 'draft'
-      ? Boolean(primaryModelScope.override)
+      ? Boolean(primaryModelScope.override?.model)
       : view.kind === 'primary' && !activeSessionId && modelSource === 'manual')
 
   // Explicit "Refresh Models": re-fetch the catalog with refresh:true so the

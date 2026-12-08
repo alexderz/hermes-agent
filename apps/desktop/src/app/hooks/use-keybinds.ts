@@ -55,9 +55,9 @@ import {
 import { notifyError } from '@/store/notifications'
 import { toggleBrowserTab } from '@/store/preview'
 import {
-  $newChatProfile,
   cycleProfile,
   requestProfileCreate,
+  resetNewChatTarget,
   switchProfileToSlot,
   switchToDefaultProfile,
   toggleShowAllProfiles
@@ -322,7 +322,7 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
       // target the current live profile, not a stale per-profile quick-create
       // selection from a prior action.
       setWorkspaceScope('sessions')
-      $newChatProfile.set(null)
+      resetNewChatTarget()
       deps.startFreshSession()
       window.dispatchEvent(new CustomEvent('hermes:new-session-shortcut'))
     },

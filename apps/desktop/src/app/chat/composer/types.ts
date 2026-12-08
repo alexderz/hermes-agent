@@ -25,6 +25,8 @@ export interface ChatBarState {
     canSwitch: boolean
     /** Cross-profile primary draft: never fall back to the active profile's globals. */
     isolatedDraft?: boolean
+    /** Isolated reasoning/speed options for a cross-profile primary blank draft. */
+    isolatedDraftOptions?: { effort: string; fast: boolean; serviceTier: string }
     loading?: boolean
     /** Explicit model override on an isolated cross-profile draft. */
     pinned?: boolean

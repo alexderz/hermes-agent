@@ -288,15 +288,23 @@ function TileChat({
     return tileOwnerRoute(tiles, rows, storedSessionId)
   }, [cronRows, messagingRows, sessionRows, storedSessionId, tiles])
 
+  const tileOwnerProfile = useMemo(
+    () => tiles.find(tile => tile.storedSessionId === storedSessionId)?.ownerProfile || undefined,
+    [storedSessionId, tiles]
+  )
+
+  const tileOwnerScope = ownerRoute ?? tileOwnerProfile
+  const effectiveOwnerProfile = ownerRoute?.targetProfile || ownerRoute?.profile || tileOwnerProfile
+
   const requestTileGateway = useCallback(
     <T,>(method: string, params?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<T> =>
-      requestForSessionProfile<T>(ownerRoute, requestGateway, method, params, timeoutMs, signal),
-    [ownerRoute, requestGateway]
+      requestForSessionProfile<T>(tileOwnerScope, requestGateway, method, params, timeoutMs, signal),
+    [requestGateway, tileOwnerScope]
   )
 
   const { selectModel } = useModelControls({
     cacheOwnerConnectionId: ownerRoute?.connectionId || undefined,
-    cacheProfile: ownerRoute?.targetProfile || ownerRoute?.profile || undefined,
+    cacheProfile: effectiveOwnerProfile || undefined,
     queryClient,
     requestGateway: requestTileGateway
   })
@@ -314,18 +322,10 @@ function TileChat({
       $messages: view.$messages,
       attachments,
       connectionId: ownerRoute?.connectionId || undefined,
-      profile: ownerRoute?.targetProfile || ownerRoute?.profile || undefined,
+      profile: effectiveOwnerProfile || undefined,
       target: `tile:${storedSessionId}`
     }),
-    [
-      attachments,
-      ownerRoute?.connectionId,
-      ownerRoute?.profile,
-      ownerRoute?.targetProfile,
-      runtimeId,
-      storedSessionId,
-      view.$messages
-    ]
+    [attachments, effectiveOwnerProfile, ownerRoute?.connectionId, runtimeId, storedSessionId, view.$messages]
   )
 
   // Tile actions must keep the persisted owner route. The ambient gateway hook
@@ -384,16 +384,15 @@ function TileChat({
         <ModelMenuPanel
           onSelectModel={selectModel}
           ownerConnectionId={ownerRoute?.connectionId || undefined}
-          profile={ownerRoute?.targetProfile || ownerRoute?.profile || activeGatewayProfile}
+          profile={effectiveOwnerProfile || activeGatewayProfile}
           requestGateway={requestTileGateway}
         />
       ) : null,
     [
       activeGatewayProfile,
+      effectiveOwnerProfile,
       gatewayOpen,
       ownerRoute?.connectionId,
-      ownerRoute?.profile,
-      ownerRoute?.targetProfile,
       requestTileGateway,
       selectModel
     ]
@@ -405,16 +404,15 @@ function TileChat({
         <ReasoningMenuPanel
           onSelectModel={selectModel}
           ownerConnectionId={ownerRoute?.connectionId || undefined}
-          profile={ownerRoute?.targetProfile || ownerRoute?.profile || activeGatewayProfile}
+          profile={effectiveOwnerProfile || activeGatewayProfile}
           requestGateway={requestTileGateway}
         />
       ) : null,
     [
       activeGatewayProfile,
+      effectiveOwnerProfile,
       gatewayOpen,
       ownerRoute?.connectionId,
-      ownerRoute?.profile,
-      ownerRoute?.targetProfile,
       requestTileGateway,
       selectModel
     ]
@@ -427,7 +425,7 @@ function TileChat({
           gateway={gateway}
           modelMenuContent={modelMenuContent}
           modelOptionsOwnerConnectionId={ownerRoute?.connectionId || undefined}
-          modelOptionsProfile={ownerRoute?.targetProfile || ownerRoute?.profile || activeGatewayProfile}
+          modelOptionsProfile={effectiveOwnerProfile || activeGatewayProfile}
           onAddContextRef={addContextRefAttachment}
           onAddUrl={onAddUrl}
           onAttachDroppedItems={composer.attachDroppedItems}

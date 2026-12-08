@@ -1,7 +1,11 @@
 import { useStore } from '@nanostores/react'
 import { useMemo } from 'react'
 
-import { routeModelRequestForOwner, usePrimaryDraftModelScope } from '@/app/chat/primary-draft-model-scope'
+import {
+  applyPrimaryModelScopeToMenuProps,
+  routeModelRequestForOwner,
+  usePrimaryDraftModelScope
+} from '@/app/chat/primary-draft-model-scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { DropdownMenuItem, dropdownMenuRow } from '@/components/ui/dropdown-menu'
 import { useI18n } from '@/i18n'
@@ -31,25 +35,7 @@ export function ReasoningMenuPanel(props: ModelMenuHostProps) {
     [primaryModelScope, props.requestGateway]
   )
 
-  const effectiveProps: ModelMenuHostProps = primaryModelScope
-    ? {
-        ...props,
-        gateway: undefined,
-        onSelectModel:
-          primaryModelScope.kind === 'draft' && primaryModelScope.selectDraftModel
-            ? primaryModelScope.selectDraftModel
-            : props.onSelectModel,
-        ownerConnectionId: primaryModelScope.connectionId,
-        profile: primaryModelScope.profile,
-        requestGateway: effectiveRequestGateway,
-        selectedOverride:
-          primaryModelScope.kind === 'draft'
-            ? primaryModelScope.override
-              ? { model: primaryModelScope.override.model, provider: primaryModelScope.override.provider }
-              : null
-            : props.selectedOverride
-      }
-    : props
+  const effectiveProps = applyPrimaryModelScopeToMenuProps(props, primaryModelScope, effectiveRequestGateway)
 
   const { controller, defaultEffort, modelOptions } = useModelMenuController(effectiveProps)
   const { model, provider } = controller.current

@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback } from 'react'
 
+import { $draftModelOverride, draftOwnerKey, isMatchingDraftOverride } from '@/app/chat/draft-profile-state'
 import { useModelControls } from '@/app/session/hooks/use-model-controls'
 import type { ModelSelection } from '@/app/shell/model-menu-panel'
 import { ModelPickerDialog } from '@/components/model-picker'
@@ -9,6 +10,7 @@ import type { HermesGateway } from '@/hermes'
 import { resolveModelPickerOwner } from '@/lib/model-picker-owner'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { completeFlow } from '@/store/desktop-metrics'
+import { $newChatProfile, $newChatRoute, currentNewChatIntent } from '@/store/profile'
 import {
   $activeSessionId,
   $currentModel,
@@ -16,11 +18,12 @@ import {
   $gatewayState,
   $modelPickerOpen,
   $selectedStoredSessionId,
+  $sessions,
   setModelPickerOpen
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { requestForSessionProfile } from '@/store/session-request-router'
-import { $focusedRuntimeId, $focusedSessionState, $sessionTiles } from '@/store/session-states'
+import { $focusedRuntimeId, $focusedSessionState, $sessionTiles, knownOwnerForSession } from '@/store/session-states'
 
 interface ModelPickerOverlayProps {
   gateway?: HermesGateway
@@ -45,6 +48,10 @@ export function ModelPickerOverlay({
   const focusedRuntimeId = useStore($focusedRuntimeId)
   const focusedStoredSessionId = useStore($focusedStoredSessionId)
   const sessionTiles = useStore($sessionTiles)
+  const newChatProfile = useStore($newChatProfile)
+  const newChatRoute = useStore($newChatRoute)
+  const draftModelOverride = useStore($draftModelOverride)
+  const sessions = useStore($sessions)
   // `$focusedSessionState` is a projection of `$sessionStates`, republished on
   // EVERY message delta — and this overlay is mounted app-wide. Only two
   // fields are read off it, so subscribing to the whole object re-rendered
@@ -56,18 +63,28 @@ export function ModelPickerOverlay({
   const gatewayOpen = useStore($gatewayState) === 'open'
   const open = useStore($modelPickerOpen)
 
+  // Subscribe to sessions so newly upserted rows recompute live primary ownership.
+  void sessions.length
+
   const pickerOwner = resolveModelPickerOwner({
     ambientConnectionId: ownerConnectionId,
     ambientProfile: profile,
     focusedStoredSessionId,
+    primaryDraftProfile: newChatProfile,
+    primaryDraftRoute: newChatRoute,
+    primaryLiveOwner: selectedStoredSessionId
+      ? knownOwnerForSession(primarySessionId ?? selectedStoredSessionId)
+      : undefined,
     selectedStoredSessionId,
     sessionTiles
   })
 
+  const activeOwnerScope = pickerOwner.ownerScope ?? pickerOwner.route
+
   const requestPickerGateway = useCallback(
     <T,>(method: string, params?: Record<string, unknown>): Promise<T> =>
-      requestForSessionProfile<T>(pickerOwner.route, requestGateway, method, params),
-    [pickerOwner.route, requestGateway]
+      requestForSessionProfile<T>(activeOwnerScope, requestGateway, method, params),
+    [activeOwnerScope, requestGateway]
   )
 
   const { selectModel: selectFocusedModel } = useModelControls({
@@ -80,8 +97,24 @@ export function ModelPickerOverlay({
   // Prefer the focused tile's runtime when the overlay opens from a tile that
   // lacked a live menu (gateway closed → fallback path).
   const sessionId = focusedRuntimeId ?? primarySessionId
-  const currentModel = focusedRuntimeId && focusedModel !== null ? focusedModel : primaryModel
-  const currentProvider = focusedRuntimeId && focusedProvider !== null ? focusedProvider : primaryProvider
+
+  const draftOwner = pickerOwner.isolatedDraft ? draftOwnerKey(pickerOwner.profile, pickerOwner.connectionId) : ''
+
+  const matchingDraftOverride = pickerOwner.isolatedDraft
+    ? isMatchingDraftOverride(draftModelOverride, draftOwner, currentNewChatIntent())
+    : null
+
+  const currentModel = pickerOwner.isolatedDraft
+    ? (matchingDraftOverride?.model ?? '')
+    : focusedRuntimeId && focusedModel !== null
+      ? focusedModel
+      : primaryModel
+
+  const currentProvider = pickerOwner.isolatedDraft
+    ? (matchingDraftOverride?.provider ?? '')
+    : focusedRuntimeId && focusedProvider !== null
+      ? focusedProvider
+      : primaryProvider
 
   if (!gatewayOpen) {
     return null
@@ -91,16 +124,32 @@ export function ModelPickerOverlay({
     <ModelPickerDialog
       currentModel={currentModel}
       currentProvider={currentProvider}
-      gw={gateway}
+      gw={activeOwnerScope ? undefined : gateway}
       onOpenChange={setModelPickerOpen}
       onSelect={selection => {
         completeFlow('model_picker')
-        ;(pickerOwner.route ? selectFocusedModel : onSelect)({ ...selection, sessionId })
+
+        if (pickerOwner.isolatedDraft) {
+          const intentRevision = currentNewChatIntent()
+          const prev = isMatchingDraftOverride($draftModelOverride.get(), draftOwner, intentRevision)
+
+          $draftModelOverride.set({
+            ...(prev ?? { ownerKey: draftOwner }),
+            intentRevision,
+            model: selection.model,
+            ownerKey: draftOwner,
+            provider: selection.provider
+          })
+
+          return
+        }
+
+        ;(activeOwnerScope ? selectFocusedModel : onSelect)({ ...selection, sessionId })
       }}
       open={open}
       ownerConnectionId={pickerOwner.connectionId}
       profile={pickerOwner.profile}
-      request={pickerOwner.route ? requestPickerGateway : undefined}
+      request={activeOwnerScope ? requestPickerGateway : undefined}
       sessionId={sessionId}
       setupProfile={pickerOwner.route?.profile ?? pickerOwner.profile}
     />

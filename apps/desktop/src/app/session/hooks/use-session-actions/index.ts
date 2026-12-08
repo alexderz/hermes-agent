@@ -49,8 +49,8 @@ import { adoptDraftPreviewTabs, prunePreviewTabsForSession } from '@/store/previ
 import {
   $activeGatewayProfile,
   $gatewaySwapTarget,
-  $newChatKeepGateway,
   $profiles,
+  clearKeepGatewayDraftTarget,
   ensureGatewayAgent,
   ensureGatewayProfile,
   invalidateNewChatIntent,
@@ -67,6 +67,7 @@ import {
   $newChatWorkspaceTarget,
   $sessions,
   $yoloActive,
+  forgetSessionOwnerHintsForSession,
   idsShareLineage,
   type NewChatWorkspaceTarget,
   ownerLookupSessionRows,
@@ -157,8 +158,10 @@ import type { SessionCreateOverrides } from './create-overrides'
 import { markSessionCreatedThisRun, sessionCreatedThisRun } from './created-this-run'
 import { captureDisplayHydration } from './display-hydration'
 import {
+  closeOrphanedSession,
   type OpenNewSessionTileOptions,
   prepareSendCreateRequest,
+  recordCreatedSessionOwnerHold,
   retainCreateTargetLease,
   routeSessionRequest,
   runOpenNewSessionTile
@@ -621,10 +624,8 @@ export function useSessionActions({
         // profile-rail path (selectProfile clears $newChatRoute) can no longer
         // reduce the owner to a bare profile name that later RPCs dial on a
         // different socket than the one that minted the runtime.
-        const { capturedProfile, capturedRoute, params, profileFallback } = await prepareSendCreateRequest(
-          cwd,
-          createIntent
-        )
+        const { capturedProfile, capturedRoute, crossProfile, params, profileFallback } =
+          await prepareSendCreateRequest(cwd, createIntent)
 
         // Lease the owner socket for the whole create → owner-publication
         // sequence (#93602 primitive). The per-request lease inside
@@ -656,13 +657,7 @@ export function useSessionActions({
           // row (stamped from ambient) was the only owner record, so the first
           // turn ran on omar and every later session-scoped RPC resolved the row
           // as `default` and 4001'd "session not found".
-          if (stored && capturedRoute) {
-            setSessionOwnerHint(stored, capturedRoute)
-            // Pin the owner socket until the foreground publication (route →
-            // $selectedStoredSessionId) covers it, so a prune or lease release
-            // in that gap cannot close the runtime before the first prompt.
-            holdSessionOwnerUntilForeground(stored, capturedRoute)
-          }
+          recordCreatedSessionOwnerHold(stored, capturedRoute, profileFallback)
         } finally {
           releaseCreateLease()
         }
@@ -685,19 +680,10 @@ export function useSessionActions({
 
         if (drift) {
           console.warn('[submit-drift-abort]', drift, { phase: 'mid-create' })
-
-          // Close on the backend that minted the session: the ambient socket
-          // is a different machine/profile for a routed create and would
-          // 4001 while the orphan lives on (and later ws-orphan-reaps) there.
-          const closeCreated = capturedRoute
-            ? requestGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, 'session.close', {
-                session_id: created.session_id
-              })
-            : requestGateway('session.close', { session_id: created.session_id })
-
-          await closeCreated.catch(() => undefined)
+          await closeOrphanedSession(capturedRoute, profileFallback, created.session_id, requestGateway)
 
           if (stored) {
+            forgetSessionOwnerHintsForSession(stored)
             releaseSessionOwnerHold(stored)
           }
 
@@ -718,7 +704,15 @@ export function useSessionActions({
           markSessionCreatedThisRun(stored)
           // Seed the preview until the server supplies its title. Capture the
           // create route's exact owner, not the profile ambient when it finishes.
-          upsertOptimisticSession(created, stored, null, preview?.trim() || null, null, undefined, capturedRoute)
+          upsertOptimisticSession(
+            created,
+            stored,
+            null,
+            preview?.trim() || null,
+            null,
+            undefined,
+            capturedRoute ?? profileFallback
+          )
           // Anything still parked under the pre-session draft bucket belongs
           // to this chat now (#114122); the composer moves it on scope swap.
           announceNewSessionDraftKey(stored)
@@ -743,15 +737,20 @@ export function useSessionActions({
 
         setFreshDraftReady(false)
         setNewChatWorkspaceTarget(undefined)
+        clearKeepGatewayDraftTarget()
         clearDraftModelOverride()
-        $newChatKeepGateway.set(false)
         setActiveSessionId(created.session_id)
         setSelectedStoredSessionId(stored)
         const runtimeStartedAt = Date.now()
         setSessionStartedAt(runtimeStartedAt)
         const yoloArmed = $yoloActive.get()
         const boundOwner = runtimeOwner(capturedRoute, capturedProfile)
-        const runtimeInfo = applyRuntimeInfo(created.info, { owner: boundOwner })
+        const runtimeInfo = applyRuntimeInfo(created.info, { foreground: !crossProfile, owner: boundOwner })
+
+        if (crossProfile && runtimeInfo?.cwd) {
+          setCurrentCwdTransient(runtimeInfo.cwd)
+          setWorkspaceCwdOwner(stored)
+        }
 
         updateSessionState(
           created.session_id,
@@ -762,9 +761,11 @@ export function useSessionActions({
         // User may have armed YOLO on the new-chat draft before the runtime
         // session existed — apply it to the freshly created session.
         if (yoloArmed) {
-          await setSessionYolo(routeSessionRequest(capturedRoute, requestGateway), created.session_id, true).catch(
-            () => undefined
-          )
+          await setSessionYolo(
+            routeSessionRequest(capturedRoute ?? profileFallback, requestGateway),
+            created.session_id,
+            true
+          ).catch(() => undefined)
         }
 
         return created.session_id

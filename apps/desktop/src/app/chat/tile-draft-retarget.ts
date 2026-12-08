@@ -24,9 +24,9 @@ import {
   $sessionStates,
   $sessionTiles,
   discardSessionTile,
+  knownOwnerForSession,
   releaseSessionOwnerHold,
   type SessionTile,
-  sessionTileOwnerRoute,
   type TileDock
 } from '@/store/session-states'
 
@@ -156,11 +156,14 @@ export function createRetargetTileDraftProfileAction(deps: {
     }
 
     const oldOwner =
-      sessionTileOwnerRoute(storedSessionId) ?? knownSessionOwner(ownerLookupSessionRows(), storedSessionId)
+      knownOwnerForSession(storedSessionId) ??
+      tile.ownerRoute ??
+      tile.ownerProfile ??
+      knownSessionOwner(ownerLookupSessionRows(), storedSessionId)
 
     const placement = captureTilePlacement(tile)
     const target = normalizeProfileKey(targetProfile)
-    const route = targetRoute ?? resolveCrossProfileRoute(target)
+    const route = targetRoute !== undefined ? targetRoute : resolveCrossProfileRoute(target)
 
     inFlight.add(storedSessionId)
 
