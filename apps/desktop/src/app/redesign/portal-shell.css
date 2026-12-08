@@ -1748,6 +1748,46 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
     display: none;
   }
 
+  /* 56px rail, no traffic lights: glyphs share the rail's centre, and each destination is at
+     least the 44px touch target. Desktop collapsed stays on the 80px traffic-light column. */
+  :root[data-shell='portal'] [data-slot='global-nav'].portal-rail {
+    padding-inline: 0;
+  }
+
+  :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-header {
+    justify-content: center;
+    padding-inline: 0;
+  }
+
+  /* Brand and Search stay mounted at progress 0 (opacity 0 only). The brand's flex:1 still eats
+     the free space and shoves the 20px wing badge off the rail centre. Take both out of flow. */
+  :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-header > :not(.portal-nav-wing-badge),
+  :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] :is(.portal-nav-brand, .portal-nav-search-btn) {
+    display: none;
+  }
+
+  :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-row {
+    justify-content: center;
+    align-self: center;
+    width: 100%;
+    inline-size: 100%;
+    height: var(--portal-touch-target);
+    block-size: var(--portal-touch-target);
+    min-block-size: var(--portal-touch-target);
+    margin-inline: 0;
+    padding-inline: 0;
+  }
+
+  :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-row-label,
+  :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-row-count {
+    display: none;
+  }
+
+  :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-rail-plugins .portal-nav-row {
+    align-self: center;
+    inline-size: 100%;
+  }
+
   :root[data-shell='portal']:is([data-portal-sheet='sessions'], [data-portal-sheet='page'], [data-portal-sheet='nav'])
     [data-slot='global-nav'] {
     position: fixed;

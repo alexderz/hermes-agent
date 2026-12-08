@@ -629,11 +629,15 @@ with a comment naming the class. Classic's sidebar dock point is the medium brea
   and "+" (no Back/Forward: the browser has them), 48px in the browser (44px on touch; native windows
   keep 60, where Electron seats its controls). The menu opens the desktop's left side as one sheet:
   the rail beside the chat sidebar or the page's panel, or the rail alone on a page without one.
+  Browser and non-macOS compact rails are 56px; macOS Electron keeps the 80px column so traffic
+  lights do not overlap the sheet wordmark.
   Page insets collapse to 16px; the developer rail has no compact form.
 - **Sheets** (`app/shell/shell-sheet.ts`): full height past the rail, `--portal-sheet-width`
   (`min(20rem, 100vw − 3.5rem)`), opaque, over `--portal-surface-scrim`. A tap on the scrim, Esc, or
   any pick (navigation) closes one; focus moves into it and returns to the menu. Sheets sit under
-  menus and popovers (`--portal-layer-sheet*`), so a row's menu opens over its sheet.
+  menus and popovers (`--portal-layer-sheet*`), so a row's menu opens over its sheet. On compact
+  the Chats panel is capped at `--sessions-pane-width` by itself (the rail is not subtracted from
+  that cap) and the dismiss scrim is 2.5rem, so a 360px phone keeps a readable title column.
 - **Short (max-height 30rem, `SHORT_QUERY`)**: a landscape phone or a raised keyboard puts the
   composer on one row (attach, editor, send), hides the model row until there is room, and takes the browser's compact band (48, touch 44).
 - **Touch** (`(hover: none), (pointer: coarse)` on the browser host, any width): chrome buttons,
@@ -1007,7 +1011,7 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 
 | Token | Dark | Light | Note |
 |---|---|---|---|
-| `--portal-rail-width` | `5rem` | ″ | The global rail and the developer rail: 74px, 15px either side of a 44px button, the inset the band's trailing cluster keeps from the window. Figma draws 60 (1036:7202); the owner asked for less canvas around the rails, then for a larger hit target around the rail's glyphs. app/shell/titlebar.ts mirrors the number for the band's lead. |
+| `--portal-rail-width` | `5rem` | ″ | The global rail and the developer rail: 74px, 15px either side of a 44px button, the inset the band's trailing cluster keeps from the window. Figma draws 60 (1036:7202); the owner asked for less canvas around the rails, then for a larger hit target around the rail's glyphs. app/shell/titlebar.ts mirrors the number for the band's lead. `(max-width: 639.98px)`: `3.5rem`. |
 | `--portal-developer-rail-width` | `3.25rem` | ″ | The right developer rail holds 30px chrome buttons (no macOS lights): 52px gives 11px each side. |
 | `--portal-rail-reserve` | `var(--portal-rail-width)` | ″ | What the rail takes from the layout: its width, none on compact, where it rides the sheet. `(max-width: 639.98px)`: `0px`. |
 | `--portal-rail-top` | `4.9375rem` | ″ | The global rail's destinations start clear of the macOS traffic lights, which the native window seats at the top of the rail's own column. The workspace frame is no longer held down by a band, so this inset alone keeps the lights out of the rail's buttons. |
@@ -1021,8 +1025,8 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 | `--portal-panel-reveal-inset` | `1rem` | ″ |  |
 | `--portal-panel-reveal-glyph` | `1.125rem` | ″ |  |
 | `--portal-sheet-width` | `min(var(--sessions-pane-width), calc((100vw - 3.5rem) / var(--browser-ui-scale, 1)))` | ″ | Below wide the chat sidebar and page panels are sheets over the stage: the sidebar's width, leaving a 56px strip of scrim to tap. Divide (100vw - 3.5rem) by --browser-ui-scale so Webapp zoom > 100% keeps the dismiss scrim at 56 screen px instead of clipping past the viewport edge or bloating it. |
-| `--portal-sheet-panel-width` | `calc(var(--portal-sheet-width) - var(--portal-rail-width) + var(--portal-rail-reserve))` | ″ | The sheet's panel past the rail: the whole sheet on medium (the rail stays in the layout), the sheet less the rail on compact (the rail rides the sheet). |
-| `--portal-sheet-panel-max-width` | `calc(100vw - 3.5rem - var(--portal-rail-width))` | ″ | The widest a sheet's panel may be: from the rail's edge to the scrim strip. A plugin pane's sheet keeps the width the pane declares, up to this. |
+| `--portal-sheet-panel-width` | `calc(var(--portal-sheet-width) - var(--portal-rail-width) + var(--portal-rail-reserve))` | ″ | The sheet's panel past the rail: the whole sheet on medium (the rail stays in the layout). Compact overrides this so the 21.25rem cap applies to the Chats panel alone — the rail is subtracted once from the viewport, not again from that cap. `(max-width: 639.98px)`: `min( var(--sessions-pane-width), calc((100vw - 2.5rem) / var(--browser-ui-scale, 1) - var(--portal-rail-width)) )`. |
+| `--portal-sheet-panel-max-width` | `calc(100vw - 3.5rem - var(--portal-rail-width))` | ″ | The widest a sheet's panel may be: from the rail's edge to the scrim strip. A plugin pane's sheet keeps the width the pane declares, up to this. `(max-width: 639.98px)`: `calc((100vw - 2.5rem) / var(--browser-ui-scale, 1) - var(--portal-rail-width))`. |
 | `--portal-touch-target` | `2.75rem` | ″ | The smallest hit area on a coarse pointer (WCAG 2.5.5); a control's visual may stay smaller. |
 | `--portal-target-min` | `1.5rem` | ″ | The smallest hit area on a fine pointer (WCAG 2.5.8, HADESK-322): every icon and text control is at least 24px square, however small its glyph; a dense row keeps its rhythm with negative block margins rather than a shrunken target. |
 | `--portal-space-compact` | `0.75rem` | ″ | A phone's tighter rhythm (compact and short windows): the composer's padding and gaps, its dock's floor, and on touch its control rows, whose 44px targets overlap the padding. |
@@ -1300,10 +1304,10 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 | `--portal-sidebar-chat-end` | `0.625rem` | ″ | `(max-width: 639.98px)`: `0.5rem`. |
 | `--portal-sidebar-chat-dot-gap` | `0.625rem` | ″ |  |
 | `--portal-sidebar-chat-title` | `calc( var(--portal-sidebar-chat-start) + var(--portal-sidebar-dot) + var(--portal-sidebar-chat-dot-gap) )` | ″ |  |
-| `--portal-sidebar-branch-indent` | `1.5rem` | ″ | Branched chat rows (Figma 3159:10891 / 3159:10935): indented 24px from the parent's leading edge with zero connector lines/elbows; 32px pill on a 36px pitch (4px gap) and 10px inner horizontal padding. |
+| `--portal-sidebar-branch-indent` | `1.5rem` | ″ | Branched chat rows (Figma 3159:10891 / 3159:10935): indented 24px from the parent's leading edge with zero connector lines/elbows; 32px pill on a 36px pitch (4px gap) and 10px inner horizontal padding. `(max-width: 639.98px)`: `var(--portal-space-compact)`. |
 | `--portal-sidebar-branch-row` | `2rem` | ″ |  |
 | `--portal-sidebar-branch-gap` | `0.25rem` | ″ |  |
-| `--portal-sidebar-branch-pad` | `0.625rem` | ″ |  |
+| `--portal-sidebar-branch-pad` | `0.625rem` | ″ | `(max-width: 639.98px)`: `var(--portal-sidebar-bleed)`. |
 | `--portal-sidebar-branch-arrow-slot` | `1rem` | ″ | The corner arrow before a nested chat's title (3159:10935): a 10x11 glyph in a 16px slot, tertiary ink quieted to Figma's .42 so the marker reads without competing with the title. |
 | `--portal-sidebar-branch-arrow-ink` | `color-mix(in srgb, var(--ui-text-tertiary) 42%, transparent)` | ″ |  |
 | `--portal-sidebar-dot-ink` | `var(--ui-text-quaternary)` | ″ | A draft row's ring and the project draft chat's dot; a read session row draws no dot. |

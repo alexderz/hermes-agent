@@ -47,8 +47,9 @@
      a 56px strip of scrim to tap. Divide (100vw - 3.5rem) by --browser-ui-scale so Webapp zoom > 100%
      keeps the dismiss scrim at 56 screen px instead of clipping past the viewport edge or bloating it. */
   --portal-sheet-width: min(var(--sessions-pane-width), calc((100vw - 3.5rem) / var(--browser-ui-scale, 1)));
-  /* The sheet's panel past the rail: the whole sheet on medium (the rail stays in the layout), the
-     sheet less the rail on compact (the rail rides the sheet). */
+  /* The sheet's panel past the rail: the whole sheet on medium (the rail stays in the layout).
+     Compact overrides this so the 21.25rem cap applies to the Chats panel alone — the rail is
+     subtracted once from the viewport, not again from that cap. */
   --portal-sheet-panel-width: calc(var(--portal-sheet-width) - var(--portal-rail-width) + var(--portal-rail-reserve));
   /* The widest a sheet's panel may be: from the rail's edge to the scrim strip. A plugin pane's sheet
      keeps the width the pane declares, up to this. */
@@ -277,6 +278,18 @@
     --portal-frame-inset: 1rem;
     --page-content-inset: 1rem;
     --portal-settings-inset: 1rem;
+    /* Browser and hosts without a leading native inset. JS writes 56px onto this variable while the
+       rail is mounted, or 80px when macOS traffic lights / --window-native-start are present. */
+    --portal-rail-width: 3.5rem;
+    /* The 21.25rem cap is the Chats panel, not the rail+panel sheet. Subtract the rail once, from
+       the viewport minus a 2.5rem dismiss scrim (still a tap target; 56px rail + panel + 40px fits
+       a 320px phone). Divide by --browser-ui-scale so Webapp zoom > 100% keeps that scrim in
+       screen px instead of clipping past the viewport edge. */
+    --portal-sheet-panel-width: min(
+      var(--sessions-pane-width),
+      calc((100vw - 2.5rem) / var(--browser-ui-scale, 1) - var(--portal-rail-width))
+    );
+    --portal-sheet-panel-max-width: calc((100vw - 2.5rem) / var(--browser-ui-scale, 1) - var(--portal-rail-width));
   }
 }
 

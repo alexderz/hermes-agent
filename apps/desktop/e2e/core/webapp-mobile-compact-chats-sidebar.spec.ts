@@ -199,11 +199,11 @@ test('compact & touch Portal Chats sheet fits under UI scale, avoids collisions,
       return { scrimPx: window.innerWidth - sr.right, sheetRight: sr.right }
     })
 
-    expect(scaledGeometry.sheetRight, '125%-scaled sheet stays inside 412px viewport').toBeLessThanOrEqual(412 - 54)
-    expect(scaledGeometry.scrimPx, 'tappable 56px dismiss scrim remains exposed at 125% UI scale').toBeGreaterThanOrEqual(
-      54
+    expect(scaledGeometry.sheetRight, '125%-scaled sheet stays inside 412px viewport').toBeLessThanOrEqual(412 - 36)
+    expect(scaledGeometry.scrimPx, 'tappable 40px dismiss scrim remains exposed at 125% UI scale').toBeGreaterThanOrEqual(
+      36
     )
-    expect(scaledGeometry.scrimPx, 'dismiss scrim stays near 56px at 125% UI scale').toBeLessThanOrEqual(58)
+    expect(scaledGeometry.scrimPx, 'dismiss scrim stays near 40px (2.5rem) at 125% UI scale').toBeLessThanOrEqual(44)
 
     // Extreme compact zoom (360px at 200%): header action buttons wrap internally and stay contained.
     await page.setViewportSize({ height: 844, width: 360 })
@@ -226,7 +226,7 @@ test('compact & touch Portal Chats sheet fits under UI scale, avoids collisions,
     expect(extremeHeader.buttonCount).toBeGreaterThanOrEqual(3)
     expect(extremeHeader.buttonsContained, '360px @ 200% header buttons wrap inside sidebar').toBe(true)
 
-    // Return to 412px @ 125% and confirm tapping the visible 56px scrim edge dismisses the sheet.
+    // Return to 412px @ 125% and confirm tapping the visible 40px scrim edge dismisses the sheet.
     await page.setViewportSize({ height: 915, width: 412 })
     await setUiScale(page, 125)
     await page.mouse.click(412 - 8, 200)

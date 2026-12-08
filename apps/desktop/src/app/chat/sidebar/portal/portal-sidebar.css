@@ -778,6 +778,14 @@ button.portal-section-title:hover {
   border-radius: var(--portal-sidebar-chat-radius);
 }
 
+/* Branch, trailing slot and age stay in the row's flex line. Compact (below) makes the title and
+   this aside a column; provisional rows omit the aside so they do not grow an empty one.
+   `display: contents` on both wrappers is the desktop row: zero box, zero change. */
+.portal-session-main,
+.portal-session-aside {
+  display: contents;
+}
+
 /* HADESK-587: a new chat that has not sent its first prompt is a real, selectable
    row, but its name is a placeholder rather than a conversation title. It wears
    the same resting ink as every other chat (the quaternary step, still a readable
@@ -2183,6 +2191,58 @@ button.portal-section-title:hover {
 
   .portal-agent-sessions .portal-session-meta {
     margin-inline-start: var(--portal-space-tight);
+  }
+
+  /* Title button and metadata share a column so line 2 starts where the title does, even when a
+     leading slot (sessionRow.leading) sits beside the dot. Above 640px both wrappers are
+     display:contents, so the desktop row stays one line. */
+  .portal-session-main {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: center;
+    min-width: 0;
+    overflow-x: hidden;
+  }
+
+  .portal-session-main > .portal-session-open {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .portal-session-row:has(.portal-session-main),
+  .portal-agent-sessions .portal-branch-list .portal-session-row:has(.portal-session-main) {
+    align-items: center;
+    min-height: var(--portal-touch-target);
+  }
+
+  .portal-session-item[data-actions] > .portal-session-row:has(.portal-session-main) {
+    padding-inline-end: var(--portal-touch-target);
+  }
+
+  .portal-session-aside {
+    display: flex;
+    align-items: center;
+    gap: var(--portal-sidebar-branch-gap);
+    min-width: 0;
+    line-height: 1;
+  }
+
+  /* 0,4,0 beats `.portal-agent-sessions .portal-branch-list .portal-session-meta` (0,3,0), which
+     would otherwise keep a start margin on nested branch rows and shove line 2 off the title. */
+  .portal-session-aside .portal-session-meta,
+  .portal-agent-sessions .portal-branch-list .portal-session-aside .portal-session-meta {
+    flex: 1 1 auto;
+    max-width: 100%;
+    min-width: 0;
+    margin-inline-start: 0;
+  }
+
+  .portal-session-aside .portal-session-branch {
+    max-width: 45%;
+    padding-block: 0;
+    line-height: inherit;
   }
 }
 

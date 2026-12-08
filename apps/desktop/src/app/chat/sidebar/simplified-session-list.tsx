@@ -728,60 +728,66 @@ function StoredSessionRow({
       <span className="contents" data-slot="session-row-leading">
         <SessionRowSlot area={SESSION_ROW_AREAS.leading} sessionId={sessionPinId(row)} />
       </span>
-      <RowButton
-        aria-current={selected ? 'page' : undefined}
-        aria-describedby={popoverOpenHere ? popoverId : undefined}
-        aria-label={rowAccessibleName}
-        className="portal-session-open"
-        onBlur={() => {
-          setBranchTipOpen(false)
+      {/* Desktop: display:contents, so the button and aside stay one flex line. Compact makes this
+          a column, so line 2 starts where the title does even when a leading slot is present. */}
+      <span className="portal-session-main" data-slot="session-main">
+        <RowButton
+          aria-current={selected ? 'page' : undefined}
+          aria-describedby={popoverOpenHere ? popoverId : undefined}
+          aria-label={rowAccessibleName}
+          className="portal-session-open"
+          onBlur={() => {
+            setBranchTipOpen(false)
 
-          if (popoverOpenHere) {
-            scheduleSubagentPopoverHide()
-          }
-        }}
-        onFocus={event => {
-          // The branch pill is a visual duplicate of the row's accessible name, so it is not its
-          // own tab stop. Keyboard focus on the row reveals its worktree tip instead.
-          if (branchTag && isKeyboardFocusVisible(event.currentTarget)) {
-            setBranchTipOpen(true)
-          }
+            if (popoverOpenHere) {
+              scheduleSubagentPopoverHide()
+            }
+          }}
+          onFocus={event => {
+            // The branch pill is a visual duplicate of the row's accessible name, so it is not its
+            // own tab stop. Keyboard focus on the row reveals its worktree tip instead.
+            if (branchTag && isKeyboardFocusVisible(event.currentTarget)) {
+              setBranchTipOpen(true)
+            }
 
-          if (popoverEligible && rowRef.current) {
-            scheduleSubagentPopoverOpen({ anchorEl: rowRef.current, popoverId, sessionId: row.id }, true)
-          }
-        }}
-      >
-        <BranchArrow branchParent={branchParent} />
-        {popoverEligible ? titleSpan : <OverflowTip label={title}>{titleSpan}</OverflowTip>}
-      </RowButton>
-      {branchTag && (
-        <Tip
-          hoverable
-          label={displayPath(branchTag.worktreePath)}
-          onOpenChange={setBranchTipOpen}
-          open={branchTipOpen}
-          placement="row"
+            if (popoverEligible && rowRef.current) {
+              scheduleSubagentPopoverOpen({ anchorEl: rowRef.current, popoverId, sessionId: row.id }, true)
+            }
+          }}
         >
-          <span aria-hidden="true" className="portal-session-branch" data-slot="session-branch-tag">
-            {branchTag.branchLabel}
+          <BranchArrow branchParent={branchParent} />
+          {popoverEligible ? titleSpan : <OverflowTip label={title}>{titleSpan}</OverflowTip>}
+        </RowButton>
+        <span className="portal-session-aside" data-slot="session-aside">
+          {branchTag && (
+            <Tip
+              hoverable
+              label={displayPath(branchTag.worktreePath)}
+              onOpenChange={setBranchTipOpen}
+              open={branchTipOpen}
+              placement="row"
+            >
+              <span aria-hidden="true" className="portal-session-branch" data-slot="session-branch-tag">
+                {branchTag.branchLabel}
+              </span>
+            </Tip>
+          )}
+          <span className="contents" data-slot="session-row-trailing">
+            <SessionRowSlot area={SESSION_ROW_AREAS.trailing} sessionId={sessionPinId(row)} />
           </span>
-        </Tip>
-      )}
-      <span className="contents" data-slot="session-row-trailing">
-        <SessionRowSlot area={SESSION_ROW_AREAS.trailing} sessionId={sessionPinId(row)} />
+          <SessionRowTrailingMeta
+            activeSubagents={activeSubagents}
+            agentLabel={props.agentLabel}
+            dotState={dotState}
+            mode={mode}
+            now={now}
+            onTransitionStart={onTransitionStart}
+            pinned={pinned}
+            row={row}
+            showAgent={props.showAgent}
+          />
+        </span>
       </span>
-      <SessionRowTrailingMeta
-        activeSubagents={activeSubagents}
-        agentLabel={props.agentLabel}
-        dotState={dotState}
-        mode={mode}
-        now={now}
-        onTransitionStart={onTransitionStart}
-        pinned={pinned}
-        row={row}
-        showAgent={props.showAgent}
-      />
     </div>
   )
 

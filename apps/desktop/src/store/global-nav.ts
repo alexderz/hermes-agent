@@ -8,6 +8,40 @@ export const GLOBAL_NAV_MIN_WIDTH = 200
 export const GLOBAL_NAV_MAX_WIDTH = 240
 /** 80px matches Electron window-chrome.ts macOS traffic-light cluster (11px + 58px + 11px) so icons centre at x=40. */
 export const GLOBAL_NAV_COLLAPSED_WIDTH = 80
+/** Compact phones have no traffic lights. 56px fills the rail with a 44px-tall touch target and centres the glyphs. */
+export const GLOBAL_NAV_COMPACT_WIDTH = 56
+
+/** Host facts that decide whether a compact window still has to clear native traffic lights. */
+export interface CompactNavHost {
+  /** Browser / mobile webapp. Never has macOS traffic lights, even on a Mac. */
+  browserHost: boolean
+  /** Fullscreen hides the lights (`nativeChrome.start` is 0). */
+  fullscreen?: boolean
+  /**
+   * Non-browser macOS Electron. Lights are seated before `nativeChrome` arrives, and
+   * `window.hermesDesktop` is how the renderer tells Electron from a page.
+   */
+  macElectron?: boolean
+  /** Leading native inset in CSS px (`nativeChrome.start` / `--window-native-start`). */
+  nativeStartPx?: number
+}
+
+/**
+ * Compact rail width. Browser hosts and hosts with no leading native chrome use 56px.
+ * macOS Electron — or any host that publishes a leading native inset — keeps the 80px
+ * traffic-light column so the lights (x=11..69) do not overlap the sheet wordmark.
+ */
+export function compactGlobalNavWidth(host: CompactNavHost): number {
+  if (host.browserHost || host.fullscreen) {
+    return GLOBAL_NAV_COMPACT_WIDTH
+  }
+
+  if ((host.nativeStartPx ?? 0) > 0 || host.macElectron) {
+    return GLOBAL_NAV_COLLAPSED_WIDTH
+  }
+
+  return GLOBAL_NAV_COMPACT_WIDTH
+}
 export const GLOBAL_NAV_COLLAPSE_SNAP_PX = 160
 export const GLOBAL_NAV_EXPAND_SNAP_PX = 120
 /** Over-drag past the maximum gives this much resistance before it springs back. */

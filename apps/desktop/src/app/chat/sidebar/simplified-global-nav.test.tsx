@@ -15,13 +15,16 @@ import {
   $globalNavDragWidth,
   $globalNavWidth,
   clampGlobalNavWidth,
+  compactGlobalNavWidth,
+  GLOBAL_NAV_COLLAPSED_WIDTH,
+  GLOBAL_NAV_COMPACT_WIDTH,
   GLOBAL_NAV_DEFAULT_WIDTH,
   GLOBAL_NAV_MAX_WIDTH,
   globalNavRubberWidth,
   setGlobalNavWidth
 } from '@/store/global-nav'
 import { $sidebarOpen, setSidebarOpen } from '@/store/layout'
-import { $selectedStoredSessionId } from '@/store/session'
+import { $connection, $selectedStoredSessionId } from '@/store/session'
 import {
   $updateApply,
   $updateOverlayOpen,
@@ -52,6 +55,11 @@ afterEach(() => {
   $updateStatus.set(null)
   resetUpdateApplyState()
   $updateOverlayOpen.set(false)
+  $connection.set(null)
+  $widthClass.set('wide')
+  delete globalThis.document.documentElement.dataset.hermesDesktopHost
+  globalThis.document.documentElement.style.removeProperty('--window-native-start')
+  Reflect.deleteProperty(window, 'hermesDesktop')
 })
 
 /** A page that owns a sidebar panel (Agents, Schedules, Settings) is on screen. */
@@ -211,6 +219,68 @@ it('leaves the wing badge decorative in compact, where there is no remembered wi
   } finally {
     $widthClass.set('wide')
   }
+})
+
+it('keeps 56px on a browser compact host and 80px when native traffic lights need the column', () => {
+  expect(compactGlobalNavWidth({ browserHost: true, macElectron: true, nativeStartPx: 77 })).toBe(
+    GLOBAL_NAV_COMPACT_WIDTH
+  )
+  expect(compactGlobalNavWidth({ browserHost: false, nativeStartPx: 77 })).toBe(GLOBAL_NAV_COLLAPSED_WIDTH)
+  expect(compactGlobalNavWidth({ browserHost: false, macElectron: true })).toBe(GLOBAL_NAV_COLLAPSED_WIDTH)
+  expect(compactGlobalNavWidth({ browserHost: false, fullscreen: true, macElectron: true, nativeStartPx: 77 })).toBe(
+    GLOBAL_NAV_COMPACT_WIDTH
+  )
+  expect(compactGlobalNavWidth({ browserHost: false })).toBe(GLOBAL_NAV_COMPACT_WIDTH)
+})
+
+it('mounts a 56px compact rail on the browser host, 80px when lights are present, and 80px when collapsed above compact', () => {
+  const root = globalThis.document.documentElement
+
+  root.setAttribute('data-renderer-animations-paused', 'true')
+  root.dataset.hermesDesktopHost = 'browser'
+  root.style.setProperty('--window-native-start', '77px')
+  $connection.set({ isFullscreen: false, nativeChrome: { end: 0, start: 77, top: 45 } } as never)
+  $widthClass.set('compact')
+
+  mount('/')
+  const compactNav = screen.getByRole('navigation')
+
+  expect(compactNav.getAttribute('data-collapsed')).toBe('true')
+  expect(compactNav.style.width).toBe(`${GLOBAL_NAV_COMPACT_WIDTH}px`)
+  expect(root.style.getPropertyValue('--portal-rail-width')).toBe(`${GLOBAL_NAV_COMPACT_WIDTH}px`)
+  cleanup()
+
+  delete root.dataset.hermesDesktopHost
+  $connection.set(null)
+  root.style.setProperty('--window-native-start', '77px')
+  mount('/')
+  expect(screen.getByRole('navigation').style.width).toBe(`${GLOBAL_NAV_COLLAPSED_WIDTH}px`)
+  cleanup()
+
+  root.style.removeProperty('--window-native-start')
+  Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: {} })
+  const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel')
+
+  try {
+    mount('/')
+    expect(screen.getByRole('navigation').style.width).toBe(`${GLOBAL_NAV_COLLAPSED_WIDTH}px`)
+  } finally {
+    platform.mockRestore()
+    Reflect.deleteProperty(window, 'hermesDesktop')
+  }
+
+  cleanup()
+  $widthClass.set('medium')
+  $globalNavCollapsed.set(true)
+  mount('/')
+  expect(screen.getByRole('navigation').style.width).toBe(`${GLOBAL_NAV_COLLAPSED_WIDTH}px`)
+  cleanup()
+
+  $widthClass.set('wide')
+  $globalNavCollapsed.set(true)
+  mount('/')
+  expect(screen.getByRole('navigation').style.width).toBe(`${GLOBAL_NAV_COLLAPSED_WIDTH}px`)
+  expect(screen.getByRole('navigation').getAttribute('data-collapsed')).toBe('true')
 })
 
 it('follows the focused chat tile instead of the workspace page underneath it', () => {

@@ -24,6 +24,7 @@ import { browserUiScale } from '@/lib/browser-zoom'
 import { Search } from '@/lib/icons'
 import { lastInputModality } from '@/lib/input-modality'
 import { isEditableTarget } from '@/lib/keybinds/combo'
+import { isBrowserHostedDesktop, isMacPlatform } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import { openCommandPalette } from '@/store/command-palette'
 import { $cronJobs } from '@/store/cron'
@@ -34,6 +35,8 @@ import {
   $globalNavWidth,
   clampGlobalNavDragWidth,
   clampGlobalNavWidth,
+  compactGlobalNavWidth,
+  type CompactNavHost,
   GLOBAL_NAV_COLLAPSE_SNAP_PX,
   GLOBAL_NAV_COLLAPSED_WIDTH,
   GLOBAL_NAV_EXPAND_SNAP_PX,
@@ -47,7 +50,7 @@ import {
 import { recordIaAction } from '@/store/ia-metrics'
 import type { IaAction } from '@/store/ia-metrics-contract'
 import { $sidebarOpen, toggleSidebarOpen } from '@/store/layout'
-import { $selectedStoredSessionId } from '@/store/session'
+import { $connection, $selectedStoredSessionId } from '@/store/session'
 import { $focusedSessionIsTile } from '@/store/session-focus'
 import { applySidebarNavPrefs, SIDEBAR_NAV_PREFS_AREA } from '@/store/sidebar-nav'
 
@@ -348,6 +351,36 @@ function hasKeyboardFocus(): boolean {
   return lastInputModality() === 'keyboard'
 }
 
+/** Leading native inset, from the connection when it has reported chrome, else the CSS var the
+ *  titlebar installer publishes (`--window-native-start`). */
+function leadingNativeStartPx(connection: { nativeChrome?: { start: number } } | null): number {
+  if (connection?.nativeChrome) {
+    return connection.nativeChrome.start
+  }
+
+  if (typeof document === 'undefined') {
+    return 0
+  }
+
+  const raw = document.documentElement.style.getPropertyValue('--window-native-start')
+  const parsed = Number.parseFloat(raw)
+
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function compactNavHost(
+  connection: { isFullscreen?: boolean; nativeChrome?: { start: number } } | null
+): CompactNavHost {
+  const browserHost = isBrowserHostedDesktop()
+
+  return {
+    browserHost,
+    fullscreen: Boolean(connection?.isFullscreen),
+    macElectron: !browserHost && Boolean(window.hermesDesktop) && isMacPlatform(),
+    nativeStartPx: leadingNativeStartPx(connection)
+  }
+}
+
 /** Manages global nav sidebar width CSS var sync, `[` keyboard toggle, edge drag-resize/collapse and
  *  the splitter's keyboard/resize contract (HADESK-326). */
 function useGlobalNavResize() {
@@ -357,7 +390,8 @@ function useGlobalNavResize() {
   const collapsed = compact || storedCollapsed
   const dragWidth = useStore($globalNavDragWidth)
   const storedEffectiveWidth = useStore($globalNavEffectiveWidth)
-  const effectiveWidth = compact ? GLOBAL_NAV_COLLAPSED_WIDTH : storedEffectiveWidth
+  const connection = useStore($connection)
+  const effectiveWidth = compact ? compactGlobalNavWidth(compactNavHost(connection)) : storedEffectiveWidth
   const progress = globalNavProgress(effectiveWidth)
   const [dragging, setDragging] = useState(false)
   const [direction, setDirection] = useState<NavDirection>('expanding')

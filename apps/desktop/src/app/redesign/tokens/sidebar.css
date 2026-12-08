@@ -204,6 +204,8 @@
     --portal-sidebar-agent-action-gap: 0;
     --portal-sidebar-chat-start: 0.5rem;
     --portal-sidebar-chat-end: 0.5rem;
+    --portal-sidebar-branch-indent: var(--portal-space-compact);
+    --portal-sidebar-branch-pad: var(--portal-sidebar-bleed);
     --portal-device-heading-gap: 0.125rem;
   }
 }

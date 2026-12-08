@@ -86,9 +86,34 @@ describe('the provisional new-chat row', () => {
 
     expect(row).not.toBeNull()
     expect(row!.textContent).toContain('Untitled chat')
+    // No second metadata line: a draft has no age, branch or status to stack.
+    expect(row!.querySelector('[data-slot="session-aside"]')).toBeNull()
     // No kebab or right-click actions on a chat that does not exist yet.
     expect(within(row!).queryByRole('button', { name: /actions/i })).toBeNull()
     expect(row!.getAttribute('aria-current')).toBeNull()
+  })
+
+  it('puts a stored chat\'s age under an aside the compact stylesheet can stack, not inside the title', () => {
+    const stored = makeSessionInfo({
+      id: 'stored-1',
+      profile: 'research',
+      title: 'Weekly planning notes stay readable on a phone'
+    })
+    const { container } = mount([stored])
+    const row = container.querySelector<HTMLElement>('.portal-session-row')!
+    const aside = row.querySelector<HTMLElement>('[data-slot="session-aside"]')
+    const title = row.querySelector('[data-slot="session-title"]')
+
+    expect(aside).not.toBeNull()
+    expect(aside!.querySelector('[data-slot="session-meta"]')).not.toBeNull()
+    expect(aside!.contains(title)).toBe(false)
+    expect(title?.textContent).toContain('Weekly planning notes')
+    const main = row.querySelector<HTMLElement>('[data-slot="session-main"]')
+
+    expect(main).not.toBeNull()
+    expect(main!.contains(title)).toBe(true)
+    expect(main!.contains(aside)).toBe(true)
+    expect(main!.contains(row.querySelector('[data-slot="session-row-leading"]'))).toBe(false)
   })
 
   it('leads back to its own draft tab when clicked', () => {
