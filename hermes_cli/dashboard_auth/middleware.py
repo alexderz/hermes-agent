@@ -237,6 +237,10 @@ def peek_session(request: Request):
     decide how much to show; an expired or unverifiable session reads as signed out."""
     bearer = _extract_bearer(request)
     if bearer:
+        from hermes_cli.dashboard_auth.agent_key import verify_agent_key
+
+        if (agent := verify_agent_key(request, bearer)) is not None:
+            return agent
         try:
             return verify_bearer(request, bearer)
         except ProviderError:
@@ -302,15 +306,16 @@ async def _serve_bearer(request: Request, call_next: Callable[[Request], Awaitab
                         bearer: str, cookie_logout: bool) -> Response:
     if cookie_logout:
         return await call_next(request)
-    try:
-        bearer_session = verify_bearer(request, bearer)
-    except ProviderError as e:
-        return unreachable_response(str(e))
-    if bearer_session is None:
-        # Local loopback-only agent key is not a sign-in token; it enforces its own loopback checks.
-        from hermes_cli.dashboard_auth.agent_key import verify_agent_key
+    # Local loopback-only agent key is checked before external session providers so the key is
+    # never sent to an IdP and loopback automation keeps working during an IdP outage.
+    from hermes_cli.dashboard_auth.agent_key import verify_agent_key
 
-        bearer_session = verify_agent_key(request, bearer)
+    bearer_session = verify_agent_key(request, bearer)
+    if bearer_session is None:
+        try:
+            bearer_session = verify_bearer(request, bearer)
+        except ProviderError as e:
+            return unreachable_response(str(e))
     if bearer_session is not None:
         request.state.session = bearer_session
         return await call_next(request)

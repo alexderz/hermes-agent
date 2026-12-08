@@ -515,3 +515,48 @@ async def test_retry_of_imageless_plain_submit_ignores_later_upload(tmp_path, mo
         assert payload['attachments_v1']['media_types'] == ['image/png']
         assert Path(payload['attachments_v1']['media'][0]['path']).read_bytes() == PNG
         await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_close_aware_submit_skips_staged_images_even_on_canonical_redirect(tmp_path, monkeypatch):
+    """A close-aware submit neither sweeps in nor discards staged images, even across canonical targets."""
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    with open_persistence(profile_scope(home=home)) as db:
+        authority = _make_authority(home, db, monkeypatch, session_id='seed', source='local')
+        owner = _attach_connection(authority, session_id='seed')
+        subject = owner.actor.subject
+        seed_session(authority.persistence, 'local-root', 'local', end_reason='compression',
+                     chat_id='local-root', user_id=subject)
+        seed_session(authority.persistence, 'tip', 'local', parent_session_id='local-root',
+                     chat_id='local-root', user_id=subject)
+        for sid in ('local-root', 'tip'):
+            authority.sessions[sid] = LiveSession(
+                SimpleNamespace(platform=Platform.LOCAL, chat_id=sid, user_id=subject), sid,
+            )
+            owner.subscriptions[sid] = f'viewer-{sid}'
+            authority.sessions[sid].subscribers[f'viewer-{sid}'] = owner.actor
+
+        uploaded = await _upload(owner, PNG, 'user.png', session_id='local-root')
+        assert 'result' in uploaded, uploaded
+
+        # Close-aware submit naming tip resolves to canonical local-root without sweeping in staged images.
+        flagged = await _submit(owner, 'wake-1', 'Background wake', session_id='tip', unless_closed_by_user=True)
+        assert 'result' in flagged, flagged
+        admitted = authority.persistence.admissions.find(
+            principal_id=subject, session_id='local-root', request_id='wake-1',
+        )
+        assert admitted is not None and admitted.target_session_id == 'local-root'
+        assert 'attachments_v1' not in _admission_payload(db, 'wake-1')
+        assert ('local-root', 'wake-1') not in owner._admitted_staged
+        assert ('tip', 'wake-1') not in owner._admitted_staged
+        assert owner.staged_images.get('local-root')
+
+        # The user's next regular submit on local-root still receives their staged image.
+        regular = await _submit(owner, 'user-1', 'Look at my screenshot', session_id='local-root')
+        assert 'result' in regular, regular
+        payload = _admission_payload(db, 'user-1')
+        assert payload['attachments_v1']['media_types'] == ['image/png']
+        assert Path(payload['attachments_v1']['media'][0]['path']).read_bytes() == PNG
+        await owner.close()

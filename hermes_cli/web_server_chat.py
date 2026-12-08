@@ -316,23 +316,23 @@ def _ws_auth_reason(ws: WebSocket, *, allow_internal: bool = False,
         # browser login's tokens work only as its cookies, which sign-out ends.
         token = ws.query_params.get("token", "")
         if token:
+            from hermes_cli.dashboard_auth.agent_key import verify_agent_key
             from hermes_cli.dashboard_auth.base import ProviderError
             from hermes_cli.dashboard_auth.middleware import verify_bearer
 
             view = _ws_request_view(ws, app)
-            try:
-                session = verify_bearer(view, token)
-            except ProviderError as exc:
-                # All providers unreachable (IDP outage) — reject without
-                # crashing the upgrade; the REST bearer leg answers 503, and
-                # the WS accept path has no status channel, only close codes.
-                _reject(f"session token verify unavailable: {exc}")
-                return "token_unavailable", "token"
+            # Local loopback-only agent key is checked before external session providers so the
+            # key is never sent to an IdP and loopback automation survives an IdP outage.
+            session = verify_agent_key(view, token)
             if session is None:
-                # Local loopback-only agent key is not a sign-in token; it enforces its own loopback checks.
-                from hermes_cli.dashboard_auth.agent_key import verify_agent_key
-
-                session = verify_agent_key(view, token)
+                try:
+                    session = verify_bearer(view, token)
+                except ProviderError as exc:
+                    # All providers unreachable (IDP outage) — reject without
+                    # crashing the upgrade; the REST bearer leg answers 503, and
+                    # the WS accept path has no status channel, only close codes.
+                    _reject(f"session token verify unavailable: {exc}")
+                    return "token_unavailable", "token"
             if session is not None:
                 from hermes_cli.dashboard_auth.agent_key import session_identity
 

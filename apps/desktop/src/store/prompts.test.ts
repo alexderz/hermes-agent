@@ -2,6 +2,8 @@
 import { JsonRpcGatewayError } from '@hermes/shared'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { HermesConnection } from '@/global'
+
 import { clearClarifyRequest, setClarifyRequest } from './clarify'
 import {
   $activeSessionAwaitingInput,
@@ -23,7 +25,7 @@ import {
 } from './prompts'
 import { isSessionGone, resetBackgroundPollingGuard } from './runtime-gone'
 import { resetServerRequestsForTests } from './server-requests'
-import { $activeSessionId, setActiveSessionId } from './session'
+import { $activeSessionId, $connection, setActiveSessionId } from './session'
 
 // Prompts are parked per-session; the exported $*Request views are scoped to the
 // active session, so each test focuses the session it's asserting on.
@@ -35,6 +37,7 @@ afterEach(() => {
   clearAllPrompts()
   clearClarifyRequest()
   $activeSessionId.set(null)
+  $connection.set(null)
   resetBackgroundPollingGuard()
 })
 
@@ -392,6 +395,22 @@ describe('secret prompt store', () => {
     expect($secretRequest.get()).not.toBeNull()
 
     clearSecretRequest('s1', 'r1')
+    expect($secretRequest.get()).toBeNull()
+  })
+
+  it('matches a local-scoped secret when the active connection is in local mode without connectionId', () => {
+    $connection.set({ mode: 'local' } as HermesConnection)
+    setSecretRequest({
+      connectionId: 'local',
+      envVar: 'LOCAL_SECRET',
+      prompt: 'Enter local secret',
+      requestId: 'r-local',
+      sessionId: 's1'
+    })
+
+    expect($secretRequest.get()?.requestId).toBe('r-local')
+
+    $connection.set({ mode: 'remote' } as HermesConnection)
     expect($secretRequest.get()).toBeNull()
   })
 })

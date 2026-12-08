@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { atom } from 'nanostores'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { STATUS_STACK_AREAS } from '@/app/chat/composer/contrib'
 import { registry } from '@/contrib/registry'
+import { registerQuestions } from '@/plugins/session-questions/plugin'
+import { $sessions, disposeQuestionsStore, resetQuestionsState } from '@/plugins/session-questions/store'
 import { $composerActionsBySession } from '@/store/composer-actions'
 import { resetDurableStatusCache } from '@/store/composer-status-durable'
 import { $liveWorkRoster, setLiveWorkRosterSource } from '@/store/live-work-roster'
@@ -344,5 +347,137 @@ describe('useSessionStatusPresence', () => {
     const { result } = renderHook(() => useSessionStatusPresence(null, false, 'presence-durable'))
 
     expect(result.current).toBe(true)
+  })
+
+  it('does not loop when a status-stack row subscribe invokes onChange synchronously on attach', () => {
+    let subscribeCalls = 0
+    let present = false
+    let listener: (() => void) | null = null
+
+    const dispose = registry.register({
+      area: STATUS_STACK_AREAS.rows,
+      data: {
+        present: () => present,
+        render: () => null,
+        subscribe: (onChange: () => void) => {
+          subscribeCalls += 1
+          listener = onChange
+          // Mimics nanostores atom.subscribe(), which fires synchronously on attach.
+          onChange()
+
+          return () => {
+            listener = null
+          }
+        }
+      },
+      id: 'immediate-callback-row',
+      source: 'plugin:immediate'
+    })
+
+    try {
+      const { rerender, result } = renderHook(({ sid }) => useSessionStatusPresence(sid), {
+        initialProps: { sid: SID }
+      })
+
+      expect(result.current).toBe(false)
+      expect(subscribeCalls).toBe(1)
+
+      rerender({ sid: SID })
+      expect(subscribeCalls).toBe(1)
+
+      act(() => {
+        present = true
+        listener?.()
+      })
+
+      expect(result.current).toBe(true)
+      expect(subscribeCalls).toBe(1)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('renders stably with session-questions registered and tracks its open questions', () => {
+    resetQuestionsState()
+    $sessions.set({
+      [SID]: {
+        batchForQuestion: {},
+        batches: {},
+        inFlight: null,
+        rows: [],
+        status: 'ready'
+      }
+    })
+
+    const disposers: Array<() => void> = []
+    const focusedSessionId = atom<null | string>(null)
+    const gateway = atom('open')
+    const paneVisible = atom(false)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    registerQuestions(
+      {
+        onDispose: fn => void disposers.push(fn),
+        onEvent: () => () => {},
+        register: contribution =>
+          registry.register({ ...contribution, source: 'plugin:session-questions' }),
+        rest: vi.fn(async () => ({ counts: {}, in_flight: null, ok: true, questions: [] })) as never
+      },
+      {
+        focusedSessionId,
+        gateway,
+        paneVisibility: () => paneVisible
+      }
+    )
+
+    try {
+      const { result } = renderHook(() => useSessionStatusPresence(SID))
+
+      expect(result.current).toBe(false)
+      expect(consoleError).not.toHaveBeenCalled()
+
+      act(() => {
+        $sessions.set({
+          [SID]: {
+            batchForQuestion: {},
+            batches: {},
+            inFlight: null,
+            rows: [
+              {
+                choice_explanations: [],
+                choices: [],
+                created: 0,
+                draft: null,
+                explanation: '',
+                id: 'q1',
+                idempotency_key: null,
+                multi_select: false,
+                question: 'Need a decision?',
+                recommendation: '',
+                safe_receipt: null,
+                secret_facts: {},
+                secret_kind: '',
+                session_id: SID,
+                settlement_source: null,
+                state: 'open',
+                updated: 0
+              }
+            ],
+            status: 'ready'
+          }
+        })
+      })
+
+      expect(result.current).toBe(true)
+      expect(consoleError).not.toHaveBeenCalled()
+    } finally {
+      consoleError.mockRestore()
+
+      for (const dispose of disposers) {
+        dispose()
+      }
+
+      disposeQuestionsStore()
+    }
   })
 })

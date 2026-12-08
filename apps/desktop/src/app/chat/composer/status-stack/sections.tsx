@@ -148,9 +148,11 @@ function rewireRowSubscriptions(
       continue
     }
 
+    const id = `${contribution.source ?? 'core'}:${contribution.id}`
+
     try {
       const off = subscribe(onChange)
-      wiring.set(contribution.id, () => {
+      wiring.set(id, () => {
         try {
           off?.()
         } catch {

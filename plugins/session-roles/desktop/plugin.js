@@ -56,6 +56,7 @@ const DOT_STATE_COLOR = {
   'needs-input': 'var(--color-amber-500, #f59e0b)',
   working: 'var(--ui-accent)',
   stalled: 'var(--ui-accent)',
+  delegating: 'var(--ui-accent)',
   background: 'var(--ui-text-tertiary)',
   unread: 'var(--ui-success)',
   draft: 'var(--ui-text-quaternary)',
@@ -91,7 +92,7 @@ export function resolveDotTone(dotState, projectColor, roleColor) {
   if (state === 'needs-input' || state === 'working' || state === 'unread') {
     return { color, filled: true, strokeWidth: '1.65', opacity: 1, hubHollow: false, isLiveStatus: true }
   }
-  if (state === 'stalled' || state === 'background' || state === 'draft') {
+  if (state === 'stalled' || state === 'delegating' || state === 'background' || state === 'draft') {
     return {
       color,
       filled: false,

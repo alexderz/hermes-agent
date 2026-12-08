@@ -380,7 +380,10 @@ const $scopedSecrets = atom<Record<string, SecretRequest>>({})
 const secret = {
   $all: computed($scopedSecrets, all => Object.fromEntries(Object.values(all).map(request => [keyFor(request.sessionId), request]))),
   $active: computed([$scopedSecrets, $activeSessionId, $activeGatewayProfile, $connection], (all, id, profile, connection) =>
-    selectSecret(all, id, { profile, connectionId: connection?.connectionId }))
+    selectSecret(all, id, {
+      connectionId: connection?.connectionId || (connection?.mode === 'local' ? 'local' : ''),
+      profile
+    }))
 }
 
 const vaultUnlock = keyedPromptStore<VaultUnlockRequest>()

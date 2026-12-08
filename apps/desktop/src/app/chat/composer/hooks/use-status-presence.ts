@@ -118,5 +118,10 @@ export function useSessionStatusPresence(
     )
   }, [busy, durableSessionId, edition, sessionId])
 
-  return useSyncExternalStore(onChange => subscribe(onChange, refresh), snapshot)
+  const subscribeStore = useCallback(
+    (onChange: () => void) => subscribe(onChange, refresh),
+    [refresh]
+  )
+
+  return useSyncExternalStore(subscribeStore, snapshot)
 }

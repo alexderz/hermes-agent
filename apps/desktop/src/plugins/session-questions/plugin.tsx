@@ -483,7 +483,7 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
             sessionId={sessionId}
           />
         ),
-        subscribe: (onChange: () => void) => $sessions.subscribe(onChange)
+        subscribe: (onChange: () => void) => $sessions.listen(onChange)
       },
       id: 'status-row'
     })

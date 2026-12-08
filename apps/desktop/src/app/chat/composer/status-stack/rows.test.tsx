@@ -7,6 +7,8 @@ import { registry } from '@/contrib/registry'
 
 import { STATUS_STACK_AREAS, type StatusStackRowContribution } from '../contrib'
 
+import { subscribeStatusRows } from './sections'
+
 import { ComposerStatusStack } from './index'
 
 const disposers: (() => void)[] = []
@@ -157,5 +159,42 @@ describe('statusStack.rows', () => {
     })
 
     expect(view.container.querySelector('[data-slot="composer-status-stack"]')).toBeNull()
+  })
+
+  it('tears down subscriptions for contributions sharing an id under different sources', () => {
+    const offAlpha = vi.fn()
+    const offBeta = vi.fn()
+    const getArea = vi.spyOn(registry, 'getArea').mockReturnValue([
+      {
+        area: STATUS_STACK_AREAS.rows,
+        data: {
+          present: () => true,
+          render: () => <div data-testid="alpha-row">Alpha</div>,
+          subscribe: () => offAlpha
+        } satisfies StatusStackRowContribution,
+        id: 'status-row',
+        source: 'plugin:alpha'
+      },
+      {
+        area: STATUS_STACK_AREAS.rows,
+        data: {
+          present: () => true,
+          render: () => <div data-testid="beta-row">Beta</div>,
+          subscribe: () => offBeta
+        } satisfies StatusStackRowContribution,
+        id: 'status-row',
+        source: 'plugin:beta'
+      }
+    ])
+
+    try {
+      const offAll = subscribeStatusRows(() => {})
+
+      offAll()
+      expect(offAlpha).toHaveBeenCalledTimes(1)
+      expect(offBeta).toHaveBeenCalledTimes(1)
+    } finally {
+      getArea.mockRestore()
+    }
   })
 })

@@ -898,12 +898,13 @@ class AuthorityConnection:
             return {'voice_stopped': True}
         from gateway.session_close_aware import close_flag
         flagged = close_flag(params)
-        submission = self.submission(ref, params, close_aware=flagged)  # an attached viewer's well-formed input only
+        submission = self.submission(ref, params, close_aware=flagged, use_staged_images=not flagged)  # an attached viewer's well-formed input only
+        target_session_id = submission.ref.session_id
         explicit_attachments = 'attachments' in params
-        staged_key = (ref.session_id, submission.request_id)
+        staged_key = (target_session_id, submission.request_id)
         # A plain send's first success records its attachment choice (even none), so its retry
         # replays that choice instead of picking up images staged after it.
-        records_staged = (not explicit_attachments and not self.explicit_attachments_client()
+        records_staged = (not flagged and not explicit_attachments and not self.explicit_attachments_client()
                           and staged_key not in self._admitted_staged)
         consumed_staged = list(submission.payload.get('attachments') or ()) if records_staged else []
         self.authority.authorize(self.actor, ref, 'session:submit')
@@ -913,14 +914,14 @@ class AuthorityConnection:
         # person's new input resumes the queue their Stop held (``session_queue_hold``).
         receipt = await self.authority.submit(self.actor, submission, queue_while_restarting=self._operator is True,
                                               close_aware=flagged, resumes_hold=not flagged)
-        if explicit_attachments:
-            self.staged_images.pop(ref.session_id, None)
+        if explicit_attachments and not flagged:
+            self.staged_images.pop(target_session_id, None)
         elif records_staged:
-            current = self.staged_images.get(ref.session_id)
+            current = self.staged_images.get(target_session_id)
             if consumed_staged and current:
                 del current[:len(consumed_staged)]
                 if not current:
-                    self.staged_images.pop(ref.session_id, None)
+                    self.staged_images.pop(target_session_id, None)
             self._admitted_staged[staged_key] = consumed_staged
             while len(self._admitted_staged) > 64:
                 self._admitted_staged.pop(next(iter(self._admitted_staged)))

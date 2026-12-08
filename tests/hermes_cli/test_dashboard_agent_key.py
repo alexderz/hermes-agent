@@ -140,7 +140,7 @@ def test_session_identity_ignores_other_providers(monkeypatch):
 
 
 def test_default_path_under_hermes_home(monkeypatch, tmp_path):
-    monkeypatch.setattr(ak, "_section", lambda: {})
+    monkeypatch.setattr(ak, "_section", dict)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     assert ak.key_path() == tmp_path / "dashboard-agent.key"
 
@@ -231,3 +231,101 @@ def test_ws_token_leg_stamps_act_as_and_audits_agent_key(gated, monkeypatch):
     ws_proxied = SimpleNamespace(query_params=_QP(token=value), headers={"x-forwarded-for": "1.2.3.4"},
                                  client=SimpleNamespace(host="127.0.0.1"), url=SimpleNamespace(path="/api/ws"))
     assert web_server_chat._ws_auth_reason(ws_proxied)[0] is not None
+
+
+@pytest.mark.parametrize("surface_name", ["dashboard", "webapp"])
+def test_agent_key_checked_before_idp_and_survives_provider_outage(gated, surface_name):
+    from hermes_cli import web_server, web_server_chat
+    from hermes_cli.dashboard_auth.base import DashboardAuthProvider, ProviderError
+    from hermes_cli.dashboard_auth.registry import clear_providers, register_provider
+
+    value, local, _ = gated
+    calls: list[tuple[str, str]] = []
+
+    class _OutageProvider(DashboardAuthProvider):
+        name = "outage-idp"
+        display_name = "Outage IdP"
+
+        def start_login(self, *, redirect_uri: str):
+            raise ProviderError("idp unreachable")
+
+        def complete_login(self, *, code: str, state: str, code_verifier: str, redirect_uri: str):
+            raise ProviderError("idp unreachable")
+
+        def verify_session(self, *, access_token: str):
+            calls.append(("verify_session", access_token))
+            raise ProviderError("idp unreachable")
+
+        def issued_to_native_app(self, *, token: str) -> bool:
+            calls.append(("issued_to_native_app", token))
+            return True
+
+        def refresh_session(self, *, refresh_token: str):
+            raise ProviderError("idp unreachable")
+
+        def revoke_session(self, *, refresh_token: str) -> None:
+            return None
+
+    class _QP(dict):
+        def get(self, k, default=""):
+            return super().get(k, default)
+
+    prev_surface = getattr(web_server.app.state, "ui_surface", None)
+    web_server.app.state.ui_surface = surface_name
+    register_provider(_OutageProvider())
+    try:
+        # Direct loopback HTTP bearer succeeds without ever sending the key to the IdP.
+        r = local.get("/api/auth/me", headers={"Authorization": f"Bearer {value}"})
+        assert r.status_code == 200 and r.json()["provider"] == "agent-key"
+        assert calls == []
+
+        # Public status peek_session also avoids sending the loopback agent key to the IdP.
+        r_status = local.get("/api/status", headers={"Authorization": f"Bearer {value}"})
+        assert r_status.status_code == 200
+        assert calls == []
+
+        # Direct loopback WS ?token= succeeds without ever contacting the IdP.
+        ws = SimpleNamespace(query_params=_QP(token=value), headers={},
+                             client=SimpleNamespace(host="127.0.0.1"), url=SimpleNamespace(path="/api/ws"))
+        assert web_server_chat._ws_auth_reason(ws) == (None, "token")
+        assert calls == []
+
+        # A non-agent bearer still consults the provider stack and surfaces the outage.
+        bad = "not-the-agent-key-" + "x" * 32
+        r_bad = local.get("/api/auth/me", headers={"Authorization": f"Bearer {bad}"})
+        assert r_bad.status_code == 503
+        assert any(tok == bad for _, tok in calls)
+        assert not any(tok == value for _, tok in calls)
+
+        ws_bad = SimpleNamespace(query_params=_QP(token=bad), headers={},
+                                 client=SimpleNamespace(host="127.0.0.1"), url=SimpleNamespace(path="/api/ws"))
+        assert web_server_chat._ws_auth_reason(ws_bad) == ("token_unavailable", "token")
+    finally:
+        clear_providers()
+        if prev_surface is None:
+            delattr(web_server.app.state, "ui_surface")
+        else:
+            web_server.app.state.ui_surface = prev_surface
+
+
+@pytest.mark.parametrize("act_as", ["", "basic:operator"])
+def test_e2e_agent_key_cannot_mint_webapp_socket_ticket(gated, monkeypatch, act_as):
+    from hermes_cli import web_server
+
+    value, local, _ = gated
+    monkeypatch.setattr(ak, "_section", lambda: {"act_as": act_as})
+    prev_surface = getattr(web_server.app.state, "ui_surface", None)
+    web_server.app.state.ui_surface = "webapp"
+    try:
+        single = local.post("/api/webapp/socket-ticket?socket=gateway",
+                            headers={"Authorization": f"Bearer {value}"})
+        assert single.status_code == 403
+        batch = local.post("/api/webapp/socket-ticket",
+                           json={"sockets": ["gateway"]},
+                           headers={"Authorization": f"Bearer {value}"})
+        assert batch.status_code == 403
+    finally:
+        if prev_surface is None:
+            delattr(web_server.app.state, "ui_surface")
+        else:
+            web_server.app.state.ui_surface = prev_surface

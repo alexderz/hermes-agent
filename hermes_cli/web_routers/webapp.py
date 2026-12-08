@@ -170,6 +170,10 @@ def _ticket_principal(request: Request) -> tuple[dict, str | None]:
     it presented."""
     session = getattr(request.state, "session", None)
     if session is not None:
+        if getattr(session, "provider", "") == "agent-key":
+            # The local agent key is loopback-only; a socket ticket would carry it through the
+            # public edge. The agent connects with ?token= directly instead.
+            raise HTTPException(status_code=403, detail="agent key cannot mint WebSocket tickets")
         return {"user_id": session.user_id, "provider": session.provider,
                 "issuer": getattr(session, "issuer", "") or ""}, None
     if not getattr(request.app.state, "auth_required", False):

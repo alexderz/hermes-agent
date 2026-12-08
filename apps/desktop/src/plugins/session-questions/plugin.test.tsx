@@ -520,4 +520,38 @@ describe('register', () => {
     expect(env.registrations.has(`${PALETTE_AREA}\u0000open-all`)).toBe(false)
     expect(env.registrations.has(`${STATUSBAR_AREAS.right}\u0000count`)).toBe(false)
   })
+
+  it('subscribes the status-stack row lazily without firing synchronously on attach', () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })])
+
+    const status = (env.registrations.get('statusStack.rows\u0000status-row')?.data ?? {}) as {
+      subscribe: (onChange: () => void) => () => void
+    }
+
+    const onChange = vi.fn()
+    const off = status.subscribe(onChange)
+
+    expect(onChange).not.toHaveBeenCalled()
+
+    act(() => {
+      $sessions.set({
+        ...$sessions.get(),
+        s: { batchForQuestion: {}, batches: {}, inFlight: null, rows: [question({ id: 'q1' })], status: 'ready' }
+      })
+    })
+
+    expect(onChange).toHaveBeenCalledTimes(1)
+
+    off()
+
+    act(() => {
+      $sessions.set({
+        ...$sessions.get(),
+        s: { batchForQuestion: {}, batches: {}, inFlight: null, rows: [], status: 'ready' }
+      })
+    })
+
+    expect(onChange).toHaveBeenCalledTimes(1)
+  })
 })
