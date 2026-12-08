@@ -56,6 +56,9 @@ export interface ModelMenuHostProps {
   onSelectModel: (selection: ModelSelection) => Promise<boolean> | void
   profile?: string
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
+  /** Explicit selection override for an isolated cross-profile primary draft so
+   *  the menu never highlights or mutates the active profile's sticky model. */
+  selectedOverride?: { model: string; provider: string } | null
 }
 
 /**
@@ -70,7 +73,8 @@ export function useModelMenuController({
   onSelectModel,
   ownerConnectionId,
   profile = 'default',
-  requestGateway
+  requestGateway,
+  selectedOverride
 }: ModelMenuHostProps) {
   const { t } = useI18n()
   // Bind to THIS surface's SessionView (primary or tile) so each pane's menu
@@ -87,7 +91,7 @@ export function useModelMenuController({
   const currentReasoningEffortPending = useStore(view.$reasoningEffortPending)
   const modelPresets = useStore($modelPresets)
   const defaultEffort = useStore($defaultReasoningEffort) || DEFAULT_REASONING_EFFORT
-  const touchesPrimary = view.kind === 'primary'
+  const touchesPrimary = view.kind === 'primary' && selectedOverride === undefined
 
   // Subscribe to the SAME query the menu runs (identical key ⇒ React Query
   // dedupes, no second fetch). It must be a live subscription, not a cache
@@ -100,8 +104,13 @@ export function useModelMenuController({
       requestModelOptions({ gateway, profile, request: requestGateway, sessionId: activeSessionId })
   })
 
+  const effectiveSelection =
+    selectedOverride !== undefined
+      ? (selectedOverride ?? { model: '', provider: '' })
+      : { model: currentModel, provider: currentProvider }
+
   const { model: optionsModel, provider: optionsProvider } = currentPickerSelection(
-    { model: currentModel, provider: currentProvider },
+    effectiveSelection,
     modelOptions.data
   )
 

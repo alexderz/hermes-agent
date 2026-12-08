@@ -3,13 +3,14 @@ import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 import type { NavigateFunction } from 'react-router'
 
+import { clearDraftModelOverride } from '@/app/chat/draft-profile-state'
 import { NO_PROJECT_ID } from '@/app/chat/sidebar/projects/workspace-groups'
 import {
   extendRefreshPageToOverlap,
   graftRefreshedTailOntoBackfill,
   olderPageReader
 } from '@/app/chat/transcript-backfill'
-import { defaultNewSessionTarget, prepareDefaultNewSession } from '@/app/session/new-session-route'
+import { prepareDefaultNewSession } from '@/app/session/new-session-route'
 import { revealTreePane } from '@/components/pane-shell/tree/store'
 import { setWorkspaceScope } from '@/components/pane-shell/workspace-scope'
 import {
@@ -39,7 +40,7 @@ import { announceGoneSessionDraft, announceNewSessionDraftKey, migrateSessionDra
 import { clearQueuedPrompts, migrateQueuedPrompts } from '@/store/composer-queue'
 import { resetSessionBackground } from '@/store/composer-status'
 import { $connectionRequests } from '@/store/connection-request'
-import { pendingSessionReplay, requestGatewayForAgent, retainGatewayForAgent } from '@/store/gateway'
+import { pendingSessionReplay, requestGatewayForAgent } from '@/store/gateway'
 import { $gatewaySwitching } from '@/store/gateway-switch'
 import { clearSessionGoal } from '@/store/goals'
 import { $pinnedSessionIds } from '@/store/layout'
@@ -48,24 +49,19 @@ import { adoptDraftPreviewTabs, prunePreviewTabsForSession } from '@/store/previ
 import {
   $activeGatewayProfile,
   $gatewaySwapTarget,
-  $newChatProfile,
+  $newChatKeepGateway,
   $profiles,
-  type AgentProfileRoute,
   ensureGatewayAgent,
   ensureGatewayProfile,
   invalidateNewChatIntent,
-  isLegacyNewChatProfile,
-  normalizeProfileKey,
-  resolveActiveSourceOwnerRoute,
-  resolveNewChatOwnerRoute
+  normalizeProfileKey
 } from '@/store/profile'
 import { $projectScope } from '@/store/project-scope'
-import { projectProfile, resolveNewSessionCwd } from '@/store/projects'
+import { resolveNewSessionCwd } from '@/store/projects'
 import { clearAllPrompts, secretScopeForOwner } from '@/store/prompts'
 import { clearStoredTranscriptReadOnly, markStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import {
   $activeSessionStoredIdRotation,
-  $connection,
   $currentCwd,
   $messages,
   $newChatWorkspaceTarget,
@@ -121,7 +117,6 @@ import {
   $sessionTiles,
   closeSessionTile,
   dropSessionState,
-  focusOpenSession,
   holdSessionOwnerUntilForeground,
   isSessionInForeground,
   knownOwnerForSession,
@@ -129,7 +124,6 @@ import {
   patchSessionTile,
   publishSessionState,
   releaseSessionOwnerHold,
-  type SessionTileWorkspaceScope,
   type TileDock
 } from '@/store/session-states'
 import { broadcastSessionsChanged } from '@/store/session-sync'
@@ -162,6 +156,13 @@ import { branchCreateKey } from './branch-create-key'
 import type { SessionCreateOverrides } from './create-overrides'
 import { markSessionCreatedThisRun, sessionCreatedThisRun } from './created-this-run'
 import { captureDisplayHydration } from './display-hydration'
+import {
+  type OpenNewSessionTileOptions,
+  prepareSendCreateRequest,
+  retainCreateTargetLease,
+  routeSessionRequest,
+  runOpenNewSessionTile
+} from './open-new-session-tile'
 import { reconcilePersistedLiveTurn } from './persisted-live-turn'
 import { provisionalTranscriptPaint, transcriptRestScope } from './provisional-transcript'
 import { rememberedOwnerForResume } from './remembered-owner'
@@ -195,7 +196,7 @@ import {
   reconcileAuthoritativeMessages,
   resumedStreamTarget
 } from './resume-reconcile'
-import { backgroundRuntimeOptions, runtimeOwner, runtimeOwnerProfile } from './runtime-owner'
+import { backgroundRuntimeOptions, runtimeOwner } from './runtime-owner'
 import { createGatewaySession, desktopSessionCreateParams } from './session-create-request'
 import { applyStoredUsage, publishWarmSessionRuntime } from './session-usage'
 import {
@@ -228,8 +229,7 @@ import {
   sessionMatchesStoredId,
   sessionShouldHaveTranscript,
   toBranchMessages,
-  upsertOptimisticSession,
-  upsertUnlistedSessionOwner
+  upsertOptimisticSession
 } from './utils'
 
 interface SessionActionsOptions {
@@ -504,6 +504,7 @@ export function useSessionActions({
 
       if (!draftOptions.preserveProfileSwitch) {
         invalidateNewChatIntent()
+        clearDraftModelOverride()
       }
 
       const preserveRoute = draftOptions.preserveRoute ?? false
@@ -620,14 +621,10 @@ export function useSessionActions({
         // profile-rail path (selectProfile clears $newChatRoute) can no longer
         // reduce the owner to a bare profile name that later RPCs dial on a
         // different socket than the one that minted the runtime.
-        const capturedRoute = resolveNewChatOwnerRoute()
-        const capturedProfile = $newChatProfile.get() || normalizeProfileKey($activeGatewayProfile.get())
-        const legacyProfileIntent = isLegacyNewChatProfile(capturedProfile)
-
-        const params = {
-          ...(await desktopSessionCreateParams(cwd, capturedRoute, capturedProfile, legacyProfileIntent)),
-          request_id: createIntent
-        }
+        const { capturedProfile, capturedRoute, params, profileFallback } = await prepareSendCreateRequest(
+          cwd,
+          createIntent
+        )
 
         // Lease the owner socket for the whole create → owner-publication
         // sequence (#93602 primitive). The per-request lease inside
@@ -640,17 +637,13 @@ export function useSessionActions({
         // hitting send on a fresh chat, so a cold spawn must not queue behind
         // background roster hydration on a saturated pool. The retain is the
         // first dial, so it carries the tag as well as the create RPC.
-        const releaseCreateLease = capturedRoute
-          ? await retainGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, {
-              spawnPriority: 'foreground'
-            })
-          : () => undefined
+        const releaseCreateLease = await retainCreateTargetLease(capturedRoute, profileFallback)
 
         let created: SessionCreateResponse
         let stored: null | string
 
         try {
-          created = await createGatewaySession(capturedRoute, params, requestGateway)
+          created = await createGatewaySession(capturedRoute, params, requestGateway, { profileFallback })
 
           stored = created.stored_session_id ?? null
 
@@ -750,6 +743,8 @@ export function useSessionActions({
 
         setFreshDraftReady(false)
         setNewChatWorkspaceTarget(undefined)
+        clearDraftModelOverride()
+        $newChatKeepGateway.set(false)
         setActiveSessionId(created.session_id)
         setSelectedStoredSessionId(stored)
         const runtimeStartedAt = Date.now()
@@ -767,7 +762,9 @@ export function useSessionActions({
         // User may have armed YOLO on the new-chat draft before the runtime
         // session existed — apply it to the freshly created session.
         if (yoloArmed) {
-          await setSessionYolo(requestGateway, created.session_id, true).catch(() => undefined)
+          await setSessionYolo(routeSessionRequest(capturedRoute, requestGateway), created.session_id, true).catch(
+            () => undefined
+          )
         }
 
         return created.session_id
@@ -929,216 +926,8 @@ export function useSessionActions({
    *  list (Cursor-style draft tab); it surfaces on the next refresh once the
    *  first message persists a turn. "Open in split" keeps the listed behavior. */
   const openNewSessionTile = useCallback(
-    async (
-      dir: TileDock = 'right',
-      options?: {
-        anchor?: string
-        before?: null | string
-        cwd?: null | string
-        listed?: boolean
-        profile?: string
-        route?: AgentProfileRoute | null
-        workspaceScope?: SessionTileWorkspaceScope
-      }
-    ) => {
-      const listed = options?.listed ?? true
-
-      try {
-        // A tile anchored at a project path belongs to the profile the project
-        // tree is rendered under — the same owner the fresh-draft "+" pins
-        // (#79005). The occupied-chat "+" and project-row drags reach this
-        // path instead, where a stale $newChatProfile pin would otherwise win
-        // and land the session in the wrong profile (#124265). All-profiles
-        // view has no owner and keeps the ordinary fallback.
-        const projectOwnerProfile =
-          options?.profile === undefined && typeof options?.cwd === 'string'
-            ? (projectProfile() ?? undefined)
-            : undefined
-
-        const optionProfile = options?.profile ?? projectOwnerProfile
-
-        // Fresh tile → the caller's workspace when one was named (the sidebar
-        // "+" on a project/worktree lane), explicit null means Home/detached,
-        // else the resolved new-session cwd (project scope → configured default).
-        // `options?.cwd || resolve…` is wrong for Home: null is falsy and used
-        // to fall through into the last project folder while main chat was
-        // occupied (openTab path for "New session in Home").
-        const explicitTarget =
-          optionProfile !== undefined || options?.cwd !== undefined || options?.workspaceScope?.ownerRoute !== undefined
-
-        const defaultTarget = options?.route === undefined && !explicitTarget ? defaultNewSessionTarget() : null
-
-        // The project tree is rendered by the ACTIVE source: its profile pairs
-        // with that source, never with the source a stale new-chat pin captured
-        // on another connection (right profile, wrong host).
-        const capturedRoute =
-          options?.route !== undefined
-            ? options.route
-            : (options?.workspaceScope?.ownerRoute ??
-              (defaultTarget
-                ? defaultTarget.route
-                : projectOwnerProfile
-                  ? resolveActiveSourceOwnerRoute(projectOwnerProfile)
-                  : resolveNewChatOwnerRoute(optionProfile)))
-
-        // A named local profile uses the legacy profile-only transport (no
-        // connectionId). Tab-strip "+" omits `options.profile`; the draft or
-        // active profile is still the owner. Unique non-default local roster
-        // names stay authoritative; default/remote/duplicate stay unresolved.
-        const requestedProfile = normalizeProfileKey(
-          optionProfile || defaultTarget?.profile || $newChatProfile.get() || $activeGatewayProfile.get()
-        )
-
-        const legacyOwnerProfile =
-          options?.route === undefined &&
-          !capturedRoute &&
-          requestedProfile !== null &&
-          requestedProfile !== 'default' &&
-          $connection.get()?.mode !== 'remote' &&
-          $profiles.get().filter(profile => normalizeProfileKey(profile.name) === requestedProfile).length === 1
-            ? requestedProfile
-            : undefined
-
-        const workspaceScope: SessionTileWorkspaceScope = {
-          ...(options?.workspaceScope ?? { workspaceMode: 'sessions' }),
-          ...(legacyOwnerProfile ? { ownerProfile: legacyOwnerProfile } : {})
-        }
-
-        // The default folder belongs to the profile the session is created in.
-        // A dialled route names it: the Bot Mode "+" aims at the bot's profile
-        // while requestedProfile still holds the window's.
-        const cwd =
-          options?.cwd === null
-            ? ''
-            : typeof options?.cwd === 'string'
-              ? options.cwd.trim()
-              : resolveNewSessionCwd(runtimeOwnerProfile(capturedRoute, requestedProfile))
-
-        // #52589 provenance for the tile path: an explicitly-passed cwd is a
-        // deliberate workspace pick; a resolved default is inherited.
-        setCurrentCwdExplicit(typeof options?.cwd === 'string')
-
-        // Bot-workspace tabs target an agent profile without switching the
-        // window's ambient composer. Do not leak that unrelated session's
-        // composer selection (manual model/provider, reasoning effort, fast
-        // flag) into the bot's chat; omitting them lets the selected profile
-        // supply its configured defaults. Ordinary Sessions tiles keep the
-        // sticky composer override.
-        //
-        // No `hidden` here, in either mode. Only Bot Mode's PLUMBING sessions
-        // are born hidden, and each mints its own row: the canonical Bot Chat
-        // (`hermes-bots/canonical-chat.ts`) and group member sessions
-        // (`hermes-bots/group-turns.ts`). Every session this path creates is a
-        // side chat the user asked for by hand — "New chat with this bot" and
-        // the Bot Mode tab-strip "+" / ⌘T — so it is an ordinary conversation
-        // in the bot's profile and stays listed, exactly as
-        // `apps/desktop/src/AGENTS.md` and the hide sweep's title allow-list
-        // (`hermes-bots/session-sweep.ts`) already promise. Blanket-hiding the
-        // mode stranded them: unlisted in the Sessions sidebar, skipped by
-        // `/resume`, and reachable only while their tab stayed open, since the
-        // bot row opens the canonical chat and "Open recent session" reads
-        // `last_session`, which never reports a hidden row.
-        const params = {
-          ...(await desktopSessionCreateParams(
-            cwd,
-            capturedRoute,
-            requestedProfile,
-            options?.route === null || defaultTarget?.route === null,
-            workspaceScope.workspaceMode !== 'bots'
-          )),
-          request_id: randomUuid()
-        }
-
-        // Same lease chain as createBackendSessionForSend: owner socket held
-        // across the create, then the foreground hold carries it until the
-        // tile is mounted ($sessionTiles names the owner from then on). Same
-        // 'foreground' spawn priority too: "New session" / tab-strip "+" is a
-        // direct user click, not background hydration.
-        const releaseCreateLease = capturedRoute
-          ? await retainGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, {
-              spawnPriority: 'foreground'
-            })
-          : () => undefined
-
-        let created: SessionCreateResponse
-        let stored: string | undefined
-
-        try {
-          created = await createGatewaySession(capturedRoute, params, requestGateway)
-
-          stored = created.stored_session_id
-
-          if (stored && capturedRoute) {
-            // Same ownership transition as createBackendSessionForSend: the
-            // route that minted the session is its exact owner from this
-            // moment on, and its socket stays pinned until the tile mounts.
-            setSessionOwnerHint(stored, capturedRoute)
-            holdSessionOwnerUntilForeground(stored, capturedRoute)
-          } else if (stored && legacyOwnerProfile) {
-            // The tile below persists this bare owner as the stored-id hint;
-            // bridge the create-to-mount gap with the same profile pool.
-            holdSessionOwnerUntilForeground(stored, legacyOwnerProfile)
-          }
-        } finally {
-          releaseCreateLease()
-        }
-
-        if (!stored) {
-          const closeCreated = capturedRoute
-            ? requestGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, 'session.close', {
-                session_id: created.session_id
-              })
-            : requestGateway('session.close', { session_id: created.session_id })
-
-          await closeCreated.catch(() => undefined)
-          notify({ kind: 'error', title: copy.sessionUnavailable, message: copy.createSessionFailed })
-
-          return
-        }
-
-        markSessionCreatedThisRun(stored)
-
-        // Seed the per-runtime cache so the tile renders immediately without a
-        // redundant resume. Only add the row to the SIDEBAR when `listed` — an
-        // unlisted (draft) tab stays out of the session list until its first
-        // turn persists and a refresh surfaces it. An unlisted draft still
-        // records an ownership stub (same stamps, off-list atom): without it a
-        // draft minted on the legacy ambient route (null route) owns NOTHING
-        // the ladder reads — no tile route, no hint, no row — and its
-        // immediate session.resume fails closed on multi-profile installs
-        // (#102792).
-        if (listed) {
-          upsertOptimisticSession(created, stored, null, null, null, undefined, capturedRoute)
-        } else {
-          upsertUnlistedSessionOwner(created, stored, capturedRoute)
-        }
-
-        // A tile lives in its OWN worktree, so it must not run the full
-        // foreground composer publish. A CENTER tile is the focused surface,
-        // though, and the Files pane still keys off the global `$currentCwd` —
-        // so the right rail kept showing the previous session's tree when a
-        // Project "+" created a session while the main chat was occupied
-        // (#76696). Split/side tiles deliberately stay isolated.
-        const runtimeInfo = applyRuntimeInfo(created.info, backgroundRuntimeOptions(capturedRoute, requestedProfile))
-        updateSessionState(created.session_id, state => (runtimeInfo ? { ...state, ...runtimeInfo } : state), stored)
-
-        openSessionTile(stored, dir, options?.anchor, options?.before, workspaceScope)
-        patchSessionTile(stored, { runtimeId: created.session_id })
-
-        if (dir === 'center' && runtimeInfo?.cwd) {
-          setCurrentCwdTransient(runtimeInfo.cwd)
-          setWorkspaceCwdOwner(stored)
-        }
-
-        focusOpenSession(stored, workspaceScope)
-
-        if (listed) {
-          broadcastSessionsChanged()
-        }
-      } catch (error) {
-        notifyError(error, copy.createSessionFailed)
-      }
-    },
+    (dir: TileDock = 'right', options?: OpenNewSessionTileOptions) =>
+      runOpenNewSessionTile({ copy, requestGateway, updateSessionState }, dir, options),
     [copy, requestGateway, updateSessionState]
   )
 

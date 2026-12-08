@@ -92,8 +92,10 @@ import type { SessionInfo } from '@/types/hermes'
 
 import { closeWorkspaceTab } from '../chat/close-tab'
 import { requestComposerInsert } from '../chat/composer/focus'
+import { setOpenNewSessionInProfileHandler, setRetargetTileDraftProfileHandler } from '../chat/draft-profile-state'
 import { useComposerActions } from '../chat/hooks/use-composer-actions'
 import { openNewSessionTab as openNewSessionTabAction } from '../chat/new-session-tab'
+import { createOpenNewSessionInProfileAction, createRetargetTileDraftProfileAction } from '../chat/tile-draft-retarget'
 import { CommandPalette } from '../command-palette'
 import { triggerAndRefreshCronJobs } from '../cron/cron-actions'
 import { useGatewayBoot } from '../gateway/hooks/use-gateway-boot'
@@ -1002,6 +1004,27 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     return () => $newSessionTabAction.set(null)
   }, [openNewSessionTab])
 
+  useEffect(() => {
+    setOpenNewSessionInProfileHandler(
+      createOpenNewSessionInProfileAction({
+        activeSessionIdRef,
+        openNewSessionTile,
+        startFreshSessionDraft
+      })
+    )
+    setRetargetTileDraftProfileHandler(
+      createRetargetTileDraftProfileAction({
+        openNewSessionTile,
+        requestGateway
+      })
+    )
+
+    return () => {
+      setOpenNewSessionInProfileHandler(null)
+      setRetargetTileDraftProfileHandler(null)
+    }
+  }, [activeSessionIdRef, openNewSessionTile, requestGateway, startFreshSessionDraft])
+
   // The MAIN tab's Close. The workspace pane can't leave the tree, so its
   // closer empties it instead: the next stacked session shifts in, else main
   // drops to a fresh draft. Registering it here is also what gives the tab its
@@ -1266,10 +1289,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
       )}
       {!isAuxiliaryWindow() && <OnboardingEnd />}
       {!isAuxiliaryWindow() && (
-        <SharedMetricsConsentDialog
-          enabled={gatewayState === 'open'}
-          profile={activeGatewayProfile}
-        />
+        <SharedMetricsConsentDialog enabled={gatewayState === 'open'} profile={activeGatewayProfile} />
       )}
       {/* One host for every free-tier sign-in entry point (Settings › Billing,
           the statusbar chip, the first-launch intro). It owns the flow; the
@@ -1380,7 +1400,8 @@ export function ContribWiring({ children }: { children: ReactNode }) {
       <NotificationStack />
 
       {/* Backs confirm() from @/store/confirm — renders only while one is open. */}
-      <ConfirmHost /><PreviewSigninsBoot />
+      <ConfirmHost />
+      <PreviewSigninsBoot />
 
       {/* Send Diagnostics consent/upload dialog — driven by $sendDiagnostics
           (error card action); renders nothing until requested. */}

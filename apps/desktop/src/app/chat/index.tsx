@@ -83,6 +83,7 @@ import { useHistoryWindow } from './history-window'
 import { type DroppedFile, partitionDroppedFiles } from './hooks/use-composer-actions'
 import { useFileDropZone } from './hooks/use-file-drop-zone'
 import { shouldShowIntro } from './intro-visibility'
+import { usePrimaryScopedChatBarState } from './primary-draft-model-scope'
 import { ProfileTag } from './profile-tag'
 import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
 import { isRouteSessionMismatch } from './route-session-state'
@@ -99,7 +100,6 @@ import {
   transcriptBackfillAvailable
 } from './transcript-backfill'
 import { advanceSessionTranscriptWindow, type SessionWindowMemo } from './transcript-window'
-import { useChatBarState } from './use-chat-bar-state'
 import { useTranscriptRetention } from './use-transcript-retention'
 
 interface ChatViewProps extends Omit<React.ComponentProps<'div'>, 'onSubmit'> {
@@ -208,7 +208,13 @@ function ChatHeader({
   }
 
   return (
-    <header className={cn(titlebarHeaderBaseClass, 'h-auto min-h-(--titlebar-height) overflow-visible', isRoutedSessionView && titlebarHeaderShadowClass)}>
+    <header
+      className={cn(
+        titlebarHeaderBaseClass,
+        'h-auto min-h-(--titlebar-height) overflow-visible',
+        isRoutedSessionView && titlebarHeaderShadowClass
+      )}
+    >
       <div
         className={cn(titlebarHeaderTitleClass, showProfileTag && 'flex items-center')}
         style={{
@@ -520,7 +526,16 @@ export function ChatRuntimeBoundary({
       isHistorical,
       newerAvailable
     }),
-    [expandWindow, retractWindow, olderAvailable, revealRow, returnToLatest, historicalMessages, isHistorical, newerAvailable]
+    [
+      expandWindow,
+      retractWindow,
+      olderAvailable,
+      revealRow,
+      returnToLatest,
+      historicalMessages,
+      isHistorical,
+      newerAvailable
+    ]
   )
 
   const runtime = useIncrementalExternalStoreRuntime<ThreadMessage>({
@@ -813,7 +828,7 @@ const ChatViewContent = memo(function ChatViewContent({
 
   const threadKey = selectedSessionId || activeSessionId || (isRoutedSessionView ? location.pathname : 'new')
 
-  const chatBarState = useChatBarState({
+  const { chatBarState, effectiveProfile } = usePrimaryScopedChatBarState(view, {
     activeGatewayProfile,
     activeSessionId,
     contextSuggestions,
@@ -932,7 +947,7 @@ const ChatViewContent = memo(function ChatViewContent({
             onCancel={haltRun}
             onDismissError={onDismissError}
             onRestoreToMessage={onRestoreToMessage}
-            scrollProfile={modelOptionsProfile || activeGatewayProfile}
+            scrollProfile={effectiveProfile || activeGatewayProfile}
             sessionId={activeSessionId}
             sessionKey={threadKey}
           />
@@ -974,7 +989,7 @@ const ChatViewContent = memo(function ChatViewContent({
                 onSteerHidden={onSteerHidden}
                 onSubmit={onSubmit}
                 onTranscribeAudio={onTranscribeAudio}
-                profile={modelOptionsProfile || activeGatewayProfile}
+                profile={effectiveProfile || activeGatewayProfile}
                 queueSessionKey={queueSessionKey}
                 sessionId={activeSessionId}
                 state={chatBarState}

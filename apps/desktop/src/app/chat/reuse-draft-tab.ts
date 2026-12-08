@@ -52,7 +52,13 @@ function ownedByDefault(routes: AgentProfileRoute[], legacyProfile: string): boo
   const target = defaultNewSessionTarget()
 
   if (!target) {
-    return true
+    const ambientProfile = normalizeProfileKey($newChatProfile.get() || $activeGatewayProfile.get())
+
+    if (routes.length > 0) {
+      return routes.some(owner => normalizeProfileKey(owner.targetProfile || owner.profile) === ambientProfile)
+    }
+
+    return normalizeProfileKey(legacyProfile) === ambientProfile
   }
 
   if (target.route) {
@@ -76,12 +82,14 @@ export function isUntouchedDraftTile(tile: SessionTile): boolean {
   }
 
   const state = $sessionStates.get()[tile.runtimeId]
+  const hints = getSessionOwnerHints(tile.storedSessionId)
+  const routes = tile.ownerRoute ? [tile.ownerRoute, ...hints] : hints
 
   return (
     Boolean(state) &&
     state.messages.length === 0 &&
     !state.busy &&
-    ownedByDefault(getSessionOwnerHints(tile.storedSessionId), tile.ownerProfile || 'default') &&
+    ownedByDefault(routes, tile.ownerProfile || 'default') &&
     !$sessions.get().some(session => sessionMatchesStoredId(session, tile.storedSessionId)) &&
     draftIsEmpty(`tile:${tile.storedSessionId}`, tile.storedSessionId) &&
     !hasQueued(tile.storedSessionId, tile.runtimeId)

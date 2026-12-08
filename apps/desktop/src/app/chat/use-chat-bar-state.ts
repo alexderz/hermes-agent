@@ -17,6 +17,7 @@ interface ChatBarStateOptions {
   currentProvider: string
   gateway: HermesGateway | null
   gatewayOpen: boolean
+  isolatedDraftModel?: { model: string; pinned: boolean; provider: string } | null
   modelMenuContent?: React.ReactNode
   modelOptionsOwnerConnectionId?: string
   modelOptionsProfile?: string
@@ -34,6 +35,7 @@ export function useChatBarState({
   currentProvider,
   gateway,
   gatewayOpen,
+  isolatedDraftModel,
   modelMenuContent,
   modelOptionsOwnerConnectionId,
   modelOptionsProfile,
@@ -56,12 +58,20 @@ export function useChatBarState({
     enabled: gatewayOpen
   })
 
+  const effectiveModel = isolatedDraftModel
+    ? isolatedDraftModel.model || modelOptionsQuery.data?.model || ''
+    : currentModel
+
+  const effectiveProvider = isolatedDraftModel
+    ? isolatedDraftModel.provider || modelOptionsQuery.data?.provider || ''
+    : currentProvider
+
   const quickModels = useMemo(
-    () => quickModelOptions(modelOptionsQuery.data, currentProvider, currentModel),
-    [currentModel, currentProvider, modelOptionsQuery.data]
+    () => quickModelOptions(modelOptionsQuery.data, effectiveProvider, effectiveModel),
+    [effectiveModel, effectiveProvider, modelOptionsQuery.data]
   )
 
-  const caps = currentModelCapabilities(modelOptionsQuery.data, currentProvider, currentModel)
+  const caps = currentModelCapabilities(modelOptionsQuery.data, effectiveProvider, effectiveModel)
   const supportsReasoning = caps?.reasoning
   const supportsFast = caps ? Boolean(caps.fast) : undefined
   const supportsUltrafast = caps ? Boolean(caps.ultrafast) : undefined
@@ -69,10 +79,11 @@ export function useChatBarState({
   return useMemo<ChatBarState>(
     () => ({
       model: {
-        model: currentModel,
-        provider: currentProvider,
+        model: effectiveModel,
+        provider: effectiveProvider,
         canSwitch: gatewayOpen,
-        loading: !gatewayOpen || (!currentModel && !currentProvider),
+        ...(isolatedDraftModel ? { isolatedDraft: true, pinned: isolatedDraftModel.pinned } : {}),
+        loading: !gatewayOpen || (!effectiveModel && !effectiveProvider),
         modelMenuContent,
         quickModels,
         reasoningMenuContent,
@@ -92,9 +103,10 @@ export function useChatBarState({
     }),
     [
       contextSuggestions,
-      currentModel,
-      currentProvider,
+      effectiveModel,
+      effectiveProvider,
       gatewayOpen,
+      isolatedDraftModel,
       modelMenuContent,
       quickModels,
       reasoningMenuContent,

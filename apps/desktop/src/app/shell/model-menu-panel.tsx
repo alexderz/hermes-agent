@@ -1,8 +1,9 @@
 import type { ModelOptionsResult } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 
+import { routeModelRequestForOwner, usePrimaryDraftModelScope } from '@/app/chat/primary-draft-model-scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { Codicon } from '@/components/ui/codicon'
 import { DropdownMenuItem, dropdownMenuRow } from '@/components/ui/dropdown-menu'
@@ -21,24 +22,65 @@ export type { ModelSelection } from './use-model-menu-controller'
 interface ModelMenuPanelProps extends ModelMenuHostProps {
   /** Drop the sticky composer pick so new chats follow Settings → Model. */
   onFollowDefaultModel?: () => void
+  /** Explicit override for showing "Follow default model" on an isolated draft. */
+  pinnedDraft?: boolean
 }
 
 /**
  * The composer's model menu: `ModelCatalogMenu` (the shared renderer) plus the
  * controller that gives a selection its meaning HERE (`useModelMenuController`).
  */
-export function ModelMenuPanel({ onFollowDefaultModel, ...props }: ModelMenuPanelProps) {
-  const { gateway, ownerConnectionId, profile = 'default', requestGateway } = props
+export function ModelMenuPanel({ onFollowDefaultModel, pinnedDraft: pinnedDraftProp, ...props }: ModelMenuPanelProps) {
   const { t } = useI18n()
   const copy = t.shell.modelMenu
   const [refreshing, setRefreshing] = useState(false)
   const queryClient = useQueryClient()
   const view = useSessionView()
+  const primaryModelScope = usePrimaryDraftModelScope(view)
   const modelSource = useStore($currentModelSource)
-  const { activeSessionId, controller } = useModelMenuController(props)
+
+  const effectiveRequestGateway = useMemo(
+    () =>
+      primaryModelScope
+        ? (routeModelRequestForOwner(primaryModelScope.ownerScope, props.requestGateway) ?? props.requestGateway)
+        : props.requestGateway,
+    [primaryModelScope, props.requestGateway]
+  )
+
+  const effectiveProps: ModelMenuHostProps = primaryModelScope
+    ? {
+        ...props,
+        gateway: undefined,
+        onSelectModel:
+          primaryModelScope.kind === 'draft' && primaryModelScope.selectDraftModel
+            ? primaryModelScope.selectDraftModel
+            : props.onSelectModel,
+        ownerConnectionId: primaryModelScope.connectionId,
+        profile: primaryModelScope.profile,
+        requestGateway: effectiveRequestGateway,
+        selectedOverride:
+          primaryModelScope.kind === 'draft'
+            ? primaryModelScope.override
+              ? { model: primaryModelScope.override.model, provider: primaryModelScope.override.provider }
+              : null
+            : props.selectedOverride
+      }
+    : props
+
+  const { gateway, ownerConnectionId, profile = 'default', requestGateway } = effectiveProps
+
+  const effectiveFollowDefault =
+    primaryModelScope?.kind === 'draft' ? primaryModelScope.clearDraftModel : onFollowDefaultModel
+
+  const { activeSessionId, controller } = useModelMenuController(effectiveProps)
+
   // Same condition as the pill's pin dot: a draft whose next session.create
   // ships the manual pick instead of the Settings default (#107410).
-  const pinnedDraft = view.kind === 'primary' && !activeSessionId && modelSource === 'manual'
+  const pinnedDraft =
+    pinnedDraftProp ??
+    (primaryModelScope?.kind === 'draft'
+      ? Boolean(primaryModelScope.override)
+      : view.kind === 'primary' && !activeSessionId && modelSource === 'manual')
 
   // Explicit "Refresh Models": re-fetch the catalog with refresh:true so the
   // backend busts its 1h provider-model disk cache and re-pulls each provider's
@@ -79,10 +121,10 @@ export function ModelMenuPanel({ onFollowDefaultModel, ...props }: ModelMenuPane
       controller={controller}
       footer={
         <>
-          {pinnedDraft && onFollowDefaultModel && (
+          {pinnedDraft && effectiveFollowDefault && (
             <DropdownMenuItem
               className={cn(dropdownMenuRow, 'text-(--ui-text-tertiary)')}
-              onSelect={onFollowDefaultModel}
+              onSelect={effectiveFollowDefault}
             >
               <Codicon name="discard" size="0.75rem" />
               {copy.followDefault}

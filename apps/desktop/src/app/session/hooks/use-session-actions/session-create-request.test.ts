@@ -1,13 +1,34 @@
 import { JsonRpcGatewayError } from '@hermes/shared'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const requestGatewayForAgent = vi.fn()
+const requestGatewayForProfile = vi.fn()
+const ensureGatewayAgent = vi.fn(async (..._args: unknown[]) => undefined)
+const ensureGatewayProfile = vi.fn(async (..._args: unknown[]) => undefined)
 
 vi.mock('@/store/gateway', () => ({
-  requestGatewayForAgent: (...args: unknown[]) => requestGatewayForAgent(...args)
+  requestGatewayForAgent: (...args: unknown[]) => requestGatewayForAgent(...args),
+  requestGatewayForProfile: (...args: unknown[]) => requestGatewayForProfile(...args)
 }))
 
-import { createGatewaySession } from './session-create-request'
+vi.mock('@/store/profile', async original => ({
+  ...(await original<Record<string, unknown>>()),
+  ensureGatewayAgent: (...args: unknown[]) => ensureGatewayAgent(...args),
+  ensureGatewayProfile: (...args: unknown[]) => ensureGatewayProfile(...args)
+}))
+
+import { $activeGatewayProfile } from '@/store/profile'
+import {
+  clearComposerSelectionOwner,
+  markComposerSelectionManual,
+  setComposerSelectionOwner,
+  setConnection,
+  setCurrentModel,
+  setCurrentModelSource,
+  setCurrentProvider
+} from '@/store/session'
+
+import { createGatewaySession, desktopSessionCreateParams } from './session-create-request'
 
 // Verbatim admission rejections from older backends (tui_gateway/contracts/registry.py).
 const rejection = (field: string, suffix = '') =>
@@ -78,5 +99,76 @@ describe('createGatewaySession', () => {
       await expect(createGatewaySession(null, sentParams, requestGateway)).rejects.toBe(failure)
       expect(requestGateway).toHaveBeenCalledTimes(1)
     }
+  })
+
+  it('routes through requestGatewayForProfile when profileFallback is set on an unrouted create', async () => {
+    requestGatewayForProfile.mockResolvedValueOnce({ session_id: 's-profile' })
+    const requestGateway = vi.fn()
+
+    await expect(
+      createGatewaySession(null, { ...params, profile: 'work' }, requestGateway, { profileFallback: 'work' })
+    ).resolves.toEqual({ session_id: 's-profile' })
+
+    expect(requestGateway).not.toHaveBeenCalled()
+    expect(requestGatewayForProfile).toHaveBeenCalledWith(
+      'work',
+      'session.create',
+      { ...params, profile: 'work' },
+      undefined,
+      undefined,
+      { spawnPriority: 'foreground' }
+    )
+  })
+})
+
+describe('desktopSessionCreateParams cross-profile safeguards', () => {
+  beforeEach(() => {
+    ensureGatewayAgent.mockClear()
+    ensureGatewayProfile.mockClear()
+    $activeGatewayProfile.set('default')
+    setConnection({ baseUrl: '', connectionId: 'local', mode: 'local' } as never)
+    setComposerSelectionOwner('local', 'default')
+    setCurrentModel('default-sticky-model')
+    setCurrentProvider('default-sticky-provider')
+    markComposerSelectionManual()
+  })
+
+  afterEach(() => {
+    clearComposerSelectionOwner()
+    setCurrentModelSource('')
+    setConnection(null)
+    window.localStorage.clear()
+  })
+
+  it('omits sticky composer model/provider/fast when targeting a profile other than $activeGatewayProfile', async () => {
+    const result = await desktopSessionCreateParams(
+      '',
+      { connectionId: 'local', profile: 'work' },
+      'work',
+      false,
+      true,
+      {
+        activateGateway: false
+      }
+    )
+
+    expect(ensureGatewayAgent).not.toHaveBeenCalled()
+    expect(ensureGatewayProfile).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ cols: 96, profile: 'work', source: 'desktop' })
+    expect(result).not.toHaveProperty('model')
+    expect(result).not.toHaveProperty('provider')
+    expect(result).not.toHaveProperty('fast')
+    expect(result).not.toHaveProperty('reasoning_effort')
+  })
+
+  it('still ships sticky selection and activates by default for same-profile creates', async () => {
+    const result = await desktopSessionCreateParams('', { connectionId: 'local', profile: 'default' }, 'default')
+
+    expect(ensureGatewayAgent).toHaveBeenCalledWith('local', 'default')
+    expect(result).toMatchObject({
+      model: 'default-sticky-model',
+      profile: 'default',
+      provider: 'default-sticky-provider'
+    })
   })
 })

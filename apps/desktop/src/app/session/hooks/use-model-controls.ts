@@ -38,7 +38,8 @@ import {
   setCurrentReasoningEffortWire,
   setCurrentServiceTier
 } from '@/store/session'
-import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
+import { isSessionOwnerRoute, requestForSessionProfile } from '@/store/session-request-router'
+import { $sessionStates, knownOwnerForSession, sessionTileDelegate } from '@/store/session-states'
 
 import {
   type AuthoritativeModelState,
@@ -205,6 +206,49 @@ function receiptFromSwitchResult(selection: ModelSelection, result: ModelSwitchR
     model: result.model || selection.model,
     provider: result.provider || selection.provider,
     ...(!result.deferred && typeof result.revision === 'number' ? { revision: result.revision } : {})
+  }
+}
+
+function resolveModelSwitchDispatch(params: {
+  cacheOwnerConnectionId: string | undefined
+  isSessionOnlyPreset: boolean
+  liveGatewayProfile: string
+  liveSessionId: string
+  requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
+  selection: ModelSelection
+  touchesPrimary: boolean
+}) {
+  const { cacheOwnerConnectionId, isSessionOnlyPreset, liveGatewayProfile, liveSessionId, requestGateway, selection } =
+    params
+
+  const liveOwner = !cacheOwnerConnectionId ? knownOwnerForSession(liveSessionId) : undefined
+  const liveOwnerRoute = isSessionOwnerRoute(liveOwner) ? liveOwner : undefined
+  const activeProfile = $activeGatewayProfile.get().trim() || 'default'
+
+  const crossProfileRoute =
+    liveOwnerRoute && (liveOwnerRoute.targetProfile || liveOwnerRoute.profile) !== activeProfile
+      ? liveOwnerRoute
+      : undefined
+
+  const scope = params.touchesPrimary && !isSessionOnlyPreset && !crossProfileRoute ? '' : ' --session'
+
+  return {
+    invalidationConn: crossProfileRoute ? crossProfileRoute.connectionId : cacheOwnerConnectionId,
+    invalidationProfile: crossProfileRoute
+      ? crossProfileRoute.targetProfile || crossProfileRoute.profile
+      : liveGatewayProfile,
+    requestSwitch: (confirmExpensiveModel = false) => {
+      const requestParams = {
+        session_id: liveSessionId,
+        key: 'model',
+        value: `${selection.model} --provider ${selection.provider}${scope}`,
+        ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
+      }
+
+      return crossProfileRoute
+        ? requestForSessionProfile<ModelSwitchResponse>(crossProfileRoute, requestGateway, 'config.set', requestParams)
+        : requestGateway<ModelSwitchResponse>('config.set', requestParams)
+    }
   }
 }
 
@@ -634,15 +678,16 @@ export function useModelControls({
       //  - MoA (mixture-of-agents) presets: a transient orchestration choice
       //    that must never become the persisted global gateway default.
       const isSessionOnlyPreset = (selection.provider || '').toLowerCase() === 'moa'
-      const scope = touchesPrimary && !isSessionOnlyPreset ? '' : ' --session'
 
-      const requestSwitch = (confirmExpensiveModel = false) =>
-        requestGateway<ModelSwitchResponse>('config.set', {
-          session_id: liveSessionId,
-          key: 'model',
-          value: `${selection.model} --provider ${selection.provider}${scope}`,
-          ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
-        })
+      const { invalidationConn, invalidationProfile, requestSwitch } = resolveModelSwitchDispatch({
+        cacheOwnerConnectionId,
+        isSessionOnlyPreset,
+        liveGatewayProfile,
+        liveSessionId,
+        requestGateway,
+        selection,
+        touchesPrimary
+      })
 
       const finishSwitch = (result: ModelSwitchResponse | undefined, token: number) => {
         noteQueuedLaunchPick(liveSessionId, touchesPrimary && result?.deferred ? selection : null, composerScope, token)
@@ -654,7 +699,7 @@ export function useModelControls({
         // re-syncs every surface.
         if (!result?.deferred) {
           void queryClient.invalidateQueries({
-            queryKey: modelOptionsQueryKey(liveGatewayProfile, liveSessionId, cacheOwnerConnectionId)
+            queryKey: modelOptionsQueryKey(invalidationProfile, liveSessionId, invalidationConn)
           })
         } else {
           notify({

@@ -44,6 +44,24 @@ const PILL = cn(
   'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
 )
 
+function resolveModelPillDisplay(
+  model: ChatBarState['model'],
+  viewModel: string,
+  viewProvider: string,
+  viewKind: 'primary' | 'tile',
+  runtimeId: null | string,
+  modelSource: string
+) {
+  const currentModel = model.isolatedDraft ? model.model : model.model || viewModel
+  const currentProvider = model.isolatedDraft ? model.provider : model.provider || viewProvider
+
+  const pinnedOverride = model.isolatedDraft
+    ? Boolean(model.pinned && currentModel.trim())
+    : viewKind === 'primary' && !runtimeId && modelSource === 'manual' && Boolean(currentModel.trim())
+
+  return { currentModel, currentProvider, pinnedOverride }
+}
+
 /**
  * Composer model selector — the relocated status-bar pill. Reuses the live
  * `model.options` dropdown (`modelMenuContent`) verbatim; falls back to the
@@ -74,13 +92,21 @@ export function ModelPill({
   // to the live SessionView atoms so a mid-flight session.info still paints.
   const viewModel = useStore(view.$model)
   const viewProvider = useStore(view.$provider)
-  const currentModel = model.model || viewModel
-  const currentProvider = model.provider || viewProvider
   const fastMode = useStore(view.$fast)
   const serviceTier = useStore(view.$serviceTier ?? UNKNOWN_TIER)
   const reasoningEffort = useStore(view.$reasoningEffort)
   const modelSource = useStore($currentModelSource)
   const runtimeId = useStore(view.$runtimeId)
+
+  const { currentModel, currentProvider, pinnedOverride } = resolveModelPillDisplay(
+    model,
+    viewModel,
+    viewProvider,
+    view.kind,
+    runtimeId,
+    modelSource
+  )
+
   const [open, setOpen] = useState(false)
   useEffect(() => () => $composerModelMenuOpen.set(false), [])
   const restoreSelection = useRef<(() => void) | null>(null)
@@ -134,15 +160,6 @@ export function ModelPill({
       }),
     [scope.target, disabled, hasLiveMenu]
   )
-
-  // The composer pick is sticky: a manual selection is pinned and every NEW
-  // chat uses it instead of the Settings → Model default — silently, which has
-  // cost users real money on a forgotten paid-model pick (#62055). Surface the
-  // pin whenever a draft (no live session) is running on a manual override. A
-  // live session's footer reflects that session's model, so no badge there.
-  // Tiles always have a runtime — pin badge is primary-draft only.
-  const pinnedOverride =
-    view.kind === 'primary' && !runtimeId && modelSource === 'manual' && Boolean(currentModel.trim())
 
   // The model resolves a beat after the gateway/session comes up. Rather than
   // flash a literal "No model", show a quiet loader (inherits the pill text

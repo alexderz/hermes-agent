@@ -42,11 +42,12 @@ import { useI18n } from '@/i18n'
 import { hasBotChatTitle, isBotChatTitle } from '@/lib/bot-chat'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
+import { useStoreSelector } from '@/lib/use-session-slice'
 import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import { createComposerAttachmentScope, draftTitleFor, takeSessionDraft } from '@/store/composer'
 import { $gatewaySwitching } from '@/store/gateway-switch'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
-import { $activeGatewayProfile, $gatewaySwapTarget, $profiles } from '@/store/profile'
+import { $activeGatewayProfile, $gatewaySwapTarget, $profiles, normalizeProfileKey } from '@/store/profile'
 import { $projectTree } from '@/store/projects'
 import { sessionAwaitingInput } from '@/store/prompts'
 import {
@@ -80,6 +81,7 @@ import type { SessionDragPayload } from './composer/inline-refs'
 import { type ComposerScope, ComposerScopeProvider } from './composer/scope'
 import { useComposerActions } from './hooks/use-composer-actions'
 import { paneMirror } from './pane-mirror'
+import { ProfileTag } from './profile-tag'
 import { SessionDraftTitle } from './session-draft-title'
 import { startSessionDrag } from './session-drag'
 import { SessionStatusDot } from './session-status-dot'
@@ -1002,6 +1004,29 @@ const tileTabTarget = (storedSessionId: string): SessionTabMenuTarget => ({
   tabPaneId: `session-tile:${storedSessionId}`
 })
 
+function TileTabLead({ storedSessionId }: { storedSessionId: string }) {
+  const activeGatewayProfile = useStore($activeGatewayProfile)
+
+  const tile = useStoreSelector($sessionTiles, tiles =>
+    tiles.find(candidate => candidate.storedSessionId === storedSessionId)
+  )
+
+  const stored = tileStoredRow(storedSessionId)
+
+  const ownerProfile =
+    tile?.ownerRoute?.targetProfile || tile?.ownerRoute?.profile || tile?.ownerProfile || stored?.profile
+
+  const showCrossProfileTag =
+    Boolean(ownerProfile) && normalizeProfileKey(ownerProfile) !== normalizeProfileKey(activeGatewayProfile)
+
+  return (
+    <span className="flex shrink-0 items-center gap-1">
+      <SessionStatusDot session={stored} storedSessionId={storedSessionId} />
+      {showCrossProfileTag && <ProfileTag className="size-3.5 text-[0.5rem]" profile={ownerProfile} />}
+    </span>
+  )
+}
+
 /** Keep pane contributions mirroring `$sessionTiles` (+ titles from
  *  `$sessions`). Tiles dock against main on the chosen edge, flex width. */
 export const watchSessionTiles = paneMirror<SessionTile>({
@@ -1025,10 +1050,9 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   // The tab's status dot — the SAME primitive the sidebar row renders, keyed by
   // the stored id, so a session's status/color can never disagree between the
   // two surfaces. Self-subscribing (live state + resolved color), so the strip
-  // needn't re-sync when it changes.
-  tabLead: storedSessionId => (
-    <SessionStatusDot session={tileStoredRow(storedSessionId)} storedSessionId={storedSessionId} />
-  ),
+  // needn't re-sync when it changes. Cross-profile tiles also show their
+  // owning profile glyph so tabs from another profile read at a glance.
+  tabLead: storedSessionId => <TileTabLead storedSessionId={storedSessionId} />,
   // Until the first turn lists a row there is no title to register, so the tab
   // takes its name from the composer instead — live, without re-registering.
   tabTitle: storedSessionId =>

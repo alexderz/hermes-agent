@@ -104,6 +104,7 @@ import { CreateProfileDialog } from '../../profiles/create-profile-dialog'
 import { DeleteProfileDialog } from '../../profiles/delete-profile-dialog'
 import { RenameProfileDialog } from '../../profiles/rename-profile-dialog'
 import { PROFILES_ROUTE, SETTINGS_ROUTE } from '../../routes'
+import { openNewSessionInProfile, resolveCrossProfileRoute } from '../draft-profile-state'
 import { sessionDotClassName } from '../session-status-dot'
 
 import { ConnectionGlyph } from './connection-glyph'
@@ -111,6 +112,7 @@ import { FleetGatewayMenuGroup } from './fleet-gateway-menu-group'
 import { buildRestGroups, countRestAgents, type FleetAgent, type FleetGroup, fleetRouteKey } from './fleet-rail'
 import { useLocalDeviceSwitch } from './local-device-switch'
 import { ProfileLaunchContextMenu, ProfileLaunchMenuSection } from './profile-launch-menu'
+import { ProfileNewSessionButton } from './profile-new-session-button'
 import { ProfileRemoteOverrideDialog } from './profile-remote-override-dialog'
 import { ProfileRowGlyph, UnservedProfileNote, useUnservedProfiles } from './unserved-profiles'
 import { useFleetRoster } from './use-fleet-roster'
@@ -929,12 +931,18 @@ function ProfileDropdown({
 }) {
   const { t } = useI18n()
   const p = t.profiles
+  const [open, setOpen] = useState(false)
 
   const value = activeKey ? (profiles.find(profile => normalizeProfileKey(profile.name) === activeKey)?.name ?? '') : ''
   const activeProfile = profiles.find(profile => profile.name === value)
 
+  const startNewSession = (name: string) => {
+    setOpen(false)
+    void openNewSessionInProfile(name, resolveCrossProfileRoute(name, homeConnectionId))
+  }
+
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={setOpen} open={open}>
       <DropdownMenuTrigger asChild>
         <Button
           aria-label={p.title}
@@ -982,6 +990,7 @@ function ProfileDropdown({
               key={profile.name}
               label={profileLabel(profile)}
               name={profile.name}
+              onNewSession={startNewSession}
               unserved={unserved.has(normalizeProfileKey(profile.name))}
             />
           ))}
@@ -1018,6 +1027,7 @@ function ProfileDropdownItem({
   isDefault,
   label,
   name,
+  onNewSession,
   unserved
 }: {
   color: null | string
@@ -1028,6 +1038,7 @@ function ProfileDropdownItem({
   isDefault: boolean
   label: string
   name: string
+  onNewSession: (name: string) => void
   unserved: boolean
 }) {
   const { t } = useI18n()
@@ -1038,22 +1049,25 @@ function ProfileDropdownItem({
 
   return (
     <ProfileLaunchContextMenu connectionId={connectionId} label={label} profile={name}>
-      <DropdownMenuRadioItem
-        className="min-w-0"
-        disabled={unserved}
-        onPointerEnter={startPrewarm}
-        onPointerLeave={cancelPrewarm}
-        onPointerMove={notePointerMove}
-        value={name}
-      >
-        <span className="flex min-w-0 items-center gap-1.5">
-          <ProfileRowGlyph color={color} isDefault={isDefault} name={name} unserved={unserved} />
-          <span className="truncate">{label}</span>
-          {summary && !hideStatus && <ProfileStatusDot summary={summary} />}
-        </span>
-        {statusText && <span className="sr-only">{`, ${statusText}`}</span>}
-        {unserved && <UnservedProfileNote />}
-      </DropdownMenuRadioItem>
+      <div className="flex min-w-0 items-center gap-0.5">
+        <DropdownMenuRadioItem
+          className="min-w-0 flex-1"
+          disabled={unserved}
+          onPointerEnter={startPrewarm}
+          onPointerLeave={cancelPrewarm}
+          onPointerMove={notePointerMove}
+          value={name}
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <ProfileRowGlyph color={color} isDefault={isDefault} name={name} unserved={unserved} />
+            <span className="truncate">{label}</span>
+            {summary && !hideStatus && <ProfileStatusDot summary={summary} />}
+          </span>
+          {statusText && <span className="sr-only">{`, ${statusText}`}</span>}
+          {unserved && <UnservedProfileNote />}
+        </DropdownMenuRadioItem>
+        {!unserved && <ProfileNewSessionButton label={label} onNewSession={() => onNewSession(name)} />}
+      </div>
     </ProfileLaunchContextMenu>
   )
 }
@@ -1697,9 +1711,7 @@ function ProfileSquare({
               </ContextMenuTrigger>
             </PopoverAnchor>
             <TooltipContent>
-              {[runsWhere ? `${label} · ${runsWhere}` : label, statusText, failedText]
-                .filter(Boolean)
-                .join(' · ')}
+              {[runsWhere ? `${label} · ${runsWhere}` : label, statusText, failedText].filter(Boolean).join(' · ')}
             </TooltipContent>
           </Tooltip>
         </TooltipProvider>

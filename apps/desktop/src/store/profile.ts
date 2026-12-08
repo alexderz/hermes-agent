@@ -341,6 +341,12 @@ export const $newChatRoute = atom<AgentProfileRoute | null>(null)
 // profile pick on the explicit `local` source — see profilePickConnectionId).
 export const $newChatConnectionId = atom<null | string>(null)
 
+// True when the primary blank draft was explicitly retargeted to a profile
+// without swapping the active foreground gateway (e.g. via DraftProfilePill or
+// a profile "+" action), so the eventual session.create preserves open tabs and
+// $showAllProfiles instead of moving $activeGatewayProfile.
+export const $newChatKeepGateway = atom<boolean>(false)
+
 // A saved null default explicitly chooses the legacy profile door even while
 // a remote source is still active. Ordinary profile picks retain their existing
 // source policy; only this pinned intent suppresses the ambient fallback.
@@ -358,6 +364,7 @@ export function currentNewChatIntent(): number {
 /** Revoke delayed draft work without changing the draft's captured destination. */
 export function invalidateNewChatIntent(): void {
   newChatIntentRevision += 1
+  $newChatKeepGateway.set(false)
   invalidateProfileSwitch()
 }
 
@@ -1199,6 +1206,21 @@ export function pinNewChatRoute(route: AgentProfileRoute): AgentProfileRoute {
   captureNewChatSource(captured.connectionId)
 
   return captured
+}
+
+/** Retarget the primary blank draft to `profile`/`route` WITHOUT activating or
+ *  swapping the foreground gateway, clearing `$showAllProfiles`, or wiping
+ *  open tabs. Typed composer text is untouched. */
+export function pinNewChatDraftTarget(profile: string, route: AgentProfileRoute | null): void {
+  const target = normalizeProfileKey(profile)
+
+  if (route) {
+    pinNewChatRoute(route)
+  } else {
+    pinNewChatProfile(target)
+  }
+
+  $newChatKeepGateway.set(true)
 }
 
 /** Start a draft owned by a specific registry agent. Foreground activation is

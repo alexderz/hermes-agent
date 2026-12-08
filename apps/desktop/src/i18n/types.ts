@@ -2515,6 +2515,7 @@ export interface Translations extends NoticeTranslations {
     search: string
     loading: string
     newProfile: string
+    newSessionIn: (name: string) => string
     /** Verb + noun: the profiles-list button and the native file-dialog titles,
      *  which stand alone. Per-profile menus use the bare `exportMenu`. */
     importProfile: string
@@ -2972,6 +2973,8 @@ export interface Translations extends NoticeTranslations {
     switchingProfileSlow: string
     switchProfileFailed: (profile: string) => string
     willSendTo: (profile: string) => string
+    draftProfile: (profile: string) => string
+    chooseDraftProfile: string
     placeholderStarting: string
     placeholderReconnecting: string
     placeholderFollowUp: string

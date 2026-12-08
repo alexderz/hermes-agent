@@ -1,5 +1,7 @@
 import { useStore } from '@nanostores/react'
+import { useMemo } from 'react'
 
+import { routeModelRequestForOwner, usePrimaryDraftModelScope } from '@/app/chat/primary-draft-model-scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { DropdownMenuItem, dropdownMenuRow } from '@/components/ui/dropdown-menu'
 import { useI18n } from '@/i18n'
@@ -18,8 +20,38 @@ import { type ModelMenuHostProps, useModelMenuController } from './use-model-men
 export function ReasoningMenuPanel(props: ModelMenuHostProps) {
   const { t } = useI18n()
   const view = useSessionView()
+  const primaryModelScope = usePrimaryDraftModelScope(view)
   const currentModel = useStore(view.$model)
-  const { controller, defaultEffort, modelOptions } = useModelMenuController(props)
+
+  const effectiveRequestGateway = useMemo(
+    () =>
+      primaryModelScope
+        ? (routeModelRequestForOwner(primaryModelScope.ownerScope, props.requestGateway) ?? props.requestGateway)
+        : props.requestGateway,
+    [primaryModelScope, props.requestGateway]
+  )
+
+  const effectiveProps: ModelMenuHostProps = primaryModelScope
+    ? {
+        ...props,
+        gateway: undefined,
+        onSelectModel:
+          primaryModelScope.kind === 'draft' && primaryModelScope.selectDraftModel
+            ? primaryModelScope.selectDraftModel
+            : props.onSelectModel,
+        ownerConnectionId: primaryModelScope.connectionId,
+        profile: primaryModelScope.profile,
+        requestGateway: effectiveRequestGateway,
+        selectedOverride:
+          primaryModelScope.kind === 'draft'
+            ? primaryModelScope.override
+              ? { model: primaryModelScope.override.model, provider: primaryModelScope.override.provider }
+              : null
+            : props.selectedOverride
+      }
+    : props
+
+  const { controller, defaultEffort, modelOptions } = useModelMenuController(effectiveProps)
   const { model, provider } = controller.current
   const caps = currentModelCapabilities(modelOptions.data, provider, model)
 
@@ -44,7 +76,7 @@ export function ReasoningMenuPanel(props: ModelMenuHostProps) {
       effort={controller.current.effort}
       effortWire={controller.current.effortWire}
       fastControl={resolveFastControl(
-        currentModel || model,
+        (primaryModelScope?.kind === 'draft' ? model : currentModel) || model,
         providerModels,
         caps?.fast ?? false,
         controller.current.fast

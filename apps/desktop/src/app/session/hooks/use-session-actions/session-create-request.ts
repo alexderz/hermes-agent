@@ -1,4 +1,4 @@
-import { requestGatewayForAgent } from '@/store/gateway'
+import { requestGatewayForAgent, requestGatewayForProfile } from '@/store/gateway'
 import {
   $activeGatewayProfile,
   $newChatProfile,
@@ -42,7 +42,8 @@ function rejectedField(params: Record<string, unknown>, error: unknown): string 
 export async function createGatewaySession(
   route: AgentProfileRoute | null,
   params: Record<string, unknown>,
-  requestGateway: RequestGateway
+  requestGateway: RequestGateway,
+  options?: { profileFallback?: string }
 ): Promise<SessionCreateResponse> {
   const send = (requestParams: Record<string, unknown>) =>
     route
@@ -55,7 +56,16 @@ export async function createGatewaySession(
           undefined,
           { spawnPriority: 'foreground' }
         )
-      : requestGateway<SessionCreateResponse>('session.create', requestParams)
+      : options?.profileFallback
+        ? requestGatewayForProfile<SessionCreateResponse>(
+            options.profileFallback,
+            'session.create',
+            requestParams,
+            undefined,
+            undefined,
+            { spawnPriority: 'foreground' }
+          )
+        : requestGateway<SessionCreateResponse>('session.create', requestParams)
 
   // One resend per dropped field: a backend predating both rejects them one at a time.
   const create = async (requestParams: Record<string, unknown>): Promise<SessionCreateResponse> => {
@@ -89,12 +99,52 @@ export async function createGatewaySession(
 // profile to None). Effort/fast still ride as per-session overrides. Model and
 // provider only ride when the composer source is 'manual' — a default-sourced
 // value is a mirror of Settings → Model and must not pin the new chat.
+async function ensureCreateTargetGateway(
+  capturedRoute: AgentProfileRoute | null,
+  profile: string,
+  legacyProfileIntent: boolean
+): Promise<void> {
+  if (capturedRoute) {
+    await ensureGatewayAgent(capturedRoute.connectionId, profile)
+
+    return
+  }
+
+  if (legacyProfileIntent) {
+    await ensureGatewayProfile(profile, { forceLegacyRoute: true })
+
+    return
+  }
+
+  await ensureGatewayProfile(profile)
+}
+
+function buildComposerSelectionParams(selection: {
+  effort: string
+  fast: boolean
+  model: string
+  provider: string
+  serviceTier: string
+}): Record<string, unknown> {
+  return {
+    ...(selection.model
+      ? { model: selection.model, ...(selection.provider ? { provider: selection.provider } : {}) }
+      : {}),
+    ...(selection.effort ? { reasoning_effort: selection.effort } : {}),
+    fast: selection.fast,
+    // Only Ultrafast needs the tier: `fast` already pins Priority/normal, and a
+    // pre-Ultrafast backend rejects the field (createGatewaySession drops it).
+    ...(selection.serviceTier === 'ultrafast' ? { service_tier: 'ultrafast' } : {})
+  }
+}
+
 export async function desktopSessionCreateParams(
   cwd: string,
   capturedRoute = resolveNewChatOwnerRoute(),
   requestedProfile?: string,
   legacyProfileIntent = false,
-  includeComposerSelection = true
+  includeComposerSelection = true,
+  options?: { activateGateway?: boolean }
 ): Promise<Record<string, unknown>> {
   // Treat Send as the linearization point for the user's sticky selection. The
   // profile handshake below can yield long enough for background config/model
@@ -115,18 +165,13 @@ export async function desktopSessionCreateParams(
     provider: isManualSelection ? picked.provider.trim() : ''
   }
 
-  const profile =
-    capturedRoute?.profile ||
-    requestedProfile ||
-    $newChatProfile.get() ||
-    normalizeProfileKey($activeGatewayProfile.get())
+  const activeProfile = normalizeProfileKey($activeGatewayProfile.get())
+  const profile = capturedRoute?.profile || requestedProfile || $newChatProfile.get() || activeProfile
+  const targetProfileKey = normalizeProfileKey(capturedRoute?.targetProfile || profile)
+  const shipComposerSelection = includeComposerSelection && targetProfileKey === activeProfile
 
-  if (capturedRoute) {
-    await ensureGatewayAgent(capturedRoute.connectionId, profile)
-  } else if (legacyProfileIntent) {
-    await ensureGatewayProfile(profile, { forceLegacyRoute: true })
-  } else {
-    await ensureGatewayProfile(profile)
+  if (options?.activateGateway ?? true) {
+    await ensureCreateTargetGateway(capturedRoute, profile, legacyProfileIntent)
   }
 
   return {
@@ -137,17 +182,6 @@ export async function desktopSessionCreateParams(
     // workspace must not override the target profile's configured terminal.cwd.
     ...(cwd && { cwd_explicit: $currentCwdExplicit.get() }),
     ...(profile ? { profile: capturedRoute?.targetProfile || profile } : {}),
-    ...(includeComposerSelection
-      ? {
-          ...(selection.model
-            ? { model: selection.model, ...(selection.provider ? { provider: selection.provider } : {}) }
-            : {}),
-          ...(selection.effort ? { reasoning_effort: selection.effort } : {}),
-          fast: selection.fast,
-          // Only Ultrafast needs the tier: `fast` already pins Priority/normal, and a
-          // pre-Ultrafast backend rejects the field (createGatewaySession drops it).
-          ...(selection.serviceTier === 'ultrafast' ? { service_tier: 'ultrafast' } : {})
-        }
-      : {})
+    ...(shipComposerSelection ? buildComposerSelectionParams(selection) : {})
   }
 }

@@ -23,7 +23,11 @@ export interface ChatBarState {
     model: string
     provider: string
     canSwitch: boolean
+    /** Cross-profile primary draft: never fall back to the active profile's globals. */
+    isolatedDraft?: boolean
     loading?: boolean
+    /** Explicit model override on an isolated cross-profile draft. */
+    pinned?: boolean
     quickModels?: QuickModelOption[]
     /** Reused status-bar dropdown (built with gateway + selectModel upstream). */
     modelMenuContent?: ReactNode
