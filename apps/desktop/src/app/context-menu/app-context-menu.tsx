@@ -27,7 +27,7 @@ import { hostHas } from '@/lib/host-capabilities'
 import { formatCombo } from '@/lib/keybinds/combo'
 import { isRemoteGateway } from '@/lib/media'
 import { reachablePreviewUrl } from '@/lib/preview-reach'
-import { isBrowserOwnedTouch } from '@/lib/touch-interaction'
+import { eventTargetElement, isBrowserOwnedTouch } from '@/lib/touch-interaction'
 import { openPreview } from '@/store/preview'
 
 import { type ComposerMenuRow, type ComposerMenuTarget, resolveComposerMenuSections } from './composer-menu'
@@ -693,7 +693,7 @@ export function AppContextMenu() {
     // we own the gesture, or it opens alongside the app menu; editables keep
     // the native menu there, for its working edit verbs and spelling suggestions.
     const onContextMenu = (event: MouseEvent) => {
-      const element = event.target instanceof Element ? event.target : null
+      const element = eventTargetElement(event.target)
 
       // Stop pane/row fallback menus without cancelling the native menu.
       // Explicit app actions live in More.

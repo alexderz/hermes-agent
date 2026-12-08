@@ -4,6 +4,7 @@ import { configure } from '@testing-library/react'
 import { afterAll, afterEach } from 'vitest'
 
 import { clearPlaybackSourceCache } from './src/lib/playback-source-cache'
+import { resetTouchInteractionState } from './src/lib/touch-interaction'
 import { InertResizeObserver } from './src/test/jsdom'
 
 // Shared tooltips measure their arrow through Radix's useSize hook.
@@ -83,9 +84,12 @@ if ('Element' in globalThis) {
 // genuinely hung await still surfaces as this assertion, not a test timeout.
 configure({ asyncUtilTimeout: 12_000 })
 
-// Resolved stream URLs outlive a mount on purpose; a test file reusing one path must not
-// inherit the previous case's source.
-afterEach(() => clearPlaybackSourceCache())
+// Resolved stream URLs and tracked touch modality outlive a mount on purpose;
+// a test file reusing one path or input stream must not inherit the previous case's state.
+afterEach(() => {
+  clearPlaybackSourceCache()
+  resetTouchInteractionState()
+})
 
 // Radix overlays (menus, popovers, dialogs) hand focus back from a
 // `setTimeout(0)` scheduled when their FocusScope unmounts. When a file's last

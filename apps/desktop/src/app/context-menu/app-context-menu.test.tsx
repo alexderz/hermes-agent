@@ -129,6 +129,166 @@ describe('AppContextMenu', () => {
     expect(fallback).not.toHaveBeenCalled()
     expect($contextMenu.get()).toBeNull()
   })
+
+  it.each([
+    [
+      'empty pointerType with firesTouchEvents false',
+      { pointerType: '', sourceCapabilities: { firesTouchEvents: false } }
+    ],
+    [
+      'synthetic mouse pointerType after touch handle drag',
+      { pointerType: 'mouse', sourceCapabilities: { firesTouchEvents: false } }
+    ]
+  ])('never opens the Copy menu over Android touch text selection (%s)', (_label, eventProps) => {
+    vi.useFakeTimers()
+
+    try {
+      installBridge()
+      window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+      vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: true }))
+      mountMenu()
+
+      const host = attach(
+        '<div data-zone-body="chat" data-slot="context-menu-trigger"><div data-slot="aui_assistant-message-root"><div data-slot="aui_assistant-message-content"><p><code>/docs/notes/example.md</code></p><p>Followed by selected body text.</p></div></div></div>'
+      )
+
+      const fallback = vi.fn()
+
+      host.addEventListener('contextmenu', fallback)
+
+      const code = host.querySelector('code')!
+      const secondParagraph = host.querySelectorAll('p')[1]!
+
+      const touchDown = new Event('pointerdown', { bubbles: true, cancelable: true })
+
+      Object.defineProperty(touchDown, 'pointerType', { value: 'touch' })
+      Object.defineProperty(touchDown, 'pointerId', { value: 1 })
+      code.dispatchEvent(touchDown)
+
+      const touchCancel = new Event('pointercancel', { bubbles: true, cancelable: true })
+
+      Object.defineProperty(touchCancel, 'pointerType', { value: 'touch' })
+      Object.defineProperty(touchCancel, 'pointerId', { value: 1 })
+      code.dispatchEvent(touchCancel)
+
+      const range = window.document.createRange()
+
+      range.setStart(code.firstChild!, 0)
+      range.setEnd(secondParagraph.firstChild!, 11)
+
+      const selection = window.getSelection()!
+
+      selection.removeAllRanges()
+      selection.addRange(range)
+
+      // Simulate dragging Android's native blue selection handles before release.
+      vi.advanceTimersByTime(4000)
+
+      // Dispatch directly against both the Text node and the enclosing wrapper.
+      for (const target of [code.firstChild!, host.firstElementChild!]) {
+        const event = new MouseEvent('contextmenu', { bubbles: true, button: 0, cancelable: true })
+
+        Object.assign(event, eventProps)
+        target.dispatchEvent(event)
+        expect(event.defaultPrevented).toBe(false)
+        expect(fallback).not.toHaveBeenCalled()
+        expect($contextMenu.get()).toBeNull()
+      }
+    } finally {
+      window.getSelection()?.removeAllRanges()
+      vi.useRealTimers()
+    }
+  })
+
+  it('still opens Copy for a real mouse right-click on selected text in a browser tab', async () => {
+    installBridge()
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: true }))
+    mountMenu()
+
+    const host = attach('<div data-slot="aui_assistant-message-content"><p>selected reply text</p></div>')
+    const p = host.querySelector('p')!
+    const range = window.document.createRange()
+
+    range.selectNodeContents(p)
+    window.getSelection()!.removeAllRanges()
+    window.getSelection()!.addRange(range)
+
+    try {
+      // Even after an earlier touch, a real mouse press reclaims the app menu.
+      p.dispatchEvent(new Event('touchstart', { bubbles: true }))
+
+      const mouseDown = new Event('pointerdown', { bubbles: true, cancelable: true })
+
+      Object.defineProperty(mouseDown, 'pointerType', { value: 'mouse' })
+      p.dispatchEvent(mouseDown)
+
+      const event = new MouseEvent('contextmenu', { bubbles: true, button: 2, cancelable: true })
+
+      Object.defineProperty(event, 'pointerType', { value: 'mouse' })
+      p.firstChild!.dispatchEvent(event)
+
+      expect(event.defaultPrevented).toBe(true)
+      expect(await screen.findByText('Copy')).toBeTruthy()
+    } finally {
+      window.getSelection()?.removeAllRanges()
+    }
+  })
+
+  it('keeps explicit row menus reachable on touch even while transcript text is selected', () => {
+    installBridge()
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: true }))
+    mountMenu()
+
+    const host = attach(
+      '<div data-slot="aui_assistant-message-content"><p>selected reply text</p></div><div data-slot="context-menu-trigger"><span>Session row</span></div>'
+    )
+
+    const range = window.document.createRange()
+
+    range.selectNodeContents(host.querySelector('p')!)
+    window.getSelection()!.removeAllRanges()
+    window.getSelection()!.addRange(range)
+
+    try {
+      const row = host.querySelector('[data-slot="context-menu-trigger"]')!
+      const rowMenu = vi.fn()
+
+      row.addEventListener('contextmenu', rowMenu)
+      fireEvent.contextMenu(row.firstElementChild!)
+
+      expect(rowMenu).toHaveBeenCalledTimes(1)
+      expect($contextMenu.get()).toBeNull()
+    } finally {
+      window.getSelection()?.removeAllRanges()
+    }
+  })
+
+  it('keeps native Electron Desktop selection context menus unchanged on coarse pointers', async () => {
+    installBridge()
+    vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: true }))
+    mountMenu()
+
+    const host = attach('<div data-slot="aui_assistant-message-content"><p>selected desktop text</p></div>')
+    const p = host.querySelector('p')!
+    const range = window.document.createRange()
+
+    range.selectNodeContents(p)
+    window.getSelection()!.removeAllRanges()
+    window.getSelection()!.addRange(range)
+
+    try {
+      const event = new MouseEvent('contextmenu', { bubbles: true, button: 2, cancelable: true })
+
+      Object.defineProperty(event, 'pointerType', { value: 'touch' })
+      p.firstChild!.dispatchEvent(event)
+
+      expect(await screen.findByText('Copy')).toBeTruthy()
+    } finally {
+      window.getSelection()?.removeAllRanges()
+    }
+  })
   describe.each(['browser', 'electron'])('%s host gesture ownership', hostKind => {
     it.each([
       ['chrome', '<p>plain chrome</p>', 'Settings'],

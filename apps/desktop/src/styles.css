@@ -1470,6 +1470,30 @@ html[data-hermes-desktop-host='browser'] [data-slot='aui_assistant-message-conte
   user-select: text;
 }
 
+/* Radix ContextMenuTrigger sets inline -webkit-touch-callout: none on the pane
+   body wrapper. Restore native touch callouts on browser-owned selectable and
+   media targets so WebKit keeps selection and link/media callouts in messages. */
+html[data-hermes-desktop-host='browser']
+  :is(
+    [data-slot='aui_user-message-root'],
+    [data-slot='aui_assistant-message-root'],
+    [data-slot='aui_assistant-message-content'],
+    [data-slot='aui_system-message-root'],
+    [data-slot='aui_content-refused'],
+    [data-selectable-text='true'],
+    code,
+    pre,
+    input,
+    textarea,
+    [contenteditable]:not([contenteditable='false']),
+    a[href],
+    img,
+    video,
+    audio
+  ) {
+  -webkit-touch-callout: default;
+}
+
 button,
 [role='button'] {
   -webkit-user-select: none;
