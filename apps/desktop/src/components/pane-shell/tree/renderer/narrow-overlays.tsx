@@ -35,6 +35,9 @@ import { $routeCollapsedPanes } from '../store-route-collapse'
 import { KeepAlivePaneSlot, useStablePaneHosts } from './keep-alive-panes'
 import { fixedTrackSize, paneChrome, type TrackContext } from './track-model'
 
+/** Grace delay before dismissing an unpinned hover-revealed overlay after the pointer leaves. */
+export const HOVER_LEAVE_CLOSE_MS = 500
+
 /** The width a revealed narrow overlay sizes itself to: the SAME resolution
  *  the pane's zone uses while docked — declared max() refined by the live
  *  widthOverride of the zone's shown panes (fixedTrackSize) — so the overlay
@@ -137,6 +140,22 @@ export function NarrowOverlays() {
   const hiddenPanes = useStore($hiddenTreePanes)
   const routeCollapsed = useStore($routeCollapsedPanes)
   const [reveal, setReveal] = useState<{ id: string; pinned: boolean } | null>(null)
+  const leaveTimerRef = useRef<number | undefined>(undefined)
+
+  const cancelHoverLeave = useCallback(() => {
+    if (leaveTimerRef.current !== undefined) {
+      window.clearTimeout(leaveTimerRef.current)
+      leaveTimerRef.current = undefined
+    }
+  }, [])
+
+  useEffect(() => cancelHoverLeave, [cancelHoverLeave])
+
+  useEffect(() => {
+    if (!reveal || reveal.pinned) {
+      cancelHoverLeave()
+    }
+  }, [reveal, cancelHoverLeave])
 
   // A chat opened from this drawer is an explicit open intent: dismiss the
   // Portal sheet so the transcript it revealed is actually visible. Keyed on the
@@ -152,10 +171,11 @@ export function NarrowOverlays() {
 
     return $userSessionOpenRevision.listen(revision => {
       if (revision !== LAUNCH_USER_SESSION_OPEN) {
+        cancelHoverLeave()
         setReveal(null)
       }
     })
-  }, [portal])
+  }, [portal, cancelHoverLeave])
 
   // The revealed overlay spans the full viewport height (inset-y-0 below), so
   // its tab strip starts at the top edge — under the native window controls
@@ -167,17 +187,26 @@ export function NarrowOverlays() {
   const wcOverlap = useWindowControlsOverlap(overlayRef, reveal !== null)
   const wcDragOverlap = windowControlsDragOverlap(wcOverlap)
 
-  const onMouseLeave = useCallback<MouseEventHandler<HTMLDivElement>>(event => {
-    // The overlay's chrome and its stable guest are DOM siblings, but one
-    // hover boundary. Crossing between them must not dismiss an unpinned pane.
-    const next = event.relatedTarget
+  const onMouseLeave = useCallback<MouseEventHandler<HTMLDivElement>>(
+    event => {
+      // The overlay's chrome and its stable guest are DOM siblings, but one
+      // hover boundary. Crossing between them must not dismiss an unpinned pane.
+      const next = event.relatedTarget
 
-    if (next instanceof Element && next.closest('[data-narrow-overlay], [data-pane-overlay]')) {
-      return
-    }
+      if (next instanceof Element && next.closest('[data-narrow-overlay], [data-pane-overlay]')) {
+        cancelHoverLeave()
 
-    setReveal(current => (current?.pinned ? current : null))
-  }, [])
+        return
+      }
+
+      cancelHoverLeave()
+      leaveTimerRef.current = window.setTimeout(() => {
+        leaveTimerRef.current = undefined
+        setReveal(current => (current?.pinned ? current : null))
+      }, HOVER_LEAVE_CLOSE_MS)
+    },
+    [cancelHoverLeave]
+  )
 
   // Own an Escape layer only while something is revealed, so Escape closes the
   // overlay only when it's the top layer (never under a dialog / edit mode).
@@ -222,6 +251,7 @@ export function NarrowOverlays() {
   // REAL pane id — accept those via each contribution's revealAliases.
   useEffect(() => {
     if (!narrow || solo) {
+      cancelHoverLeave()
       setReveal(null)
 
       return
@@ -254,6 +284,11 @@ export function NarrowOverlays() {
       // `open`/`close` are explicit intents (programmatic reveal, titlebar show);
       // `toggle` (default) is the ⌘B/⌘G flip.
       const mode = detail?.mode ?? 'toggle'
+
+      if (mode !== 'close') {
+        cancelHoverLeave()
+      }
+
       setReveal(current => {
         if (mode === 'open') {
           return { id: match.id, pinned: true }
@@ -280,6 +315,7 @@ export function NarrowOverlays() {
       }
 
       event.preventDefault()
+      cancelHoverLeave()
       setReveal(null)
     }
 
@@ -290,7 +326,7 @@ export function NarrowOverlays() {
       window.removeEventListener(PANE_TOGGLE_REVEAL_EVENT, onToggle)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [narrow, solo])
+  }, [narrow, solo, cancelHoverLeave])
 
   const sideOf = (c: Contribution) => (paneChrome(c).placement === 'left' ? 'left' : 'right')
   const revealed = reveal ? collapsibles.find(p => p.id === reveal.id) : undefined
@@ -367,6 +403,7 @@ export function NarrowOverlays() {
 
             if (press?.id === event.pointerId && isTopEscapeLayer(ESCAPE_PRIORITY.narrowOverlay)) {
               event.preventDefault()
+              cancelHoverLeave()
               setReveal(null)
             }
           }}
@@ -375,6 +412,7 @@ export function NarrowOverlays() {
       {revealsOnHover(portal, touchPointer) && (
         <EdgeStrips
           onEnter={side => {
+            cancelHoverLeave()
             const first = collapsibles.find(p => sideOf(p) === side)
 
             if (first) {
@@ -399,6 +437,7 @@ export function NarrowOverlays() {
           data-glass-opaque=""
           data-narrow-overlay={revealed.id}
           data-narrow-overlay-side={sideOf(revealed)}
+          onMouseEnter={cancelHoverLeave}
           onMouseLeave={onMouseLeave}
           ref={overlayRef}
           style={overlayStyle({
@@ -447,6 +486,7 @@ export function NarrowOverlays() {
               <KeepAlivePaneSlot
                 groupId={(tree && findGroupOfPane(tree, revealed.id)?.id) || NO_PANE_GROUP}
                 headerVisible={zonePanes.length > 1}
+                onMouseEnter={cancelHoverLeave}
                 onMouseLeave={onMouseLeave}
                 overlay
                 paneId={revealed.id}

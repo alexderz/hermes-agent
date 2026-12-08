@@ -38,6 +38,7 @@ interface Placement {
   headerVisible: boolean
   visible: boolean
   overlay?: boolean
+  onMouseEnter?: MouseEventHandler<HTMLDivElement>
   onMouseLeave?: MouseEventHandler<HTMLDivElement>
   /** The slot fills a window-top zone at the window's inline start/end edge, so
    *  the host takes that panel's outer corner (redesigned shell). */
@@ -166,6 +167,7 @@ const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epo
       data-window-start={placement.windowStart || undefined}
       data-zone-header={placement.headerVisible || undefined}
       inert={!placement.visible || undefined}
+      onMouseEnter={placement.onMouseEnter}
       onMouseLeave={placement.onMouseLeave}
       ref={ref}
       style={
@@ -204,6 +206,7 @@ export function KeepAlivePaneSlot({
   headerVisible,
   visible,
   overlay,
+  onMouseEnter,
   onMouseLeave,
   windowStart,
   windowEnd
@@ -230,11 +233,12 @@ export function KeepAlivePaneSlot({
         headerVisible,
         visible: shown,
         overlay,
+        onMouseEnter,
         onMouseLeave,
         windowStart,
         windowEnd
       }),
-    [place, paneId, anchor, groupId, headerVisible, shown, overlay, onMouseLeave, windowStart, windowEnd]
+    [place, paneId, anchor, groupId, headerVisible, shown, overlay, onMouseEnter, onMouseLeave, windowStart, windowEnd]
   )
 
   return (

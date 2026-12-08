@@ -5,6 +5,7 @@ import { PANE_TOGGLE_REVEAL_EVENT } from '@/components/pane-shell'
 import { $narrowOverlayPaneIds } from '@/components/pane-shell/narrow-overlay-state'
 import { registry } from '@/contrib/registry'
 import type { HermesConnection } from '@/global'
+import { $chatOnboardingSolo } from '@/store/onboarding-intro'
 import { $paneStates, setPaneWidthOverride } from '@/store/panes'
 import { $connection } from '@/store/session'
 import { _resetUserSessionOpenForTests, noteUserSessionOpen } from '@/store/session-open-intent'
@@ -22,7 +23,8 @@ import {
   revealTreePane
 } from '../store'
 
-import { NarrowOverlays, narrowOverlayWidth } from './narrow-overlays'
+import { KeepAlivePanes } from './keep-alive-panes'
+import { HOVER_LEAVE_CLOSE_MS, NarrowOverlays, narrowOverlayWidth } from './narrow-overlays'
 
 // Ground truth for "the Bots tab is still visible when the sessions sidebar
 // collapses on a narrow window". A collapsible pane DOCKED into the sessions
@@ -70,6 +72,7 @@ afterEach(() => {
   $narrowViewport.set(false)
   $layoutTree.set(null)
   $connection.set(null)
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   delete window.document.documentElement.dataset.hermesDesktopHost
@@ -656,5 +659,237 @@ describe('narrow overlay window-controls drag spacer', () => {
     const overlay = revealWithSpacer()
 
     expect(overlay.querySelector('[data-window-controls-drag]')).not.toBeNull()
+  })
+})
+
+describe('narrow overlay hover-leave close grace delay', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    _resetUserSessionOpenForTests()
+  })
+
+  afterEach(() => {
+    $chatOnboardingSolo.set(false)
+    _resetUserSessionOpenForTests()
+    vi.useRealTimers()
+  })
+
+  const leftEdgeStrip = () => globalThis.document.querySelector<HTMLElement>('.absolute.inset-y-0.z-30.left-0')!
+  const sessionsOverlay = () => globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="sessions"]')
+
+  it('keeps an unpinned hover-revealed overlay open until HOVER_LEAVE_CLOSE_MS elapses', () => {
+    render(<NarrowOverlays />)
+
+    fireEvent.mouseEnter(leftEdgeStrip())
+    const overlay = sessionsOverlay()
+    expect(overlay).not.toBeNull()
+
+    fireEvent.mouseLeave(overlay!, { relatedTarget: globalThis.document.body })
+    expect(sessionsOverlay()).not.toBeNull()
+
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS - 1)
+    })
+    expect(sessionsOverlay()).not.toBeNull()
+
+    act(() => {
+      vi.advanceTimersByTime(1)
+    })
+    expect(sessionsOverlay()).toBeNull()
+  })
+
+  it('cancels the close timer when re-entering [data-narrow-overlay] before HOVER_LEAVE_CLOSE_MS', () => {
+    render(<NarrowOverlays />)
+
+    fireEvent.mouseEnter(leftEdgeStrip())
+    const overlay = sessionsOverlay()!
+
+    fireEvent.mouseLeave(overlay, { relatedTarget: globalThis.document.body })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS - 1)
+    })
+    expect(sessionsOverlay()).not.toBeNull()
+
+    fireEvent.mouseEnter(overlay)
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS * 2)
+    })
+    expect(sessionsOverlay()).not.toBeNull()
+
+    // A later leave still honors the full grace delay.
+    fireEvent.mouseLeave(overlay, { relatedTarget: globalThis.document.body })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS - 1)
+    })
+    expect(sessionsOverlay()).not.toBeNull()
+    act(() => {
+      vi.advanceTimersByTime(1)
+    })
+    expect(sessionsOverlay()).toBeNull()
+  })
+
+  it('keeps a keep-alive overlay open when crossing boundaries or re-entering [data-pane-overlay]', () => {
+    registerPane(
+      'live-sidebar',
+      'Live Sidebar',
+      { collapsible: true, lifecycleKeepAlive: true, placement: 'right', width: '240px' },
+      'live sidebar body'
+    )
+    $layoutTree.set(split('row', [group(['workspace']), group(['live-sidebar'])]))
+
+    render(
+      <KeepAlivePanes>
+        <NarrowOverlays />
+      </KeepAlivePanes>
+    )
+
+    const rightEdgeStrip = globalThis.document.querySelector<HTMLElement>('.absolute.inset-y-0.z-30.right-0')!
+    fireEvent.mouseEnter(rightEdgeStrip)
+
+    const chrome = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="live-sidebar"]')!
+    const guestOverlay = globalThis.document.querySelector<HTMLElement>('[data-pane-overlay]')!
+    expect(chrome).not.toBeNull()
+    expect(guestOverlay).not.toBeNull()
+
+    // Crossing between the overlay chrome and the sibling keep-alive guest never dismisses.
+    fireEvent.mouseLeave(chrome, { relatedTarget: guestOverlay })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS * 2)
+    })
+    expect(globalThis.document.querySelector('[data-narrow-overlay="live-sidebar"]')).not.toBeNull()
+
+    fireEvent.mouseLeave(guestOverlay, { relatedTarget: chrome })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS * 2)
+    })
+    expect(globalThis.document.querySelector('[data-narrow-overlay="live-sidebar"]')).not.toBeNull()
+
+    // Leaving the keep-alive guest and re-entering it before HOVER_LEAVE_CLOSE_MS cancels dismissal.
+    fireEvent.mouseLeave(guestOverlay, { relatedTarget: globalThis.document.body })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS - 1)
+    })
+    expect(globalThis.document.querySelector('[data-narrow-overlay="live-sidebar"]')).not.toBeNull()
+
+    fireEvent.mouseEnter(guestOverlay)
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS * 2)
+    })
+    expect(globalThis.document.querySelector('[data-narrow-overlay="live-sidebar"]')).not.toBeNull()
+
+    // Leaving without returning closes once the full grace delay elapses.
+    fireEvent.mouseLeave(guestOverlay, { relatedTarget: globalThis.document.body })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS)
+    })
+    expect(globalThis.document.querySelector('[data-narrow-overlay="live-sidebar"]')).toBeNull()
+  })
+
+  it('ignores hover-leave on pinned overlays even past HOVER_LEAVE_CLOSE_MS', () => {
+    render(<NarrowOverlays />)
+    revealPane('sessions')
+
+    const overlay = sessionsOverlay()!
+    fireEvent.mouseLeave(overlay, { relatedTarget: globalThis.document.body })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS * 2)
+    })
+    expect(sessionsOverlay()).not.toBeNull()
+  })
+
+  it('clears a pending hover-leave timer on re-entry via EdgeStrips, pinning, dismissal, viewport reset, and unmount', () => {
+    asBrowserHost()
+    const view = render(<NarrowOverlays />)
+
+    // 1. Re-entering EdgeStrips before 500 ms cancels the pending leave timer.
+    fireEvent.mouseEnter(leftEdgeStrip())
+    fireEvent.mouseLeave(sessionsOverlay()!, { relatedTarget: globalThis.document.body })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS - 100)
+    })
+    fireEvent.mouseEnter(leftEdgeStrip())
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS * 2)
+    })
+    expect(sessionsOverlay()).not.toBeNull()
+
+    // 2. Pinning via PANE_TOGGLE_REVEAL_EVENT cancels the pending leave timer.
+    fireEvent.mouseLeave(sessionsOverlay()!, { relatedTarget: globalThis.document.body })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS - 100)
+    })
+    revealPane('sessions')
+    expect(vi.getTimerCount()).toBe(0)
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS * 2)
+    })
+    expect(sessionsOverlay()).not.toBeNull()
+
+    // Close the pinned overlay so subsequent checks start unpinned.
+    act(() => {
+      window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'sessions', mode: 'close' } }))
+    })
+    expect(sessionsOverlay()).toBeNull()
+
+    // 3. Explicit close clears the pending timer so a quick re-hover stays open.
+    fireEvent.mouseEnter(leftEdgeStrip())
+    fireEvent.mouseLeave(sessionsOverlay()!, { relatedTarget: globalThis.document.body })
+    act(() => {
+      vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS - 100)
+      window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'sessions', mode: 'close' } }))
+    })
+    expect(vi.getTimerCount()).toBe(0)
+
+    // 4. Escape clears the pending timer.
+    fireEvent.mouseEnter(leftEdgeStrip())
+    fireEvent.mouseLeave(sessionsOverlay()!, { relatedTarget: globalThis.document.body })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(sessionsOverlay()).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+
+    // 5. Tap-outside backdrop clears the pending timer.
+    fireEvent.mouseEnter(leftEdgeStrip())
+    fireEvent.mouseLeave(sessionsOverlay()!, { relatedTarget: globalThis.document.body })
+    const backdrop = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay-backdrop]')!
+    fireEvent.pointerDown(backdrop, { button: 0, clientX: 300, clientY: 200, pointerId: 1 })
+    fireEvent.pointerUp(backdrop, { button: 0, clientX: 300, clientY: 200, pointerId: 1 })
+    expect(sessionsOverlay()).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+
+    // 6. Session open intent clears the pending timer.
+    fireEvent.mouseEnter(leftEdgeStrip())
+    fireEvent.mouseLeave(sessionsOverlay()!, { relatedTarget: globalThis.document.body })
+    act(() => noteUserSessionOpen())
+    expect(sessionsOverlay()).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+
+    // 7. Leaving narrow viewport or entering solo clears the pending timer.
+    fireEvent.mouseEnter(leftEdgeStrip())
+    fireEvent.mouseLeave(sessionsOverlay()!, { relatedTarget: globalThis.document.body })
+    act(() => $narrowViewport.set(false))
+    expect(sessionsOverlay()).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+
+    act(() => $narrowViewport.set(true))
+    fireEvent.mouseEnter(leftEdgeStrip())
+    fireEvent.mouseLeave(sessionsOverlay()!, { relatedTarget: globalThis.document.body })
+    act(() => $chatOnboardingSolo.set(true))
+    expect(sessionsOverlay()).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+    act(() => $chatOnboardingSolo.set(false))
+
+    // 8. Unmounting clears the pending hover-leave timer (checked by timer ID
+    // so unrelated store unmount timers do not mask or flake the assertion).
+    const setTimeoutSpy = vi.spyOn(window, 'setTimeout')
+    const clearTimeoutSpy = vi.spyOn(window, 'clearTimeout')
+    fireEvent.mouseEnter(leftEdgeStrip())
+    fireEvent.mouseLeave(sessionsOverlay()!, { relatedTarget: globalThis.document.body })
+    const hoverTimerCallIndex = setTimeoutSpy.mock.calls.findIndex(([, delay]) => delay === HOVER_LEAVE_CLOSE_MS)
+    expect(hoverTimerCallIndex).toBeGreaterThanOrEqual(0)
+    const hoverTimerId = setTimeoutSpy.mock.results[hoverTimerCallIndex]?.value
+    expect(hoverTimerId).toBeDefined()
+
+    view.unmount()
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(hoverTimerId)
   })
 })

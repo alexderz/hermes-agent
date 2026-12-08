@@ -23,6 +23,7 @@ import {
 import { $routeCollapsedPanes } from '../store-route-collapse'
 
 import { snapshotZones } from './drag-session'
+import { HOVER_LEAVE_CLOSE_MS } from './narrow-overlays'
 
 import { LayoutTreeRoot } from '.'
 
@@ -145,6 +146,7 @@ afterEach(() => {
   cleanup()
   disposers.splice(0).forEach(dispose => dispose())
   $layoutTree.set(null)
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
@@ -403,16 +405,39 @@ it('uses the same live guest when a collapsible pane moves into the narrow overl
   expect(guest()).toBe(page)
   expect(page.dataset.visible).toBe('false')
   // A hover reveal must treat the overlay chrome and its sibling guest as
-  // one hover boundary, but leaving BOTH still dismisses it.
-  fireEvent.mouseEnter(document.querySelector('.absolute.inset-y-0.z-30')!)
-  const chrome = document.querySelector('[data-narrow-overlay]')!
+  // one hover boundary, re-entering cancels the grace delay, and leaving BOTH
+  // dismisses it once the grace delay elapses.
+  vi.useFakeTimers()
+  fireEvent.mouseEnter(globalThis.document.querySelector('.absolute.inset-y-0.z-30')!)
+  const chrome = globalThis.document.querySelector('[data-narrow-overlay]')!
   const host = page.closest('[data-pane-host]')!
   fireEvent.mouseLeave(chrome, { relatedTarget: host })
+  act(() => {
+    vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS)
+  })
   expect(page.dataset.visible).toBe('true')
   fireEvent.mouseLeave(host, { relatedTarget: chrome })
+  act(() => {
+    vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS)
+  })
   expect(page.dataset.visible).toBe('true')
-  fireEvent.mouseLeave(host, { relatedTarget: document.body })
+  fireEvent.mouseLeave(host, { relatedTarget: globalThis.document.body })
+  act(() => {
+    vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS - 1)
+  })
+  expect(page.dataset.visible).toBe('true')
+  fireEvent.mouseEnter(host)
+  act(() => {
+    vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS)
+  })
+  expect(page.dataset.visible).toBe('true')
+  fireEvent.mouseLeave(host, { relatedTarget: globalThis.document.body })
+  expect(page.dataset.visible).toBe('true')
+  act(() => {
+    vi.advanceTimersByTime(HOVER_LEAVE_CLOSE_MS)
+  })
   expect(page.dataset.visible).toBe('false')
+  vi.useRealTimers()
   act(() => $narrowViewport.set(false))
   expect(guest()).toBe(page)
   expect(page.dataset.visible).toBe('true')
