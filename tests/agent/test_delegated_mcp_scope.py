@@ -120,7 +120,9 @@ def test_lease_shape_and_token_entropy(monkeypatch):
         "caller_kind",
         "host_id",
         "issued_at",
+        "delegation_result_operator",
     }
+    assert lease.delegation_result_operator is False
     assert lease.session_id == "sess-1"
     assert lease.turn_id == "turn-1"
     assert lease.project == "proj"
@@ -256,7 +258,7 @@ def test_turn_move_fails_closed_without_revoke(caplog):
 
 
 def test_rejection_log_uses_correlation_not_the_token(caplog):
-    _agent, lease = _issue()
+    _issue()
     caplog.set_level(logging.INFO, logger="agent.delegated_mcp_scope")
     with pytest.raises(DelegatedMcpLeaseError):
         validate_lease("missing-token", expected_host_id="stdio", tool_name="intercom")
@@ -362,7 +364,6 @@ def test_context_source_without_a_row_is_oneshot(monkeypatch, source):
 
     def _lookup(session_id):
         calls.append(session_id)
-        return None
 
     monkeypatch.setattr(scope, "_lookup_session", _lookup)
     agent = _Agent("sess-ctx")
@@ -495,7 +496,6 @@ def test_raising_context_probe_is_oneshot_and_skips_the_record(monkeypatch, capl
 
     def _lookup(session_id):
         calls.append(session_id)
-        return None
 
     def _boom():
         raise RuntimeError("probe secret value")
@@ -545,3 +545,38 @@ def test_empty_host_mismatch_keeps_a_dead_row_until_parent_check(caplog):
         validate_lease(lease.token, expected_host_id="local")
     assert "other_host" in caplog.text
     assert len(scope._ROWS) == 1
+
+
+def test_delegation_result_flag_requires_a_persisted_direct_row(monkeypatch):
+    """The flag fails closed without a dm/private row. Caller kind does not."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+
+    assert scope._classify_record(None) == "operator"
+    assert scope._classify_record(_record(chat_type=None)) == "operator"
+    assert scope._classify_record(_record(chat_type="")) == "operator"
+    monkeypatch.setattr(scope, "_lookup_session", lambda session_id: None)
+    assert derive_caller_kind(_Agent("sess-op")) == "operator"
+
+    def _issue(record, session_id="sess-op"):
+        monkeypatch.setattr(
+            scope, "_lookup_session", lambda session_id, record=record: record
+        )
+        agent = _Agent(session_id)
+
+        def _turn():
+            _SESSION_TURN_EVENT.set(
+                SimpleNamespace(turn_origin=lambda: "delegation_result")
+            )
+            return issue_lease(agent, turn_id="turn-1", host_id="stdio")
+
+        lease = contextvars.copy_context().run(_turn)
+        assert lease.caller_kind == "oneshot"
+        return lease
+
+    assert _issue(None).delegation_result_operator is False
+    for chat_type in (None, "", "group", "channel"):
+        issued = _issue(_record(chat_type=chat_type))
+        assert issued.delegation_result_operator is False
+    for chat_type in ("dm", "private"):
+        issued = _issue(_record(chat_type=chat_type))
+        assert issued.delegation_result_operator is True

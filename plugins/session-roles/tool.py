@@ -29,6 +29,7 @@ _BLOCKED_SOURCES = frozenset(
 )
 _CTX_SOURCES = frozenset({"kanban", "tool", "oneshot", "a2a"})
 _ALLOWED_CHAT = frozenset({None, "", "dm", "private"})
+_STRICT_DELEGATION_CHAT = frozenset({"dm", "private"})
 
 TOOL_SCHEMA: dict[str, Any] = {
     "name": "session_role",
@@ -81,7 +82,14 @@ def _call(ctx: Any, name: str, default: Any = None) -> Any:
         return default
 
 
-def _context_blocked(ctx: Any) -> bool:
+def _origin_blocks(origin: Any, *, allow_delegation_result: bool) -> bool:
+    """Block every producer label. Exact ``delegation_result`` is the only opt-in."""
+    if origin is None:
+        return False
+    return not (allow_delegation_result and origin == "delegation_result")
+
+
+def _context_blocked(ctx: Any, *, allow_delegation_result: bool = False) -> bool:
     if ctx is not None:
         if bool(_call(ctx, "in_delegated_child", False)):
             return True
@@ -89,7 +97,10 @@ def _context_blocked(ctx: Any) -> bool:
             return True
         if _call(ctx, "current_cron_execution", None) is not None:
             return True
-        if _call(ctx, "turn_origin", None) is not None:
+        if _origin_blocks(
+            _call(ctx, "turn_origin", None),
+            allow_delegation_result=allow_delegation_result,
+        ):
             return True
         source = _call(ctx, "session_source", "") or ""
         return source in _CTX_SOURCES
@@ -102,12 +113,12 @@ def _context_blocked(ctx: Any) -> bool:
 
     if in_delegated_child() or bool(fork_origin()):
         return True
-    if turn_origin() is not None:
+    if _origin_blocks(turn_origin(), allow_delegation_result=allow_delegation_result):
         return True
     return (session_source() or "") in _CTX_SOURCES
 
 
-def _record_blocked(session_id: str) -> bool:
+def _record_blocked(session_id: str, *, require_present_direct: bool = False) -> bool:
     def work(db: Any) -> Any:
         return db.sessions.get(session_id)
 
@@ -117,7 +128,7 @@ def _record_blocked(session_id: str) -> bool:
         logger.error("session-roles operator check failed", exc_info=True)
         return True
     if record is None:
-        return False
+        return require_present_direct
     if getattr(record, "source", None) in _BLOCKED_SOURCES:
         return True
     if getattr(record, "lineage_kind", None) == SessionLineageKind.DELEGATE:
@@ -125,18 +136,49 @@ def _record_blocked(session_id: str) -> bool:
     config = getattr(record, "model_config", None) or {}
     if config.get("_delegate_from"):
         return True
-    return getattr(record, "chat_type", None) not in _ALLOWED_CHAT
+    chat_type = getattr(record, "chat_type", None)
+    if require_present_direct:
+        return chat_type not in _STRICT_DELEGATION_CHAT
+    return chat_type not in _ALLOWED_CHAT
 
 
-def require_operator(session_id: str | None) -> str | None:
-    """Return an error string when this caller may not mutate roles."""
+def require_operator(
+    session_id: str | None, *, allow_delegation_result: bool = False
+) -> str | None:
+    """Return an error string when this caller may not mutate roles.
+
+    ``allow_delegation_result`` relaxes only an exact ``turn_origin`` of
+    ``delegation_result``. Every other non-None origin, and every other
+    operator check, stays blocked. The default preserves existing callers.
+
+    ``_origin_blocks(None)`` returns False. That is correct for interactive
+    turns and for the out-of-process MCP server, where ``turn_origin()`` is
+    None. On the MCP ``delegation_result`` path, safety rests on the lease
+    flag plus this strict present-record dm/private check: opting into
+    ``allow_delegation_result=True`` requires a persisted row whose
+    ``chat_type`` is ``dm`` or ``private``.
+    """
     if not str(session_id or "").strip():
         return UNINITIALIZED
-    if _context_blocked(installed_context()):
+    if _context_blocked(
+        installed_context(), allow_delegation_result=allow_delegation_result
+    ):
         return OPERATOR_ONLY
-    if _record_blocked(str(session_id)):
+    if _record_blocked(
+        str(session_id), require_present_direct=allow_delegation_result
+    ):
         return OPERATOR_ONLY
     return None
+
+
+def _current_turn_origin() -> Any:
+    """Origin the operator gate sees: installed ctx, else the process probe."""
+    ctx = installed_context()
+    if ctx is not None:
+        return _call(ctx, "turn_origin", None)
+    from hermes_cli.plugin_session import turn_origin
+
+    return turn_origin()
 
 
 def _dump(payload: dict[str, Any]) -> str:
@@ -174,7 +216,16 @@ def handle_session_role(
             clean = validate_role_name(str(payload.get("name") or ""))
             return _dump({"ok": True, "role": _role_payload(read_role(clean))})
         if action in {"write", "set", "clear", "create_session"}:
-            blocked = require_operator(session_id)
+            # Opt in only on a delegation_result wake. An interactive first
+            # turn has no origin, so create_session keeps the permissive
+            # missing-row check. The MCP adapter re-checks with the flag.
+            blocked = require_operator(
+                session_id,
+                allow_delegation_result=(
+                    action == "create_session"
+                    and _current_turn_origin() == "delegation_result"
+                ),
+            )
             if blocked:
                 return _dump({"ok": False, "error": blocked})
         if action == "write":

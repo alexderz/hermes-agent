@@ -30,6 +30,7 @@ from hermes_constants import (
 
 _PROBE = contextvars.ContextVar("delegated_mcp_tools_probe", default="driver")
 _SECRET = "ghp_" + ("b" * 20)
+_REAL_SESSION_LOOKUP = scope._lookup_session
 
 
 class _Agent:
@@ -1624,3 +1625,521 @@ def test_plugin_picks_up_hot_reloaded_module_from_sys_modules(monkeypatch):
         assert tools._PLUGINS[slug] is fresh
     finally:
         tools._PLUGINS.pop(slug, None)
+
+
+def _bind_turn_origin(origin):
+    from gateway.session_context import _SESSION_TURN_EVENT
+
+    _SESSION_TURN_EVENT.set(SimpleNamespace(turn_origin=lambda: origin))
+    _PROBE.set("turn-value")
+
+
+def _operator_record(session_id):
+    return SimpleNamespace(
+        source="cli", chat_type="dm", lineage_kind=None, model_config={}
+    )
+
+
+def test_delegation_result_operator_lease_may_create_session_only(monkeypatch):
+    """A delegation-result wake stays oneshot, except create_session for an operator."""
+    calls = []
+
+    def _require(session_id, allow_delegation_result=False):
+        calls.append(("require", session_id, allow_delegation_result, _PROBE.get()))
+        return None if allow_delegation_result else "blocked"
+
+    def _handle(args, session_id=None, **kwargs):
+        calls.append(("handle", args.get("action"), session_id, _PROBE.get()))
+        return json.dumps({"ok": True, "action": args.get("action"), "session_id": session_id})
+
+    monkeypatch.setattr(tools, "_require_operator", _require)
+    monkeypatch.setattr(tools, "_handle_session_role", _handle)
+    monkeypatch.setattr(
+        tools,
+        "_cronjob_handler",
+        lambda *args, **kwargs: calls.append("cron") or json.dumps({"ok": True}),
+    )
+    monkeypatch.setattr(scope, "_lookup_session", _operator_record)
+
+    _agent, lease = _lease(kind_setup=lambda: _bind_turn_origin("delegation_result"), session_id="sess-op")
+    assert lease.caller_kind == "oneshot"
+    assert scope.CALLER_KINDS == frozenset({"operator", "subagent", "fork", "cron", "oneshot"})
+    opened = _body(invoke_session_tool(
+        "session_role",
+        {"action": "create_session", "name": "reviewer", "title": "T", "session_id": "spoof"},
+        lease,
+    ))
+    assert opened["ok"] is True
+    assert opened["session_id"] == "sess-op"
+    assert ("handle", "create_session", "sess-op", "turn-value") in calls
+    assert ("require", "sess-op", True, "turn-value") in calls
+    for action in ("write", "set", "clear"):
+        refused = _body(invoke_session_tool("session_role", {"action": action, "name": "role"}, lease))
+        assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+    cron = _body(invoke_session_tool("cronjob_manage", {"action": "list"}, lease))
+    assert cron == {"error": "caller_forbidden", "tool": "cronjob_manage"}
+    secret = _body(invoke_session_tool(
+        "secret_capture",
+        {"kind": "secret_env", "name": "TOKEN", "question": "paste it"},
+        lease,
+    ))
+    assert secret["error"] == "caller_forbidden"
+    assert secret["tool"] == "secret_capture"
+    assert "cron" not in calls
+    assert [item for item in calls if item[0] == "handle"] == [
+        ("handle", "create_session", "sess-op", "turn-value")
+    ]
+    assert lease.delegation_result_operator is True
+
+
+def test_http_front_reuses_the_stdio_session_role_gate():
+    """Local HTTP and stdio share invoke_session_tool, so the gate is one function."""
+    from pathlib import Path
+
+    import agent.transports.hermes_tools_http as http
+
+    source = Path(http.__file__).read_text(encoding="utf-8")
+    assert "def _session_role" not in source
+    assert "invoke_session_tool" in source
+
+
+def test_other_wake_origins_keep_create_session_closed(monkeypatch):
+    calls = []
+    monkeypatch.setattr(scope, "_lookup_session", _operator_record)
+    monkeypatch.setattr(
+        tools,
+        "_handle_session_role",
+        lambda *args, **kwargs: calls.append("handle") or "{}",
+    )
+    monkeypatch.setattr(
+        tools,
+        "_require_operator",
+        lambda *args, **kwargs: calls.append("require") or None,
+    )
+    for origin in ("process_notification", "kanban_wake", "future_wake", "Delegation_Result", ""):
+        _agent, lease = _lease(
+            kind_setup=lambda origin=origin: _bind_turn_origin(origin),
+            session_id="sess-op",
+        )
+        assert lease.caller_kind == "oneshot"
+        assert lease.delegation_result_operator is False
+        refused = _body(invoke_session_tool(
+            "session_role",
+            {"action": "create_session", "name": "reviewer", "title": "T"},
+            lease,
+        ))
+        assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+    assert calls == []
+
+
+def test_delegation_result_flag_stays_false_for_non_operator_context(monkeypatch):
+    lookups = []
+
+    def _lookup(session_id):
+        lookups.append(session_id)
+        return _operator_record(session_id)
+
+    monkeypatch.setattr(scope, "_lookup_session", _lookup)
+
+    def _issue(setup, session_id="sess-op"):
+        _agent, lease = _lease(kind_setup=setup, session_id=session_id)
+        assert lease.delegation_result_operator is False
+        refused = _body(invoke_session_tool(
+            "session_role",
+            {"action": "create_session", "name": "reviewer"},
+            lease,
+        ))
+        assert refused["error"] == "caller_forbidden"
+        return lease
+
+    def _child():
+        from agent.delegation_context import _DELEGATED_CHILD_CONTEXT
+
+        _bind_turn_origin("delegation_result")
+        _DELEGATED_CHILD_CONTEXT.set(True)
+
+    def _fork():
+        from agent.turn_facade import _FORK_ORIGIN
+
+        _bind_turn_origin("delegation_result")
+        _FORK_ORIGIN.set("plugin_fork:demo")
+
+    def _cron_exec():
+        from cron.execution_identity import CronExecution, _BoundCronExecution, _CURRENT
+
+        _bind_turn_origin("delegation_result")
+        execution = CronExecution("job", "name", "exec", "builtin", None, None, "default")
+        _CURRENT.set(_BoundCronExecution(execution, {}))
+
+    def _source(name):
+        def _setup():
+            _bind_turn_origin("delegation_result")
+            _set_source(name)
+        return _setup
+
+    _issue(_child)
+    _issue(_fork)
+    _issue(_cron_exec)
+    for source in ("kanban", "tool", "oneshot", "a2a"):
+        _issue(_source(source))
+
+    depth = _Agent("sess-op")
+    depth._delegate_depth = 1
+    _agent, lease = _lease(depth, kind_setup=lambda: _bind_turn_origin("delegation_result"))
+    assert lease.caller_kind == "subagent"
+    assert lease.delegation_result_operator is False
+
+    fork_agent = _Agent("sess-op")
+    fork_agent._persist_disabled = True
+    _agent, lease = _lease(fork_agent, kind_setup=lambda: _bind_turn_origin("delegation_result"))
+    assert lease.caller_kind == "fork"
+    assert lease.delegation_result_operator is False
+
+    cron_agent = _Agent("sess-op")
+    cron_agent.platform = "cron"
+    _agent, lease = _lease(cron_agent, kind_setup=lambda: _bind_turn_origin("delegation_result"))
+    assert lease.caller_kind == "cron"
+    assert lease.delegation_result_operator is False
+
+    oneshot = _Agent("sess-op")
+    oneshot._oneshot_session = True
+    _agent, lease = _lease(oneshot, kind_setup=lambda: _bind_turn_origin("delegation_result"))
+    assert lease.caller_kind == "oneshot"
+    assert lease.delegation_result_operator is False
+
+    _agent, lease = _lease(
+        kind_setup=lambda: _bind_turn_origin("delegation_result"),
+        session_id="   ",
+    )
+    assert lease.delegation_result_operator is False
+    assert lookups == []
+
+
+def test_delegation_result_flag_stays_false_for_non_operator_records(monkeypatch):
+    from persistence.conversation.sessions import SessionLineageKind
+
+    calls = []
+    monkeypatch.setattr(
+        tools,
+        "_handle_session_role",
+        lambda *args, **kwargs: calls.append("handle") or "{}",
+    )
+    records = [
+        SimpleNamespace(source="subagent", chat_type="dm", lineage_kind=None, model_config={}),
+        SimpleNamespace(
+            source="cli",
+            chat_type="dm",
+            lineage_kind=SessionLineageKind.DELEGATE,
+            model_config={},
+        ),
+        SimpleNamespace(
+            source="cli",
+            chat_type="dm",
+            lineage_kind=None,
+            model_config={"_delegate_from": "parent"},
+        ),
+        SimpleNamespace(source="cron", chat_type="dm", lineage_kind=None, model_config={}),
+        SimpleNamespace(source="kanban", chat_type="dm", lineage_kind=None, model_config={}),
+        SimpleNamespace(source="tool", chat_type="dm", lineage_kind=None, model_config={}),
+        SimpleNamespace(source="oneshot", chat_type="dm", lineage_kind=None, model_config={}),
+        SimpleNamespace(source="a2a", chat_type="dm", lineage_kind=None, model_config={}),
+        SimpleNamespace(source="webhook", chat_type="dm", lineage_kind=None, model_config={}),
+        SimpleNamespace(source="cli", chat_type="group", lineage_kind=None, model_config={}),
+        SimpleNamespace(source="cli", chat_type="channel", lineage_kind=None, model_config={}),
+    ]
+    for record in records:
+        monkeypatch.setattr(scope, "_lookup_session", lambda session_id, record=record: record)
+        _agent, lease = _lease(
+            kind_setup=lambda: _bind_turn_origin("delegation_result"),
+            session_id="sess-op",
+        )
+        assert lease.caller_kind == "oneshot"
+        assert lease.delegation_result_operator is False
+        refused = _body(invoke_session_tool(
+            "session_role",
+            {"action": "create_session", "name": "reviewer"},
+            lease,
+        ))
+        assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+    assert calls == []
+
+
+def test_delegation_result_probe_and_database_errors_fail_closed(monkeypatch):
+    lookups = []
+
+    def _lookup(session_id):
+        lookups.append(session_id)
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(scope, "_lookup_session", _lookup)
+    _agent, lease = _lease(
+        kind_setup=lambda: _bind_turn_origin("delegation_result"),
+        session_id="sess-op",
+    )
+    assert lease.caller_kind == "oneshot"
+    assert lease.delegation_result_operator is False
+    refused = _body(invoke_session_tool(
+        "session_role", {"action": "create_session", "name": "reviewer"}, lease
+    ))
+    assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+    assert "db down" not in json.dumps(refused)
+    assert lookups == ["sess-op"]
+
+    def _boom():
+        raise RuntimeError("probe secret")
+
+    monkeypatch.setattr("hermes_cli.plugin_session.turn_origin", _boom)
+    _agent, lease = _lease(session_id="sess-op")
+    assert lease.caller_kind == "oneshot"
+    assert lease.delegation_result_operator is False
+
+
+def test_create_session_rechecks_require_operator_even_when_the_flag_is_set(monkeypatch):
+    calls = []
+
+    def _require(session_id, allow_delegation_result=False):
+        calls.append((session_id, allow_delegation_result))
+        return "blocked"
+
+    monkeypatch.setattr(tools, "_require_operator", _require)
+    monkeypatch.setattr(
+        tools,
+        "_handle_session_role",
+        lambda *args, **kwargs: calls.append("handle") or "{}",
+    )
+    _agent, lease = _lease(session_id="sess-op")
+    lease.caller_kind = "oneshot"
+    lease.delegation_result_operator = True
+    refused = _body(invoke_session_tool(
+        "session_role", {"action": "create_session", "name": "reviewer"}, lease
+    ))
+    assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+    write = _body(invoke_session_tool(
+        "session_role", {"action": "write", "name": "role", "content": "x"}, lease
+    ))
+    assert write == {"error": "caller_forbidden", "tool": "session_role"}
+    assert calls == [("sess-op", True)]
+
+
+def test_missing_operator_row_leaves_the_delegation_flag_false(monkeypatch):
+    calls = []
+    monkeypatch.setattr(scope, "_lookup_session", lambda session_id: None)
+
+    def _require(session_id, allow_delegation_result=False):
+        calls.append(allow_delegation_result)
+        return None if allow_delegation_result else "blocked"
+
+    monkeypatch.setattr(tools, "_require_operator", _require)
+    monkeypatch.setattr(
+        tools,
+        "_handle_session_role",
+        lambda args, session_id=None, **kwargs: calls.append("handle")
+        or json.dumps({"ok": True, "session_id": session_id}),
+    )
+    _agent, lease = _lease(
+        kind_setup=lambda: _bind_turn_origin("delegation_result"),
+        session_id="sess-op",
+    )
+    assert lease.caller_kind == "oneshot"
+    assert lease.delegation_result_operator is False
+    refused = _body(invoke_session_tool(
+        "session_role", {"action": "create_session", "name": "reviewer"}, lease
+    ))
+    assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+    assert calls == []
+
+
+@pytest.mark.parametrize("chat_type", ["dm", "private"])
+def test_direct_chats_set_the_delegation_flag(monkeypatch, chat_type):
+    monkeypatch.setattr(
+        scope,
+        "_lookup_session",
+        lambda session_id: SimpleNamespace(
+            source="cli", chat_type=chat_type, lineage_kind=None, model_config={}
+        ),
+    )
+    _agent, lease = _lease(
+        kind_setup=lambda: _bind_turn_origin("delegation_result"),
+        session_id="sess-op",
+    )
+    assert lease.caller_kind == "oneshot"
+    assert lease.delegation_result_operator is True
+
+
+@pytest.mark.parametrize("chat_type", [None, "", "group"])
+def test_non_direct_chats_leave_the_delegation_flag_false(monkeypatch, chat_type):
+    monkeypatch.setattr(
+        scope,
+        "_lookup_session",
+        lambda session_id: SimpleNamespace(
+            source="cli", chat_type=chat_type, lineage_kind=None, model_config={}
+        ),
+    )
+    monkeypatch.setattr(
+        tools,
+        "_handle_session_role",
+        lambda *args, **kwargs: json.dumps({"ok": True}),
+    )
+    _agent, lease = _lease(
+        kind_setup=lambda: _bind_turn_origin("delegation_result"),
+        session_id="sess-op",
+    )
+    assert lease.caller_kind == "oneshot"
+    assert lease.delegation_result_operator is False
+    refused = _body(invoke_session_tool(
+        "session_role", {"action": "create_session", "name": "reviewer"}, lease
+    ))
+    assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+
+
+def test_delegation_result_create_rejects_a_non_oneshot_caller(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        tools,
+        "_require_operator",
+        lambda session_id, allow_delegation_result=False: calls.append(
+            (session_id, allow_delegation_result)
+        )
+        or None,
+    )
+    monkeypatch.setattr(
+        tools,
+        "_handle_session_role",
+        lambda *args, **kwargs: calls.append("handle") or json.dumps({"ok": True}),
+    )
+    for kind in ("delegate", "cron"):
+        _agent, lease = _lease(session_id="sess-op")
+        lease.caller_kind = kind
+        lease.delegation_result_operator = True
+        assert tools._delegation_result_create_allowed(lease) is False
+        refused = _body(invoke_session_tool(
+            "session_role", {"action": "create_session", "name": "reviewer"}, lease
+        ))
+        assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+    assert "handle" not in calls
+    _agent, allowed = _lease(session_id="sess-op")
+    allowed.caller_kind = "oneshot"
+    allowed.delegation_result_operator = True
+    assert tools._delegation_result_create_allowed(allowed) is True
+
+
+def test_live_require_operator_rechecks_lease_context_and_record(monkeypatch):
+    """The adapter's opt-in calls the installed gate inside the lease context."""
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    from hermes_cli.plugins import LoadedPlugin, get_plugin_manager
+    from hermes_cli.plugins_manifest import PluginManifest
+    from hermes_constants import get_hermes_home
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+
+    plugin_dir = Path(tools.__file__).resolve().parents[2] / "plugins" / "session-roles"
+    name = "hermes_plugins.session_roles_delegation_wake"
+    if "hermes_plugins" not in sys.modules:
+        namespace = types.ModuleType("hermes_plugins")
+        namespace.__path__ = []
+        namespace.__package__ = "hermes_plugins"
+        sys.modules["hermes_plugins"] = namespace
+    spec = importlib.util.spec_from_file_location(
+        name,
+        plugin_dir / "__init__.py",
+        submodule_search_locations=[str(plugin_dir)],
+    )
+    assert spec is not None and spec.loader is not None
+    installed = importlib.util.module_from_spec(spec)
+    installed.__package__ = name
+    installed.__path__ = [str(plugin_dir)]
+    sys.modules[name] = installed
+    spec.loader.exec_module(installed)
+    installed.tool.install(None)
+
+    calls = []
+    monkeypatch.setattr(
+        tools,
+        "_handle_session_role",
+        lambda args, session_id=None, **kwargs: calls.append(session_id) or json.dumps({"ok": True}),
+    )
+    monkeypatch.setattr(scope, "_lookup_session", _REAL_SESSION_LOOKUP)
+    manager = get_plugin_manager()
+    previous = manager._plugins.get("session-roles")
+    manager._plugins["session-roles"] = LoadedPlugin(
+        manifest=PluginManifest(name="session-roles"),
+        module=installed,
+        enabled=True,
+    )
+    try:
+        database = open_persistence(profile_scope(home=get_hermes_home()), eager=True)
+        try:
+            database.sessions.create(
+                NewSession(session_id="sess-live", source="cli", chat_type="dm")
+            )
+            database.sessions.create(
+                NewSession(session_id="sess-group", source="cli", chat_type="group")
+            )
+        finally:
+            database.close()
+        _agent, lease = _lease(
+            kind_setup=lambda: _bind_turn_origin("delegation_result"),
+            session_id="sess-live",
+        )
+        assert lease.caller_kind == "oneshot"
+        assert lease.delegation_result_operator is True
+        opened = _body(invoke_session_tool(
+            "session_role", {"action": "create_session", "name": "reviewer"}, lease
+        ))
+        assert opened["ok"] is True
+        assert calls == ["sess-live"]
+
+        calls.clear()
+        _agent, missing = _lease(
+            kind_setup=lambda: _bind_turn_origin("delegation_result"),
+            session_id="sess-missing",
+        )
+        assert missing.delegation_result_operator is False
+        refused = _body(invoke_session_tool(
+            "session_role", {"action": "create_session", "name": "reviewer"}, missing
+        ))
+        assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+        assert calls == []
+        missing.delegation_result_operator = True
+        refused = _body(invoke_session_tool(
+            "session_role", {"action": "create_session", "name": "reviewer"}, missing
+        ))
+        assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+        assert calls == []
+
+        calls.clear()
+        _agent, notified = _lease(
+            kind_setup=lambda: _bind_turn_origin("process_notification"),
+            session_id="sess-live",
+        )
+        notified.delegation_result_operator = True
+        refused = _body(invoke_session_tool(
+            "session_role", {"action": "create_session", "name": "reviewer"}, notified
+        ))
+        assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+        assert calls == []
+
+        calls.clear()
+        _agent, grouped = _lease(
+            kind_setup=lambda: _bind_turn_origin("delegation_result"),
+            session_id="sess-group",
+        )
+        assert grouped.delegation_result_operator is False
+        grouped.delegation_result_operator = True
+        refused = _body(invoke_session_tool(
+            "session_role", {"action": "create_session", "name": "reviewer"}, grouped
+        ))
+        assert refused == {"error": "caller_forbidden", "tool": "session_role"}
+        assert calls == []
+    finally:
+        if previous is None:
+            manager._plugins.pop("session-roles", None)
+        else:
+            manager._plugins["session-roles"] = previous
+        for loaded in list(sys.modules):
+            if loaded.startswith(name):
+                del sys.modules[loaded]

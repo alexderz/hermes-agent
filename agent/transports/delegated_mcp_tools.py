@@ -2,9 +2,11 @@
 
 Identity (session, caller, profile, host) comes from the turn lease. Client
 arguments do not replace it. ``caller_kind`` is the closed set operator,
-subagent, fork, cron, and oneshot. Role and cron mutations require operator.
-The turn lease is not a prompt field. Errors use a public code and do not
-include the lease token, a bearer, or a raw secret.
+subagent, fork, cron, and oneshot. A delegation-result wake stays oneshot.
+``delegation_result_operator`` may allow only ``session_role`` ``create_session``
+after a live ``require_operator`` re-check. Role writes, cron, and secret
+capture still require operator. The turn lease is not a prompt field. Errors
+use a public code and do not include the lease token, a bearer, or a raw secret.
 """
 
 from __future__ import annotations
@@ -717,7 +719,9 @@ def _installed_session_roles() -> Any:
     return None
 
 
-def _require_operator(session_id: str | None) -> str | None:
+def _require_operator(
+    session_id: str | None, *, allow_delegation_result: bool = False
+) -> str | None:
     module = _installed_session_roles()
     if module is None:
         return "unavailable"
@@ -727,6 +731,11 @@ def _require_operator(session_id: str | None) -> str | None:
         require = getattr(tool_mod, "require_operator", None) if tool_mod is not None else None
     if not callable(require):
         return "unavailable"
+    if allow_delegation_result:
+        try:
+            return require(session_id, allow_delegation_result=True)
+        except TypeError:
+            return "unavailable"
     return require(session_id)
 
 
@@ -742,12 +751,27 @@ def _operator_gate(lease: Any, tool_name: str) -> str | None:
     return None
 
 
+def _delegation_result_create_allowed(lease: Any) -> bool:
+    """Opt-in only. A missing or false flag stays closed, including on old leases.
+
+    ``caller_kind`` must still be ``oneshot``. The live re-check requires a
+    persisted dm/private row. A missing row fails closed.
+    """
+    if getattr(lease, "delegation_result_operator", False) is not True:
+        return False
+    if getattr(lease, "caller_kind", None) != "oneshot":
+        return False
+    return _require_operator(lease.session_id, allow_delegation_result=True) is None
+
+
 def _session_role(lease: Any, args: dict[str, Any]) -> str:
     def _body() -> str:
         action = args.get("action")
         if action in _ROLE_MUTATIONS:
             refused = _operator_gate(lease, "session_role")
-            if refused:
+            if refused and not (
+                action == "create_session" and _delegation_result_create_allowed(lease)
+            ):
                 return refused
         elif action not in _ROLE_READS:
             return tool_error("session_role", "invalid_arguments", key="action")

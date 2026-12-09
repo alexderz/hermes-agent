@@ -2,8 +2,10 @@
 
 Identity is taken from the turn that issues the lease: ``session_id``, host,
 profile, and ``caller_kind``. ``caller_kind`` is the closed set operator,
-subagent, fork, cron, and oneshot. The turn lease is not a prompt field.
-The token stays in process memory and is not written to a log or a tool error.
+subagent, fork, cron, and oneshot. ``delegation_result_operator`` is a separate
+fail-closed flag and does not add a caller kind. The turn lease is not a prompt
+field. The token stays in process memory and is not written to a log or a tool
+error.
 """
 
 from __future__ import annotations
@@ -57,6 +59,7 @@ class DelegatedMcpLease:
     caller_kind: str
     host_id: str
     issued_at: float
+    delegation_result_operator: bool = False
 
     def __repr__(self) -> str:
         return (
@@ -168,6 +171,65 @@ def _lookup_session(session_id: str) -> Any:
             close()
 
 
+def _delegation_result_operator(agent: Any) -> bool:
+    """True only for a persisted dm/private operator woken by delegation_result.
+
+    Does not change ``caller_kind``. A missing row, a blank or non-direct
+    ``chat_type``, and probe or database errors are False.
+    ``_classify_record(None)`` stays permissive for ``derive_caller_kind``.
+    """
+    try:
+        if not _delegation_result_context_clean(agent):
+            return False
+    except Exception as exc:
+        logger.debug(
+            "delegated_mcp delegation_result probe failed type=%s",
+            type(exc).__name__,
+        )
+        return False
+    session_id = _session_id_of(agent)
+    if not session_id.strip():
+        return False
+    try:
+        record = _lookup_session(session_id)
+    except Exception as exc:
+        logger.debug(
+            "delegated_mcp delegation_result session read failed type=%s",
+            type(exc).__name__,
+        )
+        return False
+    if record is None:
+        return False
+    if getattr(record, "chat_type", None) not in {"dm", "private"}:
+        return False
+    return _classify_record(record) == "operator"
+
+
+def _delegation_result_context_clean(agent: Any) -> bool:
+    """Other context checks stay closed. Only exact ``delegation_result`` may pass."""
+    from cron.execution_identity import current_cron_execution
+    from hermes_cli.plugin_session import (
+        fork_origin,
+        in_delegated_child,
+        session_source,
+        turn_origin,
+    )
+
+    if turn_origin() != "delegation_result":
+        return False
+    if int(getattr(agent, "_delegate_depth", 0) or 0) > 0 or in_delegated_child():
+        return False
+    if getattr(agent, "_persist_disabled", False) or bool(fork_origin()):
+        return False
+    if getattr(agent, "platform", None) == "cron" or current_cron_execution() is not None:
+        return False
+    if session_source() in _ONESHOT_CONTEXT_SOURCES:
+        return False
+    if getattr(agent, "_oneshot_session", None) is True:
+        return False
+    return True
+
+
 def derive_caller_kind(agent: Any) -> str:
     """Classify the turn thread. A probe or record error is oneshot."""
     try:
@@ -204,6 +266,14 @@ def issue_lease(
     caller_kind = derive_caller_kind(agent)
     if caller_kind not in CALLER_KINDS:
         caller_kind = "oneshot"
+    try:
+        delegation_result_operator = _delegation_result_operator(agent) is True
+    except Exception as exc:
+        logger.debug(
+            "delegated_mcp delegation_result flag failed type=%s",
+            type(exc).__name__,
+        )
+        delegation_result_operator = False
     lease = DelegatedMcpLease(
         token=secrets.token_urlsafe(32),
         agent_ref=weakref.ref(agent),
@@ -216,6 +286,7 @@ def issue_lease(
         caller_kind=caller_kind,
         host_id=host_id,
         issued_at=time.monotonic(),
+        delegation_result_operator=delegation_result_operator,
     )
     # Purge and insert share the lock. The lock is not re-entrant.
     with _LOCK:

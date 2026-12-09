@@ -173,3 +173,231 @@ def test_mutating_tool_actions_are_refused_for_non_operator_callers(db):
     install(Ctx())
     with bind_detached_fork_origin("background_review"):
         assert _write(direct)["ok"] is True
+
+
+def test_delegation_result_wake_may_create_a_session_but_not_rewrite_roles(db, monkeypatch):
+    """An operator DM woken by a delegation result may open a tagged session.
+
+    The same wake still cannot write, assign, or clear a role. The default
+    ``require_operator`` call stays blocked so existing callers do not widen.
+    """
+    from hermes_plugins.session_roles import tool as tool_mod
+
+    created = []
+
+    def _create(name, title, **kwargs):
+        created.append({"name": name, "title": title, **kwargs})
+        return {"ok": True, "session_id": "opened", "title": title, "role": name}
+
+    monkeypatch.setattr(tool_mod, "create_tagged_session", _create)
+    write_role_and_refresh("reviewer", "Look closely.")
+    direct = create_session(db, "dm", chat_type="dm")
+    install(Ctx(turn_origin="delegation_result"))
+
+    assert require_operator(direct) == OPERATOR_ONLY
+    assert _write(direct)["error"] == OPERATOR_ONLY
+    assigned = json.loads(
+        handle_session_role(
+            {"action": "set", "name": "reviewer", "session_id": direct},
+            session_id=direct,
+        )
+    )
+    cleared = json.loads(
+        handle_session_role(
+            {"action": "clear", "session_id": direct}, session_id=direct
+        )
+    )
+    assert assigned["error"] == OPERATOR_ONLY
+    assert cleared["error"] == OPERATOR_ONLY
+    assert created == []
+    assert get_assignment(direct) is None
+
+    opened = json.loads(
+        handle_session_role(
+            {"action": "create_session", "name": "reviewer", "title": "Specialist"},
+            session_id=direct,
+        )
+    )
+    assert opened["ok"] is True
+    assert opened["session_id"] == "opened"
+    assert len(created) == 1
+    assert created[0]["name"] == "reviewer"
+    assert created[0]["title"] == "Specialist"
+
+
+def test_delegation_result_create_fails_closed_without_a_direct_row(db, monkeypatch):
+    """A delegation-result wake needs a persisted dm or private row.
+
+    A normal interactive turn still allows a missing row or an unset chat type.
+    """
+    from types import SimpleNamespace
+
+    from gateway.session_context import _SESSION_TURN_EVENT
+
+    created = _stub_create(monkeypatch)
+    unset = create_session(db, "unset")
+    blank = create_session(db, "blank", chat_type="")
+    group = create_session(db, "grouped", chat_type="group")
+    direct = create_session(db, "dm", chat_type="dm")
+    private = create_session(db, "private", chat_type="private")
+
+    install(Ctx())
+    assert require_operator("missing-row") is None
+    assert require_operator(unset) is None
+    assert require_operator(blank) is None
+    assert _create_call("missing-row")["ok"] is True
+    assert _create_call(unset)["ok"] is True
+    assert _create_call(blank)["ok"] is True
+    assert require_operator(group) == OPERATOR_ONLY
+
+    install(Ctx(turn_origin="delegation_result"))
+    for session_id in ("missing-row", unset, blank, group):
+        assert require_operator(session_id, allow_delegation_result=True) == OPERATOR_ONLY
+        refused = _create_call(session_id)
+        assert refused["error"] == OPERATOR_ONLY
+    assert _create_call(direct)["ok"] is True
+    assert _create_call(private)["ok"] is True
+
+    install(None)
+    token = _SESSION_TURN_EVENT.set(
+        SimpleNamespace(turn_origin=lambda: "delegation_result")
+    )
+    try:
+        assert require_operator("missing-row", allow_delegation_result=True) == OPERATOR_ONLY
+        assert _create_call("missing-row")["error"] == OPERATOR_ONLY
+        assert _create_call(unset)["error"] == OPERATOR_ONLY
+    finally:
+        _SESSION_TURN_EVENT.reset(token)
+    assert len(created) == 5
+
+
+def _stub_create(monkeypatch):
+    from hermes_plugins.session_roles import tool as tool_mod
+
+    created = []
+
+    def _create(name, title, **kwargs):
+        created.append({"name": name, "title": title, **kwargs})
+        return {"ok": True, "session_id": "opened", "title": title, "role": name}
+
+    monkeypatch.setattr(tool_mod, "create_tagged_session", _create)
+    return created
+
+
+def _create_call(session_id):
+    return json.loads(
+        handle_session_role(
+            {"action": "create_session", "name": "reviewer", "title": "Specialist"},
+            session_id=session_id,
+        )
+    )
+
+
+def test_other_wake_origins_still_refuse_create_session(db, monkeypatch):
+    created = _stub_create(monkeypatch)
+    direct = create_session(db, "dm", chat_type="dm")
+    for origin in ("process_notification", "kanban_wake", "future_wake", "Delegation_Result"):
+        install(Ctx(turn_origin=origin))
+        refused = _create_call(direct)
+        assert refused["error"] == OPERATOR_ONLY
+        assert require_operator(direct, allow_delegation_result=True) == OPERATOR_ONLY
+    assert created == []
+    assert get_assignment(direct) is None
+
+
+def test_delegation_result_still_refuses_non_operator_sessions(db, monkeypatch):
+    created = _stub_create(monkeypatch)
+    parent = create_session(db, "parent", chat_type="dm")
+    blocked = {
+        "child": create_session(
+            db,
+            "child",
+            parent_session_id=parent,
+            lineage_kind=SessionLineageKind.DELEGATE,
+            chat_type="dm",
+        ),
+        "marked": create_session(
+            db,
+            "marked",
+            parent_session_id=parent,
+            model_config={"_delegate_from": "parent"},
+            chat_type="dm",
+        ),
+        "worker": create_session(db, "worker", source="subagent", chat_type="dm"),
+        "group": create_session(db, "group", chat_type="group"),
+        "channel": create_session(db, "channel", chat_type="channel"),
+        "cron": create_session(db, "cron", source="cron", chat_type="dm"),
+        "kanban": create_session(db, "kanban", source="kanban", chat_type="dm"),
+        "tool": create_session(db, "tool", source="tool", chat_type="dm"),
+        "oneshot": create_session(db, "oneshot", source="oneshot", chat_type="dm"),
+        "peer": create_session(db, "peer", source="a2a", chat_type="dm"),
+        "hook": create_session(db, "hook", source="webhook", chat_type="dm"),
+    }
+    install(Ctx(turn_origin="delegation_result"))
+    for session_id in blocked.values():
+        assert require_operator(session_id, allow_delegation_result=True) == OPERATOR_ONLY
+        assert _create_call(session_id)["error"] == OPERATOR_ONLY
+    assert created == []
+
+
+def test_delegation_result_context_probes_still_refuse_create_session(db, monkeypatch):
+    created = _stub_create(monkeypatch)
+    direct = create_session(db, "dm", chat_type="dm")
+    contexts = (
+        Ctx(turn_origin="delegation_result", in_delegated_child=True),
+        Ctx(turn_origin="delegation_result", fork_origin="background_review"),
+        Ctx(turn_origin="delegation_result", current_cron_execution={"id": "job"}),
+        Ctx(turn_origin="delegation_result", session_source="kanban"),
+        Ctx(turn_origin="delegation_result", session_source="tool"),
+        Ctx(turn_origin="delegation_result", session_source="oneshot"),
+        Ctx(turn_origin="delegation_result", session_source="a2a"),
+    )
+    for ctx in contexts:
+        install(ctx)
+        assert require_operator(direct, allow_delegation_result=True) == OPERATOR_ONLY
+        assert _create_call(direct)["error"] == OPERATOR_ONLY
+    assert created == []
+    assert get_assignment(direct) is None
+
+
+def test_delegation_result_database_error_fails_closed(db, monkeypatch):
+    from hermes_plugins.session_roles import tool as tool_mod
+
+    created = _stub_create(monkeypatch)
+    direct = create_session(db, "dm", chat_type="dm")
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(tool_mod, "call_with_persistence", _boom)
+    install(Ctx(turn_origin="delegation_result"))
+    assert require_operator(direct, allow_delegation_result=True) == OPERATOR_ONLY
+    assert _create_call(direct)["error"] == OPERATOR_ONLY
+    assert created == []
+
+
+def test_delegation_result_without_installed_ctx_uses_the_turn_contextvar(db, monkeypatch):
+    from types import SimpleNamespace
+
+    from gateway.session_context import _SESSION_TURN_EVENT
+
+    created = _stub_create(monkeypatch)
+    direct = create_session(db, "private", chat_type="private")
+    bare = create_session(db, "bare")
+    install(None)
+    token = _SESSION_TURN_EVENT.set(
+        SimpleNamespace(turn_origin=lambda: "delegation_result")
+    )
+    try:
+        assert require_operator(direct) == OPERATOR_ONLY
+        assert require_operator(direct, allow_delegation_result=True) is None
+        opened = _create_call(direct)
+        assert opened["ok"] is True
+        assert _create_call(bare)["error"] == OPERATOR_ONLY
+        _SESSION_TURN_EVENT.set(
+            SimpleNamespace(turn_origin=lambda: "process_notification")
+        )
+        assert _create_call(direct)["error"] == OPERATOR_ONLY
+    finally:
+        _SESSION_TURN_EVENT.reset(token)
+    assert len(created) == 1
