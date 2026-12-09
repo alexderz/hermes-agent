@@ -175,10 +175,143 @@
   }
 }
 
-/* A phone keeps every pixel: no bar, no toggle. Its readouts stay in the System popover. */
-@media (max-width: 639.98px), (max-height: 30rem) {
+/* A short window takes the bar off at every width: a landscape phone, or a desktop window short
+   enough that the chips would cover the composer. A merely narrow phone is not in this set. */
+@media (max-height: 30rem) {
   :root[data-shell='portal'] [data-slot='portal-status-bar'] {
     display: none;
+  }
+}
+
+/* A phone (breakpoints.ts: max-width 639.98px) keeps the desktop readouts in the System popover.
+   A contributed plugin chip, when one is actually on the bar, gets a slim full-width strip so a
+   usage meter stays one tap away. No chip, no strip, and no extra floor gap — stock installs stay
+   flush with the window. The toggle would spend a target's width on a control the phone does not
+   use. A finger scrolls extra plugins; it does not drag a chip. */
+@media (max-width: 639.98px) {
+  :root[data-shell='portal'] [data-slot='portal-status-bar']:not([data-compact-plugins]) {
+    display: none;
+  }
+
+  /* A drawer (the Chats sheet, a page sheet) covers this z-50 strip; it must not float over it. */
+  :root[data-shell='portal'][data-portal-sheet] [data-slot='portal-status-bar'] {
+    display: none;
+  }
+
+  :root[data-shell='portal'] [data-slot='portal-status-bar-toggle'] {
+    display: none;
+  }
+
+  :root[data-shell='portal'] [data-slot='portal-status-bar'][data-compact-plugins] {
+    inset-inline: var(--portal-workspace-inset-end);
+    max-width: none;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  :root[data-shell='portal'] [data-slot='portal-status-bar'][data-compact-plugins] [data-slot='portal-status-bar-items'] {
+    flex: 1 1 auto;
+    width: 100%;
+    justify-content: safe center;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  :root[data-shell='portal']
+    [data-slot='portal-status-bar'][data-compact-plugins]
+    [data-slot='portal-status-bar-items']::-webkit-scrollbar {
+    display: none;
+  }
+
+  :root[data-shell='portal'] [data-slot='portal-status-bar'][data-compact-plugins] [data-slot='portal-status-bar-chip'] {
+    /* The desktop chip is `touch-action: none` so a drag is not a pan. A phone chip does not drag. */
+    touch-action: pan-x;
+  }
+
+  /* The strip is portaled to the body, so it does not inherit the root's safe-area inset
+     (portal-shell.css insets #root, not body). On a phone whose root is inset, sit the 28px strip
+     above the home indicator and inside the side insets, flush with that frame. A browser viewport
+     owns #root itself and does not inset it, so this lift stays off there. The base layer's
+     `height: 100%` on #root otherwise ignores that bottom inset, and the lifted strip would cover
+     the frame's floor. */
+  html[data-hermes-desktop-host='browser'][data-shell='portal'][data-portal-safe-area]:not(
+      :has(#root[data-browser-viewport])
+    )
+    #root {
+    height: auto;
+  }
+
+  html[data-hermes-desktop-host='browser'][data-shell='portal'][data-portal-safe-area]:not(
+      :has(#root[data-browser-viewport])
+    )
+    [data-slot='portal-status-bar'][data-compact-plugins][data-open] {
+    inset-block-end: calc(var(--portal-status-bar-floor) + var(--portal-safe-bottom, 0px));
+    inset-inline-start: calc(var(--portal-workspace-inset-end) + var(--portal-safe-start, 0px));
+    inset-inline-end: calc(var(--portal-workspace-inset-end) + var(--portal-safe-end, 0px));
+  }
+
+  html[data-hermes-desktop-host='browser'][data-shell='portal'][data-portal-safe-area][data-butterbar]:not(
+      :has(#root[data-browser-viewport])
+    )
+    [data-slot='portal-status-bar'][data-compact-plugins][data-open] {
+    inset-block-end: calc(
+      var(--portal-notice-strip-height) + var(--portal-status-bar-floor) + var(--portal-safe-bottom, 0px)
+    );
+  }
+
+  /* A coarse pointer grows body-portaled buttons to the 44px target (portal-controls.css). Inside
+     the 28px strip that clips them. Size the chip's control to the strip instead. The host-scoped
+     selector is the bar itself (`body > :not(#root)`), which is what that target matches through;
+     a descendant lookup would miss it. The :root one is the same override without the host. */
+  :root[data-shell='portal']
+    [data-slot='portal-status-bar'][data-compact-plugins]
+    [data-slot='portal-status-bar-chip']
+    > *,
+  html[data-hermes-desktop-host='browser'][data-shell='portal']
+    :is(#root, body > :not(#root))[data-slot='portal-status-bar'][data-compact-plugins][data-open]
+    [data-slot='portal-status-bar-chip']
+    > * {
+    height: 100%;
+    min-height: 0;
+  }
+}
+
+/* Slimmer than the coarse-pointer 44px target: a foldable's front screen has little height, and
+   the meter is one row. 28px chip, 4px off the floor, 38px reserved under the frame (the 6px the
+   frame already leaves, plus the chip and its floor). The coarse-pointer rule above sets a taller
+   bar on the browser host; this attribute is more specific, and only while the phone bar is open. */
+@media (max-width: 639.98px) and (min-height: 30.01rem) {
+  :root[data-shell='portal'][data-portal-status-bar]:not(
+      [data-viewport-short],
+      [data-virtual-keyboard='open'],
+      [data-portal-sheet]
+    ) {
+    --portal-status-bar-height: 1.75rem;
+    --portal-status-bar-floor: 0.25rem;
+    --portal-status-bar-open-inset: 2.375rem;
+    --portal-workspace-inset-bottom: var(--portal-status-bar-open-inset);
+  }
+
+  /* The phone frame does not read the floor gap at this width (portal-shell.css keeps that margin
+     for 640px and up). Claim it here, and only while the attribute says the strip is actually up.
+     Fixed page routes (Settings, Agents) sit under the same strip and are not the chat frame, so
+     they take the same floor as padding, the way the desktop overlay rule does at 640px and up. */
+  :root[data-shell='portal'][data-portal-status-bar]:not(
+      [data-viewport-short],
+      [data-virtual-keyboard='open'],
+      [data-portal-sheet]
+    )
+    [data-slot='layout-cover'] {
+    margin-block-end: var(--portal-workspace-inset-bottom);
+  }
+
+  :root[data-shell='portal'][data-portal-status-bar]:not(
+      [data-viewport-short],
+      [data-virtual-keyboard='open'],
+      [data-portal-sheet]
+    )
+    [data-overlay-surface][data-page-surface] {
+    padding-block-end: var(--portal-status-bar-open-inset);
   }
 }
 

@@ -17,10 +17,11 @@ import {
   useSortable
 } from '@dnd-kit/sortable'
 import { useStore } from '@nanostores/react'
-import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, type ReactNode, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router'
 
+import { $openSheet } from '@/app/shell/shell-sheet'
 import {
   STATUSBAR_WAITING,
   StatusbarControls,
@@ -78,18 +79,14 @@ const CARRIED_BY_CHROME = new Set(['command-center', 'gateway-health', 'terminal
 /** The frame makes room for the open bar off this attribute (portal-status-bar.css). */
 const OPEN_ATTRIBUTE = 'data-portal-status-bar'
 
-/** Must match the phone breakpoint in portal-status-bar.css, which takes the whole bar off screen. */
-const BAR_HIDDEN_QUERY = '(max-width: 639.98px), (max-height: 30rem)'
+/** Must match the phone and short-window queries in portal-status-bar.css. A phone is not a short
+ *  desktop window: the phone keeps a contributed plugin chip, the short window takes the bar off. */
+const PHONE_QUERY = '(max-width: 639.98px)'
+const SHORT_QUERY = '(max-height: 30rem)'
 
-/** Whether the responsive CSS has taken the bar off screen: the phone breakpoint, or a browser's
- *  short-viewport or raised-keyboard signal (lib/browser-viewport.ts). The bar's preference can still
- *  say "open" there, so the System popover has to take over everything the bar would have carried. */
-function useBarHiddenByViewport(): boolean {
-  const short = useStore($browserShortViewport)
-  const keyboard = useStore($virtualKeyboardOpen)
-
-  const [hidden, setHidden] = useState(
-    () => typeof window.matchMedia === 'function' && window.matchMedia(BAR_HIDDEN_QUERY).matches
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(
+    () => typeof window.matchMedia === 'function' && window.matchMedia(query).matches
   )
 
   useEffect(() => {
@@ -97,16 +94,54 @@ function useBarHiddenByViewport(): boolean {
       return
     }
 
-    const query = window.matchMedia(BAR_HIDDEN_QUERY)
-    const sync = () => setHidden(query.matches)
+    const media = window.matchMedia(query)
+    const sync = () => setMatches(media.matches)
 
     sync()
-    query.addEventListener('change', sync)
+    media.addEventListener('change', sync)
 
-    return () => query.removeEventListener('change', sync)
+    return () => media.removeEventListener('change', sync)
+  }, [query])
+
+  return matches
+}
+
+/** A drawer sheet covers the floor. The attribute is what the CSS hides on; the store is the same
+ *  signal, a render earlier, so the popover takes the chip back in the same commit the sheet opens. */
+function usePortalSheetOpen(): boolean {
+  const storeSheet = useStore($openSheet)
+  const [attr, setAttr] = useState(() => document.documentElement.hasAttribute('data-portal-sheet'))
+
+  useEffect(() => {
+    const root = document.documentElement
+    const sync = () => setAttr(root.hasAttribute('data-portal-sheet'))
+    const observer = new MutationObserver(sync)
+
+    observer.observe(root, { attributeFilter: ['data-portal-sheet'], attributes: true })
+    sync()
+
+    return () => observer.disconnect()
   }, [])
 
-  return hidden || short || keyboard
+  return storeSheet != null || attr
+}
+
+function useCompactPhone(): boolean {
+  return useMediaQuery(PHONE_QUERY)
+}
+
+/** The bar is off the floor: a short window, a raised keyboard, or a drawer over the phone. A phone
+ *  that is merely narrow is not in this set — a contributed chip may still stand there. A sheet
+ *  covers the strip only below 640px, where the CSS hides it; on a tablet the bar stays up, so the
+ *  popover must not take its readouts back. */
+function useStatusBarObscured(): boolean {
+  const shortWindow = useMediaQuery(SHORT_QUERY)
+  const short = useStore($browserShortViewport)
+  const keyboard = useStore($virtualKeyboardOpen)
+  const openSheet = usePortalSheetOpen()
+  const compact = useCompactPhone()
+
+  return shortWindow || short || keyboard || (compact && openSheet)
 }
 
 /** The classic approval pill fetches its mode from the statusbar surface, which the redesign only
@@ -175,14 +210,31 @@ export function statusBarItems(
   ]
 }
 
+/** Contributed plugin chips a phone can show: the same hide and order rules as the desktop bar,
+ *  without the chat readouts and update pills, which stay in the System popover on a narrow screen. */
+function compactPluginChips(
+  items: readonly StatusbarItem[],
+  contributed: ReadonlySet<string>,
+  hiddenIds: readonly string[] = [],
+  order: readonly string[] = []
+): StatusbarItem[] {
+  return statusBarItems(items, contributed, hiddenIds, order).filter(
+    item => contributed.has(item.id) && !CHAT_STATUS_IDS.includes(item.id) && !isTrailing(item)
+  )
+}
+
 /** Everything else the classic bar held; the bar's own items too while it is collapsed, so
- *  collapsing it never strands a readout. */
+ *  collapsing it never strands a readout. On a phone the bar shows only `shownPluginIds`, so the
+ *  popover keeps every other readout and drops just those. */
 export function systemStatusItems(
   items: readonly StatusbarItem[],
   contributed: ReadonlySet<string>,
-  barOpen: boolean
+  barOpen: boolean,
+  shownPluginIds?: ReadonlySet<string>
 ): StatusbarItem[] {
-  return items.filter(item => !CARRIED_BY_CHROME.has(item.id) && !(barOpen && onBar(item, contributed)))
+  return items.filter(
+    item => !CARRIED_BY_CHROME.has(item.id) && !shownPluginIds?.has(item.id) && !(barOpen && onBar(item, contributed))
+  )
 }
 
 /** Whether the open bar's frame owns the right-click menu root. The frame must stay the trigger —
@@ -191,44 +243,67 @@ export function systemStatusItems(
  *  the menu's content. */
 const PortalStatusBarMenuContext = createContext(false)
 
+/** The items strip tells the frame how many contributed chips a phone would show. The frame owns
+ *  the floor-gap attribute; the strip is the only place that knows which chips survived hide rules. */
+const CompactPluginCount = createContext<(count: number) => void>(() => {})
+
 /** The bar's frame, mounted once by the rail: the chips it is handed while open, and its toggle.
  *  Portalled to the body so it stands in the canvas under the workspace frame on every page. */
 export function PortalStatusBar({ children }: { children?: ReactNode }) {
   const portal = useStore($portalShell)
   const advanced = useStore($showsAdvancedChrome)
   const open = useStore($portalStatusBarOpen)
+  const compact = useCompactPhone()
+  const obscured = useStatusBarObscured()
+  const [pluginChips, setPluginChips] = useState(0)
   const shown = portal && advanced
   const effectiveOpen = shown && open
+  // A phone shows only contributed chips, and only while the floor is clear. Desktop claims the
+  // floor whenever the preference is open; the short-window and keyboard rules still live in CSS.
+  const compactBar = compact && effectiveOpen && pluginChips > 0 && !obscured
+  const claimInset = effectiveOpen && (!compact || compactBar)
   const copy = usePortalStatusBarCopy()
   const label = open ? copy.collapse : copy.open
 
-  useCollapsedApprovalModeSync(portal, effectiveOpen)
+  // On a phone the approval pill lives in the popover, not on the bar, so keep reading its mode.
+  useCollapsedApprovalModeSync(portal, effectiveOpen && !compact)
 
-  useEffect(() => {
+  // Before paint: the frame's floor gap is this attribute. A passive effect would leave one frame
+  // where the composer, and a page overlay, sit under the strip.
+  useLayoutEffect(() => {
     const root = document.documentElement
 
-    root.toggleAttribute(OPEN_ATTRIBUTE, effectiveOpen)
+    root.toggleAttribute(OPEN_ATTRIBUTE, claimInset)
 
     return () => root.removeAttribute(OPEN_ATTRIBUTE)
-  }, [effectiveOpen])
+  }, [claimInset])
 
   if (!shown) {
     return null
   }
   const frame = (
-    <div data-open={open || undefined} data-slot="portal-status-bar">
-      <PortalStatusBarMenuContext.Provider value={open}>{children}</PortalStatusBarMenuContext.Provider>
-      <Tip label={<TipKeybindLabel actionId="view.toggleStatusbar" text={label} />}>
-        <button
-          aria-expanded={open}
-          aria-label={label}
-          data-slot="portal-status-bar-toggle"
-          onClick={() => setPortalStatusBarOpen(!open)}
-          type="button"
-        >
-          <span aria-hidden />
-        </button>
-      </Tip>
+    <div
+      data-compact-plugins={compactBar || undefined}
+      data-open={open || undefined}
+      data-slot="portal-status-bar"
+      hidden={compact && !compactBar}
+    >
+      <CompactPluginCount.Provider value={setPluginChips}>
+        <PortalStatusBarMenuContext.Provider value={open}>{children}</PortalStatusBarMenuContext.Provider>
+      </CompactPluginCount.Provider>
+      {compact ? null : (
+        <Tip label={<TipKeybindLabel actionId="view.toggleStatusbar" text={label} />}>
+          <button
+            aria-expanded={open}
+            aria-label={label}
+            data-slot="portal-status-bar-toggle"
+            onClick={() => setPortalStatusBarOpen(!open)}
+            type="button"
+          >
+            <span aria-hidden />
+          </button>
+        </Tip>
+      )}
     </div>
   )
 
@@ -309,6 +384,9 @@ export function PortalStatusBarItems(props: { contributed: ReadonlySet<string>; 
   const hiddenIds = useStore($statusbarHiddenIds)
   const order = useStore($statusbarOrder)
   const inFrameMenu = useContext(PortalStatusBarMenuContext)
+  const reportPlugins = useContext(CompactPluginCount)
+  const compact = useCompactPhone()
+  const obscured = useStatusBarObscured()
   const copy = usePortalStatusBarCopy()
   // Escape during a move cancels the move and nothing under it (lib/escape-layers.ts).
   const releaseEscape = useRef<(() => void) | null>(null)
@@ -329,6 +407,32 @@ export function PortalStatusBarItems(props: { contributed: ReadonlySet<string>; 
     },
     []
   )
+
+  const plugins = compactPluginChips(props.items, props.contributed, hiddenIds, order)
+
+  useLayoutEffect(() => {
+    reportPlugins(compact ? plugins.length : 0)
+
+    return () => reportPlugins(0)
+  }, [compact, plugins.length, reportPlugins])
+
+  // A phone chip is a button, not a drag handle: dnd-kit's press capture and `touch-action: none`
+  // would eat the tap that opens the meter and the sideways scroll of a second plugin.
+  if (compact) {
+    if (obscured || plugins.length === 0) {
+      return null
+    }
+
+    return (
+      <div data-slot="portal-status-bar-items">
+        {plugins.map(item => (
+          <StaticStatusChip item={item} key={item.id}>
+            <StatusbarItemView item={item} navigate={navigate} />
+          </StaticStatusChip>
+        ))}
+      </div>
+    )
+  }
 
   // dnd-kit's pointer sensor cancels on the Escape keydown at the document, before that keydown
   // reaches the window handlers of the layers under the move, so the move keeps its escape layer
@@ -452,17 +556,28 @@ export function PortalStatusBarItems(props: { contributed: ReadonlySet<string>; 
 }
 
 /** The System popover's rows under the machine card: what the classic bar held that the open status
- *  bar does not show. While the preference is open but the responsive CSS has taken the bar off
- *  screen, the bar's own items join them: there is no other pointer path to that readout. */
+ *  bar does not show. While the preference is open but a short window, a keyboard, or a sheet has
+ *  taken the bar off screen, the bar's own items join them. On a phone the bar shows only a
+ *  contributed plugin chip, so the popover keeps every desktop readout and drops just that chip. */
 export function PortalSystemStatus(props: { contributed: ReadonlySet<string>; items: readonly StatusbarItem[] }) {
   const advanced = useStore($showsAdvancedChrome)
   const open = useStore($portalStatusBarOpen)
-  const hiddenByViewport = useBarHiddenByViewport()
+  const hiddenIds = useStore($statusbarHiddenIds)
+  const order = useStore($statusbarOrder)
+  const compact = useCompactPhone()
+  const obscured = useStatusBarObscured()
+  const plugins = compactPluginChips(props.items, props.contributed, hiddenIds, order)
+  const pluginBar = compact && advanced && open && !obscured && plugins.length > 0
 
   return (
     <div data-slot="portal-system-status">
       <StatusbarControls
-        items={systemStatusItems(props.items, props.contributed, advanced && open && !hiddenByViewport)}
+        items={systemStatusItems(
+          props.items,
+          props.contributed,
+          !compact && advanced && open && !obscured,
+          pluginBar ? new Set(plugins.map(item => item.id)) : undefined
+        )}
         sidebar
       />
     </div>

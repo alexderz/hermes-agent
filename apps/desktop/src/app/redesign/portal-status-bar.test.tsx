@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { $openSheet, $shellSheet } from '@/app/shell/shell-sheet'
 import { STATUSBAR_WAITING, type StatusbarItem } from '@/app/shell/statusbar-controls'
 import { $browserShortViewport, $virtualKeyboardOpen } from '@/lib/browser-viewport'
 import { ESCAPE_PRIORITY, isTopEscapeLayer } from '@/lib/escape-layers'
@@ -14,6 +15,7 @@ import { $shellChoice } from '@/store/shell-variant'
 import { $statusbarHiddenIds, $statusbarOrder } from '@/store/statusbar-prefs'
 import { stubMenuDomApis, stubResizeObserver } from '@/test/jsdom'
 
+import { $widthClass } from './breakpoints'
 import {
   PortalStatusBar,
   PortalStatusBarItems,
@@ -711,5 +713,252 @@ describe('reordering the redesign’s status bar', () => {
     } finally {
       window.removeEventListener('keydown', onOverlayEscape)
     }
+  })
+})
+
+describe('a compact phone keeps contributed plugins on a slim bar', () => {
+  beforeEach(() => {
+    $shellChoice.set(true)
+    setInterfaceMode('advanced')
+    setPortalStatusBarOpen(true)
+    $statusbarHiddenIds.set([])
+    $statusbarOrder.set([])
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.unstubAllGlobals()
+    $browserShortViewport.set(false)
+    $virtualKeyboardOpen.set(false)
+    page?.ownerDocument.documentElement.removeAttribute('data-portal-sheet')
+    page = undefined
+    setInterfaceMode('simple')
+    setPortalStatusBarOpen(true)
+    $shellChoice.set(null)
+    $shellSheet.set(null)
+    $widthClass.set('wide')
+    $statusbarHiddenIds.set([])
+    $statusbarOrder.set([])
+  })
+
+  /** Phone width and short height are separate queries; a stub that answers both the same way
+   *  cannot tell a 360px phone from a short desktop window. */
+  const stubMedia = (match: (query: string) => boolean) =>
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn((query: string) => ({
+        addEventListener: vi.fn(),
+        matches: match(query),
+        media: query,
+        removeEventListener: vi.fn()
+      }))
+    )
+
+  const phone = (query: string) => query.includes('max-width: 639.98px')
+  const short = (query: string) => query.includes('max-height: 30rem')
+
+  // The bar portals into the body. Hold that root so assertions never touch the restricted global.
+  let page: HTMLElement | undefined
+
+  const renderShell = (contributed: ReadonlySet<string> = PLUGINS, items: StatusbarItem[] = BAR) => {
+    page = render(
+      <MemoryRouter>
+        <PortalStatusBar>
+          <PortalStatusBarItems contributed={contributed} items={items} />
+        </PortalStatusBar>
+        <PortalSystemStatus contributed={contributed} items={items} />
+      </MemoryRouter>
+    ).baseElement
+
+    return page
+  }
+
+  const html = () => page!.ownerDocument.documentElement
+  const bar = () => page!.querySelector<HTMLElement>('[data-slot="portal-status-bar"]')
+  const system = () => page!.querySelector<HTMLElement>('[data-slot="portal-system-status"]')!
+  const toggle = () => page!.querySelector('[data-slot="portal-status-bar-toggle"]')
+
+  it('shows only the contributed chip on the bar and keeps desktop readouts in the System popover', () => {
+    stubMedia(query => phone(query) && !short(query))
+    renderShell()
+
+    const frame = bar()
+
+    expect(frame).toBeTruthy()
+    expect(frame!.hidden).toBe(false)
+    expect(frame!.hasAttribute('data-compact-plugins')).toBe(true)
+    expect(html().hasAttribute('data-portal-status-bar')).toBe(true)
+    expect(toggle()).toBeNull()
+    expect(within(frame!).getByText('some-plugin:item')).toBeTruthy()
+    expect(within(frame!).queryByText('workspace-cwd')).toBeNull()
+    expect(within(frame!).queryByText('approval-mode')).toBeNull()
+    expect(within(frame!).queryByText('version-client')).toBeNull()
+    expect(frame!.querySelector('[aria-roledescription="sortable"]')).toBeNull()
+    expect(within(system()).getByText('workspace-cwd')).toBeTruthy()
+    expect(within(system()).getByText('Approval mode')).toBeTruthy()
+    expect(within(system()).getByText('version-client')).toBeTruthy()
+    expect(within(system()).queryByText('some-plugin:item')).toBeNull()
+  })
+
+  it('stays hidden and claims no floor gap when no contributed chip is visible', () => {
+    stubMedia(query => phone(query) && !short(query))
+    renderShell(
+      new Set(),
+      BAR.filter(entry => entry.id !== 'some-plugin:item')
+    )
+
+    expect(bar()!.hidden).toBe(true)
+    expect(bar()!.hasAttribute('data-compact-plugins')).toBe(false)
+    expect(html().hasAttribute('data-portal-status-bar')).toBe(false)
+    expect(toggle()).toBeNull()
+    expect(within(system()).getByText('workspace-cwd')).toBeTruthy()
+    expect(within(system()).getByText('Approval mode')).toBeTruthy()
+    expect(within(system()).getByText('version-client')).toBeTruthy()
+    expect(within(system()).queryByText('some-plugin:item')).toBeNull()
+    expect(within(bar()!).queryByText('workspace-cwd')).toBeNull()
+  })
+
+  it('does not open a floor gap for a contributed chip the user hid', () => {
+    stubMedia(query => phone(query) && !short(query))
+    $statusbarHiddenIds.set(['some-plugin:item'])
+    renderShell(PLUGINS, [
+      ...BAR.filter(entry => entry.id !== 'some-plugin:item'),
+      item('some-plugin:item', { toggleLabel: 'Usage meter' })
+    ])
+
+    expect(bar()!.hidden).toBe(true)
+    expect(html().hasAttribute('data-portal-status-bar')).toBe(false)
+    expect(within(system()).getByText('workspace-cwd')).toBeTruthy()
+  })
+
+  it.each([
+    ['raised keyboard', () => $virtualKeyboardOpen.set(true)],
+    ['short viewport', () => $browserShortViewport.set(true)],
+    ['open sheet', () => html().setAttribute('data-portal-sheet', 'sessions')]
+  ])('hides the bar and returns the contributed chip to the System popover while a %s covers the floor', async (_name, cover) => {
+    stubMedia(query => phone(query) && !short(query))
+    renderShell()
+
+    expect(bar()!.hidden).toBe(false)
+    expect(within(system()).queryByText('some-plugin:item')).toBeNull()
+
+    act(() => cover())
+
+    await waitFor(() => {
+      expect(bar()!.hidden).toBe(true)
+      expect(html().hasAttribute('data-portal-status-bar')).toBe(false)
+    })
+    expect(within(system()).getByText('some-plugin:item')).toBeTruthy()
+    expect(within(system()).getByText('workspace-cwd')).toBeTruthy()
+  })
+
+  it('keeps the bar hidden when the window itself is short, even with a contributed chip', () => {
+    stubMedia(query => phone(query) || short(query))
+    renderShell()
+
+    expect(bar()!.hidden).toBe(true)
+    expect(html().hasAttribute('data-portal-status-bar')).toBe(false)
+    expect(within(system()).getByText('some-plugin:item')).toBeTruthy()
+    expect(within(system()).getByText('workspace-cwd')).toBeTruthy()
+  })
+
+  it('leaves the desktop bar, its toggle, and the System popover split unchanged', () => {
+    stubMedia(() => false)
+    renderShell()
+
+    const frame = bar()
+
+    expect(frame!.hidden).toBe(false)
+    expect(frame!.hasAttribute('data-compact-plugins')).toBe(false)
+    expect(html().hasAttribute('data-portal-status-bar')).toBe(true)
+    expect(toggle()).toBeTruthy()
+    expect(within(frame!).getByText('workspace-cwd')).toBeTruthy()
+    expect(within(frame!).getByText('some-plugin:item')).toBeTruthy()
+    expect(within(frame!).getByText('version-client')).toBeTruthy()
+    expect(within(system()).queryByText('workspace-cwd')).toBeNull()
+    expect(within(system()).queryByText('some-plugin:item')).toBeNull()
+  })
+
+  it('keeps the phone bar slim, full-width, and scrollable without a toggle', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app/redesign/portal-status-bar.css'), 'utf8')
+
+    expect(css).not.toMatch(/@media \(max-width: 639\.98px\), \(max-height: 30rem\)/)
+    expect(css).toMatch(/@media \(max-height: 30rem\)/)
+    expect(css).toMatch(/@media \(min-width: 640px\) and \(min-height: 30\.01rem\)/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*--portal-status-bar-height: 1\.75rem;/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*--portal-status-bar-floor: 0\.25rem;/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*--portal-status-bar-open-inset: 2\.375rem;/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*--portal-workspace-inset-bottom: var\(--portal-status-bar-open-inset\);/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*inset-inline: var\(--portal-workspace-inset-end\);/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*max-width: none;/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*justify-content: center;/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*overflow-x: auto;/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*scrollbar-width: none;/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*data-portal-sheet/)
+    expect(css).toMatch(/max-width: 639\.98px[\s\S]*portal-status-bar-toggle[\s\S]*display: none;/)
+    // The desktop chip still claims the drag; only the phone override lets a finger scroll.
+    expect(css.match(/\[data-slot='portal-status-bar-chip'\]\s*\{([^}]*)\}/)?.[1] ?? '').toMatch(/touch-action:\s*none;/)
+  })
+
+  it('does not treat a tablet sheet as hiding the bar', () => {
+    // 640–1023 is above the phone query. CSS leaves the bar up there; the popover must too.
+    stubMedia(query => !phone(query) && !short(query))
+    $widthClass.set('medium')
+    $shellSheet.set('page')
+    renderShell()
+
+    expect($openSheet.get()).toBe('page')
+    expect(bar()!.hidden).toBe(false)
+    expect(html().hasAttribute('data-portal-status-bar')).toBe(true)
+    expect(within(system()).queryByText('workspace-cwd')).toBeNull()
+    expect(within(system()).queryByText('some-plugin:item')).toBeNull()
+    expect(within(bar()!).getByText('workspace-cwd')).toBeTruthy()
+  })
+
+  it('lifts the body-portaled strip above the safe area, and reserves the floor on page overlays', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app/redesign/portal-status-bar.css'), 'utf8')
+    const phoneRules = css.slice(css.indexOf('@media (max-width: 639.98px)'))
+
+    expect(phoneRules).toMatch(/data-portal-safe-area[\s\S]*:has\(#root\[data-browser-viewport\]\)/)
+    expect(phoneRules).toMatch(/data-portal-safe-area[\s\S]*#root\s*\{\s*height:\s*auto;/)
+    expect(phoneRules).toMatch(
+      /inset-block-end:\s*calc\(var\(--portal-status-bar-floor\)\s*\+\s*var\(--portal-safe-bottom,\s*0px\)\);/
+    )
+    expect(phoneRules).toMatch(
+      /data-butterbar[\s\S]*inset-block-end:\s*calc\(\s*var\(--portal-notice-strip-height\)\s*\+\s*var\(--portal-status-bar-floor\)\s*\+\s*var\(--portal-safe-bottom,\s*0px\)\s*\);/
+    )
+    expect(phoneRules).toMatch(
+      /inset-inline-start:\s*calc\(var\(--portal-workspace-inset-end\)\s*\+\s*var\(--portal-safe-start,\s*0px\)\);/
+    )
+    expect(phoneRules).toMatch(
+      /inset-inline-end:\s*calc\(var\(--portal-workspace-inset-end\)\s*\+\s*var\(--portal-safe-end,\s*0px\)\);/
+    )
+    expect(phoneRules).toMatch(
+      /\[data-overlay-surface\]\[data-page-surface\]\s*\{\s*padding-block-end:\s*var\(--portal-status-bar-open-inset\);/
+    )
+    expect(phoneRules).toMatch(/\[data-slot='portal-status-bar-chip'\]\s*>\s\*\s*\{[^}]*min-height:\s*0;/)
+    expect(phoneRules).toMatch(/\[data-slot='portal-status-bar-chip'\]\s*>\s\*\s*\{[^}]*height:\s*100%;/)
+  })
+
+  it('toggles the floor attribute in a layout effect, including on unmount', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/app/redesign/portal-status-bar.tsx'), 'utf8')
+    const claim = source.slice(source.indexOf('const claimInset'), source.indexOf('if (!shown)'))
+
+    expect(claim).toContain('useLayoutEffect(')
+    expect(claim).not.toMatch(/\buseEffect\(/)
+
+    stubMedia(query => phone(query) && !short(query))
+    const view = render(
+      <MemoryRouter>
+        <PortalStatusBar>
+          <PortalStatusBarItems contributed={PLUGINS} items={BAR} />
+        </PortalStatusBar>
+      </MemoryRouter>
+    )
+    const root = view.baseElement.ownerDocument.documentElement
+
+    expect(root.hasAttribute('data-portal-status-bar')).toBe(true)
+    view.unmount()
+    expect(root.hasAttribute('data-portal-status-bar')).toBe(false)
   })
 })
