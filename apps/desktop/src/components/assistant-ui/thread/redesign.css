@@ -627,6 +627,46 @@
   mask-image: linear-gradient(to bottom, var(--portal-raw-black), transparent);
 }
 
+/* Keyboard open: the 44px touch action row was the ~55px void under the last
+   line. Keep Copy and More as one 22px strip with no bottom pad, and drop the
+   turn's bottom padding so the line sits on the clearance's ~8px of air. */
+:root[data-shell='portal'][data-virtual-keyboard='open'] [data-slot='aui_message-group'] {
+  padding-bottom: 0;
+}
+
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-slot='aui_thread-content']
+  [data-slot='aui_msg-actions'] {
+  min-height: 0;
+  height: auto;
+  margin: 0;
+  padding: 0;
+}
+
+:root[data-shell='portal'][data-virtual-keyboard='open'] .aui-message-actions-touch {
+  align-items: center;
+  height: 1.375rem;
+  min-height: 0;
+  margin: 0;
+}
+
+@media (hover: none), (pointer: coarse) {
+  html[data-hermes-desktop-host='browser'][data-shell='portal'][data-virtual-keyboard='open']
+    #root
+    [data-slot='aui_thread-content']
+    [data-slot='aui_msg-actions']
+    .aui-message-actions-touch
+    button[data-size][data-variant] {
+    width: 1.5rem;
+    height: 1.375rem;
+    min-width: 1.5rem;
+    min-height: 1.375rem;
+    max-height: 1.375rem;
+    margin: 0;
+    padding: 0;
+  }
+}
+
 /* A prompt hugs its text at the far edge (491:40653): Figma's 380 in its 640 column, and the same
    share of a wider one, so a long prompt does not stand as a narrow tower beside a 960 reply. */
 :root[data-shell='portal'] [data-slot='aui_user-bubble-actions'] {

@@ -3031,6 +3031,16 @@ button[data-slot='aui_msg-reactions'] svg {
   --sticky-human-top: calc(var(--portal-space-compact) + 2rem + 0.375rem);
 }
 
+/* The top prompt-jump pill floats on the first visible lines. A software keyboard
+   already leaves only a few of those lines, so hide the pill until the keyboard
+   closes. [data-prompt-jump] is the thread shell — hide the pill button, not the
+   shell. display:none drops the box; pillLaidOut treats a zero rect as unlaid-out
+   and falls back to --sticky-human-top, and the pill returns as soon as the
+   attribute clears. */
+:root[data-shell='portal'][data-virtual-keyboard='open'] [data-prompt-jump] .thread-jump-button[data-edge='top'] {
+  display: none !important;
+}
+
 @keyframes code-card-stream-glow {
   from {
     box-shadow:

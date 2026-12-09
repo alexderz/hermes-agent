@@ -178,4 +178,11 @@ describe('PromptJumpPill', () => {
     expect(css).toContain(".chat-agent-chip-anchor[data-placement='floating']")
     expect(css).toContain('calc(var(--portal-space-compact) + 2rem + 0.375rem)')
   })
+
+  it('hides the top prompt-jump pill while a software keyboard is open', () => {
+    expect(css).toContain(
+      ":root[data-shell='portal'][data-virtual-keyboard='open'] [data-prompt-jump] .thread-jump-button[data-edge='top']"
+    )
+    expect(css).toContain('display: none !important')
+  })
 })
