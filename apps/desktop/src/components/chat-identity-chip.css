@@ -200,3 +200,9 @@
   background-color: var(--portal-surface-floating-hover);
   outline: none;
 }
+
+/* The floating chip covers the first transcript lines. While a keyboard is up — folded or
+   unfolded — it steps aside. The in-band chip stays, and a closed keyboard restores the float. */
+:root[data-shell='portal'][data-virtual-keyboard='open'] .chat-agent-chip-anchor[data-placement='floating'] {
+  display: none;
+}

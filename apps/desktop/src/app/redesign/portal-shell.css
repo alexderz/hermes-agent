@@ -2055,3 +2055,48 @@ html[data-hermes-desktop-host='browser'][data-shell='portal'][data-portal-safe-a
   line-height: 1.4;
   text-align: center;
 }
+
+/* Compact keyboard, folded or unfolded: the 48px chat bar gives up its spare padding.
+   40px still centres 32px controls with no clip. A closed keyboard keeps 3rem, including
+   a short desktop window that never raises data-virtual-keyboard. */
+:root[data-shell='portal'][data-virtual-keyboard='open'] {
+  --portal-chat-bar-height: 2.5rem;
+}
+
+:root[data-shell='portal'][data-virtual-keyboard='open'] [data-tree-group] > [data-panel-header] {
+  align-items: center;
+}
+
+:root[data-shell='portal'][data-virtual-keyboard='open'] .portal-simple-panel-toggle-wrap {
+  padding-block: 2px;
+  align-items: center;
+}
+
+html[data-hermes-desktop-host='browser'][data-shell='portal'][data-virtual-keyboard='open']
+  #root
+  [data-tree-group]
+  > [data-panel-header]
+  :is(button, a, [role='tab'], .portal-chrome-button, .portal-tab-overflow-chip, .portal-simple-panel-toggle) {
+  align-self: center;
+  block-size: 2rem;
+  min-block-size: 2rem;
+  max-block-size: 2rem;
+  height: 2rem;
+  min-height: 2rem;
+  max-height: 2rem;
+}
+
+html[data-hermes-desktop-host='browser'][data-shell='portal'][data-virtual-keyboard='open']
+  #root
+  [data-tree-group]
+  > [data-panel-header]
+  :is(button, a)[data-size^='icon'],
+html[data-hermes-desktop-host='browser'][data-shell='portal'][data-virtual-keyboard='open']
+  #root
+  .portal-simple-panel-toggle {
+  inline-size: 2rem;
+  min-inline-size: 2rem;
+  max-inline-size: 2rem;
+  width: 2rem;
+  min-width: 2rem;
+}

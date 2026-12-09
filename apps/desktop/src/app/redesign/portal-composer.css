@@ -1749,3 +1749,198 @@
   [data-slot='composer-surface'] {
   --composer-input-max-height: var(--composer-input-max-height-tight);
 }
+
+/* A software keyboard, folded or unfolded (data-virtual-keyboard is only set on a touch
+   browser, so a mouse desktop never matches). Cap the editor at about three lines, tighten
+   the card, and keep attachments on one scrolling row so a short unfolded pane still shows
+   the incoming chat. The narrow single-row collapse stays in the media query below. */
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-portal-composer]:not(:has([data-dictating], [data-voice-active]))
+  [data-slot='composer-surface'] {
+  padding: 4px 6px;
+  --composer-input-max-height: 4.5rem;
+}
+
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-portal-composer]:not(:has([data-dictating], [data-voice-active]))
+  [data-slot='composer-rich-input'] {
+  max-height: 4.5rem;
+}
+
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-portal-composer]
+  [data-slot='composer-attachments'] {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0 2px 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-height: 2.25rem;
+  scrollbar-width: none;
+}
+
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-portal-composer]
+  [data-slot='composer-attachment'] {
+  flex: 0 0 auto;
+  height: 2rem;
+  max-height: 2rem;
+  min-height: 0;
+  padding: 2px 6px;
+  gap: 4px;
+}
+
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-portal-composer]
+  [data-slot='composer-attachment']
+  > span:first-child {
+  width: 1.75rem;
+  height: 1.75rem;
+  min-width: 1.75rem;
+  min-height: 0;
+}
+
+/* A collapsed or empty status drawer must not reserve a grip above the card. */
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-slot='composer-dock']:has([data-portal-composer])
+  .status-drawer[data-collapsed] {
+  display: none;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-slot='composer-dock']:has([data-portal-composer]):is(
+    :has(.status-drawer[data-collapsed]),
+    :not(:has([data-slot='composer-status-stack'], .coding-status-bar))
+  )
+  [data-slot='status-drawer-toggle'] {
+  display: none;
+}
+
+/* Narrow phone (breakpoints.ts: max-width 639.98px). The 380px container query stacks the
+   portal card into two rows, and the older keyboard rules only restyle [data-redesigned-composer].
+   Collapse the resting card back to one row and hide the model name and the app mic. An unfolded
+   phone is wider than this, so it keeps the model lane and only the height cap above. */
+@media (max-width: 639.98px) {
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body:not([data-dictating], [data-voice-active]) {
+    --composer-control-size: 2.25rem;
+  }
+
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body:not([data-expanded], [data-dictating], [data-voice-active]) {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      'q q q'
+      'chips chips chips'
+      'add field tools';
+    align-items: center;
+    column-gap: 2px;
+    row-gap: 0;
+  }
+
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body[data-expanded]:not([data-dictating], [data-voice-active]) {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      'q q q'
+      'chips chips chips'
+      'field field field'
+      'add . tools';
+    align-items: center;
+    column-gap: 2px;
+    row-gap: 2px;
+  }
+
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body:not([data-dictating], [data-voice-active])
+    .portal-composer-model:not(:has([aria-expanded='true'])) {
+    display: none;
+  }
+
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body:not([data-dictating], [data-voice-active])
+    .portal-composer-voice {
+    display: none;
+  }
+
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body:not([data-expanded], [data-dictating], [data-voice-active])
+    .portal-composer-field {
+    min-height: 0;
+    align-items: center;
+  }
+
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body:not([data-expanded], [data-dictating], [data-voice-active])
+    [data-slot='composer-rich-input'] {
+    min-height: 1lh;
+    padding-block: 0;
+    padding-inline: 4px;
+  }
+
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body[data-expanded]:not([data-dictating], [data-voice-active])
+    .portal-composer-field {
+    padding: 2px 4px 0;
+  }
+
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body:not([data-dictating], [data-voice-active])
+    :is(.portal-composer-tools, .portal-composer-actions) {
+    flex-wrap: nowrap;
+    gap: 2px;
+  }
+
+  /* An open model menu must keep its anchor. Let that lane wrap rather than clip the pill. */
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-portal-composer]
+    .portal-composer-body:has([aria-expanded='true'])
+    .portal-composer-tools {
+    flex-wrap: wrap;
+  }
+}
+
+/* The 380px stack is exactly where five 36px controls squeeze the field under ~130px.
+   32px keeps Stop · Queue · Steer · More · + on one row with a readable field. Wider
+   compact cards keep the 36px lane from the rule above. */
+@media (max-width: 639.98px) {
+  @container portal-composer (max-width: 380px) {
+    :root[data-shell='portal'][data-virtual-keyboard='open']
+      [data-portal-composer]
+      .portal-composer-body:not([data-dictating], [data-voice-active]) {
+      --composer-control-size: 2rem;
+    }
+  }
+}
+
+/* Coarse-pointer 44px min-size (portal-controls.css) outranks a custom property. Repeat the
+   keyboard gate at that rule's specificity so the single row can actually shrink. */
+@media (max-width: 639.98px) {
+  html[data-hermes-desktop-host='browser'][data-shell='portal'][data-virtual-keyboard='open']
+    #root
+    [data-portal-composer]
+    .portal-composer-body:not([data-dictating], [data-voice-active])
+    :is(button, a)[data-size][data-variant]:not([data-variant='grip']) {
+    width: var(--composer-control-size);
+    height: var(--composer-control-size);
+    min-width: var(--composer-control-size);
+    min-height: var(--composer-control-size);
+    max-width: var(--composer-control-size);
+    max-height: var(--composer-control-size);
+  }
+}

@@ -166,3 +166,13 @@
   --portal-composer-dock-floor: var(--portal-space-compact);
   --portal-composer-dock-fade: var(--portal-space-tight);
 }
+
+/* Compact keyboard: the portal card's fade and floor are dead transcript. 2px keeps the
+   dissolve without a second blank row. A closed keyboard, including desktop, keeps the rules above. */
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-slot='composer-dock'][data-redesigned-composer]:not([data-popped-out]):has([data-portal-composer]):not(
+    :has([data-dictating], [data-voice-active])
+  ) {
+  --portal-composer-dock-floor: 2px;
+  --portal-composer-dock-fade: 2px;
+}
