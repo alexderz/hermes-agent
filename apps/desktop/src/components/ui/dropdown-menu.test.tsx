@@ -222,6 +222,7 @@ describe('DropdownMenuSubContent portal', () => {
     expect(sub?.closest('[data-slot="dialog-content"]')).toBeNull()
     expect(sub?.ownerDocument.body.contains(sub)).toBe(true)
     expect(sub?.className).toContain('z-50')
+    expect(sub?.className).toContain('max-w-[calc(100vw-1rem)]')
     expect(sub?.className).not.toContain('z-(--z-modal-popover)')
   })
 

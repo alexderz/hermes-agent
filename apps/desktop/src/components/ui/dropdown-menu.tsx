@@ -583,7 +583,11 @@ function DropdownMenuSubContent({
           // Sharing the parent's container means sharing its stacking context,
           // so step above the parent's z-50.
           container ? 'z-(--z-modal-popover)' : 'z-50',
-          'max-h-80 min-w-36 origin-(--radix-dropdown-menu-content-transform-origin) overflow-y-auto',
+          // Cap a content-sized submenu (a long project name, a filter list) at the
+          // viewport. This does not fix sideways flip clipping: Radix omits `side`
+          // on SubContent, and a panel already narrower than the phone can still
+          // land off the left edge beside a right-aligned parent.
+          'max-h-80 max-w-[calc(100vw-1rem)] min-w-36 origin-(--radix-dropdown-menu-content-transform-origin) overflow-y-auto',
           className
         )}
         // Flip to the other side / shift vertically when near a viewport edge

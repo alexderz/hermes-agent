@@ -1,7 +1,9 @@
 import { useStore } from '@nanostores/react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router'
 
 import { agentSettingsFullHref } from '@/app/agent-settings/settings-routes'
+import { $widthClass } from '@/app/redesign/breakpoints'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import {
@@ -41,13 +43,7 @@ interface PortalMoreMenuProps {
 
 /** The narrow width's `…`: the effort pill and the voice options fold here, so the model name and
  *  its picker keep their room in the lane. */
-export function PortalMoreMenu({
-  autoSpeak,
-  disabled,
-  model,
-  onToggleAutoSpeak,
-  profile
-}: PortalMoreMenuProps) {
+export function PortalMoreMenu({ autoSpeak, disabled, model, onToggleAutoSpeak, profile }: PortalMoreMenuProps) {
   const { t } = useI18n()
   const c = t.composer
   const navigate = useNavigate()
@@ -56,9 +52,28 @@ export function PortalMoreMenu({
   const wake = useStore($wakeWord)
   const wakeOn = wake.listening || wake.enabled
   const phrase = wake.phrase || 'hey hermes'
+  const compact = useStore($widthClass) === 'compact'
+  const [effortView, setEffortView] = useState(false)
+  const showEffort = Boolean(model.reasoningMenuContent) && model.supportsReasoning !== false
+  // A sideways submenu is wider than a phone: the 224px menu plus a 208px panel
+  // cannot sit side by side under 640px, so compact drills into the same panel.
+  const drilled = compact && effortView && showEffort
+  const effortLabel = t.shell.modelOptions.effort
+
+  useEffect(() => {
+    if (!compact || !showEffort) {
+      setEffortView(false)
+    }
+  }, [compact, showEffort])
 
   return (
-    <DropdownMenu>
+    <DropdownMenu
+      onOpenChange={open => {
+        if (!open) {
+          setEffortView(false)
+        }
+      }}
+    >
       <Tip delayDuration={PORTAL_TIP_DELAY} hoverable label={c.moreOptions} placement="control">
         <DropdownMenuTrigger asChild>
           <Button
@@ -73,93 +88,148 @@ export function PortalMoreMenu({
           </Button>
         </DropdownMenuTrigger>
       </Tip>
-      <DropdownMenuContent align="end" className="min-w-56">
-        <DropdownMenuItem className={dropdownMenuRow} onSelect={() => setModelPickerOpen(true)}>
-          <Codicon name="chip" size="0.875rem" />
-          <span>{c.changeModel}</span>
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuCheckboxItem
-          checked={wakeOn}
-          className={dropdownMenuRow}
-          disabled={wake.pending}
-          onSelect={event => {
-            event.preventDefault()
-            const next = !wakeOn
+      <DropdownMenuContent
+        align="end"
+        className={cn('min-w-56', drilled && 'w-56 max-w-[calc(100vw-1rem)]')}
+        data-model-picker-surface={drilled ? true : undefined}
+        data-portal-more-view={drilled ? 'effort' : 'root'}
+        onKeyDown={event => {
+          if (!drilled || event.key !== 'ArrowLeft') {
+            return
+          }
 
-            void toggleWakeWord().then(() => {
-              const landed = $wakeWord.get()
-
-              // Metrics describe what actually happened: a failed start or stop changes nothing.
-              if ((landed.enabled || landed.listening) !== next) {
-                return
-              }
-
-              recordAction(next ? DESKTOP_BUTTON_ACTIONS.voiceWakeWordOn : DESKTOP_BUTTON_ACTIONS.voiceWakeWordOff, 'menu')
-              if (next) {
-                recordFeatureUse('voice_wake_word_on')
-              }
-
-              recordFeatureToggle('wake_word', wakeOn, next)
-            })
-          }}
-        >
-          {wakeOn ? <Ear className={iconSize.sm} /> : <EarOff className={iconSize.sm} />}
-          <span>{c.wakeWord(phrase)}</span>
-        </DropdownMenuCheckboxItem>
-        <DropdownMenuCheckboxItem
-          checked={autoSpeak}
-          className={dropdownMenuRow}
-          onSelect={event => {
-            event.preventDefault()
-            const next = !autoSpeak
-
-            recordAction(
-              next ? DESKTOP_BUTTON_ACTIONS.voiceReadAloudOn : DESKTOP_BUTTON_ACTIONS.voiceReadAloudOff,
-              'menu'
-            )
-            if (next) {
-              recordFeatureUse('voice_read_aloud_on')
-            }
-
-            recordFeatureToggle('read_aloud', autoSpeak, next)
-            onToggleAutoSpeak()
-          }}
-        >
-          {autoSpeak ? <Volume2 className={iconSize.sm} /> : <VolumeX className={iconSize.sm} />}
-          <span>{c.speakReplies}</span>
-        </DropdownMenuCheckboxItem>
-        {model.reasoningMenuContent && model.supportsReasoning !== false && (
+          event.preventDefault()
+          event.stopPropagation()
+          setEffortView(false)
+        }}
+      >
+        {drilled ? (
           <>
+            <DropdownMenuItem
+              className={dropdownMenuRow}
+              onSelect={event => {
+                event.preventDefault()
+                setEffortView(false)
+              }}
+            >
+              <span className="sr-only">{t.common.back}</span>
+              <span aria-hidden className="text-(--ui-text-tertiary)">
+                ‹
+              </span>
+              <span>{effortLabel}</span>
+            </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger className={dropdownMenuRow}>
-                <Codicon name="brain" size="0.875rem" />
-                <span>{t.shell.modelOptions.effort}</span>
-              </DropdownMenuSubTrigger>
-              <DropdownMenuSubContent className="w-52 p-0" data-model-picker-surface="true">
-                {model.reasoningMenuContent}
-              </DropdownMenuSubContent>
-            </DropdownMenuSub>
+            {model.reasoningMenuContent}
+          </>
+        ) : (
+          <>
+            <DropdownMenuItem className={dropdownMenuRow} onSelect={() => setModelPickerOpen(true)}>
+              <Codicon name="chip" size="0.875rem" />
+              <span>{c.changeModel}</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuCheckboxItem
+              checked={wakeOn}
+              className={dropdownMenuRow}
+              disabled={wake.pending}
+              onSelect={event => {
+                event.preventDefault()
+                const next = !wakeOn
+
+                void toggleWakeWord().then(() => {
+                  const landed = $wakeWord.get()
+
+                  // Metrics describe what actually happened: a failed start or stop changes nothing.
+                  if ((landed.enabled || landed.listening) !== next) {
+                    return
+                  }
+
+                  recordAction(
+                    next ? DESKTOP_BUTTON_ACTIONS.voiceWakeWordOn : DESKTOP_BUTTON_ACTIONS.voiceWakeWordOff,
+                    'menu'
+                  )
+                  if (next) {
+                    recordFeatureUse('voice_wake_word_on')
+                  }
+
+                  recordFeatureToggle('wake_word', wakeOn, next)
+                })
+              }}
+            >
+              {wakeOn ? <Ear className={iconSize.sm} /> : <EarOff className={iconSize.sm} />}
+              <span>{c.wakeWord(phrase)}</span>
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuCheckboxItem
+              checked={autoSpeak}
+              className={dropdownMenuRow}
+              onSelect={event => {
+                event.preventDefault()
+                const next = !autoSpeak
+
+                recordAction(
+                  next ? DESKTOP_BUTTON_ACTIONS.voiceReadAloudOn : DESKTOP_BUTTON_ACTIONS.voiceReadAloudOff,
+                  'menu'
+                )
+                if (next) {
+                  recordFeatureUse('voice_read_aloud_on')
+                }
+
+                recordFeatureToggle('read_aloud', autoSpeak, next)
+                onToggleAutoSpeak()
+              }}
+            >
+              {autoSpeak ? <Volume2 className={iconSize.sm} /> : <VolumeX className={iconSize.sm} />}
+              <span>{c.speakReplies}</span>
+            </DropdownMenuCheckboxItem>
+            {showEffort && (
+              <>
+                <DropdownMenuSeparator />
+                {compact ? (
+                  <DropdownMenuItem
+                    className={dropdownMenuRow}
+                    onSelect={event => {
+                      event.preventDefault()
+                      setEffortView(true)
+                    }}
+                  >
+                    <Codicon name="brain" size="0.875rem" />
+                    <span>{effortLabel}</span>
+                    <span aria-hidden className="ms-auto text-(--ui-text-tertiary)">
+                      ›
+                    </span>
+                  </DropdownMenuItem>
+                ) : (
+                  <DropdownMenuSub>
+                    <DropdownMenuSubTrigger className={dropdownMenuRow}>
+                      <Codicon name="brain" size="0.875rem" />
+                      <span>{effortLabel}</span>
+                    </DropdownMenuSubTrigger>
+                    <DropdownMenuSubContent className="w-52 p-0" data-model-picker-surface="true">
+                      {model.reasoningMenuContent}
+                    </DropdownMenuSubContent>
+                  </DropdownMenuSub>
+                )}
+              </>
+            )}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              className={dropdownMenuRow}
+              onSelect={() => {
+                void navigate(
+                  agentSettingsFullHref(
+                    { connectionId, profile: (profile || activeProfile || 'default').trim() || 'default' },
+                    'voice'
+                  )
+                )
+              }}
+            >
+              <span>{c.voiceSettings}</span>
+              <span aria-hidden className="ms-auto text-(--ui-text-tertiary)">
+                ›
+              </span>
+            </DropdownMenuItem>
           </>
         )}
-        <DropdownMenuSeparator />
-        <DropdownMenuItem
-          className={dropdownMenuRow}
-          onSelect={() => {
-            void navigate(
-              agentSettingsFullHref(
-                { connectionId, profile: (profile || activeProfile || 'default').trim() || 'default' },
-                'voice'
-              )
-            )
-          }}
-        >
-          <span>{c.voiceSettings}</span>
-          <span aria-hidden className="ms-auto text-(--ui-text-tertiary)">
-            ›
-          </span>
-        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   )
