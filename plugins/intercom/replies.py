@@ -2,8 +2,9 @@
 
 ``on_post_llm_call`` is registered as ``post_llm_call`` in the owner. For each turn:
 
-1. the rows of this turn: ``user_message`` plus the ``display_kind: "steer"`` rows after the
-   turn's prompt;
+1. the rows of this turn: ``user_message``, any text merged onto the turn's prompt row, plus the
+   steer rows after the turn's prompt (marked ``display_kind: "steer"``, or unmarked mid-turn user
+   rows after the turn's prompt from a delegated runtime);
 2. the messages in them: a line starting ``📡 Not `` and ending ``message <8 hex>):``, spanning to
    ``📡 End of message <id>``, whose SHA-256 equals the row's ``header_sha`` (``find_messages``,
    which the echo reuses), plus the held notes confirmed as handed over in this turn
@@ -118,18 +119,81 @@ def find_messages(texts) -> list[tuple[dict, Span]]:
     return found
 
 
+def _row_matches_prompt(row_text: str, prompt_key: str) -> bool:
+    """True when *row_text* is *prompt_key* (optionally with an API prefix or merged steer)."""
+    trimmed = row_text.lstrip("\n")
+    if trimmed == prompt_key or trimmed.startswith(prompt_key + "\n"):
+        return True
+    if trimmed.endswith(" " + prompt_key) or trimmed.endswith("\n" + prompt_key):
+        return True
+    return f" {prompt_key}\n" in trimmed or f"\n{prompt_key}\n" in trimmed
+
+
 def turn_rows(user_message, conversation_history) -> list[str]:
-    """Step 1: the turn's prompt, plus the steer rows after the turn's prompt."""
-    rows = [_text(user_message)]
-    steers = []
-    for message in reversed(conversation_history or []):
+    """Step 1: the turn's prompt, plus the steer rows after the turn's prompt.
+
+    Walks backwards collecting ``display_kind == "steer"`` rows until the newest non-steer
+    user row (*stop_idx*). In standard Hermes and marked delegated runtimes, *stop_idx* is
+    the current turn's prompt row; when it carries merged pre-output steer text, include it.
+    Only when no marked steer was seen and *stop_idx* does not match *user_message* (an
+    unmarked mid-turn steer from a delegated runtime), locate the turn's prompt row earlier
+    in *conversation_history* and include every user row after it.
+    """
+    prompt = _text(user_message)
+    prompt_key = prompt.lstrip("\n")
+    history = list(conversation_history or [])
+
+    steers: list[str] = []
+    stop_idx: int | None = None
+    for idx in range(len(history) - 1, -1, -1):
+        message = history[idx]
         if not isinstance(message, dict) or message.get("role") != "user":
             continue
         if message.get("display_kind") != STEER_DISPLAY_KIND:
-            break  # the turn's prompt
+            stop_idx = idx
+            break
         steers.append(_text(message.get("content")))
+
+    rows = [prompt]
+    if stop_idx is not None:
+        stop_msg = history[stop_idx]
+        stop_text = _text(stop_msg.get("content"))
+        if prompt_key and _row_matches_prompt(stop_text, prompt_key):
+            if stop_text != prompt:
+                rows.append(stop_text)
+            rows.extend(reversed(steers))
+            return rows
+        if not prompt_key:
+            if isinstance(stop_msg.get("content"), list) and stop_text.strip():
+                rows.append(stop_text)
+            rows.extend(reversed(steers))
+            return rows
+        if not steers:
+            anchor = _find_prompt_anchor(history, stop_idx - 1, prompt_key)
+            if anchor is not None:
+                anchor_text = _text(history[anchor].get("content"))
+                if anchor_text != prompt:
+                    rows.append(anchor_text)
+                for message in history[anchor + 1:]:
+                    if isinstance(message, dict) and message.get("role") == "user":
+                        rows.append(_text(message.get("content")))
+                return rows
+
     rows.extend(reversed(steers))
     return rows
+
+
+def _find_prompt_anchor(history: list, start_idx: int, prompt_key: str) -> int | None:
+    """Newest non-steer user row at or before *start_idx* matching *prompt_key*."""
+    for idx in range(start_idx, -1, -1):
+        message = history[idx]
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        if message.get("display_kind") == STEER_DISPLAY_KIND:
+            continue
+        if _row_matches_prompt(_text(message.get("content")), prompt_key):
+            return idx
+    return None
 
 
 # ── the reply hook ───────────────────────────────────────────────────────────

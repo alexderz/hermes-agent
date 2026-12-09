@@ -184,6 +184,91 @@ class SpanFinderTests(RepliesTestBase):
         ]
         self.assertEqual(replies.turn_rows("the prompt", history), ["the prompt", "steer one", "steer two"])
 
+    def test_turn_rows_includes_unmarked_mid_turn_steers_after_prompt_anchor(self):
+        history = [
+            {"role": "user", "content": "the prompt"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "user", "content": "earlier unrelated turn"},
+            {"role": "assistant", "content": "earlier reply"},
+            {"role": "user", "content": "the prompt"},
+            {"role": "assistant", "content": "", "tool_calls": []},
+            {"role": "tool", "content": "tool result"},
+            {"role": "user", "content": "unmarked delegated steer"},
+            {"role": "assistant", "content": "final answer"},
+        ]
+        self.assertEqual(
+            replies.turn_rows("the prompt", history),
+            ["the prompt", "unmarked delegated steer"],
+        )
+
+    def test_turn_rows_includes_leading_steer_merged_onto_prompt_row(self):
+        history_str = [
+            {"role": "user", "content": "the prompt\n\nleading steer"},
+            {"role": "assistant", "content": "answer"},
+        ]
+        self.assertEqual(
+            replies.turn_rows("the prompt", history_str),
+            ["the prompt", "the prompt\n\nleading steer"],
+        )
+        history_parts = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    {"type": "text", "text": "the prompt"},
+                    {"type": "text", "text": "leading steer"},
+                ],
+            },
+            {"role": "assistant", "content": "answer"},
+        ]
+        multimodal_prompt = [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            {"type": "text", "text": "the prompt"},
+        ]
+        self.assertEqual(
+            replies.turn_rows(multimodal_prompt, history_parts),
+            ["\nthe prompt", "\nthe prompt\nleading steer"],
+        )
+        # Image-only prompt (1 or 2 images, no text) with a merged leading steer text block.
+        for image_only in (
+            [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
+            [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BB=="}},
+            ],
+        ):
+            img_history = [
+                {"role": "user", "content": [*image_only, {"type": "text", "text": "leading steer"}]},
+                {"role": "assistant", "content": "answer"},
+            ]
+            rows = replies.turn_rows(image_only, img_history)
+            self.assertTrue(any("leading steer" in row for row in rows))
+
+    def test_turn_rows_prefixed_prompt_does_not_scan_prior_turns(self):
+        history = [
+            {"role": "user", "content": "ok"},
+            {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": "old unanswered intercom"},
+            {"role": "assistant", "content": "stopped"},
+            {"role": "user", "content": "[2026-12-09 23:10 UTC] ok"},
+            {"role": "assistant", "content": "current answer"},
+        ]
+        rows = replies.turn_rows("ok", history)
+        self.assertNotIn("old unanswered intercom", rows)
+        self.assertIn("[2026-12-09 23:10 UTC] ok", rows)
+
+        history_with_leading = [
+            {"role": "user", "content": "ok"},
+            {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": "old unanswered intercom"},
+            {"role": "assistant", "content": "stopped"},
+            {"role": "user", "content": "[2026-12-09 23:10 UTC] ok\n\nnew leading steer"},
+            {"role": "assistant", "content": "current answer"},
+        ]
+        rows_leading = replies.turn_rows("ok", history_with_leading)
+        self.assertNotIn("old unanswered intercom", rows_leading)
+        self.assertIn("[2026-12-09 23:10 UTC] ok\n\nnew leading steer", rows_leading)
+
 
 class ReplyModeTests(RepliesTestBase):
     def test_none_note_steered_into_a_busy_turn_sends_nothing_even_with_a_block(self):
@@ -268,6 +353,55 @@ class ReplyModeTests(RepliesTestBase):
                {"role": "assistant", "content": "earlier"}]
         self.assertEqual(self.turn("an answer", prompt="Sam asks something", history_before=old), [])
         self.assertIsNone(record.get(message_id)["reply_state"])
+
+    def test_unmarked_delegated_mid_turn_steer_delivers_reply_block(self):
+        old_id, old_text = self.send("optional", reply_to="11111111")
+        message_id, text = self.send("optional", reply_to="22222222")
+        history = [
+            {"role": "user", "content": old_text},
+            {"role": "assistant", "content": "ignored earlier"},
+            {"role": "user", "content": "Sam gives details"},
+            {"role": "assistant", "content": "", "tool_calls": []},
+            {"role": "tool", "content": "checked"},
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": f"[REPLY {message_id}]\nVerified spec.\n[/REPLY]"},
+        ]
+        before = len(self.owner.calls)
+        replies.on_post_llm_call(
+            session_id="local-target",
+            user_message="Sam gives details",
+            assistant_response=f"[REPLY {message_id}]\nVerified spec.\n[/REPLY]",
+            conversation_history=history,
+            model="m",
+            platform="tui",
+        )
+        self.join_replies()
+        calls = self.owner.calls[before:]
+        self.assertEqual(len(calls), 1)
+        self.assertIn("Verified spec.", calls[0]["text"])
+        self.assertEqual(record.get(message_id)["reply_state"], "sent")
+        self.assertIsNone(record.get(old_id)["reply_state"])
+
+    def test_leading_steer_merged_onto_prompt_delivers_reply_block(self):
+        message_id, text = self.send("optional", reply_to="33333333")
+        history = [
+            {"role": "user", "content": f"Sam gives details\n\n{text}"},
+            {"role": "assistant", "content": f"[REPLY {message_id}]\nLeading answer.\n[/REPLY]"},
+        ]
+        before = len(self.owner.calls)
+        replies.on_post_llm_call(
+            session_id="local-target",
+            user_message="Sam gives details",
+            assistant_response=f"[REPLY {message_id}]\nLeading answer.\n[/REPLY]",
+            conversation_history=history,
+            model="m",
+            platform="tui",
+        )
+        self.join_replies()
+        calls = self.owner.calls[before:]
+        self.assertEqual(len(calls), 1)
+        self.assertIn("Leading answer.", calls[0]["text"])
+        self.assertEqual(record.get(message_id)["reply_state"], "sent")
 
 
 class SilenceTests(RepliesTestBase):
