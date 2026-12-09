@@ -1733,6 +1733,8 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   :root[data-shell='portal'] [data-slot='layout-cover'] {
     margin-inline-start: 0;
     margin-block-start: max(var(--portal-workspace-inset-top), var(--window-native-top, 0px));
+    /* The frame's own 6px floor. A phone does not grow this for a status bar. */
+    margin-block-end: var(--portal-workspace-inset-bottom);
   }
 
   :root[data-shell='portal'] [data-overlay-surface][data-page-surface] {
@@ -1788,8 +1790,11 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
     inline-size: 100%;
   }
 
-  :root[data-shell='portal']:is([data-portal-sheet='sessions'], [data-portal-sheet='page'], [data-portal-sheet='nav'])
-    [data-slot='global-nav'] {
+  /* Page and nav sheets still lift the rail so a non-chat page can navigate back. The Chats sheet
+     keeps that rail only when macOS traffic lights need the 80px column (`data-compact-rail-lights`).
+     A browser phone hides it and starts the drawer at the window edge. */
+  :root[data-shell='portal']:is([data-portal-sheet='page'], [data-portal-sheet='nav']) [data-slot='global-nav'],
+  :root[data-shell='portal'][data-compact-rail-lights][data-portal-sheet='sessions'] [data-slot='global-nav'] {
     position: fixed;
     z-index: var(--portal-layer-sheet-rail);
     inset-block: 0;
@@ -1798,6 +1803,20 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
     width: var(--portal-rail-width);
     background-color: var(--portal-surface-canvas);
     overscroll-behavior: contain;
+  }
+
+  /* Sessions sheet without traffic lights: flush at x=0, reclaiming the 56px rail. The overlay's
+     inline width reads this variable, so the drawer is min(380px, 100vw - 2.5rem). */
+  :root[data-shell='portal']:not([data-compact-rail-lights])[data-portal-sheet='sessions'] {
+    --portal-sheet-panel-width: min(
+      var(--sessions-pane-max-width),
+      calc((100vw - 2.5rem) / var(--browser-ui-scale, 1))
+    );
+  }
+
+  :root[data-shell='portal']:not([data-compact-rail-lights])[data-portal-sheet='sessions']
+    [data-narrow-overlay-side='left'] {
+    inset-inline-start: 0;
   }
 }
 /* Windows/Linux/WSLg top-right caption guard for window-edge panel headers on desktop widths;

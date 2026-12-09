@@ -156,19 +156,20 @@ test('compact & touch Portal Chats sheet fits under UI scale, avoids collisions,
         page.evaluate(() => {
           const sheet = document.querySelector<HTMLElement>('[data-narrow-overlay="sessions"]')
           const sidebar = document.querySelector<HTMLElement>('.portal-sidebar')
-          const wordmark = document.querySelector<HTMLElement>('.portal-sidebar-wordmark')
+          const strip = document.querySelector<HTMLElement>('[data-slot="portal-mobile-nav-strip"]')
           const actions = document.querySelector<HTMLElement>('[data-slot="portal-sidebar-head-actions"]')
+          const rail = document.querySelector<HTMLElement>('[data-slot="global-nav"]')
 
-          if (!sheet || !sidebar || !wordmark || !actions) {
+          if (!sheet || !sidebar || !strip || !actions) {
             return null
           }
 
           const sr = sheet.getBoundingClientRect()
           const sbr = sidebar.getBoundingClientRect()
-          const wr = wordmark.getBoundingClientRect()
+          const stripBox = strip.getBoundingClientRect()
           const ar = actions.getBoundingClientRect()
-          const buttons = [...actions.querySelectorAll<HTMLElement>('button')]
-          const noOverlap = wr.right <= ar.left + 1 || wr.bottom <= ar.top + 1
+          const buttons = [...actions.querySelectorAll<HTMLElement>('button'), ...strip.querySelectorAll<HTMLElement>('button')]
+          const noOverflow = stripBox.right <= sbr.right + 1 && ar.right <= sbr.right + 1
           const actionsContained =
             buttons.length > 0 &&
             buttons.every(button => {
@@ -179,16 +180,20 @@ test('compact & touch Portal Chats sheet fits under UI scale, avoids collisions,
 
           return {
             actionsContained,
-            noOverlap,
+            noOverflow,
+            railHidden: !rail || getComputedStyle(rail).display === 'none',
             scrimPx: Math.round(window.innerWidth - sr.right),
+            sheetLeft: Math.round(sr.left),
             sheetRight: Math.round(sr.right)
           }
         })
       )
       .toEqual({
         actionsContained: true,
-        noOverlap: true,
+        noOverflow: true,
+        railHidden: true,
         scrimPx: expect.any(Number),
+        sheetLeft: 0,
         sheetRight: expect.any(Number)
       })
 
@@ -243,24 +248,31 @@ test('compact & touch Portal Chats sheet fits under UI scale, avoids collisions,
 
       const metrics = await page.evaluate(() => {
         const sidebar = document.querySelector<HTMLElement>('.portal-sidebar')!
-        const wordmark = document.querySelector<HTMLElement>('.portal-sidebar-wordmark')!
+        const strip = document.querySelector<HTMLElement>('[data-slot="portal-mobile-nav-strip"]')!
         const actions = document.querySelector<HTMLElement>('[data-slot="portal-sidebar-head-actions"]')!
         const status = document.querySelector<HTMLElement>('.portal-machine-status')
         const machineName = document.querySelector<HTMLElement>('.portal-machine-name')
+        const sheet = document.querySelector<HTMLElement>('[data-narrow-overlay="sessions"]')!
+        const rail = document.querySelector<HTMLElement>('[data-slot="global-nav"]')
         const sbr = sidebar.getBoundingClientRect()
-        const wr = wordmark.getBoundingClientRect()
+        const stripBox = strip.getBoundingClientRect()
         const ar = actions.getBoundingClientRect()
+        const sr = sheet.getBoundingClientRect()
 
         return {
           actionsContained: ar.right <= sbr.right + 1 && ar.left >= sbr.left - 1,
-          headerNoOverlap: wr.right <= ar.left + 1 || wr.bottom <= ar.top + 1,
+          headerNoOverflow: stripBox.right <= ar.left + 1 && ar.right <= sbr.right + 1,
           machineNameFits: machineName ? machineName.scrollWidth <= machineName.clientWidth + 1 : false,
           machineNameWidth: machineName ? Math.round(machineName.getBoundingClientRect().width) : 0,
+          railHidden: !rail || getComputedStyle(rail).display === 'none',
+          sheetLeft: Math.round(sr.left),
           statusWidth: status ? Math.round(status.getBoundingClientRect().width) : 0
         }
       })
 
-      expect(metrics.headerNoOverlap, `${width}px header wordmark/actions non-overlap`).toBe(true)
+      expect(metrics.headerNoOverflow, `${width}px header strip/actions fit on one line`).toBe(true)
+      expect(metrics.railHidden, `${width}px sessions sheet hides the vertical rail`).toBe(true)
+      expect(metrics.sheetLeft, `${width}px sessions sheet starts flush`).toBe(0)
       expect(metrics.actionsContained, `${width}px header actions stay inside sidebar`).toBe(true)
       expect(metrics.statusWidth, `${width}px touch machine-status collapses from 88px`).toBeLessThanOrEqual(36)
       expect(metrics.machineNameWidth, `${width}px machine name gets readable width`).toBeGreaterThanOrEqual(50)

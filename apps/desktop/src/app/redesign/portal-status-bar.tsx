@@ -38,6 +38,7 @@ import { requestGatewayForActiveRoute } from '@/store/active-route-request'
 import { syncApprovalModeForProfile } from '@/store/approval-mode'
 import { $gateway } from '@/store/gateway'
 import { $showsAdvancedChrome } from '@/store/interface-mode'
+import { $mobileSidebarUsageTarget } from '@/store/portal-mobile-usage'
 import { $portalStatusBarOpen, setPortalStatusBarOpen } from '@/store/portal-status-bar'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $gatewayState } from '@/store/session'
@@ -128,6 +129,35 @@ function usePortalSheetOpen(): boolean {
 
 function useCompactPhone(): boolean {
   return useMediaQuery(PHONE_QUERY)
+}
+
+function useSessionsSheetOpen(): boolean {
+  const storeSheet = useStore($openSheet)
+  const [attr, setAttr] = useState(() => document.documentElement.dataset.portalSheet === 'sessions')
+
+  useEffect(() => {
+    const root = document.documentElement
+    const sync = () => setAttr(root.dataset.portalSheet === 'sessions')
+    const observer = new MutationObserver(sync)
+
+    observer.observe(root, { attributeFilter: ['data-portal-sheet'], attributes: true })
+    sync()
+
+    return () => observer.disconnect()
+  }, [])
+
+  return storeSheet === 'sessions' || attr
+}
+
+/** The phone Chats sheet's usage slot, only while that sheet is the one on screen. */
+function useSidebarUsageSlot(): HTMLElement | null {
+  const compact = useCompactPhone()
+  const target = useStore($mobileSidebarUsageTarget)
+  const sessions = useSessionsSheetOpen()
+  const advanced = useStore($showsAdvancedChrome)
+  const open = useStore($portalStatusBarOpen)
+
+  return compact && sessions && advanced && open ? target : null
 }
 
 /** The bar is off the floor: a short window, a raised keyboard, or a drawer over the phone. A phone
@@ -254,14 +284,11 @@ export function PortalStatusBar({ children }: { children?: ReactNode }) {
   const advanced = useStore($showsAdvancedChrome)
   const open = useStore($portalStatusBarOpen)
   const compact = useCompactPhone()
-  const obscured = useStatusBarObscured()
-  const [pluginChips, setPluginChips] = useState(0)
   const shown = portal && advanced
   const effectiveOpen = shown && open
-  // A phone shows only contributed chips, and only while the floor is clear. Desktop claims the
-  // floor whenever the preference is open; the short-window and keyboard rules still live in CSS.
-  const compactBar = compact && effectiveOpen && pluginChips > 0 && !obscured
-  const claimInset = effectiveOpen && (!compact || compactBar)
+  // Desktop claims the floor whenever the preference is open. A phone never does: the meter lives
+  // in the Chats sidebar, and a closed sidebar leaves the chat floor at the frame's own 6px gap.
+  const claimInset = effectiveOpen && !compact
   const copy = usePortalStatusBarCopy()
   const label = open ? copy.collapse : copy.open
 
@@ -281,18 +308,21 @@ export function PortalStatusBar({ children }: { children?: ReactNode }) {
   if (!shown) {
     return null
   }
+
+  if (compact) {
+    return (
+      <div data-slot="portal-status-bar-source" hidden>
+        <CompactPluginCount.Provider value={() => undefined}>{children}</CompactPluginCount.Provider>
+      </div>
+    )
+  }
+
   const frame = (
-    <div
-      data-compact-plugins={compactBar || undefined}
-      data-open={open || undefined}
-      data-slot="portal-status-bar"
-      hidden={compact && !compactBar}
-    >
-      <CompactPluginCount.Provider value={setPluginChips}>
+    <div data-open={open || undefined} data-slot="portal-status-bar">
+      <CompactPluginCount.Provider value={() => undefined}>
         <PortalStatusBarMenuContext.Provider value={open}>{children}</PortalStatusBarMenuContext.Provider>
       </CompactPluginCount.Provider>
-      {compact ? null : (
-        <Tip label={<TipKeybindLabel actionId="view.toggleStatusbar" text={label} />}>
+      <Tip label={<TipKeybindLabel actionId="view.toggleStatusbar" text={label} />}>
           <button
             aria-expanded={open}
             aria-label={label}
@@ -303,7 +333,6 @@ export function PortalStatusBar({ children }: { children?: ReactNode }) {
             <span aria-hidden />
           </button>
         </Tip>
-      )}
     </div>
   )
 
@@ -386,7 +415,6 @@ export function PortalStatusBarItems(props: { contributed: ReadonlySet<string>; 
   const inFrameMenu = useContext(PortalStatusBarMenuContext)
   const reportPlugins = useContext(CompactPluginCount)
   const compact = useCompactPhone()
-  const obscured = useStatusBarObscured()
   const copy = usePortalStatusBarCopy()
   // Escape during a move cancels the move and nothing under it (lib/escape-layers.ts).
   const releaseEscape = useRef<(() => void) | null>(null)
@@ -409,6 +437,7 @@ export function PortalStatusBarItems(props: { contributed: ReadonlySet<string>; 
   )
 
   const plugins = compactPluginChips(props.items, props.contributed, hiddenIds, order)
+  const usageSlot = useSidebarUsageSlot()
 
   useLayoutEffect(() => {
     reportPlugins(compact ? plugins.length : 0)
@@ -416,21 +445,22 @@ export function PortalStatusBarItems(props: { contributed: ReadonlySet<string>; 
     return () => reportPlugins(0)
   }, [compact, plugins.length, reportPlugins])
 
-  // A phone chip is a button, not a drag handle: dnd-kit's press capture and `touch-action: none`
-  // would eat the tap that opens the meter and the sideways scroll of a second plugin.
+  // A phone has no floor bar. Contributed chips portal into the open Chats sidebar; otherwise they
+  // stay in the System popover. The chip is a button, not a drag handle.
   if (compact) {
-    if (obscured || plugins.length === 0) {
+    if (!usageSlot || plugins.length === 0) {
       return null
     }
 
-    return (
+    return createPortal(
       <div data-slot="portal-status-bar-items">
         {plugins.map(item => (
           <StaticStatusChip item={item} key={item.id}>
             <StatusbarItemView item={item} navigate={navigate} />
           </StaticStatusChip>
         ))}
-      </div>
+      </div>,
+      usageSlot
     )
   }
 
@@ -566,8 +596,9 @@ export function PortalSystemStatus(props: { contributed: ReadonlySet<string>; it
   const order = useStore($statusbarOrder)
   const compact = useCompactPhone()
   const obscured = useStatusBarObscured()
+  const usageSlot = useSidebarUsageSlot()
   const plugins = compactPluginChips(props.items, props.contributed, hiddenIds, order)
-  const pluginBar = compact && advanced && open && !obscured && plugins.length > 0
+  const shownInSidebar = Boolean(usageSlot) && plugins.length > 0
 
   return (
     <div data-slot="portal-system-status">
@@ -576,7 +607,7 @@ export function PortalSystemStatus(props: { contributed: ReadonlySet<string>; it
           props.items,
           props.contributed,
           !compact && advanced && open && !obscured,
-          pluginBar ? new Set(plugins.map(item => item.id)) : undefined
+          shownInSidebar ? new Set(plugins.map(item => item.id)) : undefined
         )}
         sidebar
       />

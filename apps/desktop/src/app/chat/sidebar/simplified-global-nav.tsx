@@ -368,7 +368,7 @@ function leadingNativeStartPx(connection: { nativeChrome?: { start: number } } |
   return Number.isFinite(parsed) ? parsed : 0
 }
 
-function compactNavHost(
+export function compactNavHost(
   connection: { isFullscreen?: boolean; nativeChrome?: { start: number } } | null
 ): CompactNavHost {
   const browserHost = isBrowserHostedDesktop()
@@ -557,12 +557,20 @@ function useGlobalNavResize() {
     const root = document.documentElement
     root.style.setProperty('--portal-rail-width', `${effectiveWidth}px`)
     root.dataset.globalNavCollapsed = collapsed ? 'true' : 'false'
+    // Compact macOS Electron keeps an 80px traffic-light column. Browser phones and hosts without
+    // that inset hide the rail on the Chats sheet (portal-shell.css).
+    if (compact && effectiveWidth >= GLOBAL_NAV_COLLAPSED_WIDTH) {
+      root.dataset.compactRailLights = 'true'
+    } else {
+      delete root.dataset.compactRailLights
+    }
 
     return () => {
       root.style.removeProperty('--portal-rail-width')
       delete root.dataset.globalNavCollapsed
+      delete root.dataset.compactRailLights
     }
-  }, [collapsed, effectiveWidth])
+  }, [collapsed, compact, effectiveWidth])
 
   // `[` toggles the global nav sidebar between collapsed (80px) and remembered expanded width (§4).
   // Capture phase runs ahead of chat type-to-focus in use-keybinds.ts so `[` works on Chat too.

@@ -452,4 +452,21 @@ describe('compact sidebar cascade', () => {
     expect(winning(root, '--portal-sheet-panel-max-width', compact)).toContain('2.5rem')
     expect(winning(root, '--portal-sheet-panel-max-width', compact)).not.toContain('3.5rem')
   })
+
+  it('hides the rail on the sessions sheet and starts that drawer flush at x=0', () => {
+    const css = readDesktop('src/app/redesign/portal-shell.css')
+    const compact = mediaBlock(css, '@media (max-width: 639.98px)')
+
+    expect(compact).toContain("[data-portal-sheet='page'], [data-portal-sheet='nav']")
+    expect(compact).toContain("[data-compact-rail-lights][data-portal-sheet='sessions']")
+    expect(compact).not.toContain(
+      ":is([data-portal-sheet='sessions'], [data-portal-sheet='page'], [data-portal-sheet='nav'])"
+    )
+    expect(compact).toContain('inset-inline-start: 0;')
+    expect(compact).toContain('var(--sessions-pane-max-width)')
+    expect(compact).toContain('(100vw - 2.5rem) / var(--browser-ui-scale, 1))')
+    expect(compact).not.toContain(
+      "not([data-compact-rail-lights])[data-portal-sheet='sessions'] {\n    --portal-sheet-panel-width: min(\n      var(--sessions-pane-max-width),\n      calc((100vw - 2.5rem) / var(--browser-ui-scale, 1) - var(--portal-rail-width))"
+    )
+  })
 })

@@ -88,6 +88,7 @@ import { PortalSectionHeader } from './portal-section-header'
 import { filterPortalSessions, sortPortalSessions } from './portal-session-filter'
 import { PortalSidebarHead, PortalSidebarSearchField, usePortalSidebarSearch } from './portal-sidebar-head'
 import { PortalSidebarLiveRegion } from './portal-sidebar-live-region'
+import { PortalSidebarMobileUsage } from './portal-sidebar-mobile-usage'
 import { PortalSubagentPopoverHost } from './portal-subagent-popover'
 import { UsageStatsCard } from './usage-stats-card'
 import { useSyncPortalBackendProjects } from './use-sync-portal-backend-projects'
@@ -895,6 +896,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
     <Sidebar className="portal-sidebar" collapsible="none" data-tour="sessions-sidebar">
       <SidebarContent className="portal-sidebar-content">
         <PortalSidebarHead search={searchBox} />
+        <PortalSidebarMobileUsage />
         {/* One slot under the header: New chat's row, or the search field in its place while it is
             out — never both, so the sections below keep their place when search opens (HADESK-53).
             SimplifiedNewSession stays mounted (`hidden`) so its `session.new` agent claim survives

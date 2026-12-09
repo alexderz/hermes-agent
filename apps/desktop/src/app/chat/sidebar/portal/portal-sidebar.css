@@ -2133,8 +2133,19 @@ button.portal-section-title:hover {
 
   /* The field's text is 16px on touch (no iOS zoom), and a shortcut is rarely typed there: the
      placeholder keeps the row. */
-  html[data-hermes-desktop-host='browser'][data-shell='portal'] .portal-sidebar .portal-sidebar-search .portal-kbd {
+  html[data-hermes-desktop-host='browser'][data-shell='portal'] .portal-sidebar .portal-sidebar-search .portal-kbd,
+  html[data-hermes-desktop-host='browser'][data-shell='portal'] .portal-new-session .portal-kbd {
     display: none;
+  }
+
+  html[data-hermes-desktop-host='browser'][data-shell='portal']
+    #root
+    .portal-sidebar-head-phone
+    :is(button, a)[data-size][data-variant] {
+    width: 2rem;
+    height: 2rem;
+    min-width: 2rem;
+    min-height: 0;
   }
 
   html[data-hermes-desktop-host='browser'][data-shell='portal'] .portal-sidebar .portal-row-action {
@@ -2174,12 +2185,96 @@ button.portal-section-title:hover {
 
 /* Compact (breakpoints.ts: max-width 639.98px): wrap the header action cluster onto its own row
    when the sheet is too narrow (e.g. 320px or >100% Webapp UI scale) rather than colliding with
-   the Chats wordmark, and tighten nested project/meta spacing. */
+   the Chats wordmark, and tighten nested project/meta spacing. A phone without traffic lights
+   replaces that wordmark with a one-line nav strip, so that head does not wrap. */
 @media (max-width: 639.98px) {
   .portal-sidebar-head {
     align-items: center;
     flex-wrap: wrap;
     row-gap: var(--portal-space-tight);
+  }
+
+  .portal-sidebar-head-phone {
+    container-type: inline-size;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.25rem;
+    min-block-size: 2.375rem;
+    max-block-size: 2.5rem;
+    padding-block: 0.25rem;
+    padding-inline: 0.5rem;
+  }
+
+  .portal-sidebar-head-phone [data-slot='portal-sidebar-head-actions'] {
+    flex-wrap: nowrap;
+    gap: 0.125rem;
+  }
+
+  .portal-sidebar-head-phone .portal-sidebar-search-toggle {
+    width: 2rem;
+    height: 2rem;
+    min-width: 2rem;
+    min-height: 0;
+  }
+
+  .portal-mobile-nav-strip {
+    display: flex;
+    min-width: 0;
+    flex: 1 1 auto;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .portal-mobile-nav-pill,
+  .portal-mobile-nav-more-btn {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+    height: 2rem;
+    min-height: 0;
+    padding-inline: 0.375rem;
+    border: 0;
+    border-radius: var(--portal-radius-control);
+    background: transparent;
+    color: var(--ui-text-secondary);
+    font-family: var(--portal-font-body);
+    font-size: var(--portal-type-meta-size);
+    line-height: 1;
+  }
+
+  .portal-mobile-nav-pill[aria-current='page'] {
+    background: var(--portal-sidebar-press);
+    color: var(--ui-text-primary);
+  }
+
+  .portal-mobile-nav-more {
+    position: relative;
+    display: inline-flex;
+    flex: none;
+  }
+
+  .portal-mobile-nav-more-btn {
+    position: relative;
+    width: 2rem;
+    padding-inline: 0;
+  }
+
+  .portal-mobile-nav-more-btn > [data-slot='rail-alert'] {
+    position: absolute;
+    inset-block-start: 0.25rem;
+    inset-inline-end: 0.25rem;
+    width: 0.375rem;
+    height: 0.375rem;
+    border-radius: var(--portal-radius-round);
+    background: var(--portal-surface-brand);
+  }
+
+  @container (max-width: 20rem) {
+    .portal-mobile-nav-strip [data-slot='portal-mobile-nav-questions'] .portal-mobile-nav-label {
+      display: none;
+    }
   }
 
   .portal-sidebar-head [data-slot='portal-sidebar-head-actions'] {

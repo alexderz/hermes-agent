@@ -21,6 +21,86 @@ import { notificationTray, TrayItemClearContext } from './tray-items'
 
 const NOTHING_UNSEEN: ReadonlySet<string> = new Set()
 
+/** Snapshot unseen ids and mark them seen. Call when a tray surface opens so the bell and the
+ *  phone menu share one store and neither keeps a second copy of tray state. */
+export function openNotificationTray(): ReadonlySet<string> {
+  const unseen = notificationTray.$unseen.get()
+
+  notificationTray.markAllSeen()
+
+  return unseen
+}
+
+export interface NotificationTrayPanelProps {
+  handOff: () => void
+  newOnOpen: ReadonlySet<string>
+  onClear: (id: string) => void
+  onDismiss: () => void
+  onMarkRead: () => void
+}
+
+/** The tray card itself, shared by the rail bell and the compact Chats more menu. */
+export function NotificationTrayPanel({
+  handOff,
+  newOnOpen,
+  onClear,
+  onDismiss,
+  onMarkRead
+}: NotificationTrayPanelProps) {
+  const copy = useDiscoveryCopy()
+  const navigate = useNavigate()
+  const listed = useStore(notificationTray.$listed)
+  const renameReopenable = useStore($renameSplashReopenable)
+  const firstTimeReopenable = useStore($firstTimeSplashReopenable)
+  const hasUnseenListed = listed.some(({ id }) => newOnOpen.has(id))
+  const openIntroduction = renameReopenable
+    ? reopenRenameSplash
+    : firstTimeReopenable
+      ? reopenFirstTimeSplash
+      : null
+
+  return (
+    <>
+      <h2 className="discovery-tray-title">{copy.tray.heading}</h2>
+      {listed.length === 0 ? (
+        <p className="discovery-tray-empty">{copy.tray.empty}</p>
+      ) : (
+        <ul className="discovery-welcome-card discovery-tray-items">
+          {listed.map(({ Card, id }) => (
+            <li key={id}>
+              <TrayItemClearContext value={() => onClear(id)}>
+                <Card close={handOff} dismiss={onDismiss} unseen={newOnOpen.has(id)} />
+              </TrayItemClearContext>
+            </li>
+          ))}
+        </ul>
+      )}
+      {(openIntroduction || hasUnseenListed) && (
+        <div className="discovery-welcome-actions">
+          {openIntroduction && (
+            <Button
+              className="discovery-welcome-action"
+              onClick={() => {
+                handOff()
+                openIntroduction()
+                void navigate(NEW_CHAT_ROUTE)
+              }}
+            >
+              {copy.tray.openIntroduction}
+            </Button>
+          )}
+          {hasUnseenListed && (
+            <Button onClick={onMarkRead} variant="secondary">
+              {copy.tray.markAllRead}
+            </Button>
+          )}
+        </div>
+      )}
+      <p className="discovery-welcome-footnote">{copy.tray.footnote}</p>
+    </>
+  )
+}
+
 /**
  * The rail's bell and its tray (Figma E6 18677:29931, as a popover): what the app has to tell you,
  * one row per item of the registry (tray-items.tsx) in one card, then the introduction's way back
@@ -30,11 +110,7 @@ const NOTHING_UNSEEN: ReadonlySet<string> = new Set()
 export function NotificationBell() {
   const copy = useDiscoveryCopy()
   const { pathname, search } = useLocation()
-  const navigate = useNavigate()
-  const listed = useStore(notificationTray.$listed)
   const unseen = useStore(notificationTray.$unseen)
-  const renameReopenable = useStore($renameSplashReopenable)
-  const firstTimeReopenable = useStore($firstTimeSplashReopenable)
   const width = useStore($globalNavEffectiveWidth)
   const compact = useStore($widthClass) === 'compact'
   const collapsed = globalNavProgress(width) === 0 || compact
@@ -53,8 +129,7 @@ export function NotificationBell() {
 
   const onOpenChange = (next: boolean) => {
     if (next) {
-      setNewOnOpen(notificationTray.$unseen.get())
-      notificationTray.markAllSeen()
+      setNewOnOpen(openNotificationTray())
     }
 
     setOpen(next)
@@ -67,15 +142,6 @@ export function NotificationBell() {
   }
 
   const hasNews = unseen.size > 0
-  const hasUnseenListed = listed.some(({ id }) => newOnOpen.has(id))
-  // leaves this button, so a dismissal never strands the person without the introduction. A
-  // returning user gets the rename splash, a newcomer the first-time one; the two are mutually
-  // exclusive, so whichever the ledger can reopen is the one this opens.
-  const openIntroduction = renameReopenable
-    ? reopenRenameSplash
-    : firstTimeReopenable
-      ? reopenFirstTimeSplash
-      : null
 
   const trigger = (
     <button
@@ -121,45 +187,13 @@ export function NotificationBell() {
         tabIndex={-1}
         variant="menu"
       >
-        <h2 className="discovery-tray-title">{copy.tray.heading}</h2>
-        {listed.length === 0 ? (
-          <p className="discovery-tray-empty">{copy.tray.empty}</p>
-        ) : (
-          <ul className="discovery-welcome-card discovery-tray-items">
-            {listed.map(({ Card, id }) => (
-              <li key={id}>
-                <TrayItemClearContext value={() => clearItem(id)}>
-                  <Card close={handOff} dismiss={() => setOpen(false)} unseen={newOnOpen.has(id)} />
-                </TrayItemClearContext>
-              </li>
-            ))}
-          </ul>
-        )}
-        {(openIntroduction || hasUnseenListed) && (
-          <div className="discovery-welcome-actions">
-            {openIntroduction && (
-              <Button
-                className="discovery-welcome-action"
-                onClick={() => {
-                  handOff()
-                  openIntroduction()
-                  navigate(NEW_CHAT_ROUTE)
-                }}
-              >
-                {copy.tray.openIntroduction}
-              </Button>
-            )}
-            {hasUnseenListed && (
-              <Button
-                onClick={() => setNewOnOpen(NOTHING_UNSEEN)}
-                variant="secondary"
-              >
-                {copy.tray.markAllRead}
-              </Button>
-            )}
-          </div>
-        )}
-        <p className="discovery-welcome-footnote">{copy.tray.footnote}</p>
+        <NotificationTrayPanel
+          handOff={handOff}
+          newOnOpen={newOnOpen}
+          onClear={clearItem}
+          onDismiss={() => setOpen(false)}
+          onMarkRead={() => setNewOnOpen(NOTHING_UNSEEN)}
+        />
       </PopoverContent>
     </Popover>
   )

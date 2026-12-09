@@ -281,10 +281,9 @@
     /* Browser and hosts without a leading native inset. JS writes 56px onto this variable while the
        rail is mounted, or 80px when macOS traffic lights / --window-native-start are present. */
     --portal-rail-width: 3.5rem;
-    /* The 21.25rem cap is the Chats panel, not the rail+panel sheet. Subtract the rail once, from
-       the viewport minus a 2.5rem dismiss scrim (still a tap target; 56px rail + panel + 40px fits
-       a 320px phone). Divide by --browser-ui-scale so Webapp zoom > 100% keeps that scrim in
-       screen px instead of clipping past the viewport edge. */
+    /* The 21.25rem cap is the Chats panel on nav/page sheets, where the rail still rides the sheet.
+       Subtract the rail once, from the viewport minus a 2.5rem dismiss scrim. The sessions sheet
+       hides that rail on a phone and overrides this width in portal-shell.css. */
     --portal-sheet-panel-width: min(
       var(--sessions-pane-width),
       calc((100vw - 2.5rem) / var(--browser-ui-scale, 1) - var(--portal-rail-width))

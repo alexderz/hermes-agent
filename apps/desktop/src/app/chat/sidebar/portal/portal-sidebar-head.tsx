@@ -16,6 +16,7 @@ import { $unreadFinishedSessionIds, markAllSessionsRead } from '@/store/session'
 import { $unreadFinishedMarkers, ackAllSessionsRead } from '@/store/session-unread'
 
 import { PortalFilterMenu } from './portal-filter-menu'
+import { PortalMobileNavStrip, usePhoneRailFree } from './portal-mobile-nav-strip'
 
 interface PortalSidebarSearch {
   open: boolean
@@ -65,50 +66,63 @@ export function usePortalSidebarSearch(setQuery: (query: string) => void): Porta
  *  with filter & search controls at the end. */
 export function PortalSidebarHead({ search }: { search: PortalSidebarSearch }) {
   const { t } = useI18n()
+  const phoneRailFree = usePhoneRailFree()
   const hasUnreadFinished = useStoreSelector($unreadFinishedSessionIds, ids => ids.length > 0)
   const hasPersistedMarkers = useStoreSelector($unreadFinishedMarkers, markers =>
     Object.values(markers).some(ids => ids.length > 0)
   )
   const hasUnread = hasUnreadFinished || hasPersistedMarkers
+  const actions = (
+    <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]" data-slot="portal-sidebar-head-actions">
+      {hasUnread ? (
+        <Tip label={t.sidebar.markAllRead}>
+          <Button
+            aria-label={t.sidebar.markAllRead}
+            className="portal-sidebar-search-toggle"
+            onClick={() => {
+              markAllSessionsRead()
+              ackAllSessionsRead({ includeUnloadedProfiles: true })
+            }}
+            size="icon"
+            variant="ghost"
+          >
+            <Codicon aria-hidden name="check-all" size="1rem" />
+          </Button>
+        </Tip>
+      ) : null}
+      <PortalFilterMenu />
+      <Tip label={t.sidebar.searchAria}>
+        <Button
+          aria-controls={search.open ? search.id : undefined}
+          aria-expanded={search.open}
+          aria-label={t.sidebar.searchAria}
+          className="portal-sidebar-search-toggle"
+          onClick={() => (search.open ? search.close() : search.reveal())}
+          ref={search.toggleRef}
+          size="icon"
+          variant="ghost"
+        >
+          <Search aria-hidden />
+        </Button>
+      </Tip>
+    </div>
+  )
+
+  if (phoneRailFree) {
+    return (
+      <div className="portal-sidebar-head portal-sidebar-head-phone" data-phone-nav="" data-window-drag="">
+        <PortalMobileNavStrip />
+        {actions}
+      </div>
+    )
+  }
 
   return (
     <div className="portal-sidebar-head" data-window-drag="">
       <div className="portal-sidebar-brand">
         <span className="portal-sidebar-wordmark">{t.simplifiedAgents.chats}</span>
       </div>
-      <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]" data-slot="portal-sidebar-head-actions">
-        {hasUnread ? (
-          <Tip label={t.sidebar.markAllRead}>
-            <Button
-              aria-label={t.sidebar.markAllRead}
-              className="portal-sidebar-search-toggle"
-              onClick={() => {
-                markAllSessionsRead()
-                ackAllSessionsRead({ includeUnloadedProfiles: true })
-              }}
-              size="icon"
-              variant="ghost"
-            >
-              <Codicon aria-hidden name="check-all" size="1rem" />
-            </Button>
-          </Tip>
-        ) : null}
-        <PortalFilterMenu />
-        <Tip label={t.sidebar.searchAria}>
-          <Button
-            aria-controls={search.open ? search.id : undefined}
-            aria-expanded={search.open}
-            aria-label={t.sidebar.searchAria}
-            className="portal-sidebar-search-toggle"
-            onClick={() => (search.open ? search.close() : search.reveal())}
-            ref={search.toggleRef}
-            size="icon"
-            variant="ghost"
-          >
-            <Search aria-hidden />
-          </Button>
-        </Tip>
-      </div>
+      {actions}
     </div>
   )
 }
