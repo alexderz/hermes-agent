@@ -121,37 +121,36 @@ afterEach(() => {
 })
 
 describe('the prompt pin', () => {
-  it('unpins every prompt from a compact prompt and pins them back without a new measurement', async () => {
+  it('replaces the sticky prompt and hides the pin on a compact touch phone', async () => {
+    expect($portalShell.get()).toBe(true)
+    const root = await renderThread()
+    const body = layOutPrompt(68)
+
+    expect(root().classList.contains('sticky')).toBe(false)
+    expect(root().classList.contains('relative')).toBe(true)
+    expect(root().hasAttribute('data-prompt-unpinned')).toBe(true)
+    expect(body.classList.contains('sticky-human-clamp')).toBe(false)
+    expect(body.dataset.clamped).toBeUndefined()
+    expect(pinButton()).toBeNull()
+    expect(expandButton()).toBeNull()
+  })
+
+  it('keeps the sticky prompt on a wide fine-pointer desktop', async () => {
+    $widthClass.set('wide')
+    $touchPointer.set(false)
     expect($portalShell.get()).toBe(true)
     const root = await renderThread()
     const body = layOutPrompt(68)
 
     expect(root().classList.contains('sticky')).toBe(true)
     expect(body.dataset.clamped).toBe('true')
-    expect(pinButton()?.getAttribute('aria-pressed')).toBe('true')
-
-    fireEvent.click(pinButton()!)
-
-    // Unpinned, the prompt stays in flow and shows whole, so there is nothing to expand.
-    expect($promptPinned.get()).toBe(false)
-    expect(root().classList.contains('sticky')).toBe(false)
-    expect(root().hasAttribute('data-prompt-unpinned')).toBe(true)
-    expect(body.classList.contains('sticky-human-clamp')).toBe(false)
-    expect(body.dataset.clamped).toBeUndefined()
-    expect(expandButton()).toBeNull()
-    expect(pinButton()?.getAttribute('aria-pressed')).toBe('false')
-
-    fireEvent.click(pinButton()!)
-
-    expect($promptPinned.get()).toBe(true)
-    expect(root().classList.contains('sticky')).toBe(true)
-    expect(root().hasAttribute('data-prompt-unpinned')).toBe(false)
-    expect(body.dataset.clamped).toBe('true')
-    expect(expandButton()).not.toBeNull()
+    // Wide and pinned: the pin stays in the hover corner only after an unpin.
+    expect(pinButton()).toBeNull()
   })
 
   it('offers the pin at wider widths only while prompts are unpinned, so the way back stays on screen', async () => {
     $widthClass.set('medium')
+    $touchPointer.set(false)
     await renderThread()
     layOutPrompt(68)
 
@@ -171,6 +170,8 @@ describe('the prompt pin', () => {
 
   it('leaves the classic shell pinned and offers no pin there', async () => {
     $shellChoice.set(false)
+    $widthClass.set('wide')
+    $touchPointer.set(false)
     $promptPinned.set(false)
     const root = await renderThread()
     const body = layOutPrompt(68)
@@ -182,7 +183,9 @@ describe('the prompt pin', () => {
   })
 
   it('offers the pin on a mouse without opening the editor', async () => {
+    $widthClass.set('wide')
     $touchPointer.set(false)
+    $promptPinned.set(false)
     const root = await renderThread()
     layOutPrompt(68)
 
@@ -193,8 +196,8 @@ describe('the prompt pin', () => {
     fireEvent.pointerDown(pin)
     fireEvent.click(pin)
 
-    expect($promptPinned.get()).toBe(false)
-    expect(root().hasAttribute('data-prompt-unpinned')).toBe(true)
+    expect($promptPinned.get()).toBe(true)
+    expect(root().hasAttribute('data-prompt-unpinned')).toBe(false)
     expect(window.document.querySelector('[data-slot="aui_edit-composer-root"]')).toBeNull()
   })
 })

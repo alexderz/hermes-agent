@@ -26,6 +26,7 @@ import {
 import { useComposerSurfaceId } from '@/app/chat/composer/scope'
 import { usePaneLifecycle, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { useI18n } from '@/i18n'
+import { VIRTUAL_KEYBOARD_DROP_MIN_PX } from '@/lib/browser-viewport'
 import { messagePaintWeight } from '@/lib/render-weight'
 import { cn } from '@/lib/utils'
 import { usePortalShell } from '@/store/shell-variant'
@@ -54,12 +55,22 @@ import { PendingApprovalStack } from '../tool/approval'
 
 import { BranchForkMarker, spliceBranchForkMarker, useThreadBranchFork } from './fork-marker'
 import { threadJumpAnimation } from './jump-scroll'
+import { readPromptOuterTop } from './prompt-jump-geometry'
+import { useTopPromptPillMode } from './prompt-jump-mode'
+import { PromptJumpPill } from './prompt-jump-pill'
 import { responseMessageRole, ResponseMessages } from './response-group'
 import { transcriptIdentitySignature, TranscriptRowKeys, TranscriptRowKeysContext } from './row-keys'
 import { holdSessionSwitching } from './session-switching'
 import { resolveShowEarlierAction, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
+import {
+  applyPromptJumpLanding,
+  type PromptJumpHumanRef,
+  type PromptJumpLandingIntent,
+  resolvePromptJumpLanding,
+  usePromptJump
+} from './use-prompt-jump'
 import { useScrollbackRelease } from './use-scrollback-release'
 import { useStickyPromptClip } from './use-sticky-prompt-clip'
 import { useThreadResizePin } from './use-thread-resize-pin'
@@ -921,6 +932,17 @@ function isScrollbackReleaseBusy(
   )
 }
 
+/** Hold the jump pill for a real on-screen keyboard, not URL-bar jitter.
+ *  Same 140px bar as browser-viewport.ts, plus the attribute it publishes when
+ *  a resizes-content browser shrinks layout and visual height together. */
+export function promptJumpKeyboardHeld(
+  innerHeight: number,
+  visualHeight: number,
+  keyboardAttribute: string | null
+): boolean {
+  return keyboardAttribute === 'open' || innerHeight - visualHeight >= VIRTUAL_KEYBOARD_DROP_MIN_PX
+}
+
 const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   clampToComposer,
   components,
@@ -1036,6 +1058,16 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const [restoreGrowTick, setRestoreGrowTick] = useState(0)
   const windowRequestRef = useRef<object | null>(null)
   const windowCommitRef = useRef<string | null>(null)
+  const shellRef = useRef<HTMLDivElement>(null)
+  const [hudShell, setHudShell] = useState(false)
+  const [jumpHeld, setJumpHeld] = useState(false)
+  const landingIntentRef = useRef<PromptJumpLandingIntent | null>(null)
+  const landingBaselineRef = useRef<string | null>(null)
+  const landingBlockedRef = useRef(false)
+  const promptHumansRef = useRef<PromptJumpHumanRef[]>([])
+  const messageFingerprintRef = useRef('')
+  const landingResultRef = useRef<(messageId: string | null) => void>(() => {})
+  const landingPageRef = useRef({ groups: [] as MessageGroup[], hiddenCount: 0, weightedGroups: [] as MessageGroup[] })
   const jumpRestoreRef = useRef<((animation: Animation) => unknown) | null>(null)
   const { smoothJumpRef, startJump } = useThreadJumpStarter({ jumpRestoreRef, scrollToBottomUnlessSelecting })
   const requestToLatest = useThreadJumpToLatest({ isHistorical, returnToLatest, startJump, stopScroll })
@@ -1188,6 +1220,120 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     : 'pt-[calc(var(--titlebar-height)-0.5rem)]'
 
   const scrollSessionId = useThreadSessionScrollId(sessionId)
+  const portal = usePortalShell()
+  const topPillMode = useTopPromptPillMode()
+  landingPageRef.current = { groups, hiddenCount, weightedGroups }
+
+  useLayoutEffect(() => {
+    const next = Boolean(shellRef.current?.closest('[data-hud-shell]'))
+    setHudShell(current => (current === next ? current : next))
+  }, [])
+
+  const revealHiddenPrompt = useCallback(
+    (messageId: string) => {
+      const viewport = scrollRef.current
+
+      if (!viewport) {
+        return false
+      }
+
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId
+
+      if (viewport.querySelector(`[data-message-id="${escaped}"]`)) {
+        return false
+      }
+
+      const index = groups.findIndex(group => group.id === messageId)
+
+      if (index < 0 || index >= hiddenCount) {
+        return false
+      }
+
+      const needed = weightedGroups.slice(index).reduce((sum, group) => sum + group.weight, 0)
+      setRenderBudget(budget => Math.max(budget, needed))
+
+      return true
+    },
+    [groups, hiddenCount, scrollRef, setRenderBudget, weightedGroups]
+  )
+
+  usePromptJump({
+    armLanding: () => {
+      landingBlockedRef.current = false
+    },
+    clearLanding: () => {
+      landingBlockedRef.current = true
+      landingIntentRef.current = null
+      landingBaselineRef.current = null
+    },
+    hud: hudShell,
+    humansRef: promptHumansRef,
+    messageFingerprintRef,
+    onHoldChange: setJumpHeld,
+    onLandingResultRef: landingResultRef,
+    paneVisible,
+    requestLanding: intent => {
+      if (!landingBlockedRef.current) {
+        landingIntentRef.current = intent
+        landingBaselineRef.current = messageFingerprintRef.current
+      }
+    },
+    revealHidden: revealHiddenPrompt,
+    scrollRef,
+    sessionId: scrollSessionId,
+    sessionKey: sessionKey ?? scrollSessionId,
+    topPillMode
+  })
+
+  // A soft keyboard is the only shrink that should hold the jump pill. Composer
+  // mount shrinks the scroller without occluding visualViewport, so the pill
+  // stays usable. The attribute is what usePromptJump treats as a hold. The
+  // threshold matches browser-viewport.ts so ~90px URL-bar jitter does not hold.
+  useEffect(() => {
+    const el = scrollRef.current
+
+    if (!el) {
+      return
+    }
+
+    if (!topPillMode) {
+      el.removeAttribute('data-keyboard-pin')
+
+      return
+    }
+
+    const visual = window.visualViewport
+
+    const sync = () => {
+      const held = promptJumpKeyboardHeld(
+        window.innerHeight,
+        visual?.height ?? window.innerHeight,
+        document.documentElement.getAttribute('data-virtual-keyboard')
+      )
+
+      if (held) {
+        el.setAttribute('data-keyboard-pin', 'true')
+      } else {
+        el.removeAttribute('data-keyboard-pin')
+      }
+    }
+
+    sync()
+    visual?.addEventListener('resize', sync)
+    window.addEventListener('resize', sync)
+    const keyboardSignal = new MutationObserver(sync)
+    keyboardSignal.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-virtual-keyboard']
+    })
+
+    return () => {
+      visual?.removeEventListener('resize', sync)
+      window.removeEventListener('resize', sync)
+      keyboardSignal.disconnect()
+      el.removeAttribute('data-keyboard-pin')
+    }
+  }, [scrollRef, topPillMode])
 
   useThreadBottomFollow({
     isAtBottom,
@@ -1782,9 +1928,68 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
   useLayoutEffect(() => {
     const el = scrollRef.current
+    const intent = landingIntentRef.current
+    let landed = false
+    let holdRestore = false
+
+    if (landingBlockedRef.current) {
+      landingIntentRef.current = null
+      landingBaselineRef.current = null
+    } else if (el && intent) {
+      const sawCommit = landingBaselineRef.current != null && messageFingerprintRef.current !== landingBaselineRef.current
+      const resolved = resolvePromptJumpLanding(promptHumansRef.current, intent, sawCommit)
+
+      if (resolved.status === 'waiting') {
+        holdRestore = true
+      } else if (resolved.status === 'absent') {
+        landingIntentRef.current = null
+        landingBaselineRef.current = null
+        landingResultRef.current(null)
+      } else {
+        const messageId = resolved.messageId
+        const page = landingPageRef.current
+        const index = page.groups.findIndex(group => group.id === messageId)
+        const hidden = index >= 0 && index < page.hiddenCount
+        // Turns above this prompt are still virtualized. Mount them before
+        // landing, or this prompt is the first mounted human and Show earlier
+        // lengthens its band.
+        const predecessorsHidden = index > 0 && page.hiddenCount > 0 && page.hiddenCount <= index
+        const measurable = readPromptOuterTop(el, messageId) != null
+
+        if (hidden || predecessorsHidden || !measurable) {
+          holdRestore = true
+
+          if (hidden || predecessorsHidden) {
+            const from = predecessorsHidden ? 0 : index
+            const needed = page.weightedGroups.slice(from).reduce((sum, group) => sum + group.weight, 0)
+            setRenderBudget(budget => Math.max(budget, needed))
+          }
+        } else if (applyPromptJumpLanding(el, messageId)) {
+          landingIntentRef.current = null
+          landingBaselineRef.current = null
+          restoreFromBottomRef.current = null
+          loadSettledRef.current = true
+          landed = true
+          landingResultRef.current(messageId)
+        } else {
+          holdRestore = true
+        }
+      }
+    }
+
+    if (holdRestore) {
+      return
+    }
+
     const restoreFromBottom = restoreFromBottomRef.current
 
     if (windowCommitRef.current === structuralSignature) {
+      return
+    }
+
+    if (landed) {
+      windowCommitRef.current = null
+
       return
     }
 
@@ -1808,7 +2013,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       loadSettledRef.current = true
     }
     // renderBudget covers DOM pages; groups.length covers store-window expands.
-  }, [scrollRef, renderBudget, structuralSignature, paneVisible])
+  }, [scrollRef, renderBudget, structuralSignature, paneVisible, setRenderBudget])
 
   // Regrow toward a parked reading offset through the existing paging path.
   // Keep its target intact until reachable; exhaustion releases it at the
@@ -1905,6 +2110,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   return (
     <div
       className="relative min-h-0 max-w-full overflow-hidden contain-[layout_paint]"
+      // Portal pill clearance is CSS, not an inline calc. [data-prompt-jump] lets
+      // the chat surface raise --sticky-human-top under a floating identity chip
+      // and drop it to 0.5rem when that overlay is gone or the keyboard is open.
+      // The pill and the landing math both read that variable.
+      data-prompt-jump={portal && topPillMode && !secondaryWindow ? '' : undefined}
+      ref={shellRef}
       style={
         {
           height: clampToComposer ? 'var(--thread-viewport-height)' : '100%',
@@ -1918,6 +2129,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         data-following={followingBottom ? 'true' : 'false'}
         data-slot="aui_thread-viewport"
         ref={scrollRef as React.RefCallback<HTMLDivElement>}
+        tabIndex={-1}
       >
         <div
           className={cn(
@@ -1956,7 +2168,16 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           />
         </div>
       </div>
-      <div aria-hidden="true" className="hidden" data-slot="aui_sticky-prompt-edge" ref={promptEdgeRef} />
+      {topPillMode ? null : (
+        <div aria-hidden="true" className="hidden" data-slot="aui_sticky-prompt-edge" ref={promptEdgeRef} />
+      )}
+      <PromptJumpPill
+        held={jumpHeld}
+        hud={hudShell}
+        paneVisible={paneVisible}
+        sessionId={scrollSessionId}
+        topPillMode={topPillMode}
+      />
     </div>
   )
 }

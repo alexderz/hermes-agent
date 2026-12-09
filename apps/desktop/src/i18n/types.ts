@@ -4255,6 +4255,10 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       expandMessage: string
       pinPrompts: string
       unpinPrompts: string
+      jumpToPrompt: (preview: string) => string
+      attachmentPrompt: string
+      earlierPrompt: string
+      loadingEarlierPrompt: string
       scrollToBottom: string
       stop: string
       restorePrevious: string

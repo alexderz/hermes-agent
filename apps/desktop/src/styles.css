@@ -2949,6 +2949,88 @@ button[data-slot='aui_msg-reactions'] svg {
   }
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .thread-jump-button[data-edge='top'][data-state='in'] {
+    animation: thread-jump-in-top 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .thread-jump-button[data-edge='top'][data-state='out'] {
+    animation: thread-jump-out-top 180ms ease-in forwards;
+  }
+
+  @keyframes thread-jump-in-top {
+    from {
+      opacity: 0;
+      transform: translateX(-50%) translateY(-0.3rem) scale(1.1);
+    }
+
+    to {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1);
+    }
+  }
+
+  @keyframes thread-jump-out-top {
+    from {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1);
+    }
+
+    to {
+      opacity: 0;
+      transform: translateX(-50%) translateY(-0.3rem) scale(0.9);
+    }
+  }
+}
+
+@media (max-width: 839.98px) {
+  .thread-jump-button[data-edge="top"][data-rail="on"] {
+    max-width: 14.5rem;
+  }
+
+  .thread-jump-button[data-edge="top"][data-rail="off"] {
+    max-width: 18rem;
+  }
+}
+
+@media (min-width: 840px) {
+  .thread-jump-button[data-edge="top"][data-rail="on"],
+  .thread-jump-button[data-edge="top"][data-rail="off"] {
+    max-width: 28rem;
+  }
+}
+
+/* Portal's shared jump rule pins every .thread-jump-button to the composer.
+   The top pill keeps that fill, but must not inherit the bottom seat. Its top
+   follows --sticky-human-top. Pill mode raises that variable on the chat
+   surface (below) so the pill and the landing math clear a floating identity
+   chip, and drop the void when that overlay is gone. Thread content redeclares
+   the variable for sticky prompts, so a wide desktop pin is untouched. */
+:root[data-shell='portal'] [data-chat-surface] .thread-jump-button[data-edge='top'] {
+  bottom: auto !important;
+  height: 2rem;
+  border-color: var(--portal-stroke-hairline);
+  background: var(--portal-composer-fill);
+  box-shadow: var(--portal-shadow-floating);
+  color: var(--portal-text-secondary);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* [data-prompt-jump] is the thread shell in portal pill mode. The identity chip
+   is a stage overlay (or, in Simple mode, portaled into the band — not floating),
+   so the clearance cannot be an inline calc on the shell: that cannot see the
+   chip, and it cannot follow [data-virtual-keyboard='open'], which hides the
+   float. Hug the top unless a floating chip is actually overlaying. */
+:root[data-shell='portal'] [data-chat-surface]:has([data-prompt-jump]) {
+  --sticky-human-top: 0.5rem;
+}
+
+:root[data-shell='portal']:not([data-virtual-keyboard='open'])
+  [data-chat-surface]:has([data-prompt-jump]):has(.chat-agent-chip-anchor[data-placement='floating']) {
+  --sticky-human-top: calc(var(--portal-space-compact) + 2rem + 0.375rem);
+}
+
 @keyframes code-card-stream-glow {
   from {
     box-shadow:

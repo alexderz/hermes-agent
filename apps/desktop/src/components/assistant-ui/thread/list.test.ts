@@ -11,6 +11,7 @@ import {
   LIVE_TAIL_PARTS,
   liveTailStart,
   type MessageGroup,
+  promptJumpKeyboardHeld,
   resolveThreadScrollTarget,
   RUN_START_SNAP_THRESHOLD_PX,
   shouldAnchorBeforePrepend,
@@ -584,5 +585,16 @@ describe('first user message is never swallowed (Show-earlier paging)', () => {
     expect(hidden).toBe(0)
     // The first user message survives as a distinct visible group.
     expect(groups.some(g => g.id === 'u1')).toBe(true)
+  })
+})
+
+describe('promptJumpKeyboardHeld', () => {
+  it('ignores URL-bar jitter and holds for a real keyboard or the published attribute', () => {
+    expect(promptJumpKeyboardHeld(800, 720, null)).toBe(false)
+    expect(promptJumpKeyboardHeld(800, 710, null)).toBe(false)
+    expect(promptJumpKeyboardHeld(800, 661, null)).toBe(false)
+    expect(promptJumpKeyboardHeld(800, 660, null)).toBe(true)
+    expect(promptJumpKeyboardHeld(800, 800, 'open')).toBe(true)
+    expect(promptJumpKeyboardHeld(800, 800, null)).toBe(false)
   })
 })

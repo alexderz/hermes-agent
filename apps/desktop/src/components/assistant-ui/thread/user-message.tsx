@@ -36,6 +36,8 @@ import { usePortalShell } from '@/store/shell-variant'
 import { notifyThreadEditOpen } from '@/store/thread-scroll'
 import { isSecondaryWindow, isWatchWindow } from '@/store/windows'
 
+import { useTopPromptPillMode } from './prompt-jump-mode'
+
 /** True when the user has a live text highlight (drag-select / triple-click). */
 export function hasTextSelection(): boolean {
   const selection = window.getSelection()
@@ -53,7 +55,11 @@ export function StickyHumanMessageContainer({
   messageId?: string
 }) {
   // Unpinned (store/prompt-pin.ts), the prompt stays in flow and scrolls away with its turn.
-  const pinned = usePromptPinActive()
+  // Narrow and touch replace the pin outright: the bubble stays in flow, and the
+  // top jump pill is the way back. Wide fine-pointer keeps z-40 even when unpinned.
+  const pinActive = usePromptPinActive()
+  const pillMode = useTopPromptPillMode()
+  const pinned = pinActive && !pillMode
 
   return (
     // Fragment, not a wrapper: a wrapping element becomes the sticky's
@@ -63,8 +69,9 @@ export function StickyHumanMessageContainer({
     <>
       <div
         className={cn(
-          pinned ? 'sticky' : 'relative',
-          'group/user-message z-40 -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible px-4 pb-(--conversation-turn-gap) pt-1'
+          'group/user-message -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible px-4 pb-(--conversation-turn-gap) pt-1',
+          pinned ? 'sticky z-40' : 'relative',
+          !pillMode && !pinned && 'z-40'
         )}
         data-message-id={messageId}
         data-prompt-unpinned={pinned ? undefined : ''}
@@ -296,7 +303,7 @@ const ProcessNotificationNote: FC<{ text: string }> = ({ text }) => {
   return <BackgroundResult process report={detail} text={headline} />
 }
 
-function isChipOnlyTurn(hasBody: boolean, attachmentRefs: readonly string[]): boolean {
+export function isChipOnlyTurn(hasBody: boolean, attachmentRefs: readonly string[]): boolean {
   return (
     !hasBody &&
     attachmentRefs.length > 0 &&
@@ -461,11 +468,14 @@ function TouchUserBubble({
  *  most of the reply's room, and anywhere once prompts are unpinned, so the way
  *  back is always on screen. */
 function usePromptPinOffered(): boolean {
+  const pillMode = useTopPromptPillMode()
   const portal = usePortalShell()
   const compact = useStore($widthClass) === 'compact'
   const pinned = usePromptPinActive()
 
-  return portal && (compact || !pinned)
+  // Pill mode has no pin: the control would do nothing, and a dead icon on a
+  // phone reads as broken.
+  return !pillMode && portal && (compact || !pinned)
 }
 
 /** Pins or unpins every prompt (store/prompt-pin.ts). The name stays put and
@@ -537,7 +547,9 @@ function useUserBubbleClamp(readOnly: boolean, touch: boolean) {
   // The clamp keeps a pinned prompt from covering the reply; an unpinned one
   // scrolls away with its turn, so it shows whole. syncClamp still learns the
   // limit while unpinned, so pinning again needs no new measurement.
-  const pinned = usePromptPinActive()
+  const pinActive = usePromptPinActive()
+  const pillMode = useTopPromptPillMode()
+  const pinned = pinActive && !pillMode
   const clampActive = pinned && !(expanded && (readOnly || touch))
 
   const syncClamp = useCallback((measuredHeight?: number, force = false) => {

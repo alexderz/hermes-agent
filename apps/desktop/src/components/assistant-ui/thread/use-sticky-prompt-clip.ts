@@ -4,6 +4,8 @@ import { COMPOSER_HEIGHT_VAR } from '@/app/chat/surface-vars'
 import { browserUiScale } from '@/lib/browser-zoom'
 import { usePromptPinActive } from '@/store/prompt-pin'
 
+import { useTopPromptPillMode } from './prompt-jump-mode'
+
 const GROUP = '[data-slot="aui_message-group"]'
 const PROMPT = '[data-slot="aui_user-message-root"]'
 // Registered as a non-inherited <number> (CSS px) in styles.css. That
@@ -141,7 +143,13 @@ interface StickyPromptClipOptions {
  *  clips and edge it wrote. */
 export function useStickyPromptClip({ contentRef, edgeRef, scrollRef, paneVisible, rows }: StickyPromptClipOptions) {
   const controller = useRef<ReturnType<typeof observeStickyPromptClip> | null>(null)
-  const active = usePromptPinActive() && paneVisible
+  // Call both hooks every render. Short-circuiting the pill-mode read would
+  // change the hook count when the pin flips.
+  const pinActive = usePromptPinActive()
+  const pillMode = useTopPromptPillMode()
+  // Pill mode keeps prompts in flow, so the clip and its fade curtain stay down
+  // even when the pin preference is still on for the desktop layout.
+  const active = pinActive && paneVisible && !pillMode
 
   useLayoutEffect(() => {
     const viewport = scrollRef.current
