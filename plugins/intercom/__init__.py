@@ -57,7 +57,10 @@ _WITHIN_SENTENCE = (
 )
 
 # The ``profile`` parameter text, also one line of the tool text.
-_PROFILE_SENTENCE = 'profile: another Hermes profile on this machine; reach its bot with to: "Bot Chat"'
+_PROFILE_SENTENCE = (
+    "profile: another Hermes profile on this machine; message any session there directly by "
+    'session id or exact title (repeat profile on every send; use to: "Bot Chat" only for its bot)'
+)
 
 # One fixed clause. It does not change per session or per peer (the tool schema is cached).
 _PEER_CLAUSE = (

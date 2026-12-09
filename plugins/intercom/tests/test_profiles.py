@@ -446,7 +446,10 @@ class ToolTests(ProfilesTestBase):
         return json.loads(self.plugin.handle(args, session_id="d-sender"))
 
     def test_schema_and_description_name_profile(self):
-        sentence = 'profile: another Hermes profile on this machine; reach its bot with to: "Bot Chat"'
+        sentence = (
+            "profile: another Hermes profile on this machine; message any session there directly by "
+            'session id or exact title (repeat profile on every send; use to: "Bot Chat" only for its bot)'
+        )
         schema = self.plugin._schema(False)
         self.assertIn(sentence, schema["parameters"]["properties"]["profile"]["description"])
         self.assertIn(sentence, schema["description"])
