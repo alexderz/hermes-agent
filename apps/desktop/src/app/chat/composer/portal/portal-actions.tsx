@@ -34,9 +34,12 @@ interface PortalPrimaryActionsProps {
 }
 
 /**
- * The right edge: one 36px primary circle (brand-blue Send ↑ while there is a payload, the
- * high-contrast Talk / Stop circle otherwise), plus the two flat icon buttons a live turn earns —
- * Queue when there is text to park, Steer where the session supports it.
+ * The right edge: one 36px primary circle, plus the flat icon buttons a live turn earns.
+ * Idle: brand-blue Send ↑ while there is a payload, otherwise the high-contrast Talk circle.
+ * Running and steerable: Steer takes that brand-blue circle; Stop drops to a small ghost on the
+ * far left (farthest from the thumb) and Queue stays between them.
+ * Running but not steerable: Stop keeps the high-contrast circle, with Queue before it when
+ * there is text to park.
  */
 export function PortalPrimaryActions({
   busy,
@@ -52,21 +55,25 @@ export function PortalPrimaryActions({
 }: PortalPrimaryActionsProps) {
   const { t } = useI18n()
   const c = t.composer
+  const steerNow = busy && canSteer ? onSteer : undefined
 
   return (
     <>
-      {busy && canSteer && onSteer && (
-        <Tip delayDuration={PORTAL_TIP_DELAY} hoverable label={c.steer} placement="control">
+      {steerNow && (
+        <Tip delayDuration={PORTAL_TIP_DELAY} hoverable label={c.stop} placement="control">
           <Button
-            aria-label={c.steer}
-            className={GHOST_ICON_BTN}
+            aria-label={c.stop}
+            className={cn(GHOST_ICON_BTN, 'portal-composer-stop-ghost')}
             disabled={disabled}
-            onClick={onSteer}
+            onClick={() => {
+              recordAction('composer.cancel', 'click')
+              onStop()
+            }}
             size="icon"
             type="button"
             variant="ghost"
           >
-            <Codicon name="debug-step-over" size="0.875rem" />
+            <Square className={cn('fill-current', iconSize.xs)} />
           </Button>
         </Tip>
       )}
@@ -90,7 +97,20 @@ export function PortalPrimaryActions({
           </Button>
         </Tip>
       )}
-      {busy ? (
+      {steerNow ? (
+        <Tip delayDuration={PORTAL_TIP_DELAY} hoverable label={c.steer} placement="control">
+          <Button
+            aria-label={c.steer}
+            className={cn(PRIMARY_ICON_BTN, 'portal-composer-send', 'portal-composer-steer')}
+            disabled={disabled}
+            onClick={steerNow}
+            onMouseDown={keepEditorFocus}
+            type="button"
+          >
+            <Codicon name="debug-step-over" size="1rem" />
+          </Button>
+        </Tip>
+      ) : busy ? (
         <Tip delayDuration={PORTAL_TIP_DELAY} hoverable label={c.stop} placement="control">
           <Button
             aria-label={c.stop}

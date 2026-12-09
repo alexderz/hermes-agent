@@ -1015,8 +1015,8 @@
 }
 
 /* The model slot asks for a readable name (5.5rem) before anything else gives way, and grows up to
-   its full label. When even that does not fit beside the actions (a narrow card, or Steer · Queue ·
-   Stop during a turn), the actions wrap under it as one unit instead of squeezing the name to an
+   its full label. When even that does not fit beside the actions (a narrow card, or Stop · Queue ·
+   Steer during a turn), the actions wrap under it as one unit instead of squeezing the name to an
    ellipsis or overlapping it. */
 :root[data-shell='portal'] [data-portal-composer] .portal-composer-model {
   display: flex;
@@ -1097,7 +1097,13 @@
 /* ── Icon buttons (`+` · mic · × · ■ · Mute · …): 36×36 at a 10px radius ──── */
 :root[data-shell='portal']
   [data-portal-composer]
-  :is(.portal-composer-attach, .portal-composer-mic, .portal-composer-more, .portal-composer-queue) {
+  :is(
+    .portal-composer-attach,
+    .portal-composer-mic,
+    .portal-composer-more,
+    .portal-composer-queue,
+    .portal-composer-stop-ghost
+  ) {
   border-radius: var(--portal-radius-composer-control) !important;
 }
 
@@ -1194,7 +1200,8 @@
   display: none;
 }
 
-/* ── Primary circles: Send (brand) · Talk / Stop (high contrast) ──────────── */
+/* ── Primary circles: Send / Steer (brand) · Talk / Stop (high contrast) ── */
+/* Steer reuses `.portal-composer-send` so a steerable turn keeps the brand-blue circle. */
 :root[data-shell='portal'] [data-portal-composer] .portal-composer-send {
   width: var(--composer-control-size);
   height: var(--composer-control-size);

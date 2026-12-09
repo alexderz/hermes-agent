@@ -1,12 +1,23 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { I18nProvider } from '@/i18n'
+import { recordAction } from '@/store/desktop-metrics'
 import { $shellChoice } from '@/store/shell-variant'
 
 import { PortalPrimaryActions } from './portal-actions'
+
+vi.mock('@/store/desktop-metrics', async importOriginal => {
+  const actual = await importOriginal<Record<string, unknown>>()
+
+  return { ...actual, recordAction: vi.fn() }
+})
 
 function wrap(ui: React.ReactNode) {
   return render(
@@ -36,7 +47,19 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   $shellChoice.set(null)
+  delete window.document.documentElement.dataset.hermesDesktopHost
+  vi.mocked(recordAction).mockClear()
 })
+
+function buttonLabels(): string[] {
+  return screen.getAllByRole('button').map(button => button.getAttribute('aria-label') ?? '')
+}
+
+const STEER = 'Steer the current run'
+
+function classTokens(button: HTMLElement): string[] {
+  return button.className.split(/\s+/).filter(Boolean)
+}
 
 describe('PortalPrimaryActions (Yuna pixel parity)', () => {
   it('renders Send as an icon-only circle: no visible label, one arrow glyph', () => {
@@ -80,5 +103,145 @@ describe('PortalPrimaryActions (Yuna pixel parity)', () => {
     expect(queue.className).toContain('portal-composer-queue')
     fireEvent.click(queue)
     expect(base.onQueue).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Stop the primary circle when a live turn has nothing to steer', () => {
+    wrap(<PortalPrimaryActions {...base} busy hasComposerPayload={false} />)
+
+    const stop = screen.getByRole('button', { name: 'Stop' })
+
+    expect(classTokens(stop)).toContain('portal-composer-stop')
+    expect(classTokens(stop)).toContain('rounded-full')
+    expect(screen.queryByRole('button', { name: STEER })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Queue message' })).toBeNull()
+    expect(buttonLabels()).toEqual(['Stop'])
+  })
+
+  it('keeps Stop the primary circle when steer is allowed but no handler is wired', () => {
+    wrap(<PortalPrimaryActions {...base} busy canSteer hasComposerPayload />)
+
+    const stop = screen.getByRole('button', { name: 'Stop' })
+
+    expect(classTokens(stop)).toContain('portal-composer-stop')
+    expect(classTokens(stop)).not.toContain('portal-composer-stop-ghost')
+    expect(screen.queryByRole('button', { name: STEER })).toBeNull()
+    expect(buttonLabels()).toEqual(['Queue message', 'Stop'])
+  })
+})
+
+describe('PortalPrimaryActions while steer is available', () => {
+  const onSteer = vi.fn()
+  const onStop = vi.fn()
+  const onQueue = vi.fn()
+
+  beforeEach(() => {
+    onSteer.mockClear()
+    onStop.mockClear()
+    onQueue.mockClear()
+  })
+
+  function renderSteerable(overrides: Partial<React.ComponentProps<typeof PortalPrimaryActions>> = {}) {
+    return wrap(
+      <PortalPrimaryActions
+        {...base}
+        busy
+        canSteer
+        hasComposerPayload
+        onQueue={onQueue}
+        onSteer={onSteer}
+        onStop={onStop}
+        {...overrides}
+      />
+    )
+  }
+
+  it('renders Steer as the brand-blue primary circle', () => {
+    renderSteerable()
+
+    const steer = screen.getByRole('button', { name: STEER })
+
+    expect(classTokens(steer)).toEqual(
+      expect.arrayContaining(['portal-composer-send', 'portal-composer-steer', 'rounded-full'])
+    )
+    expect(steer.getAttribute('type')).toBe('button')
+    expect(steer.querySelector('.codicon-debug-step-over')).toBeTruthy()
+    expect((steer.querySelector('.codicon-debug-step-over') as HTMLElement).style.fontSize).toBe('1rem')
+    expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
+  })
+
+  it('demotes Stop to a ghost icon button, not the high-contrast stop circle', () => {
+    renderSteerable()
+
+    const stop = screen.getByRole('button', { name: 'Stop' })
+
+    expect(classTokens(stop)).toContain('portal-composer-stop-ghost')
+    expect(classTokens(stop)).not.toContain('portal-composer-stop')
+    expect(classTokens(stop)).not.toContain('rounded-full')
+    expect(stop.getAttribute('type')).toBe('button')
+    expect(stop.getAttribute('data-variant')).toBe('ghost')
+    expect(stop.getAttribute('data-size')).toBe('icon')
+    expect(stop.querySelector('svg')?.classList.contains('fill-current')).toBe(true)
+    expect(stop.querySelector('svg')?.classList.contains('size-3')).toBe(true)
+  })
+
+  it('orders Stop, Queue, then Steer so Stop sits farthest from the right edge', () => {
+    renderSteerable()
+
+    expect(buttonLabels()).toEqual(['Stop', 'Queue message', STEER])
+  })
+
+  it('omits Queue when there is no payload or a card is waiting', () => {
+    const { unmount } = renderSteerable({ hasComposerPayload: false })
+
+    expect(buttonLabels()).toEqual(['Stop', STEER])
+    unmount()
+
+    renderSteerable({ cardWaiting: true })
+    expect(buttonLabels()).toEqual(['Stop', STEER])
+    expect(screen.queryByRole('button', { name: 'Queue message' })).toBeNull()
+  })
+
+  it('steers on click and keeps editor focus on a press that must not blur', () => {
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    renderSteerable()
+
+    const steer = screen.getByRole('button', { name: STEER })
+
+    fireEvent.click(steer)
+    expect(onSteer).toHaveBeenCalledTimes(1)
+    expect(fireEvent.mouseDown(steer)).toBe(false)
+  })
+
+  it('disables Steer and the ghost Stop together', () => {
+    renderSteerable({ disabled: true })
+
+    expect((screen.getByRole('button', { name: STEER }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: 'Stop' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('does not swallow the press on a native host, matching Send', () => {
+    renderSteerable()
+
+    expect(fireEvent.mouseDown(screen.getByRole('button', { name: STEER }))).toBe(true)
+  })
+
+  it('records a cancel and stops from the ghost button', () => {
+    renderSteerable()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+
+    expect(recordAction).toHaveBeenCalledWith('composer.cancel', 'click')
+    expect(onStop).toHaveBeenCalledTimes(1)
+    expect(onSteer).not.toHaveBeenCalled()
+  })
+
+  it('gives the demoted Stop ghost the same 10px icon-button radius as Queue', () => {
+    const css = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '../../../redesign/portal-composer.css'),
+      'utf8'
+    )
+    const radiusRule = css.match(/:is\(([^)]*portal-composer-queue[^)]*)\)\s*\{[^}]*portal-radius-composer-control/)
+
+    expect(radiusRule?.[1]).toContain('.portal-composer-stop-ghost')
   })
 })

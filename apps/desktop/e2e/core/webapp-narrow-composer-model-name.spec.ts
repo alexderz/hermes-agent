@@ -3,7 +3,7 @@
  * at every composer width down to 320px. Under pressure the effort pill and the voice options fold
  * into `…` first, and at the smallest widths the field moves above the controls instead of the
  * name disappearing (it used to drop to a chevron at ≤520px and vanish at ≤380px). A running turn
- * with a typed follow-up (Steer · Queue · Stop) must not squeeze the name away either.
+ * with a typed follow-up (Stop · Queue · Steer) must not squeeze the name away either.
  */
 
 import { expect, type Page, test } from '@playwright/test'
@@ -158,7 +158,7 @@ test('the composer keeps the model name visible from wide down to a 320px card, 
     await page.keyboard.press('Escape')
     await expect(page.getByRole('menu')).toHaveCount(0)
 
-    // A running turn with a typed follow-up puts Steer, Queue and Stop in the lane.
+    // A running turn with a typed follow-up puts Stop, Queue and Steer in the lane.
     await page.setViewportSize({ height: 860, width: 1280 })
     await input.fill('')
     const held = gate()
