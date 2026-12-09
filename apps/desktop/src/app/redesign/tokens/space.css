@@ -305,6 +305,14 @@
   --portal-page-tab-height: var(--portal-row-chrome);
 }
 
+/* Phone drawer (portal-touch-drawer.ts): folded windows and unfolded coarse-pointer browser hosts.
+   The attribute is the same predicate React reads, so a 640–1023 fine-pointer window keeps the rail. */
+html[data-portal-touch-drawer][data-shell='portal'] {
+  --portal-rail-reserve: 0px;
+  /* Closed drawer: the frame's own 6px floor. The status bar must not grow this. */
+  --portal-workspace-inset-bottom: 0.375rem;
+}
+
 /* A coarse pointer on the browser host: chrome buttons (band, rails, pane headers) and panel rows take
    the touch target. Native Desktop keeps its pointer rhythm on any pointer, as classic does. */
 @media (hover: none), (pointer: coarse) {

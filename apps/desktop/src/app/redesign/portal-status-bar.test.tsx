@@ -9,6 +9,7 @@ import { $openSheet, $shellSheet } from '@/app/shell/shell-sheet'
 import { STATUSBAR_WAITING, type StatusbarItem } from '@/app/shell/statusbar-controls'
 import { $browserShortViewport, $virtualKeyboardOpen } from '@/lib/browser-viewport'
 import { ESCAPE_PRIORITY, isTopEscapeLayer } from '@/lib/escape-layers'
+import { $touchPointer } from '@/lib/touch-interaction'
 import { setInterfaceMode } from '@/store/interface-mode'
 import { $mobileSidebarUsageTarget } from '@/store/portal-mobile-usage'
 import { setPortalStatusBarOpen } from '@/store/portal-status-bar'
@@ -724,6 +725,7 @@ describe('a compact phone keeps contributed plugins on a slim bar', () => {
     setPortalStatusBarOpen(true)
     $statusbarHiddenIds.set([])
     $statusbarOrder.set([])
+    $widthClass.set('compact')
   })
 
   afterEach(() => {
@@ -739,6 +741,7 @@ describe('a compact phone keeps contributed plugins on a slim bar', () => {
     $shellChoice.set(null)
     $shellSheet.set(null)
     $widthClass.set('wide')
+    $touchPointer.set(false)
     $statusbarHiddenIds.set([])
     $statusbarOrder.set([])
   })
@@ -867,6 +870,7 @@ describe('a compact phone keeps contributed plugins on a slim bar', () => {
 
   it('leaves the desktop bar, its toggle, and the System popover split unchanged', () => {
     stubMedia(() => false)
+    $widthClass.set('wide')
     renderShell()
 
     const frame = bar()
@@ -914,6 +918,24 @@ describe('a compact phone keeps contributed plugins on a slim bar', () => {
     expect(within(bar()!).getByText('workspace-cwd')).toBeTruthy()
   })
 
+  it('hides the floor bar on an unfolded coarse-pointer browser host and keeps a fine-pointer tablet bar', () => {
+    stubMedia(query => !phone(query) && !short(query))
+    $widthClass.set('medium')
+    $touchPointer.set(true)
+    renderShell()
+
+    expect(page!.querySelector('[data-slot="portal-status-bar"]')).toBeNull()
+    expect(html().hasAttribute('data-portal-status-bar')).toBe(false)
+
+    cleanup()
+    $touchPointer.set(false)
+    renderShell()
+
+    expect(bar()!.hidden).toBe(false)
+    expect(html().hasAttribute('data-portal-status-bar')).toBe(true)
+    expect(within(bar()!).getByText('workspace-cwd')).toBeTruthy()
+  })
+
   it('does not reserve a phone floor for a body-portaled status strip', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/app/redesign/portal-status-bar.css'), 'utf8')
     const phoneRules = css.slice(css.indexOf('@media (max-width: 639.98px)'))
@@ -929,10 +951,11 @@ describe('a compact phone keeps contributed plugins on a slim bar', () => {
     const claim = source.slice(source.indexOf('const claimInset'), source.indexOf('if (!shown)'))
 
     expect(claim).toContain('useLayoutEffect(')
-    expect(claim).toContain('!compact')
+    expect(claim).toContain('!touchDrawer')
     expect(claim).not.toMatch(/\buseEffect\(/)
 
     stubMedia(() => false)
+    $widthClass.set('wide')
     const view = render(
       <MemoryRouter>
         <PortalStatusBar>

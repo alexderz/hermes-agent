@@ -1,8 +1,11 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 
+import { $widthClass } from '@/app/redesign/breakpoints'
+import { $openSheet, $shellSheet } from '@/app/shell/shell-sheet'
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import type { HermesConnection } from '@/global'
+import { $touchPointer } from '@/lib/touch-interaction'
 import { $connection } from '@/store/session'
 import { $shellChoice } from '@/store/shell-variant'
 
@@ -12,6 +15,9 @@ afterEach(() => {
   cleanup()
   $connection.set(null)
   $shellChoice.set(null)
+  $shellSheet.set(null)
+  $widthClass.set('wide')
+  $touchPointer.set(false)
 })
 
 const withNativeControls = (nativeOverlayWidth: number) =>
@@ -177,4 +183,29 @@ it('marks the classic titlebar as drag chrome and carves its floating badge out'
   expect(band).not.toBeNull()
   expect(badge.className).toContain('[-webkit-app-region:no-drag]')
   expect(band!.contains(badge)).toBe(false)
+})
+
+it('shows the nav toggle on unfolded touch and hides it when a fine pointer docks the rail', () => {
+  $shellChoice.set(true)
+  $widthClass.set('medium')
+  $touchPointer.set(true)
+  $shellSheet.set(null)
+
+  const unfolded = render(<OverlayView onClose={() => undefined}>Settings</OverlayView>)
+  const toggle = unfolded.container.querySelector<HTMLButtonElement>('[data-slot="overlay-nav-toggle"]')
+
+  expect(toggle).not.toBeNull()
+  expect(toggle!.parentElement!.className).not.toContain('sm:hidden')
+  expect(unfolded.container.querySelectorAll('[data-slot="overlay-nav-toggle"]')).toHaveLength(1)
+  fireEvent.click(toggle!)
+  expect($openSheet.get()).toBe('nav')
+
+  cleanup()
+  $touchPointer.set(false)
+  $shellSheet.set(null)
+  const fine = render(<OverlayView onClose={() => undefined}>Settings</OverlayView>)
+  const hidden = fine.container.querySelector<HTMLButtonElement>('[data-slot="overlay-nav-toggle"]')
+
+  expect(hidden).not.toBeNull()
+  expect(hidden!.parentElement!.className).toContain('sm:hidden')
 })

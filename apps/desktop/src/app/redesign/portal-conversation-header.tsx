@@ -45,6 +45,7 @@ import {
   PortalPanelNewTabButton,
   PortalTabOverflowChip
 } from './portal-tab-overflow'
+import { usePortalTouchDrawer } from './portal-touch-drawer'
 import { classifyPortalZone, isConversationPane } from './portal-zone-stripless'
 
 export function usePortalConversation(paneId: string) {
@@ -82,7 +83,7 @@ function shouldShowCompactWorkspacePageNav(opts: {
 export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
   const portal = usePortalShell()
   const advanced = useStore($showsAdvancedChrome)
-  const compact = useStore($widthClass) === 'compact'
+  const touchDrawer = usePortalTouchDrawer()
   const { pathname } = useLocation()
   const page = useStore($workspaceIsPage)
   const pageHasNavToggle = useStore($pageHasNavToggle)
@@ -183,7 +184,7 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
     return {
       conversationBar: true,
       conversationHeader: <PortalConversationHeader paneId={options.active} />,
-      headerLeading: compact ? <PortalCompactNavToggle paneId={options.active} /> : null,
+      headerLeading: touchDrawer ? <PortalCompactNavToggle paneId={options.active} /> : null,
       hideNewTab: true,
       stripless: true,
       stripTrailing:
@@ -203,7 +204,7 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
     if (
       shouldShowCompactWorkspacePageNav({
         active: options.active,
-        compact,
+        compact: touchDrawer,
         minimized: node.minimized,
         page,
         pageHasNavToggle,
@@ -244,6 +245,7 @@ function PortalSimpleFloatingToggle({ groupId, paneId }: { groupId: string; pane
   const { left, right } = useSidebarEdges()
   const narrow = useStore($narrowViewport)
   const compact = useStore($widthClass) === 'compact'
+  const touchDrawer = usePortalTouchDrawer()
   const page = useStore($workspaceIsPage)
 
   if (isOverlayView(appViewForPath(pathname)) || (paneId === 'workspace' && page)) {
@@ -273,7 +275,7 @@ function PortalSimpleFloatingToggle({ groupId, paneId }: { groupId: string; pane
             onPointerDown={event => event.stopPropagation()}
             type="button"
           >
-            <TitlebarIcon name={compact ? 'menu' : left.open ? 'layout-sidebar-left' : 'layout-sidebar-left-off'} />
+            <TitlebarIcon name={touchDrawer || compact ? 'menu' : left.open ? 'layout-sidebar-left' : 'layout-sidebar-left-off'} />
           </button>
         </Tip>
       ) : null}
@@ -380,15 +382,15 @@ function PortalCompactPageNavToggle() {
 
 /** The bar's way back to a folded chat sidebar (the band's positional toggle, moved here), and the
  *  chat sidebar's sheet menu below wide. Hidden while that sidebar is open at desktop width, and
- *  replaced by the leading compact menu toggle below 640px. */
+ *  replaced by the leading menu toggle on the phone drawer (folded, and unfolded coarse pointer). */
 export function PortalSidebarToggle() {
   const { t } = useI18n()
   const { left } = useSidebarEdges()
   const reveal = useStore($sidebarRevealSurface)
   const narrow = useStore($narrowViewport)
-  const compact = useStore($widthClass) === 'compact'
+  const touchDrawer = usePortalTouchDrawer()
 
-  if (compact || (!narrow && reveal !== 'band')) {
+  if (touchDrawer || (!narrow && reveal !== 'band')) {
     return null
   }
 
@@ -445,7 +447,7 @@ function PortalViewMenu() {
   const { t } = useI18n()
   const navigate = useNavigate()
   const { right } = useSidebarEdges()
-  const compact = useStore($widthClass) === 'compact'
+  const touchDrawer = usePortalTouchDrawer()
   const hud = canUseHud()
 
   return (
@@ -470,8 +472,8 @@ function PortalViewMenu() {
           <span className="flex-1">{t.titlebar.showRightSidebar.replace(/^Show\s+/i, '')}</span>
           {right.open && <Codicon className="text-(--portal-text-brand)" name="check" size="0.8125rem" />}
         </DropdownMenuItem>
-        {(!compact || hud) && <DropdownMenuSeparator />}
-        {!compact && (
+        {(!touchDrawer || hud) && <DropdownMenuSeparator />}
+        {!touchDrawer && (
           <DropdownMenuItem onSelect={() => toggleLayoutEditMode()}>
             <Codicon name="layout" />
             <span>{t.titlebar.layoutEditor}</span>

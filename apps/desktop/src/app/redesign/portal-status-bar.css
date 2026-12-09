@@ -64,10 +64,15 @@
   --portal-workspace-inset-end: var(--portal-developer-rail-width);
 }
 
-/* The frame's floor gap makes room for the open bar, but not while a short viewport or a raised
-   keyboard hides it (below). */
+/* The frame's floor gap makes room for the open bar, but not while a short viewport, a raised
+   keyboard, or the phone drawer hides it. The phone drawer (folded and unfolded coarse pointer)
+   keeps the 6px floor from tokens/space.css. */
 @media (min-width: 640px) and (min-height: 30.01rem) {
-  :root[data-shell='portal'][data-portal-status-bar]:not([data-viewport-short], [data-virtual-keyboard='open']) {
+  :root[data-shell='portal'][data-portal-status-bar]:not(
+    [data-viewport-short],
+    [data-virtual-keyboard='open'],
+    [data-portal-touch-drawer]
+  ) {
     --portal-workspace-inset-bottom: var(--portal-status-bar-open-inset);
   }
 }
@@ -242,6 +247,64 @@
     min-height: 0;
     min-width: 0;
   }
+}
+
+/* Unfolded coarse-pointer browser hosts (portal-touch-drawer.ts) share the phone floor: no fixed
+   bar, chips in the open Chats drawer, 6px frame gap. A fine-pointer window at 640–1023 does not
+   set the attribute, so its desktop bar stays. Beats the min-width 640 floor rule when both match. */
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='portal-status-bar'] {
+  display: none;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='portal-sidebar-mobile-usage'] {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: auto;
+  height: 1.75rem;
+  min-height: 0;
+  margin-inline: var(--portal-space-tight);
+  overflow: hidden;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='portal-sidebar-mobile-usage']:empty {
+  display: none;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='portal-sidebar-mobile-usage'] [data-slot='portal-status-bar-items'] {
+  display: flex;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  align-items: center;
+  justify-content: safe center;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+html[data-portal-touch-drawer][data-shell='portal']
+  [data-slot='portal-sidebar-mobile-usage']
+  [data-slot='portal-status-bar-items']::-webkit-scrollbar {
+  display: none;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='portal-sidebar-mobile-usage'] [data-slot='portal-status-bar-chip'] {
+  touch-action: pan-x;
+  height: 100%;
+  min-height: 0;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='portal-sidebar-mobile-usage'] [data-slot='portal-status-bar-chip'] > *,
+html[data-portal-touch-drawer][data-hermes-desktop-host='browser'][data-shell='portal']
+  #root
+  [data-slot='portal-sidebar-mobile-usage']
+  :is(button, a)[data-size][data-variant] {
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
 }
 
 :root[data-shell='portal']:is([data-viewport-short], [data-virtual-keyboard='open']) [data-slot='portal-status-bar'] {

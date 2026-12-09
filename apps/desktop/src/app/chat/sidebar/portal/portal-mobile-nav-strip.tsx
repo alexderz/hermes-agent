@@ -6,7 +6,7 @@ import { useConnectionsCopy } from '@/app/capabilities/connectors/redesign/conne
 import { useDiscoveryCopy } from '@/app/discovery/discovery-copy'
 import { NotificationTrayPanel, openNotificationTray } from '@/app/discovery/notification-tray'
 import { notificationTray } from '@/app/discovery/tray-items'
-import { $widthClass } from '@/app/redesign/breakpoints'
+import { usePortalTouchDrawer } from '@/app/redesign/portal-touch-drawer'
 import {
   appViewForPath,
   ARTIFACTS_ROUTE,
@@ -51,12 +51,13 @@ export function isQuestionsNavPage(page: { id: string; route: string }): boolean
   return page.route === '/questions' || page.id.includes('questions')
 }
 
-/** Compact phone without a macOS traffic-light column: the rail is hidden and this strip replaces it. */
+/** Phone drawer without a macOS traffic-light column: the rail is hidden and this strip replaces it.
+ *  Folded phones and unfolded coarse-pointer browser hosts share the predicate. */
 export function usePhoneRailFree(): boolean {
-  const compact = useStore($widthClass) === 'compact'
+  const touchDrawer = usePortalTouchDrawer()
   const connection = useStore($connection)
 
-  if (!compact) {
+  if (!touchDrawer) {
     return false
   }
 

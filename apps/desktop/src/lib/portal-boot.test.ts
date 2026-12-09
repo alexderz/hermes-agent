@@ -10,6 +10,7 @@ vi.mock('../store/desktop-metrics', () => ({
 vi.mock('../app/redesign/artwork', () => ({ installArtworkAttributes: vi.fn() }))
 vi.mock('../app/redesign/browser-chrome', () => ({ installPortalBrowserChrome: vi.fn() }))
 vi.mock('../app/redesign/layout-scale', () => ({ installLayoutScale: vi.fn() }))
+vi.mock('../app/redesign/portal-touch-drawer', () => ({ installPortalTouchDrawerAttribute: vi.fn() }))
 vi.mock('../app/shell/shell-sheet', () => ({ installShellSheetAttribute: vi.fn() }))
 vi.mock('../store/portal-accent', () => ({ installPortalAccentAttribute: vi.fn() }))
 vi.mock('../store/portal-density', () => ({ installPortalDensityAttribute: vi.fn() }))
@@ -18,17 +19,21 @@ vi.mock('../store/portal-reading-width', () => ({ installPortalReadingWidthAttri
 const shellKey = 'hermes.desktop.agentShell.v1'
 const cleanups: (() => void)[] = []
 
-type Installers = Record<'accent' | 'density' | 'readingWidth' | 'artwork' | 'scale' | 'sheet' | 'chrome', Mock>
+type Installers = Record<
+  'accent' | 'density' | 'readingWidth' | 'artwork' | 'scale' | 'sheet' | 'chrome' | 'touchDrawer',
+  Mock
+>
 
 async function importInstallers(): Promise<Installers> {
-  const [accent, density, readingWidth, artwork, scale, sheet, chrome] = await Promise.all([
+  const [accent, density, readingWidth, artwork, scale, sheet, chrome, touchDrawer] = await Promise.all([
     import('../store/portal-accent'),
     import('../store/portal-density'),
     import('../store/portal-reading-width'),
     import('../app/redesign/artwork'),
     import('../app/redesign/layout-scale'),
     import('../app/shell/shell-sheet'),
-    import('../app/redesign/browser-chrome')
+    import('../app/redesign/browser-chrome'),
+    import('../app/redesign/portal-touch-drawer')
   ])
 
   return {
@@ -38,7 +43,8 @@ async function importInstallers(): Promise<Installers> {
     artwork: artwork.installArtworkAttributes as Mock,
     scale: scale.installLayoutScale as Mock,
     sheet: sheet.installShellSheetAttribute as Mock,
-    chrome: chrome.installPortalBrowserChrome as Mock
+    chrome: chrome.installPortalBrowserChrome as Mock,
+    touchDrawer: touchDrawer.installPortalTouchDrawerAttribute as Mock
   }
 }
 

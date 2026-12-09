@@ -469,4 +469,16 @@ describe('compact sidebar cascade', () => {
       "not([data-compact-rail-lights])[data-portal-sheet='sessions'] {\n    --portal-sheet-panel-width: min(\n      var(--sessions-pane-max-width),\n      calc((100vw - 2.5rem) / var(--browser-ui-scale, 1) - var(--portal-rail-width))"
     )
   })
+
+  it('hides the permanent rail on an unfolded touch drawer and keeps it on a fine-pointer medium window', () => {
+    const nodes = fixture()
+    const root = document.documentElement
+    const wideEnough = rulesAt(shell, 800)
+
+    root.setAttribute('data-portal-touch-drawer', '')
+    expect(winning(nodes.brand.parentElement!.parentElement!, 'display', wideEnough)).toBe('none')
+
+    root.removeAttribute('data-portal-touch-drawer')
+    expect(winning(nodes.brand.parentElement!.parentElement!, 'display', wideEnough)).not.toBe('none')
+  })
 })

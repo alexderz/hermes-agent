@@ -1819,6 +1819,86 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
     inset-inline-start: 0;
   }
 }
+
+/* Phone drawer above the folded query (portal-touch-drawer.ts): an unfolded coarse-pointer browser
+   host (640–1023) hides the permanent rail and opens the Chats sheet at the window edge. Compact
+   already does this inside max-width 639.98px; the attribute is the shared predicate so the two
+   cannot drift. A fine-pointer window at the same width does not set the attribute. */
+html[data-portal-touch-drawer][data-shell='portal'] :is([data-slot='global-nav'], [data-slot='developer-rail']) {
+  display: none;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] .portal-nav-resize-handle {
+  display: none;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='layout-cover'] {
+  margin-inline-start: 0;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'].portal-rail {
+  padding-inline: 0;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-header {
+  justify-content: center;
+  padding-inline: 0;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-header > :not(.portal-nav-wing-badge),
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] :is(.portal-nav-brand, .portal-nav-search-btn) {
+  display: none;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-row {
+  justify-content: center;
+  align-self: center;
+  width: 100%;
+  inline-size: 100%;
+  height: var(--portal-touch-target);
+  block-size: var(--portal-touch-target);
+  min-block-size: var(--portal-touch-target);
+  margin-inline: 0;
+  padding-inline: 0;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-rail-plugins .portal-nav-row {
+  align-self: center;
+  inline-size: 100%;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-row-label,
+html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-row-count {
+  display: none;
+}
+
+html[data-portal-touch-drawer][data-shell='portal']:is([data-portal-sheet='page'], [data-portal-sheet='nav']) [data-slot='global-nav'],
+html[data-portal-touch-drawer][data-shell='portal'][data-compact-rail-lights][data-portal-sheet='sessions'] [data-slot='global-nav'] {
+  position: fixed;
+  z-index: var(--portal-layer-sheet-rail);
+  inset-block: 0;
+  inset-inline-start: 0;
+  display: flex;
+  width: var(--portal-rail-width);
+  background-color: var(--portal-surface-canvas);
+  overscroll-behavior: contain;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] [data-narrow-overlay-side='left'] {
+  inset-inline-start: 0;
+}
+
+html[data-portal-touch-drawer][data-shell='portal']:not([data-compact-rail-lights])[data-portal-sheet='sessions'] {
+  --portal-sheet-panel-width: min(
+    var(--sessions-pane-max-width),
+    calc((100vw - 2.5rem) / var(--browser-ui-scale, 1))
+  );
+}
+
+html[data-portal-touch-drawer][data-shell='portal']:not([data-compact-rail-lights])[data-portal-sheet='sessions']
+  [data-narrow-overlay-side='left'] {
+  inset-inline-start: 0;
+}
 /* Windows/Linux/WSLg top-right caption guard for window-edge panel headers on desktop widths;
    compact (<640px) frames already start below --window-native-top (HADESK-303). */
 @media (min-width: 640px) {

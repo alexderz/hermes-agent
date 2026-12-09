@@ -1,6 +1,7 @@
 import { installArtworkAttributes } from '../app/redesign/artwork'
 import { installPortalBrowserChrome } from '../app/redesign/browser-chrome'
 import { installLayoutScale } from '../app/redesign/layout-scale'
+import { installPortalTouchDrawerAttribute } from '../app/redesign/portal-touch-drawer'
 import { installShellSheetAttribute } from '../app/shell/shell-sheet'
 import { installPortalAccentAttribute } from '../store/portal-accent'
 import { installPortalDensityAttribute } from '../store/portal-density'
@@ -14,6 +15,8 @@ const PORTAL_BOOT_INSTALLERS = [
   installPortalAccentAttribute,
   installPortalDensityAttribute,
   installPortalReadingWidthAttribute,
+  // Phone drawer chrome (folded, and unfolded coarse-pointer browser hosts) on <html> before paint.
+  installPortalTouchDrawerAttribute,
   // The launch's artwork (redesign only), on <html> before the first paint so no other art flashes.
   installArtworkAttributes,
   // The web app's own UI scale: the redesign lays out for the room it leaves, as under browser zoom.

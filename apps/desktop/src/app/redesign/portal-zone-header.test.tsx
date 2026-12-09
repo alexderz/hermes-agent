@@ -1,30 +1,34 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router'
 import { afterEach, beforeAll, expect, it } from 'vitest'
 
+import { SimplifiedGlobalNav } from '@/app/chat/sidebar/simplified-global-nav'
 import { WorkspacePageHeaderHostContext } from '@/app/contrib/workspace-page-header'
 import { $workspaceIsPage } from '@/app/routes'
 import { $openSheet, closeOpenSheet } from '@/app/shell/shell-sheet'
+import { ShellSheetController } from '@/app/shell/shell-sheet-view'
 import { PANE_TOGGLE_REVEAL_EVENT } from '@/components/pane-shell'
 import { group, split } from '@/components/pane-shell/tree/model'
 import { TreeGroup } from '@/components/pane-shell/tree/renderer/tree-group'
 import { provideZoneHeader } from '@/components/pane-shell/tree/renderer/zone-header-provider'
 import { $hiddenTreePanes, $layoutTree, $narrowViewport } from '@/components/pane-shell/tree/store'
+import { RootTooltipProvider } from '@/components/ui/tooltip'
 import { registry } from '@/contrib/registry'
 import type { HermesConnection } from '@/global'
 import { en } from '@/i18n/en'
+import { $touchPointer } from '@/lib/touch-interaction'
 import { setInterfaceMode } from '@/store/interface-mode'
 import { CHAT_SIDEBAR_PANE_ID } from '@/store/layout'
 import { OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import { $previewTabs, closeRightRail, newBrowserTab } from '@/store/preview'
 import { PREVIEW_TILE_PREFIX } from '@/store/preview-explicit'
-import { $connection } from '@/store/session'
+import { $connection, $selectedStoredSessionId } from '@/store/session'
 import { $shellChoice } from '@/store/shell-variant'
 import { $tabStripDefault, setTabStripDefault } from '@/store/tabstrip-prefs'
 import { stubMenuDomApis, stubResizeObserver } from '@/test/jsdom'
 
 import { $widthClass } from './breakpoints'
-import { PageStickyBar } from './page-header'
+import { $pageHasNavToggle, PageStickyBar } from './page-header'
 import { usePortalZoneHeader } from './portal-conversation-header'
 import { classifyPortalZone, isPortalZoneStripless } from './portal-zone-stripless'
 
@@ -50,6 +54,7 @@ afterEach(() => {
   cleanup()
   $connection.set(null)
   $widthClass.set('wide')
+  $touchPointer.set(false)
   $narrowViewport.set(false)
   $workspaceIsPage.set(false)
   closeOpenSheet()
@@ -271,6 +276,29 @@ it('Engineer mode at compact: leading left Menu button replaces trailing sidebar
   }
 })
 
+it('unfolded coarse-pointer browser hosts keep the leading Menu and drop the trailing sidebar toggle', () => {
+  const dispose = panes()
+  $shellChoice.set(true)
+  $widthClass.set('medium')
+  $touchPointer.set(true)
+  $narrowViewport.set(true)
+  setInterfaceMode('advanced')
+
+  try {
+    const { container } = renderZone()
+    const bar = header(container)!
+
+    expect(bar.querySelector('[data-slot="portal-compact-nav-toggle"]')).not.toBeNull()
+    expect(bar.querySelector('[data-slot="portal-chat-bar-tools"] [data-slot="portal-sidebar-toggle"]')).toBeNull()
+
+    act(() => $touchPointer.set(false))
+    expect(bar.querySelector('[data-slot="portal-compact-nav-toggle"]')).toBeNull()
+    expect(bar.querySelector('[data-slot="portal-chat-bar-tools"] [data-slot="portal-sidebar-toggle"]')).not.toBeNull()
+  } finally {
+    dispose()
+  }
+})
+
 it('compact workspace pages without PageStickyBar (e.g. /kanban) expose a leading Menu toggle without duplicating PageStickyBar (HADESK-367)', () => {
   const disposeKanban = registry.register({
     area: 'panes',
@@ -332,6 +360,80 @@ it('compact workspace pages without PageStickyBar (e.g. /kanban) expose a leadin
     expect(container.querySelector('[data-slot="portal-workspace-page-nav-toggle"]')).toBeNull()
   } finally {
     act(() => disposeKanban())
+  }
+})
+
+function UnfoldedWorkspacePage() {
+  const navigate = useNavigate()
+  const { pathname } = useLocation()
+
+  return (
+    <RootTooltipProvider>
+      <TreeGroup node={group(['workspace'], { id: 'main' })} parentAxis="column" topEdge />
+      <WorkspacePageHeaderHostContext.Provider value={true}>
+        <PageStickyBar title="Connections" />
+      </WorkspacePageHeaderHostContext.Provider>
+      <SimplifiedGlobalNav onNavigate={item => item.route && navigate(item.route)} />
+      <ShellSheetController />
+      <span data-testid="route">{pathname}</span>
+    </RootTooltipProvider>
+  )
+}
+
+it('unfolded touch (800×840) keeps one visible PageStickyBar nav toggle that opens nav and returns to Chats', () => {
+  const dispose = registry.register({
+    area: 'panes',
+    data: { headerVeto: true, placement: 'main' },
+    id: 'workspace',
+    render: () => <div data-testid="connections-body" />,
+    title: 'Connections'
+  })
+
+  $shellChoice.set(true)
+  $widthClass.set('medium')
+  $touchPointer.set(true)
+  $narrowViewport.set(false)
+  $workspaceIsPage.set(true)
+  $selectedStoredSessionId.set(null)
+  stubMenuDomApis()
+  stubResizeObserver()
+
+  try {
+    const { container } = render(
+      <MemoryRouter initialEntries={['/connections']}>
+        <UnfoldedWorkspacePage />
+      </MemoryRouter>
+    )
+    const toggles = container.querySelectorAll(
+      '[data-slot="page-nav-toggle"], [data-slot="portal-workspace-page-nav-toggle"], [data-slot="portal-compact-nav-toggle"], [data-slot="overlay-nav-toggle"]'
+    )
+    const toggle = container.querySelector<HTMLButtonElement>('[data-slot="page-nav-toggle"]')
+
+    expect(toggles).toHaveLength(1)
+    expect(toggle).not.toBeNull()
+    expect(toggle!.className).not.toContain('sm:hidden')
+    expect($pageHasNavToggle.get()).toBe(true)
+
+    fireEvent.click(toggle!)
+    expect($openSheet.get()).toBe('nav')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Chats' }))
+    expect(screen.getByTestId('route').textContent).toBe('/')
+    expect($openSheet.get()).toBeNull()
+
+    act(() => $touchPointer.set(false))
+    const docked = container.querySelector<HTMLButtonElement>('[data-slot="page-nav-toggle"]')
+
+    expect(docked).not.toBeNull()
+    expect(docked!.className).toContain('sm:hidden')
+    expect(container.querySelector('[data-slot="portal-workspace-page-nav-toggle"]')).toBeNull()
+    expect($pageHasNavToggle.get()).toBe(false)
+  } finally {
+    act(() => {
+      dispose()
+      $selectedStoredSessionId.set(null)
+      $layoutTree.set(null)
+    })
   }
 })
 

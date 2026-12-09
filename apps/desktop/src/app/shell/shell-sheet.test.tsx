@@ -7,6 +7,7 @@ import { $widthClass } from '@/app/redesign/breakpoints'
 import { PANE_TOGGLE_REVEAL_EVENT } from '@/components/pane-shell'
 import { $narrowOverlayPaneIds } from '@/components/pane-shell/narrow-overlay-state'
 import { ESCAPE_PRIORITY, pushEscapeLayer } from '@/lib/escape-layers'
+import { $touchPointer } from '@/lib/touch-interaction'
 import { CHAT_SIDEBAR_PANE_ID } from '@/store/layout'
 import { $shellChoice } from '@/store/shell-variant'
 
@@ -22,6 +23,7 @@ import { ShellSheetController, ShellSheetScrim } from './shell-sheet-view'
 
 beforeEach(() => {
   $widthClass.set('compact')
+  $touchPointer.set(false)
 })
 
 afterEach(() => {
@@ -29,6 +31,7 @@ afterEach(() => {
   $shellSheet.set(null)
   $narrowOverlayPaneIds.set(new Set())
   $widthClass.set('wide')
+  $touchPointer.set(false)
   $shellChoice.set(null)
 })
 
@@ -55,7 +58,8 @@ describe('the open sheet', () => {
     expect($shellSheet.get()).toBeNull()
   })
 
-  it('leaving compact docks the rail, so the nav sheet closes while a page sheet stays', () => {
+  it('leaving compact docks a fine-pointer rail, so the nav sheet closes while a page sheet stays', () => {
+    $touchPointer.set(false)
     openShellSheet('nav')
     $widthClass.set('medium')
     expect($shellSheet.get()).toBeNull()
@@ -65,6 +69,27 @@ describe('the open sheet', () => {
     openShellSheet('page')
     $widthClass.set('medium')
     expect($openSheet.get()).toBe('page')
+  })
+
+  it('keeps an open nav sheet when a coarse pointer unfolds to medium, and drops it when the rail docks', () => {
+    $touchPointer.set(true)
+    openShellSheet('nav')
+    $widthClass.set('medium')
+    expect($shellSheet.get()).toBe('nav')
+    expect($openSheet.get()).toBe('nav')
+
+    $widthClass.set('wide')
+    expect($shellSheet.get()).toBeNull()
+
+    $widthClass.set('compact')
+    $touchPointer.set(true)
+    openShellSheet('nav')
+    $widthClass.set('medium')
+    expect($shellSheet.get()).toBe('nav')
+
+    $touchPointer.set(false)
+    expect($shellSheet.get()).toBeNull()
+    expect($openSheet.get()).toBeNull()
   })
 
   it('toggles, and closes the tree overlay through its explicit close', () => {

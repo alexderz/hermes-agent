@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { createContext, type CSSProperties, type ReactNode, useContext, useEffect, useLayoutEffect, useRef } from 'react'
 
+import { usePortalTouchDrawer } from '@/app/redesign/portal-touch-drawer'
 import { useNativeWindowControlsReserve } from '@/app/shell/hooks/use-window-controls-overlay-width'
 import { $openSheet, toggleShellSheet } from '@/app/shell/shell-sheet'
 import { ShellSheetScrim } from '@/app/shell/shell-sheet-view'
@@ -145,13 +146,19 @@ function PortalOverlayChrome({
   const { t } = useI18n()
   const hasSidebar = useStore($pageHasSidebar)
   const openSheet = useStore($openSheet)
+  const touchDrawer = usePortalTouchDrawer()
   const targetSheet = hasSidebar ? 'page' : 'nav'
   const sheetOpen = openSheet === targetSheet
 
   return (
     <>
       <ShellSheetScrim />
-      <div className="pointer-events-auto absolute start-[var(--portal-space-tight)] top-[var(--portal-space-tight)] z-20 flex items-center sm:hidden [-webkit-app-region:no-drag] rtl:start-[max(var(--portal-space-tight),var(--window-controls-right,0px))]">
+      <div
+        className={cn(
+          'pointer-events-auto absolute start-[var(--portal-space-tight)] top-[var(--portal-space-tight)] z-20 flex items-center [-webkit-app-region:no-drag] rtl:start-[max(var(--portal-space-tight),var(--window-controls-right,0px))]',
+          !touchDrawer && 'sm:hidden'
+        )}
+      >
         <Button
           aria-expanded={sheetOpen}
           aria-label={sheetOpen ? t.titlebar.hideSidebar : t.titlebar.showSidebar}

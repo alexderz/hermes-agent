@@ -1,17 +1,17 @@
-import { useStore } from '@nanostores/react'
 import { useCallback } from 'react'
 
-import { $widthClass } from '@/app/redesign/breakpoints'
+import { usePortalTouchDrawer } from '@/app/redesign/portal-touch-drawer'
 import { $mobileSidebarUsageTarget } from '@/store/portal-mobile-usage'
 
-/** Slot under the Chats header. Mounted only on compact so desktop never registers a portal target. */
+/** Slot under the Chats header. Mounted only while the phone drawer is the layout, so a fine-pointer
+ *  desktop never registers a portal target. */
 export function PortalSidebarMobileUsage() {
-  const compact = useStore($widthClass) === 'compact'
+  const touchDrawer = usePortalTouchDrawer()
   const setTarget = useCallback((node: HTMLDivElement | null) => {
     $mobileSidebarUsageTarget.set(node)
   }, [])
 
-  if (!compact) {
+  if (!touchDrawer) {
     return null
   }
 

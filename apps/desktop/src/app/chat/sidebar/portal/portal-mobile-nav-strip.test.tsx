@@ -8,16 +8,18 @@ import { closeOpenSheet } from '@/app/shell/shell-sheet'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
 import { registry } from '@/contrib/registry'
 import { en } from '@/i18n/en'
+import { $touchPointer } from '@/lib/touch-interaction'
 import { stubMenuDomApis } from '@/test/jsdom'
 
 import { PortalSidebarHead, usePortalSidebarSearch } from './portal-sidebar-head'
 
 stubMenuDomApis()
 
-function SearchHost({ width = 'compact' as 'compact' | 'wide' }) {
+function SearchHost({ width = 'compact' as 'compact' | 'medium' | 'wide', touch = false }) {
   const search = usePortalSidebarSearch(() => undefined)
 
   $widthClass.set(width)
+  $touchPointer.set(touch)
 
   return (
     <MemoryRouter>
@@ -31,6 +33,7 @@ function SearchHost({ width = 'compact' as 'compact' | 'wide' }) {
 afterEach(() => {
   cleanup()
   $widthClass.set('wide')
+  $touchPointer.set(false)
   closeOpenSheet()
 })
 
@@ -82,6 +85,20 @@ describe('compact phone Chats nav strip', () => {
     const view = render(<SearchHost width="wide" />)
 
     expect(view.container.querySelector('.portal-sidebar-wordmark')?.textContent).toBe(en.simplifiedAgents.chats)
+    expect(screen.queryByRole('button', { name: 'More navigation' })).toBeNull()
+  })
+
+  it('uses the phone strip on an unfolded coarse pointer and the wordmark on a fine-pointer tablet', () => {
+    const unfolded = render(<SearchHost touch width="medium" />)
+
+    expect(screen.getByRole('button', { name: en.simplifiedAgents.chats })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'More navigation' })).toBeTruthy()
+    expect(unfolded.container.querySelector('.portal-sidebar-wordmark')).toBeNull()
+
+    cleanup()
+    const tablet = render(<SearchHost width="medium" />)
+
+    expect(tablet.container.querySelector('.portal-sidebar-wordmark')?.textContent).toBe(en.simplifiedAgents.chats)
     expect(screen.queryByRole('button', { name: 'More navigation' })).toBeNull()
   })
 })

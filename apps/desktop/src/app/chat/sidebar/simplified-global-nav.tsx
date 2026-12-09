@@ -59,6 +59,7 @@ import { $pageHasSidebar, togglePageSidebar } from '../../overlays/page-sidebar'
 import { preloadRailPage } from '../../page-views'
 import { $widthClass } from '../../redesign/breakpoints'
 import { PortalSettingsMenu } from '../../redesign/portal-settings-menu'
+import { $portalTouchDrawer } from '../../redesign/portal-touch-drawer'
 import { PortalUpdateRow } from '../../redesign/portal-update-row'
 import {
   appViewForPath,
@@ -384,14 +385,15 @@ export function compactNavHost(
 /** Manages global nav sidebar width CSS var sync, `[` keyboard toggle, edge drag-resize/collapse and
  *  the splitter's keyboard/resize contract (HADESK-326). */
 function useGlobalNavResize() {
-  const widthClass = useStore($widthClass)
-  const compact = widthClass === 'compact'
+  // Folded phones and unfolded coarse-pointer browser hosts share the icon rail. A fine-pointer
+  // window at the same width keeps the stored 200px sidebar (portal-touch-drawer.ts).
+  const touchDrawer = useStore($portalTouchDrawer)
   const storedCollapsed = useStore($globalNavCollapsed)
-  const collapsed = compact || storedCollapsed
+  const collapsed = touchDrawer || storedCollapsed
   const dragWidth = useStore($globalNavDragWidth)
   const storedEffectiveWidth = useStore($globalNavEffectiveWidth)
   const connection = useStore($connection)
-  const effectiveWidth = compact ? compactGlobalNavWidth(compactNavHost(connection)) : storedEffectiveWidth
+  const effectiveWidth = touchDrawer ? compactGlobalNavWidth(compactNavHost(connection)) : storedEffectiveWidth
   const progress = globalNavProgress(effectiveWidth)
   const [dragging, setDragging] = useState(false)
   const [direction, setDirection] = useState<NavDirection>('expanding')
@@ -532,7 +534,7 @@ function useGlobalNavResize() {
   const toggleNav = useCallback(() => {
     // Compact lays the rail out at its icon width; there is no remembered width to open here, and
     // toggling would only rewrite the stored preference a wide window should keep.
-    if (compact) {
+    if (touchDrawer) {
       return
     }
 
@@ -541,7 +543,7 @@ function useGlobalNavResize() {
     } else {
       startSnap(true, GLOBAL_NAV_COLLAPSED_WIDTH)
     }
-  }, [compact, startSnap])
+  }, [touchDrawer, startSnap])
 
   useEffect(() => {
     return () => {
@@ -559,7 +561,7 @@ function useGlobalNavResize() {
     root.dataset.globalNavCollapsed = collapsed ? 'true' : 'false'
     // Compact macOS Electron keeps an 80px traffic-light column. Browser phones and hosts without
     // that inset hide the rail on the Chats sheet (portal-shell.css).
-    if (compact && effectiveWidth >= GLOBAL_NAV_COLLAPSED_WIDTH) {
+    if (touchDrawer && effectiveWidth >= GLOBAL_NAV_COLLAPSED_WIDTH) {
       root.dataset.compactRailLights = 'true'
     } else {
       delete root.dataset.compactRailLights
@@ -570,7 +572,7 @@ function useGlobalNavResize() {
       delete root.dataset.globalNavCollapsed
       delete root.dataset.compactRailLights
     }
-  }, [collapsed, compact, effectiveWidth])
+  }, [collapsed, touchDrawer, effectiveWidth])
 
   // `[` toggles the global nav sidebar between collapsed (80px) and remembered expanded width (§4).
   // Capture phase runs ahead of chat type-to-focus in use-keybinds.ts so `[` works on Chat too.
@@ -609,7 +611,7 @@ function useGlobalNavResize() {
   }, [toggleNav])
 
   const onResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || compact) {
+    if (event.button !== 0 || touchDrawer) {
       return
     }
 
@@ -845,7 +847,7 @@ function useGlobalNavResize() {
     ariaValueText,
     collapsed: progress === 0,
     collapsingPreview,
-    compact,
+    compact: touchDrawer,
     direction,
     dragging,
     effectiveWidth,

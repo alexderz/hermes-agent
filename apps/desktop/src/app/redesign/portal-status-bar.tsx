@@ -53,6 +53,7 @@ import {
 } from '@/store/statusbar-prefs'
 
 import { usePortalStatusBarCopy } from './portal-status-bar-copy'
+import { $portalTouchDrawer } from './portal-touch-drawer'
 
 /** The classic statusbar's live readouts that belong on the redesign's bar, in bar order:
  *  workspace first, then turn/cache/usage/resource readouts, then approval mode. */
@@ -80,9 +81,8 @@ const CARRIED_BY_CHROME = new Set(['command-center', 'gateway-health', 'terminal
 /** The frame makes room for the open bar off this attribute (portal-status-bar.css). */
 const OPEN_ATTRIBUTE = 'data-portal-status-bar'
 
-/** Must match the phone and short-window queries in portal-status-bar.css. A phone is not a short
- *  desktop window: the phone keeps a contributed plugin chip, the short window takes the bar off. */
-const PHONE_QUERY = '(max-width: 639.98px)'
+/** Must match the short-window query in portal-status-bar.css. The phone drawer is not this query:
+ *  folded and unfolded coarse-pointer hosts share `$portalTouchDrawer` (portal-touch-drawer.ts). */
 const SHORT_QUERY = '(max-height: 30rem)'
 
 function useMediaQuery(query: string): boolean {
@@ -127,8 +127,8 @@ function usePortalSheetOpen(): boolean {
   return storeSheet != null || attr
 }
 
-function useCompactPhone(): boolean {
-  return useMediaQuery(PHONE_QUERY)
+function useTouchDrawer(): boolean {
+  return useStore($portalTouchDrawer)
 }
 
 function useSessionsSheetOpen(): boolean {
@@ -151,13 +151,13 @@ function useSessionsSheetOpen(): boolean {
 
 /** The phone Chats sheet's usage slot, only while that sheet is the one on screen. */
 function useSidebarUsageSlot(): HTMLElement | null {
-  const compact = useCompactPhone()
+  const touchDrawer = useTouchDrawer()
   const target = useStore($mobileSidebarUsageTarget)
   const sessions = useSessionsSheetOpen()
   const advanced = useStore($showsAdvancedChrome)
   const open = useStore($portalStatusBarOpen)
 
-  return compact && sessions && advanced && open ? target : null
+  return touchDrawer && sessions && advanced && open ? target : null
 }
 
 /** The bar is off the floor: a short window, a raised keyboard, or a drawer over the phone. A phone
@@ -169,9 +169,9 @@ function useStatusBarObscured(): boolean {
   const short = useStore($browserShortViewport)
   const keyboard = useStore($virtualKeyboardOpen)
   const openSheet = usePortalSheetOpen()
-  const compact = useCompactPhone()
+  const touchDrawer = useTouchDrawer()
 
-  return shortWindow || short || keyboard || (compact && openSheet)
+  return shortWindow || short || keyboard || (touchDrawer && openSheet)
 }
 
 /** The classic approval pill fetches its mode from the statusbar surface, which the redesign only
@@ -283,17 +283,17 @@ export function PortalStatusBar({ children }: { children?: ReactNode }) {
   const portal = useStore($portalShell)
   const advanced = useStore($showsAdvancedChrome)
   const open = useStore($portalStatusBarOpen)
-  const compact = useCompactPhone()
+  const touchDrawer = useTouchDrawer()
   const shown = portal && advanced
   const effectiveOpen = shown && open
   // Desktop claims the floor whenever the preference is open. A phone never does: the meter lives
   // in the Chats sidebar, and a closed sidebar leaves the chat floor at the frame's own 6px gap.
-  const claimInset = effectiveOpen && !compact
+  const claimInset = effectiveOpen && !touchDrawer
   const copy = usePortalStatusBarCopy()
   const label = open ? copy.collapse : copy.open
 
   // On a phone the approval pill lives in the popover, not on the bar, so keep reading its mode.
-  useCollapsedApprovalModeSync(portal, effectiveOpen && !compact)
+  useCollapsedApprovalModeSync(portal, effectiveOpen && !touchDrawer)
 
   // Before paint: the frame's floor gap is this attribute. A passive effect would leave one frame
   // where the composer, and a page overlay, sit under the strip.
@@ -309,7 +309,7 @@ export function PortalStatusBar({ children }: { children?: ReactNode }) {
     return null
   }
 
-  if (compact) {
+  if (touchDrawer) {
     return (
       <div data-slot="portal-status-bar-source" hidden>
         <CompactPluginCount.Provider value={() => undefined}>{children}</CompactPluginCount.Provider>
@@ -414,7 +414,7 @@ export function PortalStatusBarItems(props: { contributed: ReadonlySet<string>; 
   const order = useStore($statusbarOrder)
   const inFrameMenu = useContext(PortalStatusBarMenuContext)
   const reportPlugins = useContext(CompactPluginCount)
-  const compact = useCompactPhone()
+  const touchDrawer = useTouchDrawer()
   const copy = usePortalStatusBarCopy()
   // Escape during a move cancels the move and nothing under it (lib/escape-layers.ts).
   const releaseEscape = useRef<(() => void) | null>(null)
@@ -440,14 +440,14 @@ export function PortalStatusBarItems(props: { contributed: ReadonlySet<string>; 
   const usageSlot = useSidebarUsageSlot()
 
   useLayoutEffect(() => {
-    reportPlugins(compact ? plugins.length : 0)
+    reportPlugins(touchDrawer ? plugins.length : 0)
 
     return () => reportPlugins(0)
-  }, [compact, plugins.length, reportPlugins])
+  }, [touchDrawer, plugins.length, reportPlugins])
 
   // A phone has no floor bar. Contributed chips portal into the open Chats sidebar; otherwise they
   // stay in the System popover. The chip is a button, not a drag handle.
-  if (compact) {
+  if (touchDrawer) {
     if (!usageSlot || plugins.length === 0) {
       return null
     }
@@ -594,7 +594,7 @@ export function PortalSystemStatus(props: { contributed: ReadonlySet<string>; it
   const open = useStore($portalStatusBarOpen)
   const hiddenIds = useStore($statusbarHiddenIds)
   const order = useStore($statusbarOrder)
-  const compact = useCompactPhone()
+  const touchDrawer = useTouchDrawer()
   const obscured = useStatusBarObscured()
   const usageSlot = useSidebarUsageSlot()
   const plugins = compactPluginChips(props.items, props.contributed, hiddenIds, order)
@@ -606,7 +606,7 @@ export function PortalSystemStatus(props: { contributed: ReadonlySet<string>; it
         items={systemStatusItems(
           props.items,
           props.contributed,
-          !compact && advanced && open && !obscured,
+          !touchDrawer && advanced && open && !obscured,
           shownInSidebar ? new Set(plugins.map(item => item.id)) : undefined
         )}
         sidebar

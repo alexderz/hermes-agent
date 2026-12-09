@@ -25,6 +25,9 @@ import { tabMetaContent } from '@/components/ui/tab-dropdown'
 import { useI18n } from '@/i18n'
 import { ChevronDown } from '@/lib/icons'
 import { cn } from '@/lib/utils'
+
+import { usePortalTouchDrawer } from './portal-touch-drawer'
+
 // The redesign's one page header (DESIGN.md › Page header): every routed page with a title and/or
 // tabs renders it, so the H1, its description, the actions and the tab bar sit at the same place on
 // every page. Geometry is token-driven (tokens/space.css `--portal-page-*`); the page's own column
@@ -111,8 +114,10 @@ interface PageStickyBarProps extends Omit<ComponentProps<'div'>, 'title'> {
 
 let pageNavToggleMounts = 0
 
-/** True while the workspace page's PageStickyBar already supplies the compact page nav toggle.
- *  Only bars inside the workspace pane count: a route tile stays mounted while hidden behind it. */
+/** True while a workspace PageStickyBar is showing the phone-drawer nav toggle.
+ *  Only bars inside the workspace pane count, and only while that toggle is on screen: a
+ *  `sm:hidden` button must not suppress `PortalCompactPageNavToggle`, and a visible one must,
+ *  so a page never has zero toggles or two. A route tile stays mounted while hidden behind it. */
 export const $pageHasNavToggle = atom(false)
 
 /**
@@ -133,10 +138,13 @@ export function PageStickyBar({
 }: PageStickyBarProps) {
   const { t } = useI18n()
   const navOpen = useStore($openSheet) === 'nav'
+  const touchDrawer = usePortalTouchDrawer()
   const workspaceHosted = useContext(WorkspacePageHeaderHostContext)
 
   useLayoutEffect(() => {
-    if (!workspaceHosted) {
+    // The button stays mounted (sm:hidden) when the rail is docked. Claim the fallback toggle
+    // only while this one is actually on screen, or an unfolded page is left with neither.
+    if (!workspaceHosted || !touchDrawer) {
       return
     }
 
@@ -147,7 +155,7 @@ export function PageStickyBar({
       pageNavToggleMounts = Math.max(0, pageNavToggleMounts - 1)
       $pageHasNavToggle.set(pageNavToggleMounts > 0)
     }
-  }, [workspaceHosted])
+  }, [touchDrawer, workspaceHosted])
 
   return (
     <div
@@ -162,7 +170,7 @@ export function PageStickyBar({
         <Button
           aria-expanded={navOpen}
           aria-label={navOpen ? t.titlebar.hideSidebar : t.titlebar.showSidebar}
-          className="portal-chrome-button shrink-0 sm:hidden"
+          className={cn('portal-chrome-button shrink-0', !touchDrawer && 'sm:hidden')}
           data-slot="page-nav-toggle"
           onClick={() => toggleShellSheet('nav')}
           size="icon-titlebar"

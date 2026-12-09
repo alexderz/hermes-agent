@@ -1,8 +1,10 @@
 import { atom, computed } from 'nanostores'
 
 import { $widthClass } from '@/app/redesign/breakpoints'
+import { portalTouchDrawer } from '@/app/redesign/portal-touch-drawer'
 import { togglePaneReveal } from '@/components/pane-shell'
 import { $narrowOverlayPaneIds } from '@/components/pane-shell/narrow-overlay-state'
+import { $touchPointer } from '@/lib/touch-interaction'
 import { $portalShell } from '@/store/shell-variant'
 
 // Keep this sheet module independent of `@/store/layout` (which pulls profile/session stores)
@@ -62,11 +64,13 @@ export function closeOpenSheet(): void {
   }
 }
 
-// Crossing to wide docks the panel again, leaving compact docks the rail the 'nav' sheet lifted (a
-// phone rotated to landscape), and a shell flip leaves no redesign sheet behind.
+// Crossing to wide docks every sheet. The rail is docked only when the phone drawer is off
+// (fine-pointer desktop at 640+, or wide): that closes a 'nav' sheet the undocked rail was lifted
+// into. Unfolded touch (medium + coarse pointer) does not dock the rail, so unfolding or rotating
+// must leave that sheet open. A shell flip leaves no redesign sheet behind.
 const dropWhenDocked = () => {
   const width = $widthClass.get()
-  const railDocked = width !== 'compact' && $shellSheet.get() === 'nav'
+  const railDocked = !portalTouchDrawer(width, $touchPointer.get()) && $shellSheet.get() === 'nav'
 
   if (!$portalShell.get() || width === 'wide' || railDocked) {
     $shellSheet.set(null)
@@ -75,6 +79,7 @@ const dropWhenDocked = () => {
 
 $widthClass.listen(dropWhenDocked)
 $portalShell.listen(dropWhenDocked)
+$touchPointer.listen(dropWhenDocked)
 
 /** Mirrors the open sheet onto `<html data-portal-sheet>` so CSS can lift the rail into a compact
  *  sheet and stand the band's clusters down under the scrim. Called once at boot. */
