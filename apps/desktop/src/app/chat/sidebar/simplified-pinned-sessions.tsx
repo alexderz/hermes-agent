@@ -1,7 +1,6 @@
 import { useStore } from '@nanostores/react'
 import type { ComponentProps } from 'react'
 
-import { FadeScroll } from '@/components/ui/fade-scroll'
 import { useI18n } from '@/i18n'
 import { $portalPinnedSectionOpen } from '@/store/agent-sidebar-preferences'
 import { recordIaAction } from '@/store/ia-metrics'
@@ -32,9 +31,9 @@ export function SimplifiedPinnedSessions(props: ComponentProps<typeof Simplified
         open={pinsOpen}
       />
       {pinsOpen && (
-        <FadeScroll className="portal-section-scroll" maxHeight="none">
+        <div className="portal-section-scroll">
           <SimplifiedSessionList {...props} showAgent />
-        </FadeScroll>
+        </div>
       )}
     </section>
   )

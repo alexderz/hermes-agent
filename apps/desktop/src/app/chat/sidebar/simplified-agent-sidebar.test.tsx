@@ -382,30 +382,29 @@ describe('Portal sidebar', () => {
   it('gives session search New chat’s own row, so nothing under it moves when the field comes out', () => {
     const { container } = mount()
     const content = container.querySelector('.portal-sidebar-content')!
-    // The slot the header hands down: New chat's row, or the search field standing in its place.
-    const leadSlot = () =>
-      [...content.children].findIndex(child =>
-        child.matches('[data-slot="new-session-split"], .portal-sidebar-search-row')
-      )
+    const scroll = container.querySelector('[data-sidebar-scroll-root]')!
+    const newChat = () => container.querySelector('[data-slot="new-session-split"]')
+    const searchRow = () => container.querySelector('.portal-sidebar-search-row')
 
-    const slot = leadSlot()
-    expect(slot).toBeGreaterThan(0)
-    expect(container.querySelector('[data-slot="new-session-split"]')).toBeTruthy()
-    expect(container.querySelector('.portal-sidebar-search-row')).toBeNull()
+    expect(newChat()).toBeTruthy()
+    expect(scroll.contains(newChat())).toBe(true)
+    expect(searchRow()).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Search sessions' }))
 
-    // One row, not two: the field took New chat's place instead of sitting under it.
+    // One row, not two: the field takes New chat's place in the fixed header band. It does not
+    // join the scrolling column, so Pinned and Agents do not gain a row under the header.
     expect(screen.getByRole('textbox', { name: 'Search sessions' })).toBeTruthy()
-    expect(container.querySelector('[data-slot="new-session-split"]')).toBeNull()
-    expect(container.querySelector('.portal-sidebar-search-row')).toBeTruthy()
-    expect(leadSlot()).toBe(slot)
+    expect(newChat()).toBeNull()
+    expect(searchRow()).toBeTruthy()
+    expect(content.contains(searchRow())).toBe(true)
+    expect(scroll.contains(searchRow()!)).toBe(false)
 
     fireEvent.keyDown(screen.getByRole('textbox', { name: 'Search sessions' }), { key: 'Escape' })
     expect(screen.queryByRole('textbox', { name: 'Search sessions' })).toBeNull()
-    expect(container.querySelector('[data-slot="new-session-split"]')).toBeTruthy()
-    expect(container.querySelector('.portal-sidebar-search-row')).toBeNull()
-    expect(leadSlot()).toBe(slot)
+    expect(newChat()).toBeTruthy()
+    expect(scroll.contains(newChat())).toBe(true)
+    expect(searchRow()).toBeNull()
   })
 
   it('highlights the focused chat owner without switching the ambient agent', () => {
@@ -1762,51 +1761,68 @@ describe('Portal sidebar', () => {
     ['below', 350, 324],
     ['above', 20, 80],
     ['visible', 180, 200]
-  ])(
-    'reveals a searched pinned chat %s the Agents viewport without moving other scroll regions',
-    (_position, rowTop, expected) => {
-      vi.spyOn(apiClient, 'hermesApi').mockResolvedValue({ results: [] })
-      mount()
-      // A search is where a pinned chat is also listed under its agent, so a reveal has a row.
-      searchFor('Pinned plan')
+  ])('reveals a searched pinned chat %s the unified sidebar scrollport', (_position, rowTop, expected) => {
+    vi.spyOn(apiClient, 'hermesApi').mockResolvedValue({ results: [] })
+    mount()
+    // A search is where a pinned chat is also listed under its agent, so a reveal has a row.
+    searchFor('Pinned plan')
 
-      const agents = screen.getByRole('region', { name: 'Agents' })
-      const pins = screen.getByRole('region', { name: 'Pinned' })
-      const scroller = agents.querySelector<HTMLElement>('.scroll-fade-y')!
-      const pinScroller = pins.querySelector<HTMLElement>('.scroll-fade-y')!
-      const pin = within(pins).getByText('Pinned plan').closest('button')!
-      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 })
-      scroller.scrollTop = 200
-      pinScroller.scrollTop = 33
-      const nativeRect = HTMLElement.prototype.getBoundingClientRect
-      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-        if (this === scroller) {
-          return { top: 100, bottom: 300 } as DOMRect
-        }
+    const root = window.document.querySelector<HTMLElement>('[data-sidebar-scroll-root]')!
+    const agents = screen.getByRole('region', { name: 'Agents' })
+    const pins = screen.getByRole('region', { name: 'Pinned' })
+    const pin = within(pins).getByText('Pinned plan').closest('button')!
+    Object.defineProperty(root, 'clientHeight', { configurable: true, value: 200 })
+    Object.defineProperty(root, 'scrollHeight', { configurable: true, value: 4000 })
+    root.scrollTop = 200
+    const nativeRect = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === root) {
+        return { top: 100, bottom: 300 } as DOMRect
+      }
 
-        if (agents.contains(this) && this.dataset.sessionKey && this.textContent?.includes('Pinned plan')) {
-          return { top: rowTop, bottom: rowTop + 34 } as DOMRect
-        }
+      if (agents.contains(this) && this.dataset.sessionKey && this.textContent?.includes('Pinned plan')) {
+        return { top: rowTop, bottom: rowTop + 34 } as DOMRect
+      }
 
-        return nativeRect.call(this)
-      })
+      return nativeRect.call(this)
+    })
 
-      pin.focus()
-      fireEvent.click(pin)
-      expect(scroller.scrollTop).toBe(expected)
-      expect(pinScroller.scrollTop).toBe(33)
-      expect(window.document.activeElement).toBe(pin)
+    pin.focus()
+    fireEvent.click(pin)
+    expect(root.scrollTop).toBe(expected)
+    expect(window.document.activeElement).toBe(pin)
 
-      // Background list refreshes must not repeat a completed reveal.
-      scroller.scrollTop = 200
-      act(() => $sessions.set([...$sessions.get()]))
-      expect(scroller.scrollTop).toBe(200)
+    // Background list refreshes must not repeat a completed reveal.
+    root.scrollTop = 200
+    act(() => $sessions.set([...$sessions.get()]))
+    expect(root.scrollTop).toBe(200)
 
-      // Explicitly clicking the same pin again is a new reveal request.
-      fireEvent.click(pin)
-      expect(scroller.scrollTop).toBe(expected)
-    }
-  )
+    // Explicitly clicking the same pin again is a new reveal request.
+    fireEvent.click(pin)
+    expect(root.scrollTop).toBe(expected)
+  })
+
+  it('scrolls New chat, Pinned, Agents and sessions in one container under the header', () => {
+    mount()
+
+    const roots = window.document.querySelectorAll<HTMLElement>('[data-sidebar-scroll-root]')
+    expect(roots).toHaveLength(1)
+    const root = roots[0]!
+    const head = window.document.querySelector('.portal-sidebar-head')
+    const newChat = screen.getByRole('button', { name: 'New session' })
+    const pins = screen.getByRole('region', { name: 'Pinned' })
+    const agents = screen.getByRole('region', { name: 'Agents' })
+
+    expect(head && root.contains(head)).toBe(false)
+    expect(root.contains(newChat)).toBe(true)
+    expect(root.contains(pins)).toBe(true)
+    expect(root.contains(agents)).toBe(true)
+    expect(root.contains(screen.getByText('Pinned plan'))).toBe(true)
+    expect(root.contains(screen.getByText('Regular chat'))).toBe(true)
+    expect(pins.querySelector('.overflow-y-auto, .scroll-fade-y')).toBeNull()
+    expect(agents.querySelector('.overflow-y-auto, .scroll-fade-y')).toBeNull()
+    expect(root.querySelector('[data-sidebar-scroll-root]')).toBeNull()
+  })
 
   it('marks only chats with live status, so settled rows carry no dot', () => {
     $sessions.set([

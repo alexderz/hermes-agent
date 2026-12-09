@@ -14,6 +14,14 @@ const revealsHandled = new WeakSet<object>()
 const ROW_ESTIMATE_PX = 40
 
 export function scrollParent(node: HTMLElement | null): HTMLElement | null {
+  // Portal lists share one scrollport. Prefer it so a leftover inner overflow cannot steal the
+  // window or its scrollMargin from the column the user actually scrolls.
+  const marked = node?.closest<HTMLElement>('[data-sidebar-scroll-root]')
+
+  if (marked) {
+    return marked
+  }
+
   for (let el = node?.parentElement ?? null; el; el = el.parentElement) {
     const { overflowY } = getComputedStyle(el)
 

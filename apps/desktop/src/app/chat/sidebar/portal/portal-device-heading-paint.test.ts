@@ -73,7 +73,7 @@ function openHeadState(selector: string): string {
 }
 
 describe('HADESK-591 device heading paint across fold and unfold', () => {
-  it('paints the open heading’s opaque sticky surface as image layers, never as background-color', () => {
+  it('paints the open heading as image layers, never as background-color, and lets it scroll away', () => {
     const background = declaration(ruleBody(OPEN), 'background')
 
     expect(background).toBeDefined()
@@ -82,15 +82,16 @@ describe('HADESK-591 device heading paint across fold and unfold', () => {
     // Every layer of the shorthand is an image: a bare colour as the last layer would become the
     // heading's background-color, which the hover transition then eases into the folded state.
     expect(stack.every(layer => /^(linear-gradient\(|var\(--artwork-panel-noise\))/.test(layer))).toBe(true)
-    // The sticky heading still covers what scrolls beneath it: the flattened sidebar surface, the
-    // card's fill and the panel noise, with the state wash on top.
+    // The heading no longer sticks. The image stack stays so a fold or unfold still does not ease
+    // background-color through an opaque fill (HADESK-591).
     expect(stack).toEqual([
       'linear-gradient(var(--portal-machine-head-state), var(--portal-machine-head-state))',
       'linear-gradient(var(--portal-sidebar-machine-fill), var(--portal-sidebar-machine-fill))',
       'var(--artwork-panel-noise)',
       'linear-gradient(var(--portal-sidebar-background), var(--portal-sidebar-background))'
     ])
-    expect(declaration(ruleBody(OPEN), 'position')).toBe('sticky')
+    expect(declaration(ruleBody(OPEN), 'position')).toBe('static')
+    expect(declaration(ruleBody(OPEN), 'position')).not.toBe('sticky')
   })
 
   it('gives the open heading the same background-color a folded heading has in every state', () => {

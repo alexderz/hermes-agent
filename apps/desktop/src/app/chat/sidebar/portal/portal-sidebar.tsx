@@ -583,11 +583,21 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
       return
     }
 
-    const findAgentsScroll = () =>
-      sectionsEl.querySelector<HTMLElement>('[data-slot="agent-section"] .portal-section-scroll')
+    // Water-fill reads the one sidebar scrollport, not a nested Agents box. Measuring the inner
+    // list's content height would grow the cap, grow the list, and grow the cap again.
+    const scrollRoot = () => sectionsEl.closest<HTMLElement>('[data-sidebar-scroll-root]')
 
     const update = () => {
-      const agentsScroll = findAgentsScroll()
+      const root = scrollRoot()
+      const viewport = root ? Math.round(root.clientHeight) : 0
+      const agentBody = sectionsEl.querySelector<HTMLElement>('[data-slot="agent-section"] .portal-section-body')
+      const aboveAgents =
+        root && agentBody
+          ? Math.max(
+              0,
+              Math.round(agentBody.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop)
+            )
+          : 0
       let screenPx = 0
 
       for (const screen of sectionsEl.querySelectorAll<HTMLElement>(
@@ -597,9 +607,9 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
       }
 
       const next = {
-        agentsViewportHeight: agentsScroll ? Math.round(agentsScroll.clientHeight) : 0,
+        agentsViewportHeight: Math.max(0, viewport - aboveAgents),
         screenChromePx: screenPx,
-        sectionsHeight: Math.round(sectionsEl.clientHeight)
+        sectionsHeight: viewport
       }
       setLayoutMetrics(prev =>
         Math.abs(prev.sectionsHeight - next.sectionsHeight) >= 8 ||
@@ -613,10 +623,10 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
     update()
     const observer = new ResizeObserver(update)
     observer.observe(sectionsEl)
-    const agentsScroll = findAgentsScroll()
+    const root = scrollRoot()
 
-    if (agentsScroll) {
-      observer.observe(agentsScroll)
+    if (root) {
+      observer.observe(root)
     }
 
     return () => observer.disconnect()
@@ -896,45 +906,46 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
     <Sidebar className="portal-sidebar" collapsible="none" data-tour="sessions-sidebar">
       <SidebarContent className="portal-sidebar-content">
         <PortalSidebarHead search={searchBox} />
-        <PortalSidebarMobileUsage />
-        {/* One slot under the header: New chat's row, or the search field in its place while it is
-            out — never both, so the sections below keep their place when search opens (HADESK-53).
-            SimplifiedNewSession stays mounted (`hidden`) so its `session.new` agent claim survives
-            while search is open (HADESK-78). */}
+        {/* Search and the active filter stay with the header so they remain one tap away while the
+            column below scrolls. New chat is hidden, not unmounted, while search owns that slot
+            (HADESK-53, HADESK-78). */}
         {searchBox.open && (
           <PortalSidebarSearchField onChange={setQuery} pending={search.pending} query={query} search={searchBox} />
         )}
-        <SimplifiedNewSession
-          hidden={searchBox.open}
-          onFallback={() => {
-            $newChatProfile.set(null)
-            props.onNavigate({
-              id: 'new-session',
-              label: t.sidebar.nav['new-session'],
-              action: 'new-session',
-              icon: () => null,
-              keybindActionId: 'session.new'
-            })
-          }}
-          onSplit={props.onNewSessionSplit}
-          sessions={all}
-        />
-        <SidebarStorageCorruptNotice />
         <PortalActiveFilterBar />
-        {search.failed && (
-          <p className="text-[length:var(--portal-type-meta-size)] text-destructive" role="alert">
-            {t.errors.genericFailure}
-          </p>
-        )}
-        {botModeLoaded ? <BotModeGroupChats query={query}>{sections}</BotModeGroupChats> : sections()}
-        <PortalSidebarListStates
-          empty={!searching && settled}
-          error={Boolean(error)}
-          filtering={filtering}
-          onRetry={() => void props.onRetrySessions()}
-          pendingSearch={searching && search.pending}
-          showSkeletons={loading && rows.length === 0 && (showArchived || all.length === 0)}
-        />
+        <div className="portal-sidebar-scroll scrollbar-fade" data-sidebar-scroll-root="">
+          <PortalSidebarMobileUsage />
+          <SimplifiedNewSession
+            hidden={searchBox.open}
+            onFallback={() => {
+              $newChatProfile.set(null)
+              props.onNavigate({
+                id: 'new-session',
+                label: t.sidebar.nav['new-session'],
+                action: 'new-session',
+                icon: () => null,
+                keybindActionId: 'session.new'
+              })
+            }}
+            onSplit={props.onNewSessionSplit}
+            sessions={all}
+          />
+          <SidebarStorageCorruptNotice />
+          {search.failed && (
+            <p className="text-[length:var(--portal-type-meta-size)] text-destructive" role="alert">
+              {t.errors.genericFailure}
+            </p>
+          )}
+          {botModeLoaded ? <BotModeGroupChats query={query}>{sections}</BotModeGroupChats> : sections()}
+          <PortalSidebarListStates
+            empty={!searching && settled}
+            error={Boolean(error)}
+            filtering={filtering}
+            onRetry={() => void props.onRetrySessions()}
+            pendingSearch={searching && search.pending}
+            showSkeletons={loading && rows.length === 0 && (showArchived || all.length === 0)}
+          />
+        </div>
       </SidebarContent>
       <ProjectDialog />
       <PortalCreateProjectDialog />

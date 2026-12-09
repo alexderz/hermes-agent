@@ -33,8 +33,8 @@ const SAFETY_BUFFER_PX = 8
 export interface AgentChatBudgetInput {
   /** Measured height of the sidebar's scrollable sections container (px). 0 falls back to AGENT_CHAT_CAP. */
   availableHeight: number
-  /** Direct measured height of the Agents scroll viewport (`.portal-section-scroll`), when mounted.
-   *  When > 0, replaces Pinned/Group-chat chrome estimation with the exact live viewport height. */
+  /** Visible room for the agent list inside the unified sidebar scrollport (scrollport height minus
+   *  chrome above the agent body). When > 0, replaces Pinned/Group-chat chrome estimation. */
   agentsViewportHeight?: number
   /** Exact measured extra chrome inside open agents (e.g. visible Bot Screen thumbnails, px). */
   extraChromePx?: number

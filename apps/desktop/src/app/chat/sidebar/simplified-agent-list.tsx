@@ -105,13 +105,21 @@ function useOpenAgent(owner: string | null) {
   return { openAgent, pending }
 }
 
+function sidebarScrollRoot(node: HTMLElement | null): HTMLElement | null {
+  if (!node) {
+    return null
+  }
+
+  return node.closest<HTMLElement>('[data-sidebar-scroll-root]') ?? node
+}
+
 function useAgentScroll({ agents, allSessions, revealSession }: SimplifiedAgentListProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const initialScroll = useRef($sidebarAgentScroll.get())
   const restored = useRef(false)
 
   useLayoutEffect(() => {
-    const scroller = scrollRef.current
+    const scroller = sidebarScrollRoot(scrollRef.current)
 
     if (!scroller || restored.current) {
       return
@@ -123,15 +131,18 @@ function useAgentScroll({ agents, allSessions, revealSession }: SimplifiedAgentL
   }, [agents.agents.length, allSessions.length])
 
   useLayoutEffect(() => {
-    const scroller = scrollRef.current
+    const scroller = sidebarScrollRoot(scrollRef.current)
 
     if (!revealSession || !scroller) {
       return
     }
 
-    const row = [...scroller.querySelectorAll<HTMLElement>('[data-session-key]')].find(
+    const matches = [...scroller.querySelectorAll<HTMLElement>('[data-session-key]')].filter(
       element => element.dataset.sessionKey === revealSession.key
     )
+    // A pin is also listed under its agent while searching. Scroll to that copy: the pin row is
+    // already at the top of the column, and the old nested scroller only contained the agent copy.
+    const row = matches.find(element => element.closest('[data-slot="agent-section"]')) ?? matches[0]
 
     if (!row) {
       return
@@ -156,7 +167,7 @@ function useAgentScroll({ agents, allSessions, revealSession }: SimplifiedAgentL
   }, [revealSession])
 
   useLayoutEffect(() => {
-    const scroller = scrollRef.current
+    const scroller = sidebarScrollRoot(scrollRef.current)
 
     if (!scroller) {
       return

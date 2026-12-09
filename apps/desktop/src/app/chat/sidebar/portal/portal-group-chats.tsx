@@ -18,7 +18,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
-import { FadeScroll } from '@/components/ui/fade-scroll'
 import { RowButton } from '@/components/ui/row-button'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
@@ -291,7 +290,7 @@ export function PortalGroupChats({ matches }: { matches: GroupChatMatches }) {
         open={open}
       />
       {open && (
-        <FadeScroll className="portal-section-scroll" maxHeight="12rem">
+        <div className="portal-section-scroll">
           {visibleGatewayRooms.map(room => (
             <div className="portal-session-item" data-actions="" key={room.key}>
               <CanonicalGroupRow
@@ -321,7 +320,7 @@ export function PortalGroupChats({ matches }: { matches: GroupChatMatches }) {
               />
             )
           })}
-        </FadeScroll>
+        </div>
       )}
     </section>
   )

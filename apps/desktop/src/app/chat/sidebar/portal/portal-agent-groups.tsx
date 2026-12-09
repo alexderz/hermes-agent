@@ -4,7 +4,6 @@ import { type Dispatch, type DragEvent, type ReactNode, type RefObject, type Set
 import type { AgentSettingsOwner } from '@/app/agent-settings/data'
 import { SIDEBAR_PROFILE_GROUP_HEADER_AREA } from '@/app/routes'
 import { Button } from '@/components/ui/button'
-import { FadeScroll } from '@/components/ui/fade-scroll'
 import { Tip } from '@/components/ui/tooltip'
 import { useContributions } from '@/contrib'
 import type { SessionInfo } from '@/hermes'
@@ -668,7 +667,7 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
 
   return (
     <>
-      <FadeScroll className="portal-section-scroll" maxHeight="none" ref={props.scrollRef}>
+      <div className="portal-section-scroll" ref={props.scrollRef}>
         {[...groups].map(([machineKey, { connectionId, agents: group }]) => {
           // A machine with nothing to show keeps no orphan heading: every agent on it is hidden (or
           // the search/filter matched none), and Hidden agents below the list is the way back.
@@ -769,7 +768,7 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
             </div>
           )
         })}
-      </FadeScroll>
+      </div>
       {/* Attention is read only here, and only while some agent is hidden. */}
       {!query && hiddenAgents.length > 0 && (
         <PortalHiddenAgents

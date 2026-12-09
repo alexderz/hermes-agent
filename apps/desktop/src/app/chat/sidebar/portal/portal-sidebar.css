@@ -1,7 +1,7 @@
 /* Redesigned navigation sidebar (Figma 906:19684). Every class here exists only when the redesign
    renders it, so element selectors stay ungated; body-portalled surfaces gate on the root. */
 .portal-sidebar {
-  /* The list scrolls inside overflow:hidden panels, so focus rings sit inside each control. */
+  /* The column under the header scrolls as one piece, so focus rings sit inside each control. */
   --portal-focus-ring-offset: var(--portal-focus-ring-inset);
   /* LB-08: no text under 12px, and readable metadata in Mona Sans (the mono face is for raw data
      only). The sidebar's own caption roles keep their tracking but take the shared 12px meta step. */
@@ -24,18 +24,47 @@
 
 /* ── Content column ─────────────────────────────────────────────────────────────────────────── */
 
-/* The header, then New chat — or the search field in its place while it is out — then the sections,
-   16px apart (Centre 16292:15509). The column runs on the 20px gutter: New chat and row fills span
-   it, text sits 12px further in. */
-.portal-sidebar-content {
+/* Header stays put. Everything under it — usage, New chat, Pinned, Agents, sessions — shares one
+   scrollport (`.portal-sidebar-scroll`). The column itself does not scroll, or the header would
+   leave with the list. Specificity beats SidebarContent's `overflow-y-auto` utility. */
+.portal-sidebar .portal-sidebar-content {
+  display: flex;
   min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
   gap: var(--portal-sidebar-actions-gap);
   padding: 0 var(--portal-sidebar-gutter);
   overflow: hidden;
 }
 
+.portal-sidebar-scroll {
+  /* Machine cards bleed one machine-pad into the gutter. The scroller owns that bleed: overflow-y
+     auto forces overflow-x to clip, and a clip at the content box would shave the card's radius.
+     position: relative keeps the empty-Pinned drop shelf inside this column so it scrolls with
+     the list instead of pinning to the sidebar frame. */
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--portal-sidebar-scroll-gap, var(--portal-sidebar-actions-gap));
+  margin-inline: calc(-1 * var(--portal-sidebar-machine-pad));
+  padding-inline: var(--portal-sidebar-machine-pad);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.portal-sidebar-scroll > * {
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: none;
+}
+
 /* Blocks that are neither rows nor the New chat slab sit on the text inset. */
 .portal-sidebar-content > :is(.portal-sidebar-empty, p, [role='alert']),
+.portal-sidebar-scroll > :is(.portal-sidebar-empty, p, [role='alert']),
 .portal-sidebar [data-slot='pinned-empty'] {
   margin-inline: var(--portal-sidebar-bleed);
 }
@@ -150,8 +179,8 @@
 }
 .portal-sidebar-sections {
   display: flex;
-  flex: 1;
-  min-height: 12rem;
+  flex: 0 0 auto;
+  min-height: 0;
   flex-direction: column;
   gap: var(--portal-sidebar-section-gap);
 }
@@ -419,8 +448,8 @@
 }
 
 .portal-sidebar [data-slot='pinned-section'][data-open='true'] {
-  flex: 0 1 auto;
-  max-height: 45%;
+  flex: none;
+  max-height: none;
 }
 
 /* An empty Pinned (HADESK-132): the section stands down, but its drop target stays mounted — out of
@@ -428,7 +457,7 @@
    still be dropped onto Pinned (HADESK-58). The shelf keeps ONE block size whether or not its
    caption and hint are out: the caption rides over the 6rem floor and the hint flex-fills what is
    left, so the drop geometry a drag snapshots at lift never drifts under it. It rides a layer token
-   so it paints over the sticky machine headings (z-index: 1) it overlaps, and takes the sidebar's
+   so it paints over the machine cards it overlaps, and takes the sidebar's
    own opaque fill — the translucent panel background let the Agents text bleed through. */
 .portal-sidebar .portal-pinned-shelf {
   position: absolute;
@@ -453,8 +482,8 @@
 }
 
 .portal-sidebar [data-slot='agent-section'][data-open='true'] {
-  flex: 1 1 0%;
-  min-height: 6rem;
+  flex: none;
+  min-height: 0;
 }
 
 /* A chat held over Pinned (session-pin-drag.ts): the section wears the focus ring, inset so the
@@ -467,7 +496,7 @@
 
 .portal-section-body {
   display: flex;
-  flex: 1;
+  flex: none;
   min-height: 0;
   flex-direction: column;
 }
@@ -576,35 +605,14 @@ button.portal-section-title:hover {
   cursor: default;
 }
 
+/* Section bodies flow in the unified scrollport. No nested overflow, no max-height cap, no edge
+   mask — those were the inner scroll box that left only a slit of sessions. */
 .portal-sidebar .portal-section-scroll {
-  --scroll-fade-size: min(4rem, 25%);
-
+  flex: none;
   min-height: 0;
-  flex: 0 1 auto;
-}
-
-.portal-sidebar [data-slot='agent-section'] .portal-section-scroll {
-  flex: 1 1 auto;
-  /* An open machine's card is wider than the rows by its pad on each side: the scroller takes that
-     pad itself, so the card is neither clipped nor scrollable sideways. Hiding the scrollbar keeps
-     the card flush against both edges so the 12px top radius clips BOTH top corners cleanly while
-     scrolling without clipping a scrollbar thumb. */
-  margin-inline: calc(-1 * var(--portal-sidebar-machine-pad));
-  padding-inline: var(--portal-sidebar-machine-pad);
-  padding-bottom: 1.25rem;
-  border-radius: var(--portal-sidebar-machine-radius) var(--portal-sidebar-machine-radius) 0 0;
-  scrollbar-width: none;
-  /* Only the bottom edge fades: an open machine's header sticks to the top edge and must stay
-     legible over the agents scrolling under it. */
-  mask-image: linear-gradient(
-    to bottom,
-    var(--portal-raw-black) calc(100% - (var(--scroll-fade-pad) + var(--scroll-fade-size)) * var(--scroll-fade-bottom)),
-    transparent calc(100% - var(--scroll-fade-pad) * var(--scroll-fade-bottom))
-  );
-}
-
-.portal-sidebar [data-slot='agent-section'] .portal-section-scroll::-webkit-scrollbar {
-  display: none;
+  max-height: none;
+  overflow: visible;
+  mask-image: none;
 }
 
 /* ── Rows: pinned chats, group chats and machines (item 16292:15532 / 16292:15572) ────────────── */
@@ -742,8 +750,8 @@ button.portal-section-title:hover {
   gap: var(--portal-sidebar-row-gap);
 }
 
-/* The list scrolls past its cap; a row never gives up height to fit it (a gateway room's row clips
-   its own overflow, so it would be the one squeezed). */
+/* The list used to scroll past a 12rem cap. It now flows in the unified scrollport; a row still
+   never gives up height (a gateway room's row clips its own overflow, so it would be the one squeezed). */
 .portal-sidebar [data-slot='group-chats-section'] .portal-section-scroll > * {
   flex: none;
 }
@@ -1354,20 +1362,12 @@ button.portal-section-title:hover {
   border-radius: var(--portal-sidebar-machine-radius);
 }
 
-/* The open machine's header stays at the top of the list while its agents scroll under it, until
-   its card ends, and takes only the card's top corners. Painted with the sidebar's flattened
-   opaque surface + noise (no background-attachment: fixed) so the scroller stays compositor-driven.
-   HADESK-591: that opaque surface is an image layer, never the background-color. The heading eases
-   background-color for its hover, so a fold or unfold that swapped it between this flattened surface
-   and the folded row's translucent state faded through the opaque fill: a dark (unfold: bright) flash
-   on every toggle. The colour underneath carries the same state as a folded heading's (rest, hover,
-   press) and the opaque layers cover it, so opening and closing never move background-color. */
+/* The heading scrolls away with the column. It used to stick over a nested Agents scroller, which
+   pinned "This device" and left the sessions in a slit. Hover still paints on the card's own fill. */
 .portal-sidebar [data-slot='gateway-group'][data-open='true'] > [data-slot='gateway-heading'] {
   --portal-machine-head-state: transparent;
 
-  position: sticky;
-  top: 0;
-  z-index: 1;
+  position: static;
   border-radius: var(--portal-sidebar-machine-radius) var(--portal-sidebar-machine-radius) 0 0;
   background:
     linear-gradient(var(--portal-machine-head-state), var(--portal-machine-head-state)),
@@ -1939,17 +1939,15 @@ button.portal-section-title:hover {
 /* ── Hidden agents tray ─────────────────────────────────────────────────────────────────────── */
 
 .portal-hidden-agents {
-  flex-shrink: 0;
-  max-height: 50%;
-  overflow-y: auto;
+  flex: none;
+  max-height: none;
+  overflow: visible;
   border-top: 1px solid var(--ui-stroke-tertiary);
   padding-block: 0.5rem;
 }
 
 .portal-hidden-heading {
-  position: sticky;
-  top: 0;
-  z-index: 1;
+  position: static;
   display: flex;
   width: 100%;
   min-height: var(--portal-sidebar-row);
@@ -2365,6 +2363,28 @@ html[data-portal-touch-drawer] .portal-sidebar-head-phone .portal-sidebar-search
   height: 2rem;
   min-width: 2rem;
   min-height: 0;
+}
+
+/* Folded and unfolded phone drawers: section captions were stacking 10px+8px of padding on a 44px
+   touch target, and the column gap was another 12px, so Pinned and Agents ate the sessions. Drop
+   the caption padding (the 44px target stays on the control) and tighten the gaps. Desktop keeps
+   Figma's density — this block only matches the touch drawer. */
+html[data-portal-touch-drawer][data-shell='portal'] .portal-sidebar {
+  --portal-sidebar-actions-gap: 0.375rem;
+  --portal-sidebar-scroll-gap: 0.25rem;
+  --portal-sidebar-section-gap: 0.25rem;
+  --portal-sidebar-label-top: 0;
+  --portal-sidebar-label-bottom: 0;
+  --portal-sidebar-agent-pad-block: 0.375rem;
+  --portal-sidebar-chats-pad: 0.125rem;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] .portal-sidebar .portal-sidebar-content {
+  gap: 0.25rem;
+}
+
+html[data-portal-touch-drawer][data-shell='portal'] .portal-machine-agents {
+  padding-block: 0.125rem;
 }
 
 html[data-portal-touch-drawer] .portal-mobile-nav-strip {
