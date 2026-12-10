@@ -34,6 +34,7 @@ import {
   evacuateToolsFromSessions,
   hideDeveloperToolPanel,
   installDeveloperToolPanelWidth,
+  isTool,
   prepareDeveloperToolPanel,
   toggleDeveloperToolPanel
 } from './developer-tool-panel'
@@ -576,4 +577,47 @@ it('evacuateToolsFromSessions leaves a user-tiled Browser zone untouched when re
   expect(findGroupOfPane(tree, 'sessions')?.panes).toEqual(['sessions'])
   expect(findGroupOfPane(tree, 'preview-tile:web')?.panes).toEqual(['preview-tile:web'])
   expect(findGroupOfPane(tree, 'portal-overview')?.id).not.toBe(findGroupOfPane(tree, 'preview-tile:web')?.id)
+})
+
+it('gathers, hides, and restores contributed toolPanel panes alongside Files and Overview', () => {
+  const dispose = registry.register({
+    area: 'panes',
+    data: {
+      collapsible: true,
+      dock: { enforce: true, pane: 'files', pos: 'center' },
+      placement: 'right',
+      toolPanel: true
+    },
+    id: 'session-questions:questions',
+    render: () => null,
+    title: 'Questions'
+  })
+
+  $shellChoice.set(true)
+  $layoutTree.set(
+    split('row', [
+      group(['sessions'], { active: 'sessions', id: 'grp-sessions' }),
+      group(['workspace'], { active: 'workspace', id: 'grp-main' }),
+      group(['portal-overview', 'files'], { active: 'portal-overview', id: 'grp-right' }),
+      group(['session-questions:questions'], { active: 'session-questions:questions', id: 'grp-questions' })
+    ])
+  )
+
+  try {
+    expect(isTool('session-questions:questions')).toBe(true)
+
+    prepareDeveloperToolPanel('portal-overview')
+
+    const panel = findGroupOfPane($layoutTree.get()!, 'portal-overview')!
+    expect(panel.panes).toContain('session-questions:questions')
+    expect(panel.panes).toContain('files')
+
+    expect(hideDeveloperToolPanel('portal-overview')).toBe(true)
+    expect($hiddenTreePanes.get().has('session-questions:questions')).toBe(true)
+
+    expect(toggleDeveloperToolPanel()).toBe(true)
+    expect($hiddenTreePanes.get().has('session-questions:questions')).toBe(false)
+  } finally {
+    dispose()
+  }
 })

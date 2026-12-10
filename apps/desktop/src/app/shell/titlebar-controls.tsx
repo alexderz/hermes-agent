@@ -133,7 +133,7 @@ function LayoutGlyph({ modHeld }: { modHeld: boolean }) {
 }
 
 /** Overlay count on a titlebar glyph. Hidden when count is 0/undefined. */
-function withCountBadge(icon: ReactNode, count: number | undefined): ReactNode {
+export function withCountBadge(icon: ReactNode, count: number | undefined): ReactNode {
   if (!count) {
     return icon
   }
@@ -716,7 +716,7 @@ interface TitlebarToolButtonProps {
   tool: TitlebarTool
 }
 
-function TitlebarToolButton({ navigate, portal, tool }: TitlebarToolButtonProps) {
+export function TitlebarToolButton({ navigate, portal, tool }: TitlebarToolButtonProps) {
   // Classic titlebar actions never show an active background — state reads
   // from the icon itself (e.g. the mute/unmute glyph). aria-pressed still
   // carries it for a11y.

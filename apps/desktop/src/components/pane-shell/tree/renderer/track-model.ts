@@ -79,6 +79,9 @@ interface PaneChrome extends PaneSizing {
   /** Close only this pane, retaining the plugin's other contributions. Absent:
    *  multi-pane plugins dismiss; single-pane plugins keep their disable action. */
   closeBehavior?: 'dismiss'
+  /** Joins the Portal right-hand consolidated tool panel alongside Overview,
+   *  Files, Review, and Terminal. */
+  toolPanel?: boolean
   /** Extra ids accepted from PANE_TOGGLE_REVEAL_EVENT (the real app's pane
    *  ids, e.g. `chat-sidebar` for `sessions`). */
   revealAliases?: string[]

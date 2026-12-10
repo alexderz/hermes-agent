@@ -15,7 +15,7 @@ import {
   rowHoldingChat,
   type SplitNode
 } from '@/components/pane-shell/tree/model'
-import type { PaneSizing } from '@/components/pane-shell/tree/renderer/track-model'
+import { paneChrome, type PaneSizing } from '@/components/pane-shell/tree/renderer/track-model'
 import {
   $activePresetId,
   $collapsedTreeSides,
@@ -39,6 +39,7 @@ import {
   setTreePaneHidden,
   setTreeSideCollapsed
 } from '@/components/pane-shell/tree/store'
+import { registry } from '@/contrib/registry'
 import { Codecs, persistentAtom } from '@/lib/persisted'
 import { $interfaceMode } from '@/store/interface-mode'
 import { $rightRailActiveTabId } from '@/store/layout'
@@ -68,20 +69,36 @@ export const DEVELOPER_TOOL_PANEL_WIDTH = `var(${WIDTH_PROPERTY}, var(--portal-t
 
 // The tools the app ships, each with an app store owning its visibility (bindPaneVisibility /
 // bindToolPaneCollapse). Overview is always pinned first in Portal's consolidated side panel;
-// Browser tabs and tool-panel plugin panes (such as Bot Screen, HADESK-194) join the same panel.
+// Browser tabs and tool-panel plugin panes (such as Bot Screen, HADESK-194, and Session Questions)
+// join the same panel.
 const BUILT_IN_TOOLS = [OVERVIEW_PANE_ID, ...TOOLS]
+
+const isDeclaredToolPanelPane = (paneId: string) => {
+  const pane = registry.getArea('panes').find(c => c.id === paneId)
+
+  return Boolean(pane && paneChrome(pane).toolPanel)
+}
+
+const isPluginToolPanelPane = (paneId: string) =>
+  isRegisteredToolPanelPane(paneId) || isDeclaredToolPanelPane(paneId)
+
+const declaredToolPanelPanes = (): string[] =>
+  registry
+    .getArea('panes')
+    .filter(c => Boolean(paneChrome(c).toolPanel))
+    .map(c => c.id)
 
 // The chat's overview, items, browser tabs, and tool-panel plugin panes share one side panel.
 export const isTool = (paneId: string) =>
   BUILT_IN_TOOLS.includes(paneId) ||
   paneId.startsWith(`${PREVIEW_TILE_PREFIX}:`) ||
-  isRegisteredToolPanelPane(paneId)
+  isPluginToolPanelPane(paneId)
 
 /** True when a layout zone is the consolidated right-hand side panel (never workspace or sessions). */
 export const isSidePanelZone = (panes: readonly string[]) =>
   !panes.includes('workspace') &&
   !panes.includes('sessions') &&
-  panes.some(id => BUILT_IN_TOOLS.includes(id) || isRegisteredToolPanelPane(id))
+  panes.some(id => BUILT_IN_TOOLS.includes(id) || isPluginToolPanelPane(id))
 
 /** A tool pane's sizing in the redesign: the shared width, never under the tool's own minimum (the
  *  terminal and the browser need more room than the file tree). Classic keeps each pane's own. */
@@ -350,7 +367,7 @@ export function prepareDeveloperToolPanel(paneId: string): void {
     const inPanel = new Set(panel.panes)
     let gathered = false
 
-    for (const id of [...new Set([OVERVIEW_PANE_ID, ...TOOLS, ...trappedInSessions, paneId])]) {
+    for (const id of [...new Set([OVERVIEW_PANE_ID, ...TOOLS, ...declaredToolPanelPanes(), ...trappedInSessions, paneId])]) {
       if (!inPanel.has(id) && gatherable(id)) {
         moveTreePane(id, { groupId: panel.id, pos: 'center' })
         inPanel.add(id)
@@ -373,7 +390,7 @@ export function prepareDeveloperToolPanel(paneId: string): void {
   }
 
   const panes = [
-    ...new Set([...(panel?.panes ?? []), ...trappedInSessions, OVERVIEW_PANE_ID, ...TOOLS, paneId])
+    ...new Set([...(panel?.panes ?? []), ...trappedInSessions, OVERVIEW_PANE_ID, ...TOOLS, ...declaredToolPanelPanes(), paneId])
   ].filter(gatherable)
   // Split the ROW holding the chat, never the group's own column: Basic/Focus
   // nest `workspace` in a column, where a group-relative move would park the
@@ -494,7 +511,7 @@ export function toggleDeveloperToolPanel(): boolean {
     const tree = $layoutTree.get()
     const panel = tree ? toolPanel(tree) : null
     const pluginPanes = (panel?.panes ?? []).filter(
-      id => isRegisteredToolPanelPane(id) && $hiddenTreePanes.get().has(id)
+      id => isPluginToolPanelPane(id) && $hiddenTreePanes.get().has(id)
     )
 
     pluginPanes.forEach(restoreTreePane)

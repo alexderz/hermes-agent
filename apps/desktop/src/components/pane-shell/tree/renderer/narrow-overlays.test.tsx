@@ -892,4 +892,53 @@ describe('narrow overlay hover-leave close grace delay', () => {
     view.unmount()
     expect(clearTimeoutSpy).toHaveBeenCalledWith(hoverTimerId)
   })
+
+  it('shows right-side zone-mate tabs with tabLead and tabTitle when Files and Questions share a zone', () => {
+    const dispose = registry.registerMany([
+      {
+        area: 'panes',
+        data: { collapsible: true, placement: 'right', tabTitle: () => <span>Files</span> },
+        id: 'files',
+        render: () => <div data-testid="files-body">files</div>,
+        title: 'Files'
+      },
+      {
+        area: 'panes',
+        data: {
+          collapsible: true,
+          narrowRevealWhenHidden: true,
+          placement: 'right',
+          tabLead: () => <span data-testid="questions-lead">Q</span>,
+          tabTitle: () => <span>Questions 2</span>
+        },
+        id: 'session-questions:questions',
+        render: () => <div data-testid="questions-body">questions</div>,
+        title: 'Questions'
+      }
+    ])
+    $layoutTree.set(
+      split('row', [
+        group(['workspace'], { active: 'workspace', id: 'main' }),
+        group(['files', 'session-questions:questions'], { active: 'files', id: 'right' })
+      ])
+    )
+
+    try {
+      const { getByTestId, queryByTestId } = render(<NarrowOverlays />)
+
+      revealPane('files')
+
+      expect(getByTestId('files-body')).toBeTruthy()
+      expect(overlayTab('files')?.textContent).toContain('Files')
+      expect(overlayTab('session-questions:questions')?.textContent).toContain('Questions 2')
+      expect(getByTestId('questions-lead')).toBeTruthy()
+
+      fireEvent.pointerDown(overlayTab('session-questions:questions')!, { button: 0 })
+
+      expect(getByTestId('questions-body')).toBeTruthy()
+      expect(queryByTestId('files-body')).toBeNull()
+    } finally {
+      dispose()
+    }
+  })
 })

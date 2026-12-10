@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router'
-import { afterEach, beforeAll, expect, it } from 'vitest'
+import { afterEach, beforeAll, expect, it, vi } from 'vitest'
 
 import { SimplifiedGlobalNav } from '@/app/chat/sidebar/simplified-global-nav'
 import { WorkspacePageHeaderHostContext } from '@/app/contrib/workspace-page-header'
@@ -992,6 +992,68 @@ it.each([
   } finally {
     $hiddenTreePanes.set(new Set())
     $layoutTree.set(null)
+    disposeTools()
+    dispose()
+  }
+})
+
+it('surfaces visible right titlebar tool contributions in Portal Simple and Engineer chat headers', () => {
+  const dispose = panes()
+  const onSelect = vi.fn()
+  const disposeTools = registry.registerMany([
+    {
+      area: 'titleBar.tools.right',
+      data: {
+        active: false,
+        badge: 2,
+        hidden: false,
+        icon: <span data-testid="questions-icon">?</span>,
+        id: 'session-questions:titlebar',
+        label: 'Questions',
+        onSelect
+      },
+      id: 'questions-visible'
+    },
+    {
+      area: 'titleBar.tools.right',
+      data: {
+        hidden: true,
+        icon: <span>x</span>,
+        id: 'session-questions:hidden',
+        label: 'Hidden tool',
+        onSelect: vi.fn()
+      },
+      id: 'questions-hidden'
+    }
+  ])
+
+  $shellChoice.set(true)
+
+  try {
+    setInterfaceMode('simple')
+    const simple = renderZone()
+    const simpleBtn = screen.getByRole('button', { name: 'Questions' })
+
+    expect(simpleBtn.className).toContain('portal-simple-panel-toggle')
+    expect(simpleBtn.className).toContain('[-webkit-app-region:no-drag]')
+    expect(simpleBtn.textContent).toContain('2')
+    expect(screen.queryByRole('button', { name: 'Hidden tool' })).toBeNull()
+
+    fireEvent.click(simpleBtn)
+    expect(onSelect).toHaveBeenCalledTimes(1)
+    simple.unmount()
+
+    setInterfaceMode('advanced')
+    renderZone()
+    const advancedBtn = screen.getByRole('button', { name: 'Questions' })
+
+    expect(advancedBtn.className).toContain('portal-chrome-button')
+    expect(advancedBtn.textContent).toContain('2')
+    expect(screen.queryByRole('button', { name: 'Hidden tool' })).toBeNull()
+
+    fireEvent.click(advancedBtn)
+    expect(onSelect).toHaveBeenCalledTimes(2)
+  } finally {
     disposeTools()
     dispose()
   }

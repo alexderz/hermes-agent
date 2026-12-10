@@ -350,16 +350,18 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
         data: {
           closeBehavior: 'dismiss',
           collapsible: true,
-          dock: { pane: 'workspace', pos: 'right' },
+          dock: { enforce: true, pane: 'files', pos: 'center' },
           narrowRevealWhenHidden: true,
           placement: 'right',
+          tabLead: () => <Codicon name="comment-discussion" size="0.8125rem" />,
           tabTitle: () => <QuestionsTabTitle />,
           tabTitleText: () => {
             const focused = $focusedSession.get()
             const count = openCount(focused ? $sessions.get()[focused] : undefined)
 
             return count > 0 ? text.badge(count) : text.tab
-          }
+          },
+          toolPanel: true
         },
         id: PANE_ID,
         render: () => (

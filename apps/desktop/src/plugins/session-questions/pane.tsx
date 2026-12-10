@@ -41,7 +41,7 @@ export function QuestionsPane({
   }, [detailId])
 
   return (
-    <div className="h-full min-h-0" data-testid="questions-pane">
+    <div className="h-full min-h-0 flex-1" data-testid="questions-pane">
       {detailId ? <QuestionDetail key={detailId} /> : <QuestionList onClose={onClose} onOpenAll={onOpenAll} />}
     </div>
   )

@@ -476,7 +476,8 @@ export function NarrowOverlays() {
                   }}
                   role="tab"
                 >
-                  <PaneTabLabel>{pane.title ?? pane.id}</PaneTabLabel>
+                  {paneChrome(pane).tabLead?.()}
+                  <PaneTabLabel>{paneChrome(pane).tabTitle?.() ?? pane.title ?? pane.id}</PaneTabLabel>
                 </PaneTab>
               ))}
             </PaneTabStrip>

@@ -250,14 +250,20 @@ describe('register', () => {
     // The contribution's data is opaque to the registry; this test reads the pane chrome it wrote.
     const data = (pane?.data ?? {}) as {
       collapsible: boolean
+      dock: { enforce?: boolean; pane: string; pos: string }
       narrowRevealWhenHidden: boolean
       placement: string
+      tabLead?: () => ReactNode
       tabTitleText: () => string
+      toolPanel?: boolean
     }
 
     expect(data.placement).toBe('right')
     expect(data.collapsible).toBe(true)
     expect(data.narrowRevealWhenHidden).toBe(true)
+    expect(data.dock).toEqual({ enforce: true, pane: 'files', pos: 'center' })
+    expect(data.toolPanel).toBe(true)
+    expect(typeof data.tabLead).toBe('function')
     expect(data.tabTitleText()).toBe('Questions, 1 open')
 
     // The row's payload is read the same way the status stack reads it.

@@ -1,11 +1,17 @@
 import { useStore } from '@nanostores/react'
 import { useLocation, useNavigate } from 'react-router'
 
+import { useTitlebarToolContributions } from '@/app/contrib/panes'
 import { hudTargetSessionId } from '@/app/hud/handoff'
 import { $workspaceIsPage, appViewForPath, isOverlayView, SETTINGS_ROUTE } from '@/app/routes'
 import { $sidebarRevealSurface } from '@/app/shell/band-tools'
 import { $openSheet, toggleShellSheet } from '@/app/shell/shell-sheet'
-import { useSidebarEdges } from '@/app/shell/titlebar-controls'
+import {
+  type TitlebarTool,
+  TitlebarToolButton,
+  useSidebarEdges,
+  withCountBadge
+} from '@/app/shell/titlebar-controls'
 import { TitlebarIcon } from '@/app/shell/titlebar-icon'
 import { toggleLayoutEditMode } from '@/components/pane-shell/edit-mode'
 import { tabStripVisibleForZone } from '@/components/pane-shell/tree/renderer/strip-visibility'
@@ -30,8 +36,10 @@ import {
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { SIMPLE_CHAT_CHIP_HOST_SLOT, simpleChatChipHostId } from '@/lib/simple-chat-chip-host'
+import { cn } from '@/lib/utils'
+import { recordAction } from '@/store/desktop-metrics'
 import { canUseHud, toggleHud } from '@/store/hud'
-import { $showsAdvancedChrome } from '@/store/interface-mode'
+import { $interfaceMode, $showsAdvancedChrome, shownInMode } from '@/store/interface-mode'
 import { OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import { usePortalShell } from '@/store/shell-variant'
 import { $tabStripDefault } from '@/store/tabstrip-prefs'
@@ -236,13 +244,47 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
   }
 }
 
+/** Visible right-side plugin titlebar tools (e.g. session questions badge/toggle) surfaced in
+ *  Portal's chat header, since Portal parks the classic window titlebar clusters. */
+function useVisiblePortalRightTools(): TitlebarTool[] {
+  const rightTools = useTitlebarToolContributions('right')
+  const interfaceMode = useStore($interfaceMode)
+  const shown = shownInMode(interfaceMode)
+
+  return rightTools.filter(tool => !tool.hidden && shown(tool))
+}
+
+function PortalRightTitlebarTools() {
+  const navigate = useNavigate()
+  const rightTools = useVisiblePortalRightTools()
+
+  if (rightTools.length === 0) {
+    return null
+  }
+
+  return (
+    <>
+      {rightTools.map(tool => (
+        <TitlebarToolButton
+          key={tool.id}
+          navigate={navigate}
+          portal
+          tool={{ ...tool, className: cn('[-webkit-app-region:no-drag]', tool.className) }}
+        />
+      ))}
+    </>
+  )
+}
+
 /** Default (Simple) mode floating 32px right-sidebar toggle at top-right of the chat column (Figma M0/J1/N1).
  *  Below wide the rail is already a sheet, so the top strip also carries the left/nav toggle: otherwise a
  *  narrow window loses every way back to the chat list (HADESK-318). Wide keeps the lone right toggle. */
 function PortalSimpleFloatingToggle({ groupId, paneId }: { groupId: string; paneId: string }) {
   const { pathname } = useLocation()
+  const navigate = useNavigate()
   const { t } = useI18n()
   const { left, right } = useSidebarEdges()
+  const rightTools = useVisiblePortalRightTools()
   const narrow = useStore($narrowViewport)
   const compact = useStore($widthClass) === 'compact'
   const touchDrawer = usePortalTouchDrawer()
@@ -279,20 +321,51 @@ function PortalSimpleFloatingToggle({ groupId, paneId }: { groupId: string; pane
           </button>
         </Tip>
       ) : null}
-      <Tip label={label} placement="toolbar">
-        <button
-          aria-expanded={right.expanded}
-          aria-label={label}
-          aria-pressed={right.open}
-          className="portal-simple-panel-toggle [-webkit-app-region:no-drag]"
-          data-active={right.open || undefined}
-          onClick={() => right.toggle()}
-          onPointerDown={event => event.stopPropagation()}
-          type="button"
-        >
-          <TitlebarIcon name="layout-sidebar-right" />
-        </button>
-      </Tip>
+      <div className="ml-auto flex items-center gap-(--portal-space-tight)">
+        {rightTools.map(tool => (
+          <Tip key={tool.id} label={tool.title ?? tool.label} placement="toolbar">
+            <button
+              aria-expanded={tool.expanded}
+              aria-label={tool.label}
+              aria-pressed={tool.active ?? undefined}
+              className={cn('portal-simple-panel-toggle ms-0! [-webkit-app-region:no-drag]', tool.className)}
+              data-active={tool.active || undefined}
+              data-portal-right-tool={tool.id}
+              data-tour={tool.tour}
+              disabled={tool.disabled}
+              onClick={event => {
+                if (tool.actionId) {
+                  recordAction(tool.actionId, 'click')
+                }
+
+                if (tool.to) {
+                  void navigate(tool.to)
+                }
+
+                tool.onSelect?.(event)
+              }}
+              onPointerDown={event => event.stopPropagation()}
+              type="button"
+            >
+              {withCountBadge(tool.icon, tool.badge)}
+            </button>
+          </Tip>
+        ))}
+        <Tip label={label} placement="toolbar">
+          <button
+            aria-expanded={right.expanded}
+            aria-label={label}
+            aria-pressed={right.open}
+            className="portal-simple-panel-toggle ms-0! [-webkit-app-region:no-drag]"
+            data-active={right.open || undefined}
+            onClick={() => right.toggle()}
+            onPointerDown={event => event.stopPropagation()}
+            type="button"
+          >
+            <TitlebarIcon name="layout-sidebar-right" />
+          </button>
+        </Tip>
+      </div>
     </div>
   )
 }
@@ -310,6 +383,7 @@ export function PortalConversationHeader({ paneId }: { paneId: string }) {
 
   return (
     <div className="portal-chat-bar-tools" data-slot="portal-chat-bar-tools">
+      <PortalRightTitlebarTools />
       <PortalSidebarToggle />
       <PortalSidePanelToggle />
       <PortalViewMenu />
