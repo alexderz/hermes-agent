@@ -1,12 +1,45 @@
+import { useStore } from '@nanostores/react'
 import { ContextMenu as ContextMenuPrimitive } from 'radix-ui'
 import * as React from 'react'
+import { createPortal } from 'react-dom'
 
+import { $widthClass } from '@/app/redesign/breakpoints'
 import { Codicon } from '@/components/ui/codicon'
 import { usePopoverPortalContainer } from '@/components/ui/dialog-portal-context'
 import { cn } from '@/lib/utils'
 
-function ContextMenu({ ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Root>) {
-  return <ContextMenuPrimitive.Root data-slot="context-menu" {...props} />
+import {
+  DrillContext,
+  drilledSubContentProps,
+  DrillPaneActiveContext,
+  DrillParentIdContext,
+  DrillSubContext,
+  MenuCloseSessionContext,
+  MenuDrillBack,
+  MenuDrillBody,
+  type SubmenuBehavior,
+  useDrillItemDisabled,
+  useDrillSubSync,
+  useMenuCloseSession,
+  useMenuDrill,
+  useRememberSubTrigger
+} from './menu-drilldown'
+
+function ContextMenu({ onOpenChange, ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Root>) {
+  const [closeSession, noteClose] = useMenuCloseSession()
+
+  return (
+    <MenuCloseSessionContext.Provider value={closeSession}>
+      <ContextMenuPrimitive.Root
+        data-slot="context-menu"
+        onOpenChange={open => {
+          noteClose(open)
+          onOpenChange?.(open)
+        }}
+        {...props}
+      />
+    </MenuCloseSessionContext.Provider>
+  )
 }
 
 function ContextMenuPortal({ ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Portal>) {
@@ -28,25 +61,55 @@ function ContextMenuGroup({ ...props }: React.ComponentProps<typeof ContextMenuP
   return <ContextMenuPrimitive.Group data-slot="context-menu-group" {...props} />
 }
 
-function ContextMenuContent({ className, ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Content>) {
+function ContextMenuContent({
+  children,
+  className,
+  collisionPadding,
+  onKeyDown,
+  style,
+  submenuBehavior = 'auto',
+  ...props
+}: React.ComponentProps<typeof ContextMenuPrimitive.Content> & {
+  /** `'side'` keeps sideways submenus on a compact viewport. Default drills in place. */
+  submenuBehavior?: SubmenuBehavior
+}) {
   const container = usePopoverPortalContainer()
+  const compact = useStore($widthClass) === 'compact'
+  const drillEnabled = compact && submenuBehavior !== 'side'
+  const drill = useMenuDrill(drillEnabled)
+  const drilledPadding = drill.drilled ? (collisionPadding ?? 8) : collisionPadding
 
   return (
     <ContextMenuPrimitive.Portal container={container}>
       <ContextMenuPrimitive.Content
         className={cn(
           'z-50 max-h-(--radix-context-menu-content-available-height) min-w-36 origin-(--radix-context-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-lg border border-(--ui-stroke-secondary) bg-[color-mix(in_srgb,var(--ui-bg-elevated)_96%,transparent)] p-1 text-[length:var(--conversation-text-font-size)] text-popover-foreground shadow-md backdrop-blur-md data-[side=bottom]:slide-in-from-top-1 data-[side=left]:slide-in-from-right-1 data-[side=right]:slide-in-from-left-1 data-[side=top]:slide-in-from-bottom-1 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95',
+          drill.drilled && 'max-w-[calc(100vw-1rem)]',
           className
         )}
+        collisionPadding={drilledPadding}
+        data-menu-drill={drillEnabled ? (drill.drilled ? 'sub' : 'root') : undefined}
         data-slot="context-menu-content"
+        onKeyDown={event => {
+          onKeyDown?.(event)
+          drill.onArrowLeft(event)
+        }}
+        style={drill.drilled ? { maxWidth: 'calc(100vw - 1rem)', width: 'max-content', ...style } : style}
         {...props}
-      />
+      >
+        <DrillContext.Provider value={drill.api}>
+          <MenuDrillBody chrome={<MenuDrillBack Item={ContextMenuItem} Separator={ContextMenuSeparator} />} enabled={drillEnabled}>
+            {children}
+          </MenuDrillBody>
+        </DrillContext.Provider>
+      </ContextMenuPrimitive.Content>
     </ContextMenuPrimitive.Portal>
   )
 }
 
 function ContextMenuItem({
   className,
+  disabled,
   inset,
   variant = 'default',
   ...props
@@ -54,6 +117,8 @@ function ContextMenuItem({
   inset?: boolean
   variant?: 'default' | 'destructive'
 }) {
+  const itemDisabled = useDrillItemDisabled(disabled)
+
   return (
     <ContextMenuPrimitive.Item
       className={cn(
@@ -63,6 +128,7 @@ function ContextMenuItem({
       data-inset={inset}
       data-slot="context-menu-item"
       data-variant={variant}
+      disabled={itemDisabled}
       {...props}
     />
   )
@@ -72,8 +138,11 @@ function ContextMenuCheckboxItem({
   className,
   children,
   checked,
+  disabled,
   ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.CheckboxItem>) {
+  const itemDisabled = useDrillItemDisabled(disabled)
+
   return (
     <ContextMenuPrimitive.CheckboxItem
       checked={checked}
@@ -82,6 +151,7 @@ function ContextMenuCheckboxItem({
         className
       )}
       data-slot="context-menu-checkbox-item"
+      disabled={itemDisabled}
       {...props}
     >
       {children}
@@ -119,18 +189,60 @@ function ContextMenuSeparator({ className, ...props }: React.ComponentProps<type
   )
 }
 
-function ContextMenuSub({ ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Sub>) {
-  return <ContextMenuPrimitive.Sub data-slot="context-menu-sub" {...props} />
+function ContextMenuSub({
+  defaultOpen = false,
+  onOpenChange,
+  open: openProp,
+  submenuBehavior,
+  ...props
+}: React.ComponentProps<typeof ContextMenuPrimitive.Sub> & {
+  submenuBehavior?: SubmenuBehavior
+}) {
+  const [openState, setOpenState] = React.useState(defaultOpen)
+  const open = openProp ?? openState
+  const onOpenChangeRef = React.useRef(onOpenChange)
+  const id = React.useId()
+  const contentDrill = React.useContext(DrillContext)
+  const drills = Boolean(contentDrill?.enabled) && submenuBehavior !== 'side'
+
+  React.useEffect(() => {
+    onOpenChangeRef.current = onOpenChange
+  })
+
+  const setOpen = React.useCallback((next: boolean) => {
+    setOpenState(current => (current === next && openProp === undefined ? current : next))
+
+    if ((openProp ?? openState) === next) {
+      return
+    }
+
+    onOpenChangeRef.current?.(next)
+  }, [openProp, openState])
+
+  useDrillSubSync(id, drills, open, setOpen)
+
+  const drillSub = React.useMemo(() => ({ drills, id }), [drills, id])
+
+  return (
+    <DrillSubContext.Provider value={drillSub}>
+      <ContextMenuPrimitive.Sub data-slot="context-menu-sub" onOpenChange={setOpen} open={open} {...props} />
+    </DrillSubContext.Provider>
+  )
 }
 
 function ContextMenuSubTrigger({
   className,
+  disabled,
   inset,
   children,
   ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.SubTrigger> & {
   inset?: boolean
 }) {
+  const drillSub = React.useContext(DrillSubContext)
+  const triggerRef = useRememberSubTrigger(drillSub?.id)
+  const itemDisabled = useDrillItemDisabled(disabled)
+
   return (
     <ContextMenuPrimitive.SubTrigger
       className={cn(
@@ -139,7 +251,9 @@ function ContextMenuSubTrigger({
       )}
       data-inset={inset}
       data-slot="context-menu-sub-trigger"
+      disabled={itemDisabled}
       {...props}
+      ref={triggerRef}
     >
       {children}
       <Codicon className="ml-auto text-(--ui-text-tertiary)" name="chevron-right" size="1rem" />
@@ -148,12 +262,42 @@ function ContextMenuSubTrigger({
 }
 
 function ContextMenuSubContent({
+  children,
   className,
   collisionPadding = 8,
   style,
   ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.SubContent>) {
   const container = usePopoverPortalContainer()
+  const drill = React.useContext(DrillContext)
+  const drillSub = React.useContext(DrillSubContext)
+  const inPlace = Boolean(drill?.enabled && drillSub?.drills)
+
+  if (inPlace && drill && drillSub) {
+    const active = drill.stack.at(-1)?.id === drillSub.id
+
+    if (!drill.stack.some(frame => frame.id === drillSub.id)) {
+      return null
+    }
+
+    const pane = (
+      <DrillPaneActiveContext.Provider value={active}>
+        <DrillParentIdContext.Provider value={drillSub.id}>
+          <div
+            className={cn('max-w-[calc(100vw-1rem)]', className)}
+            data-slot="context-menu-sub-content"
+            hidden={active ? undefined : true}
+            {...drilledSubContentProps(props)}
+            style={style}
+          >
+            {children}
+          </div>
+        </DrillParentIdContext.Provider>
+      </DrillPaneActiveContext.Provider>
+    )
+
+    return drill.slot ? createPortal(pane, drill.slot) : pane
+  }
 
   return (
     // Portal the submenu out of the parent Content so it escapes that Content's
@@ -176,7 +320,9 @@ function ContextMenuSubContent({
         data-slot="context-menu-sub-content"
         style={{ ...(container ? { pointerEvents: 'auto' } : null), ...style }}
         {...props}
-      />
+      >
+        {children}
+      </ContextMenuPrimitive.SubContent>
     </ContextMenuPrimitive.Portal>
   )
 }

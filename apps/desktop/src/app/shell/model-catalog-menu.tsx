@@ -1150,8 +1150,11 @@ function ModelFamilyRow({
 
   const favoriteLabel = favorite ? copy.removeFavorite : copy.addFavorite
 
+  // Clicking the row commits the model and closes; the edit submenu is hover
+  // (and ArrowRight) only. Drill-in on a compact viewport would steal that
+  // click, including on a narrow fine-pointer window, so this submenu stays sideways.
   return (
-    <DropdownMenuSub onOpenChange={open => onSubOpenChange?.(open, rowKey)}>
+    <DropdownMenuSub onOpenChange={open => onSubOpenChange?.(open, rowKey)} submenuBehavior="side">
       <DropdownMenuSubTrigger
         onClick={event => {
           // Shift-click stars, the same gesture that pins a chat row in the
