@@ -497,6 +497,7 @@ def register(ctx) -> None:
         is_async=False,
         description=schema["description"],
         emoji="📡",
+        deferrable=False,
     )
     _runtime["ctx"] = ctx
     # Capability, not liveness. Discovery is not consulted here.

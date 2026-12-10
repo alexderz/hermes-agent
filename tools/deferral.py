@@ -2,8 +2,9 @@
 
 Progressive tool disclosure ("tool search"): MCP/plugin tools and a curated set of
 event-triggered core tools are replaced in the model-visible array by three bridge tools —
-tool_search / tool_describe / tool_call. Invariants: core tools (``tools.toolsets._HERMES_CORE_TOOLS``)
-and session-gated GUI toolsets never defer unless named in ``defer``; ANY deferrable tool
+tool_search / tool_describe / tool_call. Invariants: core tools (``tools.toolsets._HERMES_CORE_TOOLS``),
+session-gated GUI toolsets, and tools registered ``deferrable=False`` never defer unless named
+in ``defer``; ANY deferrable tool
 activates the bridge (the listing scales with budget, not activation); the catalog is
 stateless — rebuilt from the live tool-defs every assembly (a session-keyed one drifts and
 silently drops tools); bridge calls route through ``tools.calls.handle_function_call``.
@@ -454,12 +455,16 @@ _DEFAULT_DEFERRED_TOOLS: frozenset[str] = frozenset(DEFAULT_CONFIG["tools"]["too
 def is_deferrable_tool_name(name: str, defer_tools: Optional[frozenset] = None) -> bool:
     """True if a tool is *eligible* for deferral: named in ``defer_tools`` (curated set or
     user override), OR an MCP tool, OR neither core nor a session-gated GUI surface (i.e. a
-    plugin tool). Bridge names never defer."""
+    plugin tool) and not registered ``deferrable=False``. Bridge names never defer. An
+    explicit ``defer`` entry wins over core, GUI, and ``deferrable=False``."""
     if name in BRIDGE_TOOL_NAMES:
         return False
     if defer_tools is not None and name in defer_tools:
         return True
     if name in _core_tool_names():
+        return False
+    entry = _registry_entry(name)
+    if entry is not None and getattr(entry, "deferrable", True) is False:
         return False
     toolset = _registry_toolset(name)  # None (unregistered/malformed) never defers
     return toolset is not None and (

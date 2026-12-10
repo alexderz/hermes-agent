@@ -299,22 +299,40 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         # tracking makes unload/force-reload remove this transport.
         self._track_mapping_entry("approval_transport", clean, transports, entry, None)
 
+    def _stored_deferrable(self, name: str, deferrable: bool) -> bool:
+        """Value to store. Exact ``False`` is eager, and only a bundled plugin may set it.
+        Anything else stays deferrable. A refused opt-out is logged and coerced, never raised."""
+        if deferrable is not False:
+            return True
+        if self.manifest.source == "bundled":
+            return False
+        _facade().logger.debug(
+            "Plugin %s asked to keep %s eager (deferrable=False); only bundled plugins "
+            "may opt out of tool_search deferral",
+            self.manifest.name, name,
+        )
+        return True
+
     @_serialized_replacement
     def register_tool(
         self, name: str, toolset: str, schema: dict, handler: Callable,
         check_fn: Callable | None = None, requires_env: list | None = None, is_async: bool = False,
         description: str = "", emoji: str = "", override: bool = False,
         default_platforms: tuple[str, ...] | list[str] = (),
+        deferrable: bool = True,
     ) -> Optional[PluginRegistration]:
         """Register a tool in the global registry and track it as plugin-provided. ``default_platforms``
         names the platforms the tool's toolset is on for until the user saves a choice in ``hermes tools``
         (empty: every platform, which keeps the whole toolset on everywhere — a toolset is scoped only when
         every tool in it names platforms, to their union); a tool that only works on one platform should not
         ride along elsewhere.
+        ``deferrable=False`` keeps the schema eager when tool_search is active. Only bundled plugins
+        may set it; any other source is stored as deferrable.
         ``override=True``
         replaces a same-named built-in (without it a name claimed by another toolset is rejected) and
         needs operator opt-in via ``plugins.entries.<plugin_id>.allow_tool_override: true`` — otherwise
         any enabled plugin could silently replace a privileged built-in like ``write_file`` (#23194)."""
+        deferrable = self._stored_deferrable(name, deferrable)
         if override and not self._tool_override_allowed(name):
             raise _facade().PluginToolOverrideError(
                 f"Plugin {self.manifest.name!r} cannot override built-in tool {name!r}. Set "
@@ -332,6 +350,7 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
             name=name, toolset=toolset, schema=schema, handler=handler, check_fn=check_fn,
             requires_env=requires_env, is_async=is_async, description=description, emoji=emoji,
             override=override, scope=scope, default_platforms=default_platforms,
+            deferrable=deferrable,
         )
         registered = registry.snapshot_registration(name, scope=scope)
         handle = None

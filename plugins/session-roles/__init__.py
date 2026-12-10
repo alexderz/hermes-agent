@@ -56,6 +56,7 @@ def register(ctx: Any) -> None:
         schema=TOOL_SCHEMA,
         handler=handle_session_role,
         description=TOOL_SCHEMA["description"],
+        deferrable=False,
     )
     ctx.register_rpc("state", rpc_state)
     ctx.register_hook("on_session_reset", on_session_reset)

@@ -23,9 +23,13 @@ class RecordingContext:
 
     def __init__(self) -> None:
         self.tools: dict[str, dict] = {}
+        self.prompt_sections: list[dict] = []
 
     def register_tool(self, name, toolset, schema, handler, **kwargs):
         self.tools[name] = {"toolset": toolset, "schema": schema, "handler": handler, **kwargs}
+
+    def register_system_prompt_section(self, section_id, content, **kwargs):
+        self.prompt_sections.append({"id": section_id, "content": content, **kwargs})
 
 
 @pytest.fixture(autouse=True)

@@ -84,19 +84,58 @@ def _tui_embedded_pane_clarifier(hint: str) -> str:
     return hint + _TUI_EMBEDDED_PANE_CLARIFIER
 
 
-def _plugin_session_info(agent: Any) -> dict[str, str]:
+def _plugin_session_tool_names(agent: Any) -> tuple[str, ...] | None:
+    """Active tool names once ``_load_tools`` has initialized them, else ``None``.
+
+    An empty collection is initialized (every tool was filtered out). Missing or
+    ``None`` means the session has not loaded tools yet — callers must not treat
+    that as "no tools".
+    """
+    names = getattr(agent, "valid_tool_names", None)
+    if names is None:
+        return None
+    return tuple(sorted(str(name) for name in names))
+
+
+def _plugin_session_source(agent: Any) -> str:
+    """Session source label for prompt sections.
+
+    Prefer an explicit ``agent.source``. Kanban workers keep ``platform='cli'``
+    and carry ``source='kanban'`` on ``HERMES_SESSION_SOURCE``, which
+    ``session_source_for`` reads — the agent object itself has no source field.
+    """
+    explicit = getattr(agent, "source", None)
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    try:
+        from agent.session_source import session_source_for
+        return str(session_source_for(getattr(agent, "platform", None)) or "")
+    except Exception:
+        logger.debug("plugin session source unavailable", exc_info=True)
+        return ""
+
+
+def _plugin_session_info(agent: Any) -> dict[str, Any]:
     """Return immutable-at-render-time metadata exposed to prompt sections."""
     try:
         cwd = str(resolve_context_cwd() or "")
     except Exception:
         cwd = ""
-    info = {k: str(getattr(agent, k, None) or "") for k in ("session_id", "model", "provider", "platform")}
+    info: dict[str, Any] = {
+        k: str(getattr(agent, k, None) or "") for k in ("session_id", "model", "provider", "platform")
+    }
     info.update(profile_name=_active_profile_name(agent, _ambient_plugin_profile_name), cwd=cwd,
                 conversation_id=conversation_id(agent))
     # The creating client's self-declared label ("" when none): plugin data only, never prompt text.
     from hermes_cli.plugin_session import session_client
     client = session_client() or {}
     info.update(client=client.get("name", ""), client_version=client.get("version", ""))
+    names = _plugin_session_tool_names(agent)
+    if names is not None:
+        info["tool_names"] = names
+    source = _plugin_session_source(agent)
+    if source:
+        info["source"] = source
     return info
 
 

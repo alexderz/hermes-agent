@@ -6,13 +6,17 @@ running turn continues. ``session_question_resolve`` and ``session_question_with
 record in place and admit no owner input. Every call emits one session event.
 
 The store is this plugin's own (``store.py``); the native clarify waiter, ``ask_secret`` and the
-clarify tool are untouched.
+clarify tool are untouched. Interactive sessions also get a short prompt section telling the
+model to register questions here instead of calling ``clarify`` or listing them in chat.
+Fresh-prompt forks (``fork_origin()``) skip that section. Cache-parity forks intentionally
+inherit the parent's cached prompt byte-for-byte and do not re-render it.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Mapping
 from functools import partial
 from typing import Any
@@ -351,8 +355,111 @@ def _handle_withdraw(args: Mapping[str, Any], session_id: Any = None, **_kwargs:
     return _json({"ok": True, "changed": changed, "question": _public_question(row)})
 
 
+# No person is watching a Questions pane on these platforms. Interactive web
+# (``api_server``), CLI, TUI, desktop, and messaging chats stay guided.
+# ``tool`` is a session-source label, not an ``agent.platform`` value.
+_NO_QUESTION_PLATFORMS = frozenset({
+    "subagent", "cron", "webhook", "msgraph_webhook", "curator", "batch", "kanban",
+})
+# Headless session sources. A kanban worker is ``platform='cli'`` with ``source='kanban'``.
+_HEADLESS_SOURCES = frozenset({"kanban", "cron", "webhook"})
+_GUIDANCE_SECTION = "session-questions.guidance"
+_GUIDANCE_MAX_CHARS = 800
+_QUESTIONS_GUIDANCE = (
+    "Non-blocking decision, preference, approval, or protected `secret_kind`: "
+    "use `session_question_register`, not `clarify` or `Q1, Q2...`.\n"
+    "Context: `explanation`. Suggestion: `recommendation`. Pros/cons: "
+    "`choice_explanations` (recommended first). Decide reversible details yourself.\n"
+    "Registration never blocks — keep working. If chat answers or supersedes one, "
+    "settle with `session_question_resolve` or `session_question_withdraw`; never repeat secrets."
+)
+
+
+def _probe(ctx: Any, name: str) -> Any:
+    fn = getattr(ctx, name, None) if ctx is not None else None
+    if not callable(fn):
+        return None
+    try:
+        return fn()
+    except Exception:
+        LOGGER.debug("session-questions probe %s failed", name, exc_info=True)
+        return None
+
+
+def _delegated(ctx: Any) -> bool:
+    if ctx is not None and callable(getattr(ctx, "in_delegated_child", None)):
+        return bool(_probe(ctx, "in_delegated_child"))
+    try:
+        from hermes_cli.plugin_session import in_delegated_child
+        return bool(in_delegated_child())
+    except Exception:
+        LOGGER.debug("session-questions delegated probe failed", exc_info=True)
+        return False
+
+
+def _forked(ctx: Any) -> bool:
+    """True for a fresh-prompt fork (``fork_origin()`` is set).
+
+    Cache-parity forks copy ``_cached_system_prompt`` byte-for-byte and never
+    re-render this section, so they keep the parent's prompt on purpose.
+    """
+    if ctx is not None and callable(getattr(ctx, "fork_origin", None)):
+        return bool(_probe(ctx, "fork_origin"))
+    try:
+        from hermes_cli.plugin_session import fork_origin
+        return bool(fork_origin())
+    except Exception:
+        LOGGER.debug("session-questions fork probe failed", exc_info=True)
+        return False
+
+
+def _tool_names_omit_register(info: Mapping[str, Any]) -> bool:
+    """Skip when active tools are known and ``session_question_register`` is not one of them.
+
+    ``None`` (key absent, or value ``None``) means tools are not loaded yet — do not
+    skip. An empty collection is loaded and has no register tool, so skip.
+    """
+    if "tool_names" not in info:
+        return False
+    names = info.get("tool_names")
+    if names is None:
+        return False
+    try:
+        return "session_question_register" not in names
+    except TypeError:
+        return True
+
+
+def _skip_questions_guidance(session_info: Mapping[str, Any] | None, ctx: Any = None) -> bool:
+    """True when this session should not be told to register user-facing questions."""
+    info = session_info if isinstance(session_info, Mapping) else {}
+    platform = str(info.get("platform") or "").strip().lower()
+    source = str(info.get("source") or "").strip().lower()
+    if platform in _NO_QUESTION_PLATFORMS or source in _HEADLESS_SOURCES:
+        return True
+    if bool(os.environ.get("HERMES_KANBAN_TASK", "").strip()):
+        return True
+    if _tool_names_omit_register(info):
+        return True
+    if _delegated(ctx) or _forked(ctx):
+        return True
+    cron = _probe(ctx, "current_cron_execution")
+    return cron is not None
+
+
+def _render_guidance(session_info: Mapping[str, Any] | None = None, ctx: Any = None) -> str:
+    """Prompt text for an interactive session, or ``""`` when this render should stay silent.
+
+    Fresh-prompt forks (``fork_origin()``) return ``""``. Cache-parity forks never
+    call this: they inherit the parent's cached prompt byte-for-byte.
+    """
+    if _skip_questions_guidance(session_info, ctx):
+        return ""
+    return _QUESTIONS_GUIDANCE
+
+
 def register(ctx) -> None:
-    """Register the three tools, the secret-capture doors, and the admission walk.
+    """Register the three tools, the prompt section, the secret-capture doors, and the walk.
 
     No store is opened and no event is emitted outside a gateway process. A context without the
     gateway-only secret doors (the validation probe, a plain CLI process) keeps the staged-receipt
@@ -365,16 +472,23 @@ def register(ctx) -> None:
     base = clarify_question_base_v1()
     ctx.register_tool(
         name="session_question_register", toolset=TOOLSET, schema=_register_schema(base),
-        handler=_handle_register, emoji="📝",
+        handler=_handle_register, emoji="📝", deferrable=False,
         description="Register durable questions on this session without blocking the turn.")
     ctx.register_tool(
         name="session_question_resolve", toolset=TOOLSET, schema=_RESOLVE_SCHEMA,
         handler=partial(_handle_resolve, confirm_receipt=confirm_receipt), emoji="✅",
+        deferrable=False,
         description="Resolve one open session question on its own record.")
     ctx.register_tool(
         name="session_question_withdraw", toolset=TOOLSET, schema=_WITHDRAW_SCHEMA,
-        handler=_handle_withdraw, emoji="🗑️",
+        handler=_handle_withdraw, emoji="🗑️", deferrable=False,
         description="Withdraw one open session question on its own record.")
+    def _bound_guidance(session_info, _ctx=ctx):
+        return _render_guidance(session_info, _ctx)
+
+    ctx.register_system_prompt_section(
+        _GUIDANCE_SECTION, _bound_guidance, position="after_memory", max_chars=_GUIDANCE_MAX_CHARS,
+    )
     # Load walk and capacity notify: a no-op outside a gateway process, so an isolation probe
     # that only imports and registers the plugin stays silent.
     from .admission import install
