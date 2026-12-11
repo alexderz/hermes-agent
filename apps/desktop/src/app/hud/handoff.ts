@@ -25,7 +25,7 @@ import { isHudWindow } from '@/store/windows'
 
 import { getActiveComposer, requestComposerFocus } from '../chat/composer/focus'
 import { openSession, type OpenSessionNavigate } from '../open-session'
-import { sessionRoute } from '../routes'
+import { navigateKeepingChatHistory, sessionRoute } from '../routes'
 
 /** Session tiles route on `tile:<storedSessionId>` (see session-tile.tsx). */
 const TILE_TARGET_PREFIX = 'tile:'
@@ -116,7 +116,10 @@ export function useHudGoto(navigate: OpenSessionNavigate): void {
   const navigateRef = useRef(navigate)
   navigateRef.current = navigate
 
-  useEffect(() => window.hermesDesktop?.hud?.onGoto?.(id => navigateRef.current(sessionRoute(id))), [])
+  useEffect(
+    () => window.hermesDesktop?.hud?.onGoto?.(id => navigateKeepingChatHistory(navigateRef.current, sessionRoute(id))),
+    []
+  )
 }
 
 /** HUD side: keep main told which session this window is on. */

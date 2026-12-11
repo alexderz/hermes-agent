@@ -7,6 +7,7 @@ import { hudTargetSessionId } from '@/app/hud/handoff'
 import { $widthClass } from '@/app/redesign/breakpoints'
 import { $developerToolShown, toggleDeveloperToolPanel } from '@/app/redesign/developer-tool-panel'
 import { PortalBandAgentSettings } from '@/app/redesign/portal-agent-settings'
+import { navigateKeepingChatHistory } from '@/app/routes'
 import { togglePaneReveal } from '@/components/pane-shell'
 import { toggleLayoutEditMode } from '@/components/pane-shell/edit-mode'
 import { $narrowOverlayPaneIds } from '@/components/pane-shell/narrow-overlay-state'
@@ -745,7 +746,7 @@ export function TitlebarToolButton({ navigate, portal, tool }: TitlebarToolButto
           }
 
           if (tool.to) {
-            navigate(tool.to)
+            navigateKeepingChatHistory(navigate, tool.to)
           }
 
           tool.onSelect?.(event)

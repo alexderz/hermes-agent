@@ -14,6 +14,7 @@
  *   - `window` (⇧⌘-click) — pop into its own window; falls back to `tab` when
  *     the bridge has no session-window support.
  */
+import { shouldReplaceChatHistory } from '@/app/shell/chat-history'
 import type { WorkspaceMode } from '@/contrib/types'
 import { clearStaleBrowserProfileSearch, sessionRouteOwnerForWindow } from '@/lib/browser-session-url'
 import { $activeSessionId, $selectedStoredSessionId, markSessionRead, requestSessionResume } from '@/store/session'
@@ -122,7 +123,13 @@ function navigateToMainSession(
   syncUrl: boolean
 ): void {
   if (needsRoute) {
-    navigate(sessionRoute(storedSessionId, sessionRouteOwnerForWindow(ownerRoute)))
+    const route = sessionRoute(storedSessionId, sessionRouteOwnerForWindow(ownerRoute))
+
+    if (shouldReplaceChatHistory()) {
+      navigate(route, { replace: true })
+    } else {
+      navigate(route)
+    }
   }
 
   if (syncUrl) {
@@ -234,10 +241,7 @@ export function openSession(
     // Nothing to jump to, but an open tab may still be an empty "New session" —
     // that's the tab the user would have typed into, so spend it rather than
     // stacking a second blank one beside it.
-    if (
-      spendBlankDraft &&
-      reuseBlankDraftTile(storedSessionId, workspaceScope)
-    ) {
+    if (spendBlankDraft && reuseBlankDraftTile(storedSessionId, workspaceScope)) {
       return
     }
 

@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
+import { navigateKeepingChatHistory } from '@/app/routes'
 import { Button } from '@/components/ui/button'
 import type { DesktopCloudAgent, DesktopCloudOrg } from '@/global'
 import { useI18n } from '@/i18n'
@@ -332,7 +333,9 @@ function TransferCard({ copy, hint, owner }: TransferCardProps) {
             {
               label: copy.openAgent,
               onClick: () =>
-                void ensureGatewayAgent(phase.target.connectionId, phase.target.profile).then(() => navigate('/')),
+                void ensureGatewayAgent(phase.target.connectionId, phase.target.profile).then(() =>
+                  navigateKeepingChatHistory(navigate, '/')
+                ),
               primary: true
             }
           ]}

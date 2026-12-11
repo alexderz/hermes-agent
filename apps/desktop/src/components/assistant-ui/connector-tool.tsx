@@ -6,7 +6,7 @@ import { useInRouterContext, useNavigate } from 'react-router'
 
 import { accountRenameRoute } from '@/app/capabilities/connectors/data/deep-link'
 import { useSessionView } from '@/app/chat/session-view'
-import { sessionRoute } from '@/app/routes'
+import { navigateKeepingChatHistory, sessionRoute } from '@/app/routes'
 import { ConnectorDirectoryCard } from '@/components/assistant-ui/connector-directory-card'
 import { ToolFallback } from '@/components/assistant-ui/tool/fallback'
 import { TypedAnswer } from '@/components/assistant-ui/typed-answer'
@@ -47,7 +47,7 @@ import { notifyError } from '@/store/notifications'
  *  not pull the user away from where they are. */
 export async function openConnectionDoneLink(
   op: string,
-  navigate: (to: string) => void,
+  navigate: (to: string, options?: { replace?: boolean }) => void,
   storedSessionIdFor: (runtimeSessionId: string) => string
 ): Promise<void> {
   const request = Object.values($connectionRequests.get()).find(entry => entry.opId === op)
@@ -57,7 +57,7 @@ export async function openConnectionDoneLink(
   }
 
   const storedId = storedSessionIdFor(request.sessionId)
-  navigate(sessionRoute(storedId))
+  navigateKeepingChatHistory(navigate, sessionRoute(storedId))
 
   const owner = await connectionOwnerFor(storedId, 'connectors.operation.wake')
 

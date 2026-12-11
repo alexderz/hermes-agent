@@ -3,7 +3,7 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
 import { useGatewayRequest } from '@/app/gateway/hooks/use-gateway-request'
-import { NEW_CHAT_ROUTE, SETTINGS_ROUTE } from '@/app/routes'
+import { navigateKeepingChatHistory, NEW_CHAT_ROUTE, SETTINGS_ROUTE } from '@/app/routes'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -240,7 +240,7 @@ export function PluginInstallModal() {
   // A hidden install never sends the user off Settings; a pick made there does, to show its dialog.
   useEffect(() => {
     if (request && onSettings && !hidden) {
-      navigate(NEW_CHAT_ROUTE)
+      navigateKeepingChatHistory(navigate, NEW_CHAT_ROUTE)
     }
   }, [request, onSettings, hidden, navigate])
 

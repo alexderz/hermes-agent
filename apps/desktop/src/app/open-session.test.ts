@@ -1,4 +1,17 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type * as PlatformModule from '@/lib/platform'
+
+const browserHosted = vi.hoisted(() => ({ value: false }))
+
+vi.mock('@/lib/platform', async () => {
+  const actual = await vi.importActual<typeof PlatformModule>('@/lib/platform')
+
+  return {
+    ...actual,
+    isBrowserHostedDesktop: () => browserHosted.value
+  }
+})
 
 const focusOpenSession = vi.fn()
 const frontMainIfSelected = vi.fn((storedSessionId: string) => false)
@@ -345,5 +358,32 @@ describe('openSession marks a chat the person opened', () => {
     openSession('s1', navigate, 'window')
     expect(openSessionInNewWindow).toHaveBeenCalledWith('s1', { ownerRoute: undefined })
     expect(currentUserSessionOpen()).toBe(before)
+  })
+})
+
+describe('openSession chat history', () => {
+  const navigate = vi.fn()
+
+  beforeEach(() => {
+    navigate.mockClear()
+    focusOpenSession.mockReset()
+    focusOpenSession.mockReturnValue(null)
+    browserHosted.value = false
+  })
+
+  afterEach(() => {
+    browserHosted.value = false
+  })
+
+  it('replaces browser history when a browser host opens a chat', () => {
+    browserHosted.value = true
+    openSession('s1', navigate)
+    expect(navigate).toHaveBeenCalledWith('/c/s1', { replace: true })
+  })
+
+  it('pushes chat history on native Electron so Back and Forward still switch chats', () => {
+    openSession('s1', navigate)
+    expect(navigate).toHaveBeenCalledWith('/c/s1')
+    expect(navigate).not.toHaveBeenCalledWith('/c/s1', { replace: true })
   })
 })

@@ -137,7 +137,14 @@ import { dropTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-
 import { isWatchWindow } from '@/store/windows'
 import type { SessionCreateResponse, SessionMessagesResponse, SessionResumeResult, UsageStats } from '@/types/hermes'
 
-import { navigateToWorkspacePage, NEW_CHAT_ROUTE, routeSessionOwnerFromHash, sessionRoute, SETTINGS_ROUTE } from '../../../routes'
+import {
+  navigateToWorkspacePage,
+  NEW_CHAT_ROUTE,
+  routeSessionOwnerFromHash,
+  sessionRoute,
+  SETTINGS_ROUTE
+} from '../../../routes'
+import { shouldReplaceChatHistory } from '../../../shell/chat-history'
 import type { ClientSessionState, SidebarNavItem } from '../../../types'
 import {
   pinStoredSessionForOwner,
@@ -468,7 +475,7 @@ export function useSessionActions({
       setNewSessionTitle(draftOptions.title) // Only `/new <name>` names its own draft.
       const preserveRoute = draftOptions.preserveRoute ?? false
       createIntentRef.current = null
-      const replaceRoute = draftOptions.replaceRoute ?? false
+      const replaceRoute = (draftOptions.replaceRoute ?? false) || shouldReplaceChatHistory()
 
       const hasWorkspaceTarget =
         Object.hasOwn(draftOptions, 'workspaceTarget') && draftOptions.workspaceTarget !== undefined

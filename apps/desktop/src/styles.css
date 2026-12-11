@@ -4324,6 +4324,14 @@ body[style*='pointer-events: none'] {
   pointer-events: var(--browser-popper-pointer-events, auto);
 }
 
+/* Horizontal overscroll on the page itself is the browser's back/forward swipe.
+   Keep it off for browser hosts so a trackpad or edge gesture cannot leave the
+   app. Inner overflow-x: auto (code, tables, attachment strips) still scrolls. */
+html[data-hermes-desktop-host='browser'],
+html[data-hermes-desktop-host='browser'] body {
+  overscroll-behavior-x: none;
+}
+
 /* CSS zoom scales viewport units too; browser shells must fit their parent. */
 html[data-hermes-desktop-host='browser'] #root[data-browser-viewport] {
   position: relative;

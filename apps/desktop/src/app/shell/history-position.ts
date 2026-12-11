@@ -7,7 +7,7 @@ import { $chromiumAppWindow } from '@/lib/keybinds/app-window'
 import { isBrowserHostedDesktop } from '@/lib/platform'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 
-import { $workspaceIsPage, NEW_CHAT_ROUTE, sessionRoute } from '../routes'
+import { $workspaceIsPage, navigateKeepingChatHistory, NEW_CHAT_ROUTE, sessionRoute } from '../routes'
 
 /** Where this window stands in its own router history: the entry it shows and the newest entry a
  *  Forward can reach. The browser keeps the stack; this keeps only what the band's Back/Forward need
@@ -79,7 +79,7 @@ export function goBack(navigate: NavigateFunction): void {
   const fallback = backFallbackRoute()
 
   if (fallback) {
-    navigate(fallback)
+    navigateKeepingChatHistory(navigate, fallback)
   } else {
     historyBack()
   }

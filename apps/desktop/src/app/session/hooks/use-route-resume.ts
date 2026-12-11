@@ -1,5 +1,6 @@
 import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useEffect, useRef, useState } from 'react'
+import type { NavigationType } from 'react-router'
 
 import {
   isNewChatRoute,
@@ -7,6 +8,7 @@ import {
   routePathname,
   routeSessionId,
   routeSessionOwnerFromHash,
+  sessionRoute,
   sessionRouteOwner
 } from '@/app/routes'
 import {
@@ -14,17 +16,27 @@ import {
   isRoutedDraftOwnerActive,
   isRoutedDraftSupersededByPick
 } from '@/app/session/routed-draft-owner'
+import { shouldReplaceChatHistory } from '@/app/shell/chat-history'
+import { clearExplicitHashNavigation, takeExplicitHashNavigation } from '@/app/shell/router-navigate'
 import {
   browserDraftOwnerFromHash,
   browserOuterLocalDraftOwner,
   clearStaleBrowserProfileSearch,
   routeNewChatOwnerFromHash,
+  sessionRouteOwnerForWindow,
   supportsBrowserDraftUrl
 } from '@/lib/browser-session-url'
 import { isBrowserHostedDesktop } from '@/lib/platform'
 import { $preservedDraftReconcile, clearPendingDraftPick } from '@/store/draft-url-sync'
 import { currentNewChatIntent, invalidateNewChatIntent, pinNewChatRoute } from '@/store/profile'
-import { type SessionResumeRequest, setResumeExhaustedSessionId } from '@/store/session'
+import {
+  getSessionOwnerHint,
+  ownerLookupSessionRows,
+  sessionMatchesStoredId,
+  sessionOwnerRouteFromRow,
+  type SessionResumeRequest,
+  setResumeExhaustedSessionId
+} from '@/store/session'
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import { markSelectionRestore } from '@/store/session-states'
 import { relayedWindowOwnerRoute, secondaryWindowOwnerRoute } from '@/store/windows'
@@ -74,6 +86,12 @@ interface RouteResumeOptions {
           rotateFreshDraftKey?: boolean
         }
   ) => unknown
+  /** Browser back/forward is `POP`. Omitted in unit tests that are not about history. */
+  navigationType?: `${NavigationType}` | NavigationType
+  /** Restores the current chat URL when a browser back swipe would change chats. */
+  navigate?: (to: string, options?: { replace?: boolean }) => void
+  /** On-screen owner, when the caller already resolved it. Store row/hint is the fallback. */
+  selectedSessionOwnerRef?: MutableRefObject<SessionProfileRoute | null | undefined>
 }
 
 // Bounded auto-retry for a stranded session window. A resume can fail terminally
@@ -385,6 +403,128 @@ function shouldPreserveUnhandledDraftHash(locationSearch: string | undefined): b
   return !supportsBrowserDraftUrl() && Boolean(locationSearch || routeNewChatOwnerFromHash())
 }
 
+
+function intentionalFreshDraft(
+  freshDraftReady: boolean,
+  selectedStoredSessionId: string | null,
+  activeSessionId: string | null
+): boolean {
+  return freshDraftReady || (selectedStoredSessionId == null && !activeSessionId)
+}
+
+function ownerForSelectedChat(
+  selectedStoredSessionId: string | null,
+  explicit: SessionProfileRoute | null | undefined
+): SessionProfileRoute | undefined {
+  if (explicit) {
+    return explicit
+  }
+
+  if (!selectedStoredSessionId) {
+    return undefined
+  }
+
+  const row = ownerLookupSessionRows().find(session => sessionMatchesStoredId(session, selectedStoredSessionId))
+
+  return sessionOwnerRouteFromRow(row) ?? getSessionOwnerHint(selectedStoredSessionId)
+}
+
+function ownerQualifiesRoute(owner: SessionProfileRoute): boolean {
+  return sessionRoute('session', owner).includes('?')
+}
+
+function ownersDisagree(popped: SessionProfileRoute | null, current: SessionProfileRoute | undefined): boolean {
+  if (!current) {
+    return false
+  }
+
+  // Same session id, but the popped URL has no ?connection=&profile=. Resume
+  // would rebind without the owner the chat on screen was opened with.
+  if (!popped) {
+    return ownerQualifiesRoute(current)
+  }
+
+  const poppedConnection = popped.connectionId?.trim() || 'local'
+  const currentConnection = current.connectionId?.trim() || 'local'
+  const poppedProfile = (popped.profile || 'default').trim()
+  const currentProfile = (current.targetProfile ?? current.profile ?? 'default').trim()
+
+  return poppedConnection !== currentConnection || poppedProfile !== currentProfile
+}
+
+/** Route that keeps the chat already on screen, including a cross-profile owner query. */
+function currentChatRestoreRoute(
+  freshDraftReady: boolean,
+  selectedStoredSessionId: string | null,
+  activeSessionId: string | null,
+  owner: SessionProfileRoute | undefined
+): string {
+  if (intentionalFreshDraft(freshDraftReady, selectedStoredSessionId, activeSessionId) || !selectedStoredSessionId) {
+    return NEW_CHAT_ROUTE
+  }
+
+  return sessionRoute(selectedStoredSessionId, sessionRouteOwnerForWindow(owner))
+}
+
+/**
+ * A browser back/forward swipe that would change the chat already on screen.
+ * Returns the route to put back, or null when this POP should be honored
+ * (cold start, the popped chat is the current one, or this is not a browser host).
+ */
+function staleBrowserChatPopRoute(input: {
+  activeSessionId: string | null
+  bootSettled: boolean
+  creating: boolean
+  currentView: string
+  explicitHashOpen: boolean
+  explicitlyRequested: boolean
+  freshDraftReady: boolean
+  locationPathname: string
+  navigationType: `${NavigationType}` | NavigationType | undefined
+  pathnameChanged: boolean
+  poppedOwner: SessionProfileRoute | null
+  routedSessionId: string | null
+  selectedOwner: SessionProfileRoute | undefined
+  selectedStoredSessionId: string | null
+}): string | null {
+  if (
+    input.explicitHashOpen ||
+    !shouldReplaceChatHistory() ||
+    input.navigationType !== 'POP' ||
+    !input.bootSettled ||
+    !input.pathnameChanged ||
+    input.currentView !== 'chat' ||
+    input.creating ||
+    input.explicitlyRequested
+  ) {
+    return null
+  }
+
+  const onDraft = intentionalFreshDraft(input.freshDraftReady, input.selectedStoredSessionId, input.activeSessionId)
+
+  if (onDraft) {
+    return input.routedSessionId || !isNewChatRoute(input.locationPathname) ? NEW_CHAT_ROUTE : null
+  }
+
+  if (!input.selectedStoredSessionId) {
+    return null
+  }
+
+  const restore = currentChatRestoreRoute(
+    input.freshDraftReady,
+    input.selectedStoredSessionId,
+    input.activeSessionId,
+    input.selectedOwner
+  )
+  const poppedNewChat = !input.routedSessionId || isNewChatRoute(input.locationPathname)
+
+  if (poppedNewChat || input.routedSessionId !== input.selectedStoredSessionId) {
+    return restore
+  }
+
+  return ownersDisagree(input.poppedOwner, input.selectedOwner) ? restore : null
+}
+
 export function useRouteResume({
   activeSessionId,
   activeSessionIdRef,
@@ -402,7 +542,10 @@ export function useRouteResume({
   runtimeIdByStoredSessionIdRef,
   selectedStoredSessionId,
   selectedStoredSessionIdRef,
-  startFreshSessionDraft
+  startFreshSessionDraft,
+  navigationType,
+  navigate,
+  selectedSessionOwnerRef
 }: RouteResumeOptions) {
   const lastPathnameRef = useRef<string | null>(null)
   const lastRouteOwnerKeyRef = useRef<string>('')
@@ -414,6 +557,9 @@ export function useRouteResume({
   // workspace (which would clobber the persisted active tab; ⌘R always landed
   // on main). Every later resume is a real navigation and homes as usual.
   const bootResumeRef = useRef(true)
+  // False until the initial URL has been applied (cold start, refresh, or a
+  // deep link). A later browser POP must not change the chat already on screen.
+  const bootSettledRef = useRef(false)
   // Per-session retry bookkeeping for the bounded auto-retry effect below. Keyed
   // by the session id we're retrying so switching chats resets the counter.
   const retrySessionIdRef = useRef<string | null>(null)
@@ -495,6 +641,42 @@ export function useRouteResume({
       explicitlyRequested
     )
 
+    // location.hash / location.replace fire popstate in Chrome, which HashRouter
+    // reports as POP. That write is an in-app open, not a back swipe.
+    const explicitHashOpen =
+      navigationType === 'POP' && takeExplicitHashNavigation(locationPathname, locationSearch ?? '')
+
+    if (navigationType !== 'POP') {
+      clearExplicitHashNavigation()
+    }
+
+    const selectedNow = selectedStoredSessionIdRef.current
+    const restoreChat = staleBrowserChatPopRoute({
+      activeSessionId: activeSessionIdRef.current,
+      bootSettled: bootSettledRef.current,
+      creating: creatingSessionRef.current,
+      currentView,
+      explicitHashOpen,
+      explicitlyRequested,
+      freshDraftReady,
+      locationPathname,
+      navigationType,
+      pathnameChanged,
+      poppedOwner: currentRouteOwner,
+      routedSessionId,
+      selectedOwner: ownerForSelectedChat(selectedNow, selectedSessionOwnerRef?.current),
+      selectedStoredSessionId: selectedNow
+    })
+
+    if (restoreChat) {
+      // The popstate listener already latched this traversal. Drop it so the
+      // replace that puts the current chat back is not adopted as a draft pop.
+      popstateTargetRef.current = null
+      navigate?.(restoreChat, { replace: true })
+
+      return
+    }
+
     if (currentView !== 'chat') {
       popstateTargetRef.current = null
       lastReconcileRef.current = preservedDraftReconcile
@@ -504,6 +686,16 @@ export function useRouteResume({
 
     if (!gatewayOpen) {
       return
+    }
+
+    // The URL on screen has now been applied. A later browser POP is a swipe,
+    // not the cold-start load, even though HashRouter's first action is also POP.
+    // Do not settle while the hash still names a session the router has not
+    // parsed (`pathname` is briefly `/`). Settling that tick makes the next
+    // POP look like a back swipe and cancels the deep link. The fresh-draft
+    // branch below already waits on the same unparsed hash.
+    if (!(locationPathname === '/' && rawHashLooksLikeSession())) {
+      bootSettledRef.current = true
     }
 
     const reconcilePreservedDraft = preservedDraftReconcile !== lastReconcileRef.current
@@ -621,12 +813,15 @@ export function useRouteResume({
     gatewayState,
     locationPathname,
     locationSearch,
+    navigate,
+    navigationType,
     popstateTick,
     preservedDraftReconcile,
     resumeSession,
     sessionResumeRequest,
     routedSessionId,
     runtimeIdByStoredSessionIdRef,
+    selectedSessionOwnerRef,
     selectedStoredSessionId,
     selectedStoredSessionIdRef,
     startFreshSessionDraft

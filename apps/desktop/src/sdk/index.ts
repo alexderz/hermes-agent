@@ -25,6 +25,7 @@ import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import { openSession, type OpenSessionIntent } from '@/app/open-session'
 import { $activeOverviewKey, $overviewPaneVisible, toggleOverviewPane } from '@/app/redesign/developer-tool-panel'
 import { syncWorkspaceRoute } from '@/app/routes'
+import { navigateAppHash } from '@/app/shell/router-navigate'
 import type { ClientSessionState } from '@/app/types'
 import { $newSessionTabAction } from '@/components/pane-shell/tree/store'
 import {
@@ -629,8 +630,11 @@ export const host = {
   navigate: (path: string) => {
     const to = path.startsWith('#') ? path.slice(1) : path
 
-    window.location.hash = `#${to}`
-    // The router follows the hash and fronts the workspace pane on a route
+    // Router navigate, not location.hash: Chrome fires popstate for a hash
+    // write and HashRouter classifies it as POP, which the back-swipe guard
+    // would cancel.
+    navigateAppHash(to)
+    // The router follows the navigation and fronts the workspace pane on a route
     // CHANGE (wiring's `syncWorkspaceRoute` effect). Re-issuing the current
     // route — palette/statusbar/hotkey while already on the page with a tile
     // focused — changes nothing, so no event fires and the page stays behind
@@ -980,13 +984,10 @@ export const host = {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           const navigate = (to: string, opts?: { replace?: boolean }) => {
-            const target = to.startsWith('#') ? to : `#${to}`
-
-            if (opts?.replace) {
-              window.location.replace(target)
-            } else {
-              window.location.hash = target
-            }
+            // Honor replace, and replace chat routes on browser hosts even if a
+            // caller omitted it. Goes through the router so this is REPLACE/PUSH,
+            // never the POP a location.hash write becomes in Chrome.
+            navigateAppHash(to, { replace: opts?.replace })
           }
 
           const intent = options.intent ?? 'in-place'
@@ -1219,7 +1220,7 @@ export const host = {
       newSessionInProfile((profile ?? '').trim() || $activeGatewayProfile.get())
     }
 
-    window.location.hash = '#/'
+    navigateAppHash('/')
     await freshSessionServed()
   },
 

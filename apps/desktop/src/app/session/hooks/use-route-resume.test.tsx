@@ -3,6 +3,8 @@ import type { MutableRefObject } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ResumeExhaustedOverlay } from '@/app/chat/resume-exhausted-overlay'
+import { sessionRoute } from '@/app/routes'
+import { _resetAppNavigateForTests, noteExplicitHashNavigation } from '@/app/shell/router-navigate'
 import {
   $resumeExhaustedSessionId,
   _resetSessionOwnerHintsForTests,
@@ -46,6 +48,10 @@ interface HarnessProps {
   selectedStoredSessionId: null | string
   selectedStoredSessionIdRef: MutableRefObject<null | string>
   startFreshSessionDraft: (options: boolean | { replaceRoute?: boolean; rotateFreshDraftKey?: boolean }) => unknown
+  locationSearch?: string
+  navigate?: (to: string, options?: { replace?: boolean }) => void
+  navigationType?: 'POP' | 'PUSH' | 'REPLACE'
+  selectedSessionOwnerRef?: MutableRefObject<SessionProfileRoute | null | undefined>
 }
 
 function RouteResumeHarness({
@@ -990,5 +996,434 @@ describe('useRouteResume bounded auto-retry after a failed resume', () => {
       _resetSessionOwnerHintsForTests({ storage: true })
       window.history.replaceState(null, '', '/#/')
     }
+  })
+})
+
+const REMOTE_OWNER = { connectionId: 'remote-1', profile: 'work' }
+
+function activeChat(sessionId: string, runtimeId: string) {
+  return {
+    activeSessionId: runtimeId,
+    activeSessionIdRef: { current: runtimeId },
+    creatingSessionRef: { current: false },
+    currentView: 'chat',
+    freshDraftReady: false,
+    gatewayState: 'open',
+    locationPathname: `/${sessionId}`,
+    routedSessionId: sessionId,
+    runtimeIdByStoredSessionIdRef: { current: new Map([[sessionId, runtimeId]]) },
+    selectedStoredSessionId: sessionId,
+    selectedStoredSessionIdRef: { current: sessionId }
+  }
+}
+
+describe('useRouteResume browser back swipe', () => {
+  afterEach(() => {
+    cleanup()
+    delete window.document.documentElement.dataset.hermesDesktopHost
+    window.location.hash = ''
+    _resetAppNavigateForTests()
+    _resetSessionOwnerHintsForTests()
+  })
+
+  function host(browser: boolean) {
+    if (browser) {
+      window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    } else {
+      delete window.document.documentElement.dataset.hermesDesktopHost
+    }
+  }
+
+  it('does not resume a stale chat when a browser host pops back to it', () => {
+    host(true)
+    setSessionOwnerHint('session-b', {
+      connectionId: REMOTE_OWNER.connectionId,
+      mode: 'remote',
+      profile: REMOTE_OWNER.profile
+    })
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const navigate = vi.fn()
+    const current = activeChat('session-b', 'runtime-b')
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        {...current}
+        navigate={navigate}
+        navigationType="PUSH"
+        resumeSession={resumeSession}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(resumeSession).not.toHaveBeenCalled()
+
+    rerender(
+      <RouteResumeHarness
+        {...current}
+        locationPathname="/session-a"
+        navigate={navigate}
+        navigationType="POP"
+        resumeSession={resumeSession}
+        routedSessionId="session-a"
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(resumeSession).not.toHaveBeenCalled()
+    expect(startFreshSessionDraft).not.toHaveBeenCalled()
+    expect(navigate).toHaveBeenCalledWith(sessionRoute('session-b', REMOTE_OWNER), { replace: true })
+  })
+
+  it('restores the current chat when a browser host pops to New Chat', () => {
+    host(true)
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const navigate = vi.fn()
+    const current = activeChat('session-b', 'runtime-b')
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        {...current}
+        navigate={navigate}
+        navigationType="PUSH"
+        resumeSession={resumeSession}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    rerender(
+      <RouteResumeHarness
+        {...current}
+        locationPathname="/"
+        navigate={navigate}
+        navigationType="POP"
+        resumeSession={resumeSession}
+        routedSessionId={null}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(startFreshSessionDraft).not.toHaveBeenCalled()
+    expect(resumeSession).not.toHaveBeenCalled()
+    expect(navigate).toHaveBeenCalledWith(sessionRoute('session-b'), { replace: true })
+  })
+
+  it('stays on an intentional fresh draft when a browser host pops a stale chat', () => {
+    host(true)
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const navigate = vi.fn()
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        activeSessionId={null}
+        activeSessionIdRef={{ current: null }}
+        creatingSessionRef={{ current: false }}
+        currentView="chat"
+        freshDraftReady
+        gatewayState="open"
+        locationPathname="/"
+        navigate={navigate}
+        navigationType="PUSH"
+        resumeSession={resumeSession}
+        routedSessionId={null}
+        runtimeIdByStoredSessionIdRef={{ current: new Map() }}
+        selectedStoredSessionId={null}
+        selectedStoredSessionIdRef={{ current: null }}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    rerender(
+      <RouteResumeHarness
+        activeSessionId={null}
+        activeSessionIdRef={{ current: null }}
+        creatingSessionRef={{ current: false }}
+        currentView="chat"
+        freshDraftReady
+        gatewayState="open"
+        locationPathname="/session-a"
+        navigate={navigate}
+        navigationType="POP"
+        resumeSession={resumeSession}
+        routedSessionId="session-a"
+        runtimeIdByStoredSessionIdRef={{ current: new Map() }}
+        selectedStoredSessionId={null}
+        selectedStoredSessionIdRef={{ current: null }}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(resumeSession).not.toHaveBeenCalled()
+    expect(startFreshSessionDraft).not.toHaveBeenCalled()
+    expect(navigate).toHaveBeenCalledWith('/', { replace: true })
+  })
+
+  it('keeps the current chat when a browser host pops a stale chat out from under a workspace page', () => {
+    host(true)
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const navigate = vi.fn()
+    const current = activeChat('session-b', 'runtime-b')
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        {...current}
+        navigate={navigate}
+        navigationType="PUSH"
+        resumeSession={resumeSession}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    rerender(
+      <RouteResumeHarness
+        {...current}
+        currentView="settings"
+        locationPathname="/settings"
+        navigate={navigate}
+        navigationType="PUSH"
+        resumeSession={resumeSession}
+        routedSessionId={null}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    rerender(
+      <RouteResumeHarness
+        {...current}
+        locationPathname="/session-a"
+        navigate={navigate}
+        navigationType="POP"
+        resumeSession={resumeSession}
+        routedSessionId="session-a"
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(resumeSession).not.toHaveBeenCalled()
+    expect(navigate).toHaveBeenCalledWith(sessionRoute('session-b'), { replace: true })
+  })
+
+  it('resumes a chat opened by a browser cold start even though the first navigation is POP', () => {
+    host(true)
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+
+    render(
+      <RouteResumeHarness
+        activeSessionId={null}
+        activeSessionIdRef={{ current: null }}
+        creatingSessionRef={{ current: false }}
+        currentView="chat"
+        freshDraftReady={false}
+        gatewayState="open"
+        locationPathname="/session-xyz"
+        navigate={vi.fn()}
+        navigationType="POP"
+        resumeSession={resumeSession}
+        routedSessionId="session-xyz"
+        runtimeIdByStoredSessionIdRef={{ current: new Map() }}
+        selectedStoredSessionId={null}
+        selectedStoredSessionIdRef={{ current: null }}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(resumeSession).toHaveBeenCalledWith('session-xyz', true)
+    expect(startFreshSessionDraft).not.toHaveBeenCalled()
+  })
+
+  it('resumes a chat an explicit browser replace or push opens', () => {
+    host(true)
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const current = activeChat('session-b', 'runtime-b')
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        {...current}
+        navigationType="PUSH"
+        resumeSession={resumeSession}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    rerender(
+      <RouteResumeHarness
+        activeSessionId={null}
+        activeSessionIdRef={{ current: null }}
+        creatingSessionRef={{ current: false }}
+        currentView="chat"
+        freshDraftReady={false}
+        gatewayState="open"
+        locationPathname="/session-a"
+        navigationType="REPLACE"
+        resumeSession={resumeSession}
+        routedSessionId="session-a"
+        runtimeIdByStoredSessionIdRef={{ current: new Map() }}
+        selectedStoredSessionId={null}
+        selectedStoredSessionIdRef={{ current: null }}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(resumeSession).toHaveBeenCalledWith('session-a', true)
+  })
+
+  it('still resumes a popped chat on native Electron', () => {
+    host(false)
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const navigate = vi.fn()
+    const current = activeChat('session-b', 'runtime-b')
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        {...current}
+        navigate={navigate}
+        navigationType="PUSH"
+        resumeSession={resumeSession}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    rerender(
+      <RouteResumeHarness
+        {...current}
+        locationPathname="/session-a"
+        navigate={navigate}
+        navigationType="POP"
+        resumeSession={resumeSession}
+        routedSessionId="session-a"
+        selectedStoredSessionId="session-b"
+        selectedStoredSessionIdRef={{ current: 'session-b' }}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(resumeSession).toHaveBeenCalledWith('session-a', true)
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('does not settle boot while the session hash is still unparsed', () => {
+    host(true)
+    window.location.hash = '#/session-xyz'
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const navigate = vi.fn()
+    const idle = {
+      activeSessionId: null,
+      activeSessionIdRef: { current: null },
+      creatingSessionRef: { current: false },
+      currentView: 'chat',
+      freshDraftReady: false,
+      gatewayState: 'open',
+      resumeSession,
+      runtimeIdByStoredSessionIdRef: { current: new Map() },
+      selectedStoredSessionId: null,
+      selectedStoredSessionIdRef: { current: null },
+      startFreshSessionDraft
+    }
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        {...idle}
+        locationPathname="/"
+        navigate={navigate}
+        navigationType="POP"
+        routedSessionId={null}
+      />
+    )
+
+    expect(navigate).not.toHaveBeenCalled()
+    expect(startFreshSessionDraft).not.toHaveBeenCalled()
+    expect(resumeSession).not.toHaveBeenCalled()
+
+    rerender(
+      <RouteResumeHarness
+        {...idle}
+        locationPathname="/session-xyz"
+        navigate={navigate}
+        navigationType="POP"
+        routedSessionId="session-xyz"
+      />
+    )
+
+    expect(resumeSession).toHaveBeenCalledWith('session-xyz', true)
+    expect(navigate).not.toHaveBeenCalled()
+    expect(startFreshSessionDraft).not.toHaveBeenCalled()
+  })
+
+  it('restores the owner-qualified URL when a pop drops the owner query', () => {
+    host(true)
+    window.history.replaceState(null, '', '/#/session-b')
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const navigate = vi.fn()
+    const owner = { connectionId: REMOTE_OWNER.connectionId, mode: 'remote' as const, profile: REMOTE_OWNER.profile }
+    const current = activeChat('session-b', 'runtime-b')
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        {...current}
+        locationSearch="?connection=remote-1&profile=work"
+        navigate={navigate}
+        navigationType="PUSH"
+        resumeSession={resumeSession}
+        selectedSessionOwnerRef={{ current: owner }}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    rerender(
+      <RouteResumeHarness
+        {...current}
+        locationSearch=""
+        navigate={navigate}
+        navigationType="POP"
+        resumeSession={resumeSession}
+        selectedSessionOwnerRef={{ current: owner }}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(resumeSession).not.toHaveBeenCalled()
+    expect(navigate).toHaveBeenCalledWith(sessionRoute('session-b', REMOTE_OWNER), { replace: true })
+  })
+
+  it('resumes an explicit hash write that Chrome reports as POP', () => {
+    host(true)
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const navigate = vi.fn()
+    const current = activeChat('session-b', 'runtime-b')
+
+    const { rerender } = render(
+      <RouteResumeHarness
+        {...current}
+        navigate={navigate}
+        navigationType="PUSH"
+        resumeSession={resumeSession}
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    noteExplicitHashNavigation('/session-a')
+    rerender(
+      <RouteResumeHarness
+        {...current}
+        locationPathname="/session-a"
+        navigate={navigate}
+        navigationType="POP"
+        resumeSession={resumeSession}
+        routedSessionId="session-a"
+        startFreshSessionDraft={startFreshSessionDraft}
+      />
+    )
+
+    expect(navigate).not.toHaveBeenCalled()
+    expect(resumeSession).toHaveBeenCalledWith('session-a', true)
   })
 })

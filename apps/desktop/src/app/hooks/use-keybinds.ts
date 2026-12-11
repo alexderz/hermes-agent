@@ -128,6 +128,7 @@ import {
   CAPABILITIES_ROUTE,
   CRON_ROUTE,
   MESSAGING_ROUTE,
+  navigateKeepingChatHistory,
   navigateToWorkspacePage,
   NEW_CHAT_ROUTE,
   PROFILES_ROUTE,
@@ -222,7 +223,7 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     if (paneId === 'workspace' && $workspaceIsPage.get()) {
       const selected = $selectedStoredSessionId.get()
 
-      navigate(selected ? sessionRoute(selected) : NEW_CHAT_ROUTE)
+      navigateKeepingChatHistory(navigate, selected ? sessionRoute(selected) : NEW_CHAT_ROUTE)
     }
   }
 

@@ -21,7 +21,7 @@ import { $backendUpdateApply, $updateOverlayOpen, openUpdateOverlayFor, startAct
 import { $usageStatsOfferPlace, clearUsageStatsOffer, openUsageStatsDetails } from '@/store/usage-stats-offer'
 import { $signUpRequired, startSignUp } from '@/store/visitor-access'
 
-import { CRON_ROUTE, NEW_CHAT_ROUTE } from '../routes'
+import { CRON_ROUTE, navigateKeepingChatHistory, NEW_CHAT_ROUTE } from '../routes'
 import { latestRoutineResult, routineTitle } from '../routines/routine-model'
 import { useAgentLabel } from '../routines/routine-parts'
 import { formatMoment } from '../routines/routine-schedule'
@@ -190,7 +190,7 @@ function RenameSplashCard({ close, unseen }: TrayCardProps) {
         run: () => {
           close()
           reopenRenameSplash()
-          navigate(NEW_CHAT_ROUTE)
+          navigateKeepingChatHistory(navigate, NEW_CHAT_ROUTE)
         }
       }}
       description={copy.description}
@@ -236,7 +236,7 @@ function FirstTimeSplashCard({ close, unseen }: TrayCardProps) {
         run: () => {
           close()
           reopenFirstTimeSplash()
-          navigate(NEW_CHAT_ROUTE)
+          navigateKeepingChatHistory(navigate, NEW_CHAT_ROUTE)
         }
       }}
       description={copy.description}
@@ -259,7 +259,7 @@ function CheckInCard({ close, unseen }: TrayCardProps) {
         run: () => {
           close()
           reopenCheckIn()
-          navigate(NEW_CHAT_ROUTE)
+          navigateKeepingChatHistory(navigate, NEW_CHAT_ROUTE)
         }
       }}
       description={copy.description}

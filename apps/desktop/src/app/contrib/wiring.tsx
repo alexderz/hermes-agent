@@ -10,8 +10,18 @@
 
 import { useStore } from '@nanostores/react'
 import { useQueryClient } from '@tanstack/react-query'
-import { type ComponentProps, type CSSProperties, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef } from 'react'
-import { Navigate, useLocation, useNavigate } from 'react-router'
+import {
+  type ComponentProps,
+  type CSSProperties,
+  type ReactNode,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef
+} from 'react'
+import { Navigate, useLocation, useNavigate, useNavigationType } from 'react-router'
 
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { StartupOverlay } from '@/components/boot-failure-overlay'
@@ -81,6 +91,7 @@ import {
   setBusy,
   setMessages
 } from '@/store/session'
+import type { SessionProfileRoute } from '@/store/session-request-router'
 import { $sessionTiles, sessionOwnerOpenable } from '@/store/session-states'
 import { reportPendingUpdateRun } from '@/store/shared-metrics'
 import { usePortalShell } from '@/store/shell-variant'
@@ -133,6 +144,7 @@ import { resetProjectTreeState } from '../right-sidebar/files/use-project-tree'
 import { closeAllTerminals } from '../right-sidebar/terminal/terminals'
 import {
   CRON_ROUTE,
+  navigateKeepingChatHistory,
   routeSessionId,
   sessionRoute,
   SETTINGS_ROUTE,
@@ -154,7 +166,7 @@ import { retryManualRouteResume, useRouteResume } from '../session/hooks/use-rou
 import { useSessionActions } from '../session/hooks/use-session-actions'
 import type { BranchTarget } from '../session/hooks/use-session-actions/options'
 import { transcriptRestScope } from '../session/hooks/use-session-actions/provisional-transcript'
-import { ambientResumeConnectionId } from '../session/hooks/use-session-actions/resume-owner'
+import { ambientResumeConnectionId, boundSessionOwnerRoute } from '../session/hooks/use-session-actions/resume-owner'
 import { useSessionListActions } from '../session/hooks/use-session-list-actions'
 import { useSessionStateCache } from '../session/hooks/use-session-state-cache'
 import { useTranscriptPeerSync } from '../session/hooks/use-transcript-peer-sync'
@@ -164,6 +176,7 @@ import { PluginInstallModal } from '../settings/plugin-install-modal'
 import { useTitlebarClusterCounts } from '../shell/band-tools'
 import { useOverlayRouting } from '../shell/hooks/use-overlay-routing'
 import { useWindowControlsOverlayWidth } from '../shell/hooks/use-window-controls-overlay-width'
+import { registerAppNavigate } from '../shell/router-navigate'
 import {
   bandEndsAtWindow,
   TITLEBAR_CHROME_CHANGED_EVENT,
@@ -229,7 +242,7 @@ function useRouteRequestNavigation(navigate: ReturnType<typeof useNavigate>): vo
     }
 
     routeRequestSeenRef.current = routeRequest.seq
-    navigate(routeRequest.path)
+    navigateKeepingChatHistory(navigate, routeRequest.path)
   }, [navigate, routeRequest])
 }
 
@@ -450,7 +463,12 @@ function openStoredSessionFromWiring(
 export function ContribWiring({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
   const location = useLocation()
+  const navigationType = useNavigationType()
   const navigate = useStableNavigateSource()
+  // Plugin SDK and the update overlay have no router hook. Register the real
+  // navigate so their opens are PUSH/REPLACE. A location.hash write fires
+  // popstate in Chrome, and HashRouter would classify that as POP.
+  useLayoutEffect(() => registerAppNavigate(navigate), [navigate])
   const portal = usePortalShell()
   const busyRef = useRef(false)
   const creatingSessionRef = useRef(false)
@@ -912,6 +930,17 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     [activeSessionIdRef, updateSessionState]
   )
 
+  const selectedSessionOwnerRef = useRef<SessionProfileRoute | undefined>(undefined)
+
+  selectedSessionOwnerRef.current = selectedStoredSessionId
+    ? boundSessionOwnerRoute(
+        activeSessionId,
+        runtimeIdByStoredSessionIdRef.current.get(selectedStoredSessionId),
+        sessionStateByRuntimeIdRef.current,
+        selectedStoredSessionId
+      )
+    : undefined
+
   useRouteResume({
     activeSessionId,
     activeSessionIdRef,
@@ -921,6 +950,8 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     gatewayState,
     locationPathname: location.pathname,
     locationSearch: location.search,
+    navigate,
+    navigationType,
     resumeSession,
     resumeFailedSessionId,
     resumeExhaustedSessionId,
@@ -929,6 +960,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     runtimeIdByStoredSessionIdRef,
     selectedStoredSessionId,
     selectedStoredSessionIdRef,
+    selectedSessionOwnerRef,
     startFreshSessionDraft
   })
 

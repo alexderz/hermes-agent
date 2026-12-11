@@ -2,7 +2,7 @@ import { useIsMutating, useQuery } from '@tanstack/react-query'
 import { type ReactElement, type ReactNode, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 
-import { NEW_CHAT_ROUTE } from '@/app/routes'
+import { navigateKeepingChatHistory, NEW_CHAT_ROUTE } from '@/app/routes'
 import {
   localModelsCatalogOptions,
   localModelsHardwareOptions,
@@ -82,7 +82,7 @@ function ScopedLocalModelsSettings({ header }: LocalModelsSettingsProps): ReactE
         seen.add(j.job_id)
       } else if (j.status === 'done' && seen.has(j.job_id)) {
         seen.delete(j.job_id)
-        navigate(NEW_CHAT_ROUTE)
+        navigateKeepingChatHistory(navigate, NEW_CHAT_ROUTE)
       }
     }
   }, [jobs, navigate])

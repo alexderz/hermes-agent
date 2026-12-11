@@ -14,6 +14,7 @@ import {
 } from 'react'
 import { useNavigate } from 'react-router'
 
+import { navigateKeepingChatHistory } from '@/app/routes'
 import {
   ContextMenu,
   ContextMenuCheckboxItem,
@@ -446,7 +447,7 @@ export const StatusbarItemView = memo(function StatusbarItemView({
                       disabled={menuItem.disabled}
                       onSelect={() => {
                         if (menuItem.to) {
-                          void navigate(menuItem.to)
+                          void navigateKeepingChatHistory(navigate, menuItem.to)
                         }
 
                         menuItem.onSelect?.()
@@ -510,7 +511,7 @@ export const StatusbarItemView = memo(function StatusbarItemView({
         disabled={item.disabled}
         onClick={event => {
           if (item.to) {
-            navigate(item.to)
+            navigateKeepingChatHistory(navigate, item.to)
           }
 
           item.onSelect?.({ shiftKey: event.shiftKey })

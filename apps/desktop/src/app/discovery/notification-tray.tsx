@@ -14,7 +14,7 @@ import { $renameSplashReopenable, reopenRenameSplash } from '@/store/rename-spla
 
 import { $widthClass } from '../redesign/breakpoints'
 import { useRailMenuCollisionPadding } from '../redesign/portal-status-menu'
-import { NEW_CHAT_ROUTE } from '../routes'
+import { navigateKeepingChatHistory, NEW_CHAT_ROUTE } from '../routes'
 
 import { useDiscoveryCopy } from './discovery-copy'
 import { notificationTray, TrayItemClearContext } from './tray-items'
@@ -83,7 +83,7 @@ export function NotificationTrayPanel({
               onClick={() => {
                 handOff()
                 openIntroduction()
-                void navigate(NEW_CHAT_ROUTE)
+                void navigateKeepingChatHistory(navigate, NEW_CHAT_ROUTE)
               }}
             >
               {copy.tray.openIntroduction}

@@ -1,6 +1,7 @@
 import { atom, onMount } from 'nanostores'
 import type { ReactNode } from 'react'
 
+import { shouldReplaceChatHistory } from '@/app/shell/chat-history'
 import { noteActiveTreeGroup, revealTreePane } from '@/components/pane-shell/tree/store'
 import { registry } from '@/contrib/registry'
 import type { Contribution } from '@/contrib/types'
@@ -209,6 +210,26 @@ export function isNewChatRoute(pathname: string): boolean {
   return routePathname(pathname) === NEW_CHAT_ROUTE
 }
 
+/** Stored-session and New Chat targets. Workspace pages are not: those still push so Back returns here. */
+export function isChatHistoryRoute(to: string): boolean {
+  return isNewChatRoute(to) || Boolean(routeSessionId(to))
+}
+
+/** Like `navigate(to)`, but browser hosts replace when `to` is a chat route. */
+export function navigateKeepingChatHistory(navigate: NavigateLike, to: string, options?: { replace?: boolean }): void {
+  if (shouldReplaceChatHistory() && isChatHistoryRoute(to)) {
+    navigate(to, { ...options, replace: true })
+
+    return
+  }
+
+  if (options) {
+    navigate(to, options)
+  } else {
+    navigate(to)
+  }
+}
+
 export function routeSessionId(pathname: string): string | null {
   const path = routePathname(pathname)
 
@@ -351,7 +372,11 @@ export function syncWorkspaceRoute(pathname: string): void {
  * be triggered from the page it targets.
  */
 export function navigateToWorkspacePage(navigate: NavigateLike, to: string, options?: { replace?: boolean }): void {
-  navigate(to, options)
+  if (shouldReplaceChatHistory() && isChatHistoryRoute(to)) {
+    navigate(to, { ...options, replace: true })
+  } else {
+    navigate(to, options)
+  }
 
   if (isWorkspacePageRoute(to)) {
     revealWorkspacePane()

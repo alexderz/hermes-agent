@@ -74,7 +74,14 @@ import {
 import type { SessionInfo } from '@/types/hermes'
 
 import { requestComposerFocus, requestComposerInsert } from '../../chat/composer/focus'
-import { appViewForPath, isOverlayView, NEW_CHAT_ROUTE, routeSessionId, sessionRoute } from '../../routes'
+import {
+  appViewForPath,
+  isOverlayView,
+  navigateKeepingChatHistory,
+  NEW_CHAT_ROUTE,
+  routeSessionId,
+  sessionRoute
+} from '../../routes'
 
 import { resolveRememberedSessionId } from './remembered-session'
 
@@ -738,7 +745,7 @@ export function useDesktopIntegrations({
         const path = resolveHermesOpenPath(payload.activate)
 
         if (path) {
-          navigate(path)
+          navigateKeepingChatHistory(navigate, path)
         }
       }
 
@@ -840,7 +847,7 @@ export function useDesktopIntegrations({
       const path = pathFromHermesDeepLink(payload.kind, payload.name || '', payload.params || {})
 
       if (path) {
-        navigate(path)
+        navigateKeepingChatHistory(navigate, path)
       }
     })
 

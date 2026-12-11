@@ -2,6 +2,7 @@ import { useState } from 'react'
 
 import type { ResolvedOwner } from '@/api/client'
 import { openSession } from '@/app/open-session'
+import { navigateAppHash } from '@/app/shell/router-navigate'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -82,15 +83,12 @@ function openWorkUnitSession(
   const connectionId = owner?.connectionId ?? conn?.connectionId ?? null
   const mode = ownerMode ?? conn?.mode
 
-  const ownerRoute =
-    connectionId && mode
-      ? { connectionId, mode, profile: unit.profile || 'default' }
-      : undefined
+  const ownerRoute = connectionId && mode ? { connectionId, mode, profile: unit.profile || 'default' } : undefined
 
   openSession(
     unit.session_id,
     to => {
-      window.location.hash = `#${to}`
+      navigateAppHash(to)
     },
     'in-place',
     { ownerRoute, workspaceMode: 'sessions' }

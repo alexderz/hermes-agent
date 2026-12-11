@@ -17,6 +17,7 @@ import './app-tour.css'
 import { driver as driverFactory } from 'driver.js'
 
 import { runPreviewTour } from '@/app/chat/right-rail/preview-tour'
+import { navigateAppHash } from '@/app/shell/router-navigate'
 import { revealDesktopPane } from '@/store/pane-focus'
 import type { PreviewOwner } from '@/store/preview-ownership'
 
@@ -43,7 +44,7 @@ export type TourSurface = 'app' | 'preview'
 const APP_HOST: TourHost = {
   currentRoute: () => window.location.hash.replace(/^#/, '') || '/',
   navigate: to => {
-    window.location.hash = to
+    navigateAppHash(to)
   },
   revealPane: pane => void revealDesktopPane(pane),
   onEnd: () => $tourActive.set(false)
