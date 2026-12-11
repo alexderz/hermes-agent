@@ -72,6 +72,12 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
     inline-size: 100%;
   }
+
+  .appearance-visual-identity-control {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    inline-size: 100%;
+  }
 }
 
 /* global-overviews.css splits a row into label/control columns at 32rem. Beside the six-segment
@@ -85,6 +91,19 @@
 
   :is(.global-settings-card, .global-settings-disclosure-body)
     [data-slot='settings-row'].appearance-text-size-row:not([data-wide])
+    > div
+    > div:last-child:not(:first-child) {
+    justify-self: stretch;
+  }
+
+  :is(.global-settings-card, .global-settings-disclosure-body)
+    [data-slot='settings-row'].appearance-visual-identity-row:not([data-wide])
+    > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  :is(.global-settings-card, .global-settings-disclosure-body)
+    [data-slot='settings-row'].appearance-visual-identity-row:not([data-wide])
     > div
     > div:last-child:not(:first-child) {
     justify-self: stretch;

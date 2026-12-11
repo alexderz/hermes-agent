@@ -1,3 +1,5 @@
+import './chat-visual-identity.css'
+
 import { type AppendMessage, AssistantRuntimeProvider, type ThreadMessage } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
 import type { ReadableAtom } from 'nanostores'
@@ -57,6 +59,7 @@ import { ChatDropOverlay } from './chat-drop-overlay'
 import { ChatHeader } from './chat-header'
 import { dropOverlayKind, useShowChatBar } from './chat-surface-state'
 import { ChatSwitchIndicator } from './chat-switch-indicator'
+import { ChatVisualIdentityLayers, useChatVisualIdentity, useSyncZoneChatVisualIdentity } from './chat-visual-identity'
 import { ChatBar, ChatBarFallback } from './composer'
 import { ComposerHeartField } from './composer/chat-bar-parts'
 import { FloatingComposerSurface } from './composer/floating-surface'
@@ -414,7 +417,9 @@ export function ChatRuntimeBoundary({
   const olderAvailable = history.page ? history.page.olderAvailable : windowed || restBackfillAvailable
   const isHistorical = Boolean(history.page)
   const freeLimit = useFreePlanLimitOwner({
-    messages, busy, isHistorical,
+    messages,
+    busy,
+    isHistorical,
     sessionId: runtimeId,
     storedId,
     view,
@@ -513,15 +518,20 @@ const ChatViewContent = memo(function ChatViewContent({
   requestModelOptionsForOwner,
   onToggleSelectedPin,
   onDeleteSelectedSession,
-  onCancel, onChangeCwd,
-  onAddContextRef, onAddUrl,
+  onCancel,
+  onChangeCwd,
+  onAddContextRef,
+  onAddUrl,
   onAttachImageBlob,
   onAttachDroppedItems,
   onAttachPastedText,
   onBranchInNewChat,
   maxVoiceRecordingSeconds,
   onPasteClipboardImage,
-  onPickFiles, onPickFilesOrPhotos, onPickFolders, onPickImages,
+  onPickFiles,
+  onPickFilesOrPhotos,
+  onPickFolders,
+  onPickImages,
   onRemoveAttachment,
   onSteer,
   onSteerHidden,
@@ -559,6 +569,9 @@ const ChatViewContent = memo(function ChatViewContent({
   // single-pane workspace never dims.
   const surfaceFocused = useStoreSelector($focusedStoredSessionId, focused => focused === selectedSessionId)
   const groupId = usePaneGroup()
+  const paneVisible = usePaneVisible()
+  const portalShell = usePortalShell()
+  const surfaceRef = useRef<HTMLDivElement>(null)
   const surfaceHovered = useStoreSelector($hoveredTreeGroup, hovered => hovered === groupId)
   // Dock anchor for a session drop onto this surface: the workspace pane for the
   // primary, this tile's pane id for a tile. Read by the session-drop bridge.
@@ -732,12 +745,18 @@ const ChatViewContent = memo(function ChatViewContent({
 
   const overlayKind = dropOverlayKind(dragKind, sessionDragging, sessionEdgeHover)
 
+  const visualIdentitySessionId = selectedSessionId || routedSessionId || activeSessionId || null
+  const visualIdentity = useChatVisualIdentity(portalShell ? visualIdentitySessionId : null)
+
+  useSyncZoneChatVisualIdentity(surfaceRef, visualIdentity, paneVisible)
+
   return (
     <div
       className={cn(
         'relative isolate flex h-full min-w-0 flex-col overflow-hidden bg-(--ui-chat-surface-background)',
         className
       )}
+      data-chat-identity={visualIdentity?.strength}
       data-chat-landing={landing.centered}
       data-chat-surface=""
       data-chat-unfocused={surfaceFocused || surfaceHovered ? undefined : ''}
@@ -746,7 +765,10 @@ const ChatViewContent = memo(function ChatViewContent({
       data-guide-arrived={isPrimary && guideStarted ? '' : undefined}
       data-session-anchor={sessionAnchor}
       data-setup-chat={setupChat ? '' : undefined}
+      ref={surfaceRef}
+      style={visualIdentity ? (visualIdentity.cssVars as React.CSSProperties) : undefined}
     >
+      {visualIdentity && <ChatVisualIdentityLayers identity={visualIdentity} />}
       <Backdrop />
       <ChatIdentityChip />
       {/* Tiles get their chrome from the layout zone (chip strip); the modal
@@ -797,7 +819,8 @@ const ChatViewContent = memo(function ChatViewContent({
             onBranchInNewChat={onBranchInNewChat}
             onCancel={haltRun}
             onDismissError={onDismissError}
-            onRestoreToMessage={onRestoreToMessage} onRetryFailedTurn={onReload}
+            onRestoreToMessage={onRestoreToMessage}
+            onRetryFailedTurn={onReload}
             scrollProfile={modelOptionsProfile || activeGatewayProfile}
             sessionId={activeSessionId}
             sessionKey={threadKey}

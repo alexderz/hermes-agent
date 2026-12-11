@@ -7,8 +7,10 @@ import { type ReactNode, useEffect, useRef } from 'react'
 import { LanguageSwitcher } from '@/components/language-switcher'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { useI18n } from '@/i18n'
+import { CHAT_VISUAL_IDENTITY_STRENGTHS } from '@/lib/chat-visual-identity'
 import { triggerHaptic } from '@/lib/haptics'
 import { $chatTextScale, CHAT_TEXT_SCALE_PRESETS, setChatTextScale } from '@/store/chat-text-scale'
+import { $chatVisualIdentity, setChatVisualIdentityStrength } from '@/store/chat-visual-identity'
 import { recordIaAction } from '@/store/ia-metrics'
 import { $spentTipCount, $tipsEnabled, resetTips, setTipsEnabled } from '@/store/tips'
 import { $toursEnabled, setToursEnabled } from '@/store/tours'
@@ -45,6 +47,7 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
   const { defaultThemeName, themeName } = useTheme()
   const ownsArtwork = themeName === defaultThemeName
   const chatTextScale = useStore($chatTextScale)
+  const chatVisualIdentity = useStore($chatVisualIdentity)
   const tipsEnabled = useStore($tipsEnabled)
   const toursEnabled = useStore($toursEnabled)
   const spentTips = useStore($spentTipCount)
@@ -75,107 +78,123 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
         value={search.query}
       />
       {search.isSearching ? (
-        <SettingsPageSearchResults
-          entries={search.results}
-          onSelect={() => search.setQuery('')}
-          query={search.query}
-        />
+        <SettingsPageSearchResults entries={search.results} onSelect={() => search.setQuery('')} query={search.query} />
       ) : (
-      <div className="appearance-overview" data-slot="appearance-overview">
-        <section
-          aria-label={t.settings.appearance.themeTitle}
-          className="appearance-mode-section appearance-make-it-yours"
-          id={settingElementId(ids.theme)}
-        >
-          <div className="portal-section-head global-settings-section-head">
-            <h3>{t.settings.appearance.themeTitle}</h3>
-            <div className="portal-section-trailing">
-              <span className="portal-section-meta">{forHost(pages.savedHere)}</span>
+        <div className="appearance-overview" data-slot="appearance-overview">
+          <section
+            aria-label={t.settings.appearance.themeTitle}
+            className="appearance-mode-section appearance-make-it-yours"
+            id={settingElementId(ids.theme)}
+          >
+            <div className="portal-section-head global-settings-section-head">
+              <h3>{t.settings.appearance.themeTitle}</h3>
+              <div className="portal-section-trailing">
+                <span className="portal-section-meta">{forHost(pages.savedHere)}</span>
+              </div>
             </div>
-          </div>
-          {/* Color mode, accent and sidebar view as titled rows (HADESK-644); Spacing stays in Window &
+            {/* Color mode, accent and sidebar view as titled rows (HADESK-644); Spacing stays in Window &
               layout and Advanced › Layout, since it also sizes every other list. */}
-          <SettingsCard>
-            <ColorModeRow />
-            <AccentRow />
-            <SidebarViewRow />
-          </SettingsCard>
-          {ownsArtwork && <ArtworkPicker />}
-        </section>
+            <SettingsCard>
+              <ColorModeRow />
+              <AccentRow />
+              <SidebarViewRow />
+            </SettingsCard>
+            {ownsArtwork && <ArtworkPicker />}
+          </section>
 
-        <SettingsGroup meta={forHost(pages.savedHere)} title={copy.reading}>
-          <SettingsCard>
-            {/* Simple | Advanced sits on the overview itself: switching modes must never require
+          <SettingsGroup meta={forHost(pages.savedHere)} title={copy.reading}>
+            <SettingsCard>
+              {/* Simple | Advanced sits on the overview itself: switching modes must never require
                 opening Advanced or finding Window & layout. */}
-            <InterfaceModeSettings includeShellToggle={false} />
-            <RedesignedInterfaceToggle />
-            <ListRow
-              action={
-                <SegmentedControl
-                  className="appearance-text-size-control"
-                  onChange={value => {
-                    triggerHaptic('selection')
-                    setChatTextScale(Number(value))
-                  }}
-                  options={CHAT_TEXT_SCALE_PRESETS.map(value => ({ id: String(value), label: `${value}%` }))}
-                  value={String(chatTextScale)}
-                />
-              }
-              className="appearance-text-size-row"
-              description={copy.sizeDescription}
-              id={settingElementId(ids.chatTextScale)}
-              title={copy.size}
-            />
-            <ListRow
-              action={<LanguageSwitcher />}
-              description={isSavingLocale ? t.language.saving : copy.languageDescription}
-              id={settingElementId(ids.language)}
-              title={t.language.label}
-            />
-            {/* The one tips switch (Advanced repeats neither half): it answers both settings'
-                deep links and keeps the spent-tip reset. */}
-            <div id={settingElementId(ids.tours)}>
-              <ToggleRow
-                below={
-                  spentTips > 0 && (
-                    <RowFootnoteAction onClick={resetTips}>
-                      {t.settings.appearance.tipsReset(spentTips)}
-                    </RowFootnoteAction>
-                  )
+              <InterfaceModeSettings includeShellToggle={false} />
+              <RedesignedInterfaceToggle />
+              <ListRow
+                action={
+                  <SegmentedControl
+                    className="appearance-text-size-control"
+                    onChange={value => {
+                      triggerHaptic('selection')
+                      setChatTextScale(Number(value))
+                    }}
+                    options={CHAT_TEXT_SCALE_PRESETS.map(value => ({ id: String(value), label: `${value}%` }))}
+                    value={String(chatTextScale)}
+                  />
                 }
-                checked={tipsEnabled || toursEnabled}
-                description={copy.tipsDescription}
-                id={settingElementId(ids.tips)}
-                label={copy.tips}
-                onChange={enabled => {
-                  setTipsEnabled(enabled)
-                  setToursEnabled(enabled)
-                }}
+                className="appearance-text-size-row"
+                description={copy.sizeDescription}
+                id={settingElementId(ids.chatTextScale)}
+                title={copy.size}
               />
-            </div>
-            {ownsArtwork && (
-              <ToggleRow
-                checked={artworkChoice !== NO_ARTWORK}
-                description={copy.artworkDescription}
-                id={settingElementId(ids.artwork)}
-                label={copy.artwork}
-                onChange={shown => {
-                  setArtworkShown(shown)
-                  recordIaAction(shown ? 'ia.theme_pick.art_default' : 'ia.theme_pick.art_none')
-                }}
+              <ListRow
+                action={<LanguageSwitcher />}
+                description={isSavingLocale ? t.language.saving : copy.languageDescription}
+                id={settingElementId(ids.language)}
+                title={t.language.label}
               />
-            )}
-          </SettingsCard>
-        </SettingsGroup>
+              {/* The one tips switch (Advanced repeats neither half): it answers both settings'
+                deep links and keeps the spent-tip reset. */}
+              <div id={settingElementId(ids.tours)}>
+                <ToggleRow
+                  below={
+                    spentTips > 0 && (
+                      <RowFootnoteAction onClick={resetTips}>
+                        {t.settings.appearance.tipsReset(spentTips)}
+                      </RowFootnoteAction>
+                    )
+                  }
+                  checked={tipsEnabled || toursEnabled}
+                  description={copy.tipsDescription}
+                  id={settingElementId(ids.tips)}
+                  label={copy.tips}
+                  onChange={enabled => {
+                    setTipsEnabled(enabled)
+                    setToursEnabled(enabled)
+                  }}
+                />
+              </div>
+              <ListRow
+                action={
+                  <SegmentedControl
+                    className="appearance-visual-identity-control"
+                    onChange={value => {
+                      triggerHaptic('selection')
+                      setChatVisualIdentityStrength(value)
+                    }}
+                    options={CHAT_VISUAL_IDENTITY_STRENGTHS.map(id => ({
+                      id,
+                      label: copy.chatVisualIdentityOptions[id]
+                    }))}
+                    value={chatVisualIdentity}
+                  />
+                }
+                className="appearance-visual-identity-row"
+                description={copy.chatVisualIdentityDescription}
+                id={settingElementId(ids.chatVisualIdentity)}
+                title={copy.chatVisualIdentity}
+              />
+              {ownsArtwork && (
+                <ToggleRow
+                  checked={artworkChoice !== NO_ARTWORK}
+                  description={copy.artworkDescription}
+                  id={settingElementId(ids.artwork)}
+                  label={copy.artwork}
+                  onChange={shown => {
+                    setArtworkShown(shown)
+                    recordIaAction(shown ? 'ia.theme_pick.art_default' : 'ia.theme_pick.art_none')
+                  }}
+                />
+              )}
+            </SettingsCard>
+          </SettingsGroup>
 
-        <SettingsDisclosure
-          description={copy.advancedDescription}
-          ref={advancedRef}
-          title={t.settings.sections.advanced}
-        >
-          {advanced}
-        </SettingsDisclosure>
-      </div>
+          <SettingsDisclosure
+            description={copy.advancedDescription}
+            ref={advancedRef}
+            title={t.settings.sections.advanced}
+          >
+            {advanced}
+          </SettingsDisclosure>
+        </div>
       )}
     </SettingsContent>
   )

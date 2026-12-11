@@ -1,28 +1,19 @@
 import { useStore } from '@nanostores/react'
 import { useLocation, useNavigate } from 'react-router'
 
+import { ChatIdentityMedallion, useChatVisualIdentity } from '@/app/chat/chat-visual-identity'
 import { useTitlebarToolContributions } from '@/app/contrib/panes'
 import { hudTargetSessionId } from '@/app/hud/handoff'
-import { $workspaceIsPage, appViewForPath, isOverlayView, SETTINGS_ROUTE } from '@/app/routes'
+import { $workspaceIsPage, appViewForPath, isOverlayView, routeSessionId, SETTINGS_ROUTE } from '@/app/routes'
 import { $openSheet, toggleShellSheet } from '@/app/shell/shell-sheet'
-import {
-  type TitlebarTool,
-  TitlebarToolButton,
-  useSidebarEdges,
-  withCountBadge
-} from '@/app/shell/titlebar-controls'
+import { type TitlebarTool, TitlebarToolButton, useSidebarEdges, withCountBadge } from '@/app/shell/titlebar-controls'
 import { TitlebarIcon } from '@/app/shell/titlebar-icon'
 import { toggleLayoutEditMode } from '@/components/pane-shell/edit-mode'
 import { $narrowOverlayPaneIds } from '@/components/pane-shell/narrow-overlay-state'
 import { tabStripVisibleForZone } from '@/components/pane-shell/tree/renderer/strip-visibility'
 import { paneChrome } from '@/components/pane-shell/tree/renderer/track-model'
 import type { ZoneHeaderHook } from '@/components/pane-shell/tree/renderer/zone-header-provider'
-import {
-  $layoutTree,
-  $narrowViewport,
-  activateTreePane,
-  closeTabPane
-} from '@/components/pane-shell/tree/store'
+import { $layoutTree, $narrowViewport, activateTreePane, closeTabPane } from '@/components/pane-shell/tree/store'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import {
@@ -42,6 +33,7 @@ import { canUseHud, toggleHud } from '@/store/hud'
 import { $interfaceMode, $showsAdvancedChrome, shownInMode } from '@/store/interface-mode'
 import { $sidebarOpen, CHAT_SIDEBAR_PANE_ID, toggleSidebarOpen } from '@/store/layout'
 import { OVERVIEW_PANE_ID } from '@/store/overview-pane'
+import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 import { usePortalShell } from '@/store/shell-variant'
 import { $tabStripDefault } from '@/store/tabstrip-prefs'
 
@@ -193,7 +185,7 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
     return {
       conversationBar: true,
       conversationHeader: <PortalConversationHeader paneId={options.active} />,
-      headerLeading: touchDrawer ? <PortalCompactNavToggle paneId={options.active} /> : null,
+      headerLeading: <PortalConversationLeading paneId={options.active} touchDrawer={touchDrawer} />,
       hideNewTab: true,
       stripless: true,
       stripTrailing:
@@ -302,6 +294,7 @@ function PortalSimpleFloatingToggle({ groupId, paneId }: { groupId: string; pane
         id={simpleChatChipHostId(groupId)}
       />
       <PortalChatsToggle variant="simple" />
+      <PortalChatIdentityMedallion paneId={paneId} />
       <div className="ml-auto flex items-center gap-(--portal-space-tight)">
         {rightTools.map(tool => (
           <Tip key={tool.id} label={tool.title ?? tool.label} placement="toolbar">
@@ -372,37 +365,76 @@ export function PortalConversationHeader({ paneId }: { paneId: string }) {
   )
 }
 
-/** Leading left menu trigger for Engineer mode at compact (<640px) widths, replacing the trailing
- *  sidebar button so mobile chat headers follow [Menu] · [Title/tabs] · [Tools] (HADESK-367). */
-function PortalCompactNavToggle({ paneId }: { paneId: string }) {
+const SESSION_TILE_PREFIX = 'session-tile:'
+
+/** Resolve the active session id owned by a conversation pane (`workspace` or `session-tile:<id>`). */
+function usePaneChatSessionId(paneId: string): null | string {
   const { pathname } = useLocation()
+  const selectedStoredSessionId = useStore($selectedStoredSessionId)
+  const activeSessionId = useStore($activeSessionId)
+
+  if (paneId.startsWith(SESSION_TILE_PREFIX)) {
+    return paneId.slice(SESSION_TILE_PREFIX.length) || null
+  }
+
+  if (paneId === 'workspace') {
+    return selectedStoredSessionId || routeSessionId(pathname) || activeSessionId || null
+  }
+
+  return null
+}
+
+function PortalChatIdentityMedallion({ paneId }: { paneId: string }) {
+  const sessionId = usePaneChatSessionId(paneId)
+  const identity = useChatVisualIdentity(sessionId)
+
+  return identity ? <ChatIdentityMedallion identity={identity} /> : null
+}
+
+function PortalCompactNavToggleButton() {
   const { t } = useI18n()
   const { left } = useSidebarEdges()
+  const label = left.open ? t.simplifiedAgents.hideChats : t.simplifiedAgents.showChats
+
+  return (
+    <Tip label={label} placement="toolbar">
+      <Button
+        aria-expanded={Boolean(left.open)}
+        aria-label={label}
+        className="portal-chrome-button"
+        data-slot="portal-compact-nav-toggle"
+        onClick={() => left.toggle()}
+        onPointerDown={event => event.stopPropagation()}
+        size="icon-titlebar"
+        type="button"
+        variant="ghost"
+      >
+        <TitlebarIcon name="menu" />
+      </Button>
+    </Tip>
+  )
+}
+
+/** Leading cluster for Engineer mode's chat bar: compact nav trigger on touch drawers plus the
+ *  active chat's visual identity medallion beside the chat title/tabs. */
+function PortalConversationLeading({ paneId, touchDrawer }: { paneId: string; touchDrawer: boolean }) {
+  const { pathname } = useLocation()
   const page = useStore($workspaceIsPage)
+  const sessionId = usePaneChatSessionId(paneId)
+  const identity = useChatVisualIdentity(sessionId)
 
   if (isOverlayView(appViewForPath(pathname)) || (paneId === 'workspace' && page)) {
     return null
   }
 
-  const label = left.open ? t.simplifiedAgents.hideChats : t.simplifiedAgents.showChats
+  if (!touchDrawer && !identity) {
+    return null
+  }
 
   return (
     <div className="portal-chat-bar-leading" data-slot="portal-chat-bar-leading">
-      <Tip label={label} placement="toolbar">
-        <Button
-          aria-expanded={Boolean(left.open)}
-          aria-label={label}
-          className="portal-chrome-button"
-          data-slot="portal-compact-nav-toggle"
-          onClick={() => left.toggle()}
-          onPointerDown={event => event.stopPropagation()}
-          size="icon-titlebar"
-          type="button"
-          variant="ghost"
-        >
-          <TitlebarIcon name="menu" />
-        </Button>
-      </Tip>
+      {touchDrawer && <PortalCompactNavToggleButton />}
+      {identity && <ChatIdentityMedallion identity={identity} />}
     </div>
   )
 }

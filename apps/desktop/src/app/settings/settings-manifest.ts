@@ -335,6 +335,30 @@ export const SETTINGS_MANIFEST = {
         return { label: theme.sidebarView, description: theme.sidebarViews.cards[1] }
       }
     },
+    chatVisualIdentity: {
+      subpage: 'general',
+      keywords: [
+        'chat',
+        'visual',
+        'identity',
+        'wallpaper',
+        'motif',
+        'color',
+        'tint',
+        'background',
+        'bubble',
+        'stripe',
+        'subtle',
+        'bold',
+        'vivid'
+      ],
+      available: portal => portal,
+      copy: (_t, _portal, locale) => {
+        const overview = appearanceOverviewCopy(locale)
+
+        return { label: overview.chatVisualIdentity, description: overview.chatVisualIdentityDescription }
+      }
+    },
     artwork: {
       subpage: 'general',
       keywords: ['artwork', 'art', 'background', 'wallpaper', 'canvas', 'visual', 'paint'],

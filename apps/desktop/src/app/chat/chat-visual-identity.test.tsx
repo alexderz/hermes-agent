@@ -1,0 +1,191 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
+import { type CSSProperties, useRef } from 'react'
+import { MemoryRouter } from 'react-router'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  ChatIdentityMedallion,
+  ChatVisualIdentityLayers,
+  useChatVisualIdentity,
+  useSyncZoneChatVisualIdentity
+} from '@/app/chat/chat-visual-identity'
+import { AppearanceOverview } from '@/app/settings/appearance-overview'
+import { appearanceSearchEntries } from '@/app/settings/appearance-search'
+import { SETTING_IDS, settingElementId } from '@/app/settings/settings-manifest'
+import { TRANSLATIONS } from '@/i18n'
+import { $chatVisualIdentity, setChatVisualIdentityStrength } from '@/store/chat-visual-identity'
+import { $projects } from '@/store/projects'
+import { $sessions } from '@/store/session'
+import { $sessionColorOverrides } from '@/store/session-color'
+import { $shellChoice } from '@/store/shell-variant'
+import { ThemeProvider } from '@/themes/context'
+import type { SessionInfo } from '@/types/hermes'
+
+const initialStrength = $chatVisualIdentity.get()
+const initialChoice = $shellChoice.get()
+
+beforeEach(() => {
+  $shellChoice.set(true)
+  setChatVisualIdentityStrength('bold')
+  $sessions.set([])
+  $projects.set([])
+  $sessionColorOverrides.set({})
+  Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+})
+
+afterEach(() => {
+  cleanup()
+  setChatVisualIdentityStrength(initialStrength)
+  $shellChoice.set(initialChoice)
+  $sessions.set([])
+  $projects.set([])
+  $sessionColorOverrides.set({})
+})
+
+function renderAppearanceOverview() {
+  return render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient()}>
+        <ThemeProvider>
+          <AppearanceOverview
+            advanced={<div>Advanced</div>}
+            search={{ isSearching: false, query: '', results: [], setQuery: vi.fn() }}
+          />
+        </ThemeProvider>
+      </QueryClientProvider>
+    </MemoryRouter>
+  )
+}
+
+function SurfaceHarness({ active = true, sessionId }: { active?: boolean; sessionId: null | string }) {
+  const surfaceRef = useRef<HTMLDivElement>(null)
+  const identity = useChatVisualIdentity(sessionId)
+
+  useSyncZoneChatVisualIdentity(surfaceRef, identity, active)
+
+  return (
+    <div data-tree-group="zone-1">
+      <div data-panel-header="">{identity && <ChatIdentityMedallion identity={identity} />}</div>
+      <div
+        data-chat-identity={identity?.strength}
+        data-chat-surface=""
+        ref={surfaceRef}
+        style={identity ? (identity.cssVars as CSSProperties) : undefined}
+      >
+        {identity && <ChatVisualIdentityLayers identity={identity} />}
+      </div>
+    </div>
+  )
+}
+
+describe('Settings → Appearance Chat visual identity control', () => {
+  it('renders Off / Subtle / Bold / Vivid options, defaults to Bold, and switches cleanly', () => {
+    const { container } = renderAppearanceOverview()
+    const row = container.ownerDocument.getElementById(settingElementId(SETTING_IDS.appearance.chatVisualIdentity))!
+
+    expect(row).not.toBeNull()
+    expect(
+      within(row)
+        .getAllByRole('button')
+        .map(button => button.textContent)
+    ).toEqual(['Off', 'Subtle', 'Bold', 'Vivid'])
+    expect(within(row).getByRole('button', { name: 'Bold' }).getAttribute('aria-pressed')).toBe('true')
+
+    for (const [label, strength] of [
+      ['Off', 'off'],
+      ['Subtle', 'subtle'],
+      ['Vivid', 'vivid'],
+      ['Bold', 'bold']
+    ] as const) {
+      fireEvent.click(within(row).getByRole('button', { name: label }))
+      expect($chatVisualIdentity.get()).toBe(strength)
+      expect(within(row).getByRole('button', { name: label }).getAttribute('aria-pressed')).toBe('true')
+    }
+  })
+
+  it('is searchable in Portal Appearance settings and excluded from Classic search', () => {
+    const portalEntries = appearanceSearchEntries(TRANSLATIONS.en, 'en', true)
+    const classicEntries = appearanceSearchEntries(TRANSLATIONS.en, 'en', false)
+    const entry = portalEntries.find(item => item.target.setting === SETTING_IDS.appearance.chatVisualIdentity)
+
+    expect(entry).toBeDefined()
+    expect(entry?.label).toBe('Chat visual identity')
+    expect(entry?.keywords).toContain('wallpaper')
+    expect(classicEntries.some(item => item.target.setting === SETTING_IDS.appearance.chatVisualIdentity)).toBe(false)
+  })
+})
+
+describe('Chat surface visual identity layers & zone header sync', () => {
+  it('applies wallpaper, wash, edge stripe, medallion, and zone CSS vars when active, and clears everything when off', () => {
+    const session = { id: 'sess_surface_1', title: 'Sidebar Navigation' } as SessionInfo
+    $sessions.set([session])
+
+    const { container } = render(
+      <ThemeProvider>
+        <SurfaceHarness sessionId={session.id} />
+      </ThemeProvider>
+    )
+
+    const zone = container.querySelector<HTMLElement>('[data-tree-group="zone-1"]')!
+    const surface = container.querySelector<HTMLElement>('[data-chat-surface]')!
+
+    expect(surface.getAttribute('data-chat-identity')).toBe('bold')
+    expect(zone.getAttribute('data-chat-identity')).toBe('bold')
+    expect(surface.style.getPropertyValue('--cvi-hex')).toMatch(/^#[0-9a-f]{6}$/i)
+    expect(zone.style.getPropertyValue('--cvi-hex')).toBe(surface.style.getPropertyValue('--cvi-hex'))
+    expect(container.querySelector('[data-slot="chat-identity-wallpaper"]')).not.toBeNull()
+    expect(container.querySelector('[data-slot="chat-identity-wash"]')).not.toBeNull()
+    expect(container.querySelector('[data-slot="chat-identity-stripe"]')).not.toBeNull()
+    expect(container.querySelector('[data-slot="chat-identity-medallion"]')).not.toBeNull()
+
+    act(() => setChatVisualIdentityStrength('vivid'))
+    expect(surface.getAttribute('data-chat-identity')).toBe('vivid')
+    expect(zone.getAttribute('data-chat-identity')).toBe('vivid')
+
+    act(() => setChatVisualIdentityStrength('off'))
+    expect(surface.getAttribute('data-chat-identity')).toBeNull()
+    expect(zone.getAttribute('data-chat-identity')).toBeNull()
+    expect(zone.style.getPropertyValue('--cvi-hex')).toBe('')
+    expect(container.querySelector('[data-slot="chat-identity-wallpaper"]')).toBeNull()
+    expect(container.querySelector('[data-slot="chat-identity-stripe"]')).toBeNull()
+    expect(container.querySelector('[data-slot="chat-identity-medallion"]')).toBeNull()
+  })
+
+  it('inherits a project color when present while preserving the deterministic motif', () => {
+    const session = { cwd: '/workspace/webapp', id: 'sess_proj_1', title: 'Release Checklist' } as SessionInfo
+    $sessions.set([session])
+    $projects.set([
+      {
+        color: 'hsl(180 68% 58%)',
+        folders: [{ path: '/workspace/webapp' }],
+        id: 'proj_webapp',
+        name: 'Webapp'
+      } as never
+    ])
+
+    const { container } = render(
+      <ThemeProvider>
+        <SurfaceHarness sessionId={session.id} />
+      </ThemeProvider>
+    )
+
+    const medallion = container.querySelector<HTMLElement>('[data-slot="chat-identity-medallion"]')!
+
+    expect(medallion.getAttribute('data-color-source')).toBe('project')
+    expect(medallion.getAttribute('data-motif')).toBeTruthy()
+  })
+
+  it('renders nothing for a blank new-chat draft with no session id', () => {
+    const { container } = render(
+      <ThemeProvider>
+        <SurfaceHarness sessionId={null} />
+      </ThemeProvider>
+    )
+
+    expect(container.querySelector('[data-chat-surface]')?.getAttribute('data-chat-identity')).toBeNull()
+    expect(container.querySelector('[data-slot="chat-identity-wallpaper"]')).toBeNull()
+    expect(container.querySelector('[data-slot="chat-identity-medallion"]')).toBeNull()
+  })
+})
