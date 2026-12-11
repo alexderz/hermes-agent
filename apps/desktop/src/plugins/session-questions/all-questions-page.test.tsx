@@ -336,4 +336,147 @@ describe('AllQuestionsPage', () => {
     expect(onOpenSession).not.toHaveBeenCalled()
     await waitFor(() => expect(screen.getByText('No open questions')).toBeTruthy())
   })
+
+  it('keeps an open detail when a refresh drops the question from the list', async () => {
+    const row = question({ id: 'q-hold', question: 'Hold this open?' })
+    const listAll = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: {
+          ok: true,
+          sessions: [group({ questions: [row], root_session_id: 's1', title: 'Held' })],
+          total_open: 1
+        },
+        status: 200
+      })
+      .mockResolvedValueOnce({ data: { ok: true, sessions: [], total_open: 0 }, status: 200 })
+
+    bindQuestionsApi(fakeApi({ get: vi.fn(async () => ({ data: { ok: true, question: row }, status: 200 })), listAll }))
+    render(<AllQuestionsPage />)
+
+    await waitFor(() => expect(screen.getByText('Hold this open?')).toBeTruthy())
+    fireEvent.click(screen.getByText('Hold this open?'))
+    await waitFor(() => expect(screen.getByTestId('all-questions-detail')).toBeTruthy())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    await waitFor(() => expect(listAll).toHaveBeenCalledTimes(2))
+    expect(screen.getByTestId('all-questions-detail')).toBeTruthy()
+    expect(screen.queryByText('No open questions')).toBeNull()
+  })
+
+  it('keeps a pinned detail when a refresh errors with an empty list', async () => {
+    const row = question({ id: 'q-hold', question: 'Hold this open?' })
+    const listAll = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: {
+          ok: true,
+          sessions: [group({ questions: [row], root_session_id: 's1', title: 'Held' })],
+          total_open: 1
+        },
+        status: 200
+      })
+      .mockResolvedValueOnce({ data: { ok: true, sessions: [], total_open: 0 }, status: 200 })
+      .mockResolvedValueOnce({ data: { ok: false }, status: 500 })
+
+    bindQuestionsApi(fakeApi({ get: vi.fn(async () => ({ data: { ok: true, question: row }, status: 200 })), listAll }))
+    render(<AllQuestionsPage />)
+
+    await waitFor(() => expect(screen.getByText('Hold this open?')).toBeTruthy())
+    fireEvent.click(screen.getByText('Hold this open?'))
+    await waitFor(() => expect(screen.getByTestId('all-questions-detail')).toBeTruthy())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(listAll).toHaveBeenCalledTimes(2))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(listAll).toHaveBeenCalledTimes(3))
+
+    expect(screen.getByTestId('all-questions-detail')).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Hold this open?' })).toBeTruthy()
+    expect(screen.queryByTestId('all-questions-error')).toBeNull()
+  })
+
+  it('does not Send & Next to an unrelated question when the open one left the list', async () => {
+    const held = question({
+      choices: ['Keep', 'Drop'],
+      id: 'q-hold',
+      question: 'Hold this open?',
+      session_id: 's1'
+    })
+    const other = question({
+      choices: ['Yes', 'No'],
+      id: 'q-other',
+      question: 'Unrelated ask?',
+      session_id: 's2'
+    })
+    const rowsById: Record<string, QuestionRow> = { 'q-hold': held, 'q-other': other }
+    const listAll = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: {
+          ok: true,
+          sessions: [
+            group({ questions: [held], root_session_id: 's1', title: 'Held' }),
+            group({ questions: [other], root_session_id: 's2', title: 'Other' })
+          ],
+          total_open: 2
+        },
+        status: 200
+      })
+      .mockResolvedValueOnce({
+        data: {
+          ok: true,
+          sessions: [group({ questions: [other], root_session_id: 's2', title: 'Other' })],
+          total_open: 1
+        },
+        status: 200
+      })
+
+    const submit = vi.fn(async () => ({
+      data: {
+        batch: {
+          id: 'b-hold',
+          native_outcome: '',
+          native_status: 'started',
+          question_ids: ['q-hold'],
+          refusal: null,
+          state: 'accepted'
+        },
+        created: true,
+        ok: true
+      },
+      status: 200
+    }))
+
+    bindQuestionsApi(
+      fakeApi({
+        get: vi.fn(async (id: string) => ({ data: { ok: true, question: rowsById[id] }, status: 200 })),
+        listAll,
+        saveDraft: vi.fn(async (id: string, draft: null | string) => ({
+          data: { ok: true, question: { ...rowsById[id], draft } },
+          status: 200
+        })),
+        submit
+      })
+    )
+    render(<AllQuestionsPage />)
+
+    await waitFor(() => expect(screen.getByText('Hold this open?')).toBeTruthy())
+    fireEvent.click(screen.getByText('Hold this open?'))
+    await waitFor(() => expect(screen.getByTestId('all-questions-detail')).toBeTruthy())
+    fireEvent.click(screen.getByLabelText(/Keep/))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(listAll).toHaveBeenCalledTimes(2))
+
+    expect(screen.queryByRole('button', { name: 'Send & Next' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Send & Stay' })).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Send & Stay' }))
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.queryByTestId('all-questions-detail')).toBeNull())
+    expect(screen.queryByRole('heading', { name: 'Unrelated ask?' })).toBeNull()
+  })
 })

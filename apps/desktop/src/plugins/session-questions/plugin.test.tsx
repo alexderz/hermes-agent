@@ -5,6 +5,7 @@ import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { BatchSummary, QuestionRow } from './api'
+import { QuestionsPane } from './pane'
 import {
   type QuestionsContext,
   type QuestionsHost,
@@ -13,10 +14,16 @@ import {
   registerQuestions
 } from './plugin'
 import {
+  $conflict,
   $detailId,
   $focusedSession,
+  $includes,
+  $localDrafts,
+  $notice,
+  $press,
   $sessions,
   disposeQuestionsStore,
+  openQuestion,
   resetQuestionsState
 } from './store'
 
@@ -120,6 +127,7 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
   const navigate = vi.fn()
   const openSession = vi.fn()
   const focusedSessionId = atom<null | string>(null)
+  const focusedStoredSessionId = atom<null | string>(null)
   const gateway = atom('open')
   const paneVisible = atom(false)
   const revealPane = vi.fn()
@@ -128,6 +136,7 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
 
   const hostAdapter: QuestionsHost = {
     focusedSessionId,
+    focusedStoredSessionId,
     gateway,
     navigate,
     openSession,
@@ -149,6 +158,7 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
       }
     },
     focusedSessionId,
+    focusedStoredSessionId,
     navigate,
     openSession,
     paneRegistrations: () => paneRegistrations,
@@ -559,5 +569,370 @@ describe('register', () => {
     })
 
     expect(onChange).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps an open question detail across runtime flicker, rebind, and question events', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })])
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-s')
+      env.focusedSessionId.set('runtime-s')
+    })
+    await waitFor(() => expect($sessions.get()['runtime-s']?.status).toBe('ready'))
+
+    act(() => openQuestion('q1'))
+    expect($detailId.get()).toBe('q1')
+
+    act(() => {
+      env.focusedSessionId.set(null)
+      env.focusedSessionId.set('runtime-s')
+    })
+    expect($detailId.get()).toBe('q1')
+
+    act(() => {
+      env.focusedStoredSessionId.set(null)
+      env.focusedStoredSessionId.set('stored-s')
+    })
+    expect($detailId.get()).toBe('q1')
+
+    act(() => env.focusedSessionId.set('runtime-s-rebuilt'))
+    expect($detailId.get()).toBe('q1')
+
+    act(() => env.emitEvent('plugin.session-questions.questions.registered', { session_id: 'runtime-s-rebuilt' }))
+    await waitFor(() => expect(env.rest).toHaveBeenCalled())
+    expect($detailId.get()).toBe('q1')
+  })
+
+  it('closes an open question detail on a real stored-session switch', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })], { 'runtime-other': [question({ id: 'q-other', session_id: 'runtime-other' })] })
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-s')
+      env.focusedSessionId.set('runtime-s')
+    })
+    await waitFor(() => expect($sessions.get()['runtime-s']?.status).toBe('ready'))
+    act(() => openQuestion('q1'))
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-other')
+      env.focusedSessionId.set('runtime-other')
+    })
+
+    expect($detailId.get()).toBeNull()
+    expect($focusedSession.get()).toBe('runtime-other')
+  })
+
+  function paintChatA() {
+    act(() => openQuestion('q1'))
+    $includes.set(new Set(['q1']))
+    $conflict.set(['Which database?'])
+    $notice.set('nothing-sent')
+    $press.set({ id: 'press-1', questionIds: ['q1'], state: 'unknown' })
+    $localDrafts.set({ q1: 'half typed' })
+  }
+
+  function expectChatACleared() {
+    expect($focusedSession.get()).toBeNull()
+    expect($detailId.get()).toBeNull()
+    expect($includes.get().size).toBe(0)
+    expect($conflict.get()).toBeNull()
+    expect($notice.get()).toBeNull()
+    expect($press.get()).toBeNull()
+  }
+
+  it('clears the previous chat before the resume runtime-null gap, then loads the next chat', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })], {
+      'runtime-b': [question({ id: 'q-b', question: 'Chat B?', session_id: 'runtime-b' })]
+    })
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-a')
+      env.focusedSessionId.set('runtime-a')
+    })
+    await waitFor(() => expect($sessions.get()['runtime-a']?.status).toBe('ready'))
+    paintChatA()
+
+    // Production resumeSession: stored B, then runtime null, then later runtime B.
+    act(() => {
+      env.focusedStoredSessionId.set('stored-b')
+    })
+    expectChatACleared()
+
+    act(() => {
+      env.focusedSessionId.set(null)
+    })
+    expectChatACleared()
+
+    act(() => {
+      env.focusedSessionId.set('runtime-b')
+    })
+    expect($focusedSession.get()).toBe('runtime-b')
+    expect($detailId.get()).toBeNull()
+    expect($includes.get().size).toBe(0)
+    expect($press.get()).toBeNull()
+    await waitFor(() => expect($sessions.get()['runtime-b']?.rows.map(row => row.id)).toEqual(['q-b']))
+  })
+
+  it('binds the next runtime and drops the previous chat on a tile focus switch in either order', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })], {
+      'runtime-b': [question({ id: 'q-b', question: 'Chat B?', session_id: 'runtime-b' })]
+    })
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-a')
+      env.focusedSessionId.set('runtime-a')
+    })
+    await waitFor(() => expect($sessions.get()['runtime-a']?.status).toBe('ready'))
+    paintChatA()
+
+    act(() => {
+      env.focusedSessionId.set('runtime-b')
+      env.focusedStoredSessionId.set('stored-b')
+    })
+    expect($focusedSession.get()).toBe('runtime-b')
+    expect($detailId.get()).toBeNull()
+    expect($includes.get().size).toBe(0)
+    expect($press.get()).toBeNull()
+    await waitFor(() => expect($sessions.get()['runtime-b']?.status).toBe('ready'))
+
+    env.controller.dispose()
+    resetQuestionsState()
+    const storedFirst = setup([question({ id: 'q1' })], {
+      'runtime-b': [question({ id: 'q-b', question: 'Chat B?', session_id: 'runtime-b' })]
+    })
+
+    act(() => {
+      storedFirst.focusedStoredSessionId.set('stored-a')
+      storedFirst.focusedSessionId.set('runtime-a')
+    })
+    await waitFor(() => expect($sessions.get()['runtime-a']?.status).toBe('ready'))
+    paintChatA()
+
+    act(() => {
+      storedFirst.focusedStoredSessionId.set('stored-b')
+      storedFirst.focusedSessionId.set('runtime-b')
+    })
+    expect($focusedSession.get()).toBe('runtime-b')
+    expect($detailId.get()).toBeNull()
+    expect($includes.get().size).toBe(0)
+    expect($press.get()).toBeNull()
+  })
+
+  it('keeps focus, detail, includes, press, and drafts across a same-chat runtime flicker', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })])
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-a')
+      env.focusedSessionId.set('runtime-a1')
+    })
+    await waitFor(() => expect($sessions.get()['runtime-a1']?.status).toBe('ready'))
+    paintChatA()
+
+    act(() => {
+      env.focusedSessionId.set(null)
+    })
+    expect($focusedSession.get()).toBe('runtime-a1')
+    expect($detailId.get()).toBe('q1')
+    expect($includes.get().has('q1')).toBe(true)
+    expect($press.get()?.id).toBe('press-1')
+    expect($localDrafts.get().q1).toBe('half typed')
+
+    act(() => {
+      env.focusedSessionId.set('runtime-a2')
+    })
+    expect($focusedSession.get()).toBe('runtime-a2')
+    expect($detailId.get()).toBe('q1')
+    expect($includes.get().has('q1')).toBe(true)
+    expect($press.get()?.id).toBe('press-1')
+    expect($localDrafts.get().q1).toBe('half typed')
+  })
+
+  it('keeps an open question detail across a transient pane-visibility flicker', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })])
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-s')
+      env.focusedSessionId.set('runtime-s')
+      env.paneVisible.set(true)
+    })
+    await waitFor(() => expect($sessions.get()['runtime-s']?.status).toBe('ready'))
+    act(() => openQuestion('q1'))
+
+    act(() => {
+      env.paneVisible.set(false)
+      env.paneVisible.set(true)
+    })
+
+    expect($detailId.get()).toBe('q1')
+  })
+
+  it('closes an open question detail when the pane stays hidden', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })])
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-s')
+      env.focusedSessionId.set('runtime-s')
+      env.paneVisible.set(true)
+    })
+    await waitFor(() => expect($sessions.get()['runtime-s']?.status).toBe('ready'))
+    act(() => openQuestion('q1'))
+
+    act(() => env.paneVisible.set(false))
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect($detailId.get()).toBeNull()
+  })
+
+  async function flushMicrotasks(): Promise<void> {
+    await act(async () => {
+      await Promise.resolve()
+    })
+  }
+
+  it('clears focus, includes, and the open detail on the production New Chat order', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })])
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-s')
+      env.focusedSessionId.set('runtime-s')
+      env.paneVisible.set(true)
+    })
+    await waitFor(() => expect($sessions.get()['runtime-s']?.status).toBe('ready'))
+    act(() => openQuestion('q1'))
+    $includes.set(new Set(['q1']))
+    $conflict.set(['Which database?'])
+    $notice.set('nothing-sent')
+    $press.set({ id: 'press-1', questionIds: ['q1'], state: 'unknown' })
+
+    const pane = env.registrations.get('panes\u0000questions')
+
+    render(pane?.render?.())
+    await waitFor(() => expect(screen.getByText('Which database?')).toBeTruthy())
+    cleanup()
+
+    // Production: setActiveSessionId(null) then setSelectedStoredSessionId(null).
+    act(() => {
+      env.focusedSessionId.set(null)
+      env.focusedStoredSessionId.set(null)
+    })
+    await flushMicrotasks()
+
+    expect($detailId.get()).toBeNull()
+    expect($focusedSession.get()).toBeNull()
+    expect($includes.get().size).toBe(0)
+    expect($conflict.get()).toBeNull()
+    expect($notice.get()).toBeNull()
+    expect($press.get()).toBeNull()
+
+    render(<QuestionsPane />)
+    expect(screen.queryByText('Which database?')).toBeNull()
+  })
+
+  it('clears focus on New Chat with no detail open, and keeps it across a same-chat runtime gap', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' })])
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-s')
+      env.focusedSessionId.set('runtime-s')
+    })
+    await waitFor(() => expect($sessions.get()['runtime-s']?.status).toBe('ready'))
+    $includes.set(new Set(['q1']))
+
+    act(() => env.focusedSessionId.set(null))
+    expect($focusedSession.get()).toBe('runtime-s')
+    expect($includes.get().has('q1')).toBe(true)
+
+    act(() => env.focusedSessionId.set('runtime-s-rebuilt'))
+    expect($focusedSession.get()).toBe('runtime-s-rebuilt')
+    expect($detailId.get()).toBeNull()
+
+    act(() => {
+      env.focusedSessionId.set(null)
+      env.focusedStoredSessionId.set(null)
+    })
+    await flushMicrotasks()
+
+    expect($focusedSession.get()).toBeNull()
+    expect($includes.get().size).toBe(0)
+  })
+
+  it('does not close a question opened in the same turn as a pane hide', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' }), question({ id: 'q2', question: 'Second question?' })])
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-s')
+      env.focusedSessionId.set('runtime-s')
+      env.paneVisible.set(true)
+    })
+    await waitFor(() => expect($sessions.get()['runtime-s']?.status).toBe('ready'))
+    act(() => openQuestion('q1'))
+
+    act(() => {
+      env.paneVisible.set(false)
+      openQuestion('q2')
+    })
+    await flushMicrotasks()
+
+    expect(env.paneVisible.get()).toBe(false)
+    expect($detailId.get()).toBe('q2')
+
+    act(() => env.paneVisible.set(true))
+    act(() => openQuestion('q2'))
+    act(() => {
+      env.paneVisible.set(false)
+      openQuestion('q2')
+    })
+    await flushMicrotasks()
+
+    expect(env.paneVisible.get()).toBe(false)
+    expect($detailId.get()).toBe('q2')
+
+    act(() => {
+      env.paneVisible.set(true)
+    })
+    act(() => {
+      env.paneVisible.set(false)
+      env.controller.openPane('q2')
+    })
+    await flushMicrotasks()
+
+    expect(env.paneVisible.get()).toBe(false)
+    expect(env.revealPane).toHaveBeenCalledWith(FULL_PANE)
+    expect($detailId.get()).toBe('q2')
+    expect($focusedSession.get()).toBe('runtime-s')
+  })
+
+  it('keeps a same-turn openPane for a named session when the chat is left', async () => {
+    resetQuestionsState()
+    const env = setup([question({ id: 'q1' }), question({ id: 'q2', question: 'Second question?', session_id: 'other-session' })])
+
+    act(() => {
+      env.focusedStoredSessionId.set('stored-s')
+      env.focusedSessionId.set('runtime-s')
+    })
+    await waitFor(() => expect($sessions.get()['runtime-s']?.status).toBe('ready'))
+    act(() => openQuestion('q1'))
+
+    act(() => {
+      env.focusedSessionId.set(null)
+      env.focusedStoredSessionId.set(null)
+      env.controller.openPane('q2', 'other-session')
+    })
+    await flushMicrotasks()
+
+    expect($detailId.get()).toBe('q2')
+    expect($focusedSession.get()).toBe('other-session')
   })
 })

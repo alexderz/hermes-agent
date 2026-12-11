@@ -47,6 +47,7 @@ import {
   batchStillOutstanding,
   bindQuestionsApi,
   closeDetail,
+  detailOpenGeneration,
   disposeQuestionsStore,
   openQuestion,
   refreshAllQuestions,
@@ -80,6 +81,8 @@ export interface QuestionsContext {
 
 export interface QuestionsHost {
   focusedSessionId: ReadableAtom<null | string>
+  /** Durable conversation id. Runtime id changes must not count as a session switch. */
+  focusedStoredSessionId?: ReadableAtom<null | string>
   gateway: ReadableAtom<string>
   navigate?: (path: string) => void
   openSession?: (storedSessionId: string) => Promise<void> | void
@@ -281,6 +284,7 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
   bindQuestionsApi(createApi(ctx.rest, adapter.request))
 
   let disposed = false
+  let explicitSessionDetailSeq = 0
   let paneDispose: null | (() => void) = null
   let titlebarDispose: null | (() => void) = null
   let titlebarSign = ''
@@ -422,6 +426,10 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
 
     if (questionId) {
       openQuestion(questionId)
+
+      if (sessionId) {
+        explicitSessionDetailSeq = detailOpenGeneration()
+      }
     } else {
       closeDetail()
     }
@@ -537,13 +545,152 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
 
   let gatewayState = adapter.gateway.get()
   let wasVisible = paneVisible.get()
+  // host.state.focusedSessionId is the live runtime id. It goes null and comes
+  // back as a new id on re-attach, tile unbind, and rebuilt runtimes while the
+  // user is still in the same chat. That must not look like tapping Back.
+  let conversationId = adapter.focusedStoredSessionId?.get() ?? null
+  // Runtime that belonged to conversationId before this synchronous burst.
+  // resumeSession paints the next stored id while the previous runtime is
+  // still mounted; a tile switch can move the runtime first. Compare against
+  // this, not only $focusedSession, so either order drops the previous chat.
+  let settledRuntime: null | string = adapter.focusedSessionId.get()
+
+  const settleRuntimeSoon = () => {
+    queueMicrotask(() => {
+      if (!disposed) {
+        settledRuntime = adapter.focusedSessionId.get()
+      }
+    })
+  }
+
+  const sameConversation = () => {
+    const stored = adapter.focusedStoredSessionId
+
+    if (!stored) {
+      return false
+    }
+
+    const next = stored.get()
+
+    return next !== null && next === conversationId
+  }
+
+  const detailReopened = (scheduledSeq: number, scheduledId: null | string) =>
+    detailOpenGeneration() !== scheduledSeq || $detailId.get() !== scheduledId
+
+  const hostLeftChat = () => {
+    const stored = adapter.focusedStoredSessionId
+
+    if (!stored) {
+      return false
+    }
+
+    return adapter.focusedSessionId.get() === null && stored.get() === null
+  }
+
+  // A hide or stored-null close is queued, then the turn can open another
+  // question before the microtask runs. The generation is the open that was
+  // current when we queued; a later open must survive. Leaving the chat still
+  // drops focus, unless that later open named a session.
+  const finishDeferredDetail = (scheduledSeq: number, scheduledId: null | string) => {
+    const reopened = detailReopened(scheduledSeq, scheduledId)
+
+    if (hostLeftChat() && explicitSessionDetailSeq <= scheduledSeq) {
+      if (!reopened) {
+        closeDetail()
+      }
+
+      void setFocusedSession(null, reopened ? { preserveDetail: true } : undefined)
+      sync()
+
+      return
+    }
+
+    if (!reopened) {
+      closeDetail()
+    }
+  }
 
   disposers.push(
     adapter.focusedSessionId.subscribe(value => {
-      void setFocusedSession(value)
+      const keepOpenDetail = Boolean($detailId.get()) && sameConversation()
+
+      // A null runtime with the same stored chat is the rebind gap, not a
+      // switch — detail open or not. Dropping focus here would clear the list
+      // before the runtime id comes back. A real leave also nulls the stored
+      // id; that path clears focus.
+      if (value === null && sameConversation()) {
+        sync()
+        settleRuntimeSoon()
+
+        return
+      }
+
+      void setFocusedSession(value, { preserveDetail: keepOpenDetail })
       sync()
+      settleRuntimeSoon()
     })
   )
+
+  if (adapter.focusedStoredSessionId) {
+    disposers.push(
+      adapter.focusedStoredSessionId.subscribe(value => {
+        if (value === conversationId) {
+          return
+        }
+
+        const previous = conversationId
+
+        conversationId = value
+
+        if (previous === null) {
+          return
+        }
+
+        // A different non-null chat is a real switch. Drop the previous chat
+        // before paint: resumeSession sets the stored id, then nulls the
+        // runtime, and the null subscriber treats that as a same-chat gap
+        // once conversationId has moved. A runtime that already left the
+        // settled id belongs to the chat we are entering — bind it without
+        // preserving detail, includes, or press. Otherwise the old runtime
+        // is still mounted or already nulled, so drop focus.
+        if (value !== null) {
+          const currentRuntime = adapter.focusedSessionId.get()
+
+          if (currentRuntime !== null && currentRuntime !== settledRuntime) {
+            void setFocusedSession(currentRuntime)
+            settledRuntime = currentRuntime
+          } else {
+            void setFocusedSession(null)
+          }
+
+          sync()
+
+          return
+        }
+
+        const scheduledSeq = detailOpenGeneration()
+        const scheduledId = $detailId.get()
+
+        queueMicrotask(() => {
+          if (disposed) {
+            return
+          }
+
+          const current = adapter.focusedStoredSessionId?.get() ?? null
+
+          if (current === previous) {
+            conversationId = previous
+
+            return
+          }
+
+          finishDeferredDetail(scheduledSeq, scheduledId)
+        })
+      })
+    )
+  }
+
   disposers.push(
     $sessions.subscribe(() => {
       sync()
@@ -557,7 +704,19 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
   disposers.push(
     paneVisible.subscribe(value => {
       if (wasVisible && !value) {
-        closeDetail()
+        const scheduledSeq = detailOpenGeneration()
+        const scheduledId = $detailId.get()
+
+        // Narrow overlay publication clears its id set in the effect cleanup
+        // and restores it in the same turn (pane-host reads the front id).
+        // A hide that does not stick is not the user closing the pane.
+        queueMicrotask(() => {
+          if (disposed || paneVisible.get()) {
+            return
+          }
+
+          finishDeferredDetail(scheduledSeq, scheduledId)
+        })
       }
 
       wasVisible = value
@@ -679,6 +838,7 @@ const plugin: HermesPlugin = {
   register: ctx => {
     registerQuestions(ctx, {
       focusedSessionId: host.state.focusedSessionId,
+      focusedStoredSessionId: host.state.focusedStoredSessionId,
       gateway: host.state.gateway,
       navigate: typeof host.navigate === 'function' ? path => host.navigate(path) : undefined,
       openSession: typeof host.openSession === 'function' ? sessionId => host.openSession(sessionId) : undefined,

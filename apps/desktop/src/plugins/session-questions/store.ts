@@ -99,6 +99,7 @@ const draftGen = new Map<string, number>()
 const loadTokens: Record<string, number> = {}
 let allQuestionsToken = 0
 let detailToken = 0
+let detailOpenSeq = 0
 let openCountsToken = 0
 let storeEpoch = 0
 
@@ -505,12 +506,7 @@ export function detailRow(): QuestionRow | null {
   return rowFor(id)
 }
 
-export function setFocusedSession(sessionId: null | string): Promise<void> {
-  if ($focusedSession.get() === sessionId) {
-    return Promise.resolve()
-  }
-
-  $focusedSession.set(sessionId)
+function clearQuestionTransient(): void {
   $detailId.set(null)
   $detailSnapshot.set(null)
   $detailStatus.set('idle')
@@ -518,6 +514,27 @@ export function setFocusedSession(sessionId: null | string): Promise<void> {
   $conflict.set(null)
   $notice.set(null)
   $press.set(null)
+}
+
+export function setFocusedSession(
+  sessionId: null | string,
+  options?: { preserveDetail?: boolean }
+): Promise<void> {
+  if ($focusedSession.get() === sessionId) {
+    // A repeat call still drops Include marks and an open detail unless the
+    // caller is preserving them (same-chat rebind, same-turn reopen).
+    if (!options?.preserveDetail) {
+      clearQuestionTransient()
+    }
+
+    return Promise.resolve()
+  }
+
+  $focusedSession.set(sessionId)
+
+  if (!options?.preserveDetail) {
+    clearQuestionTransient()
+  }
 
   return sessionId ? refreshSession(sessionId) : Promise.resolve()
 }
@@ -765,7 +782,14 @@ export async function refreshDetail(): Promise<void> {
   }
 }
 
+/** Monotonic id of the latest openQuestion call, including a reopen of the same id. */
+export function detailOpenGeneration(): number {
+  return detailOpenSeq
+}
+
 export function openQuestion(questionId: string): void {
+  detailOpenSeq += 1
+
   const row = rowFor(questionId)
 
   $detailId.set(questionId)

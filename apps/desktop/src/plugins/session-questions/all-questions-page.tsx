@@ -17,7 +17,7 @@ import {
   Skeleton,
   useValue
 } from '@hermes/plugin-sdk'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type { QuestionRow, SessionQuestionGroup } from './api'
 import { QuestionDetail } from './detail'
@@ -230,9 +230,16 @@ function nextVisibleQuestionId(
   currentId: string,
   excluding: readonly string[]
 ): null | string {
-  const skip = new Set([currentId, ...excluding])
   const index = orderedIds.indexOf(currentId)
-  const wrapped = index >= 0 ? [...orderedIds.slice(index + 1), ...orderedIds.slice(0, index)] : orderedIds
+
+  // A pinned detail can outlive the row that opened it. The first remaining
+  // question belongs to another chat — Send & Next must not jump there.
+  if (index < 0) {
+    return null
+  }
+
+  const skip = new Set([currentId, ...excluding])
+  const wrapped = [...orderedIds.slice(index + 1), ...orderedIds.slice(0, index)]
 
   return wrapped.find(id => !skip.has(id)) ?? null
 }
@@ -490,16 +497,30 @@ export function AllQuestionsPage({
     () => (detailId ? groups.find(group => group.questions.some(row => row.id === detailId)) : undefined),
     [detailId, groups]
   )
+  // A list refresh can omit the open question for a turn (counts event, empty
+  // snapshot) without the user leaving it. Keep the last group so the detail
+  // does not fall back to the list until Back/Escape actually clears detailId.
+  const pinnedGroup = useRef<SessionQuestionGroup | undefined>(undefined)
+
+  if (activeGroup) {
+    pinnedGroup.current = activeGroup
+  }
+
+  if (!detailId) {
+    pinnedGroup.current = undefined
+  }
+
+  const shownGroup = activeGroup ?? (detailId ? pinnedGroup.current : undefined)
 
   const nextAfterSendId = detailId ? nextVisibleQuestionId(visibleQuestionIds, detailId, batchIdsWith(detailId)) : null
 
   const loading = (status === 'idle' || status === 'loading') && groups.length === 0
-  const hasDetail = Boolean(detailId && activeGroup)
+  const hasDetail = Boolean(detailId && shownGroup)
 
-  const activeHeader = activeGroup
-    ? activeGroup.project_name?.trim()
-      ? `${activeGroup.project_name.trim()} · ${displayTitle(activeGroup)}`
-      : displayTitle(activeGroup)
+  const activeHeader = shownGroup
+    ? shownGroup.project_name?.trim()
+      ? `${shownGroup.project_name.trim()} · ${displayTitle(shownGroup)}`
+      : displayTitle(shownGroup)
     : undefined
 
   return (
@@ -551,7 +572,8 @@ export function AllQuestionsPage({
         </div>
       </div>
 
-      {status === 'error' && groups.length === 0 ? (
+      {/* A failed refresh must not replace a pinned detail with the full-page error. */}
+      {status === 'error' && groups.length === 0 && !hasDetail ? (
         <div className="grid min-h-0 flex-1 place-items-center p-4" data-testid="all-questions-error">
           <ErrorState title={text.list.unavailable}>
             <Button onClick={() => void refreshAllQuestions()} size="sm" type="button" variant="secondary">
@@ -565,7 +587,7 @@ export function AllQuestionsPage({
             <Skeleton className="h-24 w-full" key={index} />
           ))}
         </div>
-      ) : groups.length === 0 ? (
+      ) : groups.length === 0 && !hasDetail ? (
         <div className="grid min-h-0 flex-1 place-items-center p-4">
           <EmptyState description={text.allPage.emptyBody} title={text.allPage.emptyTitle} />
         </div>
@@ -598,7 +620,7 @@ export function AllQuestionsPage({
             )}
           </div>
 
-          {hasDetail && activeGroup ? (
+          {hasDetail && shownGroup ? (
             <div
               className="min-h-0 overflow-hidden md:border-l md:border-(--ui-stroke-secondary)"
               data-testid="all-questions-detail"
@@ -614,12 +636,12 @@ export function AllQuestionsPage({
                     closeDetail()
                   }
                 }}
-                onOpenSession={onOpenSession ? () => onOpenSession(activeGroup.session_id) : undefined}
+                onOpenSession={onOpenSession ? () => onOpenSession(shownGroup.session_id) : undefined}
                 onSendAndOpen={
                   onOpenSession
                     ? () => {
                         closeDetail()
-                        onOpenSession(activeGroup.session_id)
+                        onOpenSession(shownGroup.session_id)
                       }
                     : undefined
                 }
