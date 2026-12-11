@@ -5,7 +5,7 @@
 // hoisted tool that renders nothing was in flight.
 import { describe, expect, it } from 'vitest'
 
-import { activitySignature, toolNarratesWait } from './turn-activity'
+import { activitySignature, reasoningNarratesWait, toolNarratesWait } from './turn-activity'
 
 const text = (value: string) => ({ text: value, type: 'text' })
 
@@ -66,5 +66,36 @@ describe('toolNarratesWait', () => {
     // Tail-part-only detection missed this: a turn that starts prose while a
     // call is still running showed the row under the tool's own timer.
     expect(toolNarratesWait([call('terminal', false), text('meanwhile')])).toBe(true)
+  })
+})
+
+const thought = (value: string, status?: 'complete' | 'running', completedAt?: number) => ({
+  completedAt,
+  status: status ? { type: status } : undefined,
+  text: value,
+  type: 'reasoning'
+})
+
+describe('reasoningNarratesWait', () => {
+  it('defers while a visible thought is still streaming', () => {
+    expect(reasoningNarratesWait([call('read_file', true), thought('working it out', 'running')], true, true)).toBe(
+      true
+    )
+    expect(reasoningNarratesWait([call('read_file', true), thought('working it out')], true, true)).toBe(true)
+  })
+
+  it('does not defer when reasoning is hidden or the thought has finished', () => {
+    expect(reasoningNarratesWait([thought('secret', 'running')], false, true)).toBe(false)
+    expect(reasoningNarratesWait([call('read_file', true), thought('done', 'complete')], true, true)).toBe(false)
+    expect(reasoningNarratesWait([thought('done', undefined, 5)], true, true)).toBe(false)
+  })
+
+  it('does not defer to an empty thought or to a thought that is no longer the tail', () => {
+    expect(reasoningNarratesWait([call('read_file', true), thought('   ', 'running')], true, true)).toBe(false)
+    expect(reasoningNarratesWait([thought('done', 'running'), text('answer')], true, true)).toBe(false)
+  })
+
+  it('does not defer on a sealed bubble whose thought never got a completion marker', () => {
+    expect(reasoningNarratesWait([thought('already thought')], true, false)).toBe(false)
   })
 })

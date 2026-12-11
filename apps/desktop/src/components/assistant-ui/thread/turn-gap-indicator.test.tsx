@@ -129,13 +129,28 @@ describe('the turn timer covers the gaps, not just the streaming', () => {
   })
 
   it('stays silent under a tool call still in flight — that row has its own timer', () => {
+    // The slot stays in flow (a running tool used to unmount it, and the
+    // settle put it back, which bounced a pinned transcript). Silence is the
+    // label and spinner, not the box: reserved, invisible, no second timer.
     const { container } = render(
       <Harness messages={[userMessage('u1', 'run it'), assistant('a1', [toolCall('terminal', false)], true)]} />
     )
 
     act(() => vi.advanceTimersByTime(9_000))
 
-    expect(container.querySelector('[data-slot="aui_turn-activity"]')).toBeNull()
+    const row = container.querySelector<HTMLElement>('[data-slot="aui_turn-activity"]')
+    const body = row?.querySelector('[data-slot="aui_turn-activity-body"]')
+
+    expect(row).not.toBeNull()
+    expect(row?.dataset.reserved).toBe('true')
+    expect(row?.dataset.state).toBe('idle')
+    expect(row?.classList.contains('sr-only')).toBe(false)
+    expect(row?.hidden).toBe(false)
+    expect(row?.getAttribute('aria-label')).toBeFalsy()
+    expect(body?.classList.contains('invisible')).toBe(true)
+    expect(row?.querySelector('.dither, .aui-wait-glyph')).toBeNull()
+    expect(screen.queryByRole('status', { name: /Reviewing tool output|Continuing/ })).toBeNull()
+    expect(container.querySelector('[data-tool-row] .glyph-spinner, [data-tool-group] .glyph-spinner')).not.toBeNull()
   })
 
   it('stops when the session stops working', () => {

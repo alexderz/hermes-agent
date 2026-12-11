@@ -14,6 +14,7 @@ export const TURN_QUIET_S = 2
 export interface ActivityPart {
   completedAt?: number
   result?: unknown
+  status?: { type?: string }
   text?: unknown
   toolName?: string
   type: string
@@ -78,6 +79,51 @@ export function toolNarratesWait(content: readonly ActivityPart[]): boolean {
   return content.some(
     part => part.type === 'tool-call' && !settled(part) && !isSilentTool(part.toolName ?? '') && !isQuestionCard(part)
   )
+}
+
+const reasoningText = (part: ActivityPart): string => (typeof part.text === 'string' ? part.text.trim() : '')
+
+/**
+ * Whether a visible, still-open thought is already narrating this wait.
+ *
+ * The thinking disclosure has its own label and timer. A second status line
+ * under it ("Reviewing tool output") is the same double count a tool row
+ * avoids — and a token pause long enough to pass the quiet window makes that
+ * second line strobe while Thinking stays on screen. A sealed thought does
+ * not narrate: the header has gone to the past tense and the gap after it
+ * belongs to the activity row. Empty reasoning is not drawn, so it narrates
+ * nothing either.
+ */
+export function reasoningNarratesWait(
+  content: readonly ActivityPart[],
+  reasoningShown: boolean,
+  messageRunning = false
+): boolean {
+  if (!reasoningShown) {
+    return false
+  }
+
+  for (let i = content.length - 1; i >= 0; i -= 1) {
+    const part = content[i]
+
+    if (part.type !== 'reasoning') {
+      return false
+    }
+
+    if (!reasoningText(part)) {
+      continue
+    }
+
+    if (part.status?.type === 'complete' || part.completedAt !== undefined) {
+      return false
+    }
+
+    // No completion marker. The disclosure only keeps its live timer while
+    // this message is still running; a sealed bubble's undated thought is a gap.
+    return messageRunning || part.status?.type === 'running'
+  }
+
+  return false
 }
 
 /** Seconds before initial TTFT clarifies that we are waiting for the first token. */

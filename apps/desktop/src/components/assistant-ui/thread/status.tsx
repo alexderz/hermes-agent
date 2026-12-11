@@ -6,6 +6,7 @@ import { useSessionView } from '@/app/chat/session-view'
 import {
   activitySignature,
   lastPartIsSettledTool,
+  reasoningNarratesWait,
   resolveWaitStatus,
   toolNarratesWait,
   TURN_QUIET_S,
@@ -379,10 +380,21 @@ interface TurnActivityRowProps {
   hint: string
   localLoad: ReturnType<typeof useLocalModelLoad>
   modelName: string
+  /** In-flow placeholder while the turn is running, so the label can appear
+   *  and clear without changing the row's height. */
+  reserve: boolean
   waitKind: WaitPhaseKind
 }
 
-const TurnActivityRow: FC<TurnActivityRowProps> = ({ active, elapsed, hint, localLoad, modelName, waitKind }) => {
+const TurnActivityRow: FC<TurnActivityRowProps> = ({
+  active,
+  elapsed,
+  hint,
+  localLoad,
+  modelName,
+  reserve,
+  waitKind
+}) => {
   const { t } = useI18n()
   const portal = usePortalShell()
   const waitStatus = resolveWaitStatus({
@@ -391,33 +403,48 @@ const TurnActivityRow: FC<TurnActivityRowProps> = ({ active, elapsed, hint, loca
     kind: waitKind,
     modelName
   })
+  const inFlow = active || reserve
+  const label = hint || waitStatus.label
 
   return (
     <StatusRow
-      className={cn(!active && 'sr-only')}
+      className={cn(!inFlow && 'sr-only')}
       data-prolonged={active && !hint && !localLoad && waitStatus.prolonged ? 'true' : undefined}
+      data-reserved={reserve ? 'true' : undefined}
       data-slot="aui_turn-activity"
       data-state={active ? 'active' : 'idle'}
-      label={active ? hint || waitStatus.label : ''}
+      label={active ? label : ''}
     >
-      {active && (
-        <>
-          <WaitGlyph portal={portal} prolonged={!hint && !localLoad && waitStatus.prolonged} />
-          {hint ? (
+      {inFlow && (
+        <span
+          aria-hidden={active ? undefined : true}
+          className={cn('contents', !active && 'invisible')}
+          data-slot="aui_turn-activity-body"
+        >
+          {active ? (
+            <WaitGlyph portal={portal} prolonged={!hint && !localLoad && waitStatus.prolonged} />
+          ) : portal ? (
+            <span aria-hidden="true" className="aui-wait-glyph-cell" data-slot="aui_wait-glyph" />
+          ) : (
+            <span aria-hidden="true" className="inline-block size-3 shrink-0" />
+          )}
+          {active && hint ? (
             <WaitHint hint={hint} />
-          ) : localLoad ? (
+          ) : active && localLoad ? (
             <ProgressHint label={t.assistant.thread.loadingLocalModel(localLoad.model)} percent={localLoad.percent} />
           ) : (
-            <span
-              className={cn(SCAFFOLD_LABEL_CLASS, 'aui-wait-label min-w-0 truncate')}
-              data-slot="aui_wait-label"
-              key={waitStatus.label}
-            >
-              {waitStatus.label}
+            <span className={cn(SCAFFOLD_LABEL_CLASS, 'aui-wait-label min-w-0 truncate')} data-slot="aui_wait-label">
+              {active ? label : '\u00a0'}
             </span>
           )}
-          <ActivityTimerText aria-hidden={true} seconds={elapsed} />
-        </>
+          {active ? (
+            <ActivityTimerText aria-hidden={true} seconds={elapsed} />
+          ) : (
+            <span aria-hidden="true" className="inline-block w-[2ch] shrink-0">
+              {'\u00a0'}
+            </span>
+          )}
+        </span>
       )}
     </StatusRow>
   )
@@ -455,8 +482,13 @@ export const TurnActivityIndicator: FC<{ thinking?: boolean }> = ({ thinking = f
   // A tool run at the tail already narrates the wait — its summary counts the
   // calls, its ticker names the current one, and it carries its own timer. A
   // second spinner under that adds a line and says nothing new. Silent tools
-  // (`todo`, reactions) render nothing, so they narrate nothing.
+  // (`todo`, reactions) render nothing, so they narrate nothing. A visible
+  // thought does the same: its disclosure is already on screen with a timer,
+  // so a quiet pause must not grow a second line under it.
   const toolNarrating = useAuiState(s => toolNarratesWait(s.message.content))
+  const reasoningNarrating = useAuiState(s =>
+    reasoningNarratesWait(s.message.content, showReasoning, s.message.status?.type === 'running')
+  )
 
   // Streaming can lead busy by one view flush on the first turn of a fresh
   // chat. Honor that lead only while this session still has an armed turn
@@ -486,12 +518,28 @@ export const TurnActivityIndicator: FC<{ thinking?: boolean }> = ({ thinking = f
   // Every second the app claims to be working belongs to something. A named
   // wait says what it is straight away; an unnamed gap has to go quiet for
   // TURN_QUIET_S first, or a run of quick calls would strobe a row between
-  // each one. The two exemptions are waits already accounted for elsewhere: a
-  // question the user is answering, and a tool call carrying its own timer.
-  // A live local-model load is a named wait too — it must not wait out the
-  // quiet window (the load IS the story from second one).
+  // each one. The exemptions are waits already accounted for elsewhere: a
+  // question the user is answering, a tool call carrying its own timer, and a
+  // thought whose disclosure is still live. A live local-model load is a
+  // named wait too — it must not wait out the quiet window (the load IS the
+  // story from second one).
+  //
+  // `reserve` is the layout contract and `active` is the narration contract.
+  // While the turn is running the slot stays in normal flow at one line —
+  // label visible when there is something to say, visibility hidden when
+  // there isn't. A running tool, a live thought, and a question the user is
+  // answering suppress `active` only. Taking the slot out of flow for any of
+  // those (sr-only, or unmounting it) drops the line and a stick-to-bottom
+  // transcript jumps on every tool start, tool settle, and hand-back.
+  // `sr-only` is only for the turn ending: it keeps the live region mounted
+  // so a busy flicker does not re-announce (#46225) without leaving a blank
+  // footer under a finished reply.
+  const reserve = working
   const active =
-    working && !awaitingInput && !toolNarrating && (Boolean(hint) || localLoad !== null || quietSince !== undefined)
+    reserve &&
+    !awaitingInput &&
+    !toolNarrating &&
+    (Boolean(hint) || localLoad !== null || (!reasoningNarrating && quietSince !== undefined))
 
   // Compaction owns the whole turn, so it keeps counting from the turn's start;
   // anything else counts from the moment the turn last produced something — the
@@ -502,12 +550,11 @@ export const TurnActivityIndicator: FC<{ thinking?: boolean }> = ({ thinking = f
     compacting ? turnStartedAt : (quietSince ?? drafting?.since ?? turnStartedAt)
   )
 
-  // Once the row has been shown, keep its live region mounted across
-  // quiet/working flips: remounting a role="status" node makes screen readers
-  // re-announce it on every gap (#46225). While idle it is visually hidden
-  // (sr-only, not display:none, so it stays in the accessibility tree) and
-  // empty and unlabelled — the pulse and timer only mount while active, so an idle window
-  // holds no pulse beat.
+  // Once the row has been announced, keep its live region mounted across
+  // working flips: remounting a role="status" node makes screen readers
+  // re-announce it (#46225). That kept node is sr-only — out of flow — so a
+  // finished reply does not keep the reserved line. While the turn is still
+  // running, `reserve` holds the same node IN flow instead, idle or not.
   const [everActive, setEverActive] = useState(false)
 
   if (active && !everActive) {
@@ -520,7 +567,7 @@ export const TurnActivityIndicator: FC<{ thinking?: boolean }> = ({ thinking = f
     return <ResponseLoadingIndicator thinking />
   }
 
-  if (!active && !everActive) {
+  if (!active && !everActive && !reserve) {
     return null
   }
 
@@ -531,6 +578,7 @@ export const TurnActivityIndicator: FC<{ thinking?: boolean }> = ({ thinking = f
       hint={hint}
       localLoad={localLoad}
       modelName={modelName}
+      reserve={reserve}
       waitKind={afterTool ? 'after-tool' : 'gap'}
     />
   )
