@@ -34,6 +34,7 @@ import { HashRouter } from 'react-router'
 import App from './app'
 import { scheduleTerminalWorkspacePreload } from './app/right-sidebar/terminal/persistent'
 import { startTerminalFontPrewarm } from './app/right-sidebar/terminal/terminal-font'
+import { installTouchBackDismiss } from './app/shell/touch-back-dismiss'
 import { installTitlebarBandProperty } from './app/shell/use-touch-titlebar'
 import { RootErrorBoundary } from './components/error-boundary'
 import { HapticsProvider } from './components/haptics-provider'
@@ -63,6 +64,9 @@ listenForCloudSignIn(refused => void redialAfterNousSignIn(refused))
 // Before any component mounts its own keydown listener: an IME's Escape cancels
 // the conversion and must not also close the dialog or menu being typed into.
 installImeEscapeGuard()
+// Touch webapp only: an Android back swipe closes the top menu, overlay or
+// sheet in place. Electron and a fine-pointer browser are unchanged.
+installTouchBackDismiss()
 // Chromium serializes selection copies (Cmd+C, right-click Copy) with the
 // theme's computed colors inlined; without this guard a dark-theme selection
 // pastes as near-white text into light-background targets.

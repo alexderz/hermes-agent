@@ -48,6 +48,11 @@ export const $openSheet = computed(
   }
 )
 
+/** Close the band's own sheet (a page panel or the compact rail). The pane tree's overlay is separate. */
+export function closeShellSheet(): void {
+  $shellSheet.set(null)
+}
+
 /** Close whatever sheet is open: the band's own, or the pane tree's overlay through its reveal event
  *  (the tree owns that state; an explicit close never re-opens it). */
 export function closeOpenSheet(): void {
