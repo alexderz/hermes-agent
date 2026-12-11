@@ -24,7 +24,13 @@ import {
 } from '../store'
 
 import { KeepAlivePanes } from './keep-alive-panes'
-import { HOVER_LEAVE_CLOSE_MS, NarrowOverlays, narrowOverlayWidth } from './narrow-overlays'
+import {
+  HOVER_LEAVE_CLOSE_MS,
+  isSessionsDrawer,
+  NarrowOverlays,
+  narrowOverlayWidth,
+  showsNarrowSheetDismiss
+} from './narrow-overlays'
 
 // Ground truth for "the Bots tab is still visible when the sessions sidebar
 // collapses on a narrow window". A collapsible pane DOCKED into the sessions
@@ -86,7 +92,8 @@ const revealPane = (id: string) => {
   })
 }
 
-const overlayTab = (paneId: string) => globalThis.document.querySelector<HTMLElement>(`[data-narrow-overlay-tab="${paneId}"]`)
+const overlayTab = (paneId: string) =>
+  globalThis.document.querySelector<HTMLElement>(`[data-narrow-overlay-tab="${paneId}"]`)
 
 it('reveals a pane unhidden by the same user action before React rerenders', () => {
   $hiddenTreePanes.set(new Set(['sessions']))
@@ -133,12 +140,12 @@ describe('narrow overlay in native Desktop', () => {
     asNativeDesktop()
     const { queryByTestId } = render(<NarrowOverlays />)
     revealPane('bots')
-    act(() =>
+    void act(() =>
       window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'chat-sidebar', mode: 'close' } }))
     )
     expect(queryByTestId('bots-body')).toBeTruthy()
 
-    act(() =>
+    void act(() =>
       window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'bots', mode: 'close' } }))
     )
     expect(queryByTestId('bots-body')).toBeNull()
@@ -171,7 +178,7 @@ describe('narrow overlay of a stacked zone', () => {
     const { queryByTestId } = render(<NarrowOverlays />)
     revealPane('bots')
     expect(queryByTestId('bots-body')).toBeTruthy()
-    act(() =>
+    void act(() =>
       window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'chat-sidebar', mode: 'close' } }))
     )
     expect(queryByTestId('bots-body')).toBeNull()
@@ -342,12 +349,7 @@ describe('narrow overlay of a stacked zone', () => {
 describe('explicit pane reveal', () => {
   it('opens the narrow drawer, fronts the pane tab, and a second call is a no-op', () => {
     asNativeDesktop()
-    registerPane(
-      'files',
-      'Files',
-      { collapsible: true, placement: 'right', narrowRevealWhenHidden: true },
-      'file tree'
-    )
+    registerPane('files', 'Files', { collapsible: true, placement: 'right', narrowRevealWhenHidden: true }, 'file tree')
     registerPane('review', 'Review', { collapsible: true, placement: 'right' }, 'review body')
     $layoutTree.set(
       split(
@@ -390,7 +392,11 @@ describe('explicit pane reveal', () => {
     $layoutTree.set(
       split(
         'row',
-        [group(['sessions', 'bots'], { id: 'nav' }), group(['workspace'], { id: 'main' }), group(['files'], { id: 'tools' })],
+        [
+          group(['sessions', 'bots'], { id: 'nav' }),
+          group(['workspace'], { id: 'main' }),
+          group(['files'], { id: 'tools' })
+        ],
         [1, 5, 2]
       )
     )
@@ -940,5 +946,274 @@ describe('narrow overlay hover-leave close grace delay', () => {
     } finally {
       dispose()
     }
+  })
+})
+
+const classTokens = (element: Element | null | undefined) => element?.className.split(/\s+/) ?? []
+
+const rightEdgeStrip = () => globalThis.document.querySelector<HTMLElement>('.absolute.inset-y-0.z-30.right-0')
+
+function assertNoSheetDismiss(root: ParentNode = globalThis.document) {
+  expect(root.querySelector('[data-narrow-overlay-close]')).toBeNull()
+  expect(root.querySelector('[data-narrow-overlay-close-bar]')).toBeNull()
+  expect(root.querySelector('[data-narrow-overlay-close-slot]')).toBeNull()
+
+  const floaters = [...root.querySelectorAll('button')].filter(
+    button => classTokens(button).includes('absolute') || (button as HTMLElement).style.position === 'absolute'
+  )
+
+  expect(floaters).toEqual([])
+}
+
+function assertInFlowDismiss(overlay: HTMLElement, slot: 'bar' | 'tabstrip') {
+  const close = overlay.querySelector<HTMLButtonElement>(`button[data-narrow-overlay-close-slot="${slot}"]`)
+
+  expect(close).not.toBeNull()
+  expect(close?.tagName).toBe('BUTTON')
+  expect(close?.getAttribute('aria-label')).toBeTruthy()
+  expect(classTokens(close)).toContain('shrink-0')
+  expect(classTokens(close)).toContain('min-w-10')
+  expect(classTokens(close)).toContain('focus-visible:outline-2')
+  expect(classTokens(close)).toContain('[-webkit-app-region:no-drag]')
+  expect(classTokens(close)).not.toContain('absolute')
+  expect(close?.style.position).not.toBe('absolute')
+  expect(overlay.querySelectorAll('[data-narrow-overlay-close]')).toHaveLength(1)
+
+  return close!
+}
+
+describe('narrow sheet dismiss stays in flow and off the Chats drawer', () => {
+  it('treats grp-sessions and any zone that holds the sessions pane as the Chats drawer', () => {
+    expect(isSessionsDrawer({ id: 'grp-sessions', panes: ['sessions', 'bots'] }, 'bots')).toBe(true)
+    expect(isSessionsDrawer({ id: 'g-generated', panes: ['sessions'] }, 'bots')).toBe(true)
+    expect(isSessionsDrawer({ id: 'sessions', panes: ['bots'] }, 'bots')).toBe(true)
+    expect(isSessionsDrawer(null, 'sessions')).toBe(true)
+    expect(isSessionsDrawer({ id: 'tools', panes: ['files', 'review'] }, 'files')).toBe(false)
+    expect(
+      showsNarrowSheetDismiss({ id: 'grp-sessions', panes: ['sessions', 'files'] }, { id: 'files', placement: 'right' })
+    ).toBe(false)
+    expect(showsNarrowSheetDismiss({ id: 'tools', panes: ['files'] }, { id: 'files', placement: 'right' })).toBe(true)
+    expect(showsNarrowSheetDismiss({ id: 'tools', panes: ['preview'] }, { id: 'preview', placement: 'main' })).toBe(
+      true
+    )
+    expect(showsNarrowSheetDismiss({ id: 'nav', panes: ['plugin'] }, { id: 'plugin', placement: 'left' })).toBe(false)
+  })
+
+  it('leaves the Chats button and the SESSIONS tab uncovered on the sessions drawer', () => {
+    disposers.push(
+      registry.register({
+        area: 'panes',
+        data: { collapsible: true, placement: 'left', revealAliases: ['chat-sidebar'], width: '237px' },
+        id: 'sessions',
+        render: () => (
+          <div data-testid="sessions-body">
+            <div className="portal-mobile-nav-strip" data-slot="portal-mobile-nav-strip">
+              <button data-slot="portal-mobile-nav-chats" type="button">
+                Chats
+              </button>
+            </div>
+            session rows
+          </div>
+        ),
+        title: 'sessions'
+      })
+    )
+    $layoutTree.set(
+      split('row', [group(['sessions', 'bots'], { id: 'grp-sessions' }), group(['workspace'], { id: 'grp-main' })])
+    )
+
+    render(<NarrowOverlays />)
+    revealPane('sessions')
+
+    const overlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="sessions"]')
+    const chats = overlay?.querySelector<HTMLButtonElement>('[data-slot="portal-mobile-nav-chats"]')
+
+    expect(overlay).not.toBeNull()
+    expect(chats).not.toBeNull()
+    assertNoSheetDismiss(overlay!)
+    expect(overlayTab('sessions')).not.toBeNull()
+    expect(overlayTab('bots')).not.toBeNull()
+
+    let chatsClicks = 0
+    chats!.addEventListener('click', () => {
+      chatsClicks += 1
+    })
+    fireEvent.click(chats!)
+
+    expect(chatsClicks).toBe(1)
+    expect(globalThis.document.querySelector('[data-narrow-overlay="sessions"]')).toBe(overlay)
+
+    fireEvent.pointerDown(overlayTab('bots')!, { button: 0 })
+
+    const botsOverlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="bots"]')
+    const sessionsTab = overlayTab('sessions')
+
+    expect(botsOverlay).not.toBeNull()
+    expect(sessionsTab).not.toBeNull()
+    assertNoSheetDismiss(botsOverlay!)
+    fireEvent.pointerDown(sessionsTab!, { button: 0 })
+    expect(globalThis.document.querySelector('[data-narrow-overlay="sessions"]')).not.toBeNull()
+    expect(globalThis.document.querySelector('[data-slot="portal-mobile-nav-chats"]')).not.toBeNull()
+    assertNoSheetDismiss()
+  })
+
+  it('leaves a lone Chats drawer without a sheet close bar', () => {
+    disposers.push(
+      registry.register({
+        area: 'panes',
+        data: { collapsible: true, placement: 'left', width: '237px' },
+        id: 'sessions',
+        render: () => (
+          <button data-slot="portal-mobile-nav-chats" type="button">
+            Chats
+          </button>
+        ),
+        title: 'Chats'
+      })
+    )
+    $layoutTree.set(
+      split('row', [group(['sessions'], { id: 'grp-sessions' }), group(['workspace'], { id: 'grp-main' })])
+    )
+
+    render(<NarrowOverlays />)
+    revealPane('sessions')
+
+    const overlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="sessions"]')
+    const chats = overlay?.querySelector('[data-slot="portal-mobile-nav-chats"]')
+
+    expect(chats).not.toBeNull()
+    expect(overlayTab('sessions')).toBeNull()
+    assertNoSheetDismiss(overlay!)
+    fireEvent.click(chats!)
+    expect(globalThis.document.querySelector('[data-narrow-overlay="sessions"]')).not.toBeNull()
+  })
+
+  it('does not add a dismiss control when a right pane is stacked into the sessions zone', () => {
+    registerPane('files', 'Files', { collapsible: true, placement: 'right' }, 'file tree')
+    $layoutTree.set(
+      split('row', [group(['sessions', 'files'], { id: 'grp-sessions' }), group(['workspace'], { id: 'grp-main' })])
+    )
+
+    render(<NarrowOverlays />)
+    revealPane('files')
+
+    const overlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="files"]')
+
+    expect(overlay).not.toBeNull()
+    expect(overlayTab('sessions')).not.toBeNull()
+    assertNoSheetDismiss(overlay!)
+  })
+
+  it('puts a lone right sheet dismiss bar above the body and closes pinned and hover reveals', () => {
+    registerPane(
+      'preview-tile:file',
+      'piece-1.md',
+      { collapsible: true, placement: 'main', tabTitleText: () => 'piece-1.md' },
+      'preview body'
+    )
+    registerPane('questions', 'Questions', { collapsible: true, placement: 'right' }, 'question card')
+    $layoutTree.set(
+      split('row', [group(['workspace'], { id: 'grp-main' }), group(['preview-tile:file'], { id: 'preview' })])
+    )
+
+    const { unmount } = render(<NarrowOverlays />)
+    revealPane('preview-tile:file')
+
+    const overlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="preview-tile:file"]')
+    const body = overlay?.querySelector('[data-testid="preview-tile:file-body"]')
+    const bar = overlay?.querySelector<HTMLElement>('[data-narrow-overlay-close-bar]')
+
+    expect(overlay).not.toBeNull()
+    expect(bar).not.toBeNull()
+    expect(classTokens(bar)).toContain('flex')
+    expect(classTokens(bar)).toContain('h-10')
+    expect(classTokens(bar)).not.toContain('absolute')
+    expect(bar?.style.position).not.toBe('absolute')
+    expect(bar?.className).toContain('[-webkit-app-region:no-drag]')
+    expect(overlay?.querySelector('[data-narrow-overlay-close-title]')?.textContent).toBe('piece-1.md')
+    expect(body).not.toBeNull()
+    expect(bar!.compareDocumentPosition(body!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+    expect(body!.compareDocumentPosition(bar!) & Node.DOCUMENT_POSITION_CONTAINS).toBe(0)
+
+    const close = assertInFlowDismiss(overlay!, 'bar')
+    fireEvent.click(close)
+    expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
+
+    fireEvent.mouseEnter(rightEdgeStrip()!)
+    const hovered = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="preview-tile:file"]')
+    expect(hovered).not.toBeNull()
+    fireEvent.click(assertInFlowDismiss(hovered!, 'bar'))
+    expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
+
+    unmount()
+    $layoutTree.set(split('row', [group(['workspace'], { id: 'grp-main' }), group(['questions'], { id: 'ask' })]))
+    render(<NarrowOverlays />)
+    revealPane('questions')
+
+    const questions = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="questions"]')
+    const card = questions?.querySelector('[data-testid="questions-body"]')
+    const questionsBar = questions?.querySelector('[data-narrow-overlay-close-bar]')
+
+    expect(questionsBar).not.toBeNull()
+    expect(questionsBar!.compareDocumentPosition(card!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+    expect(classTokens(questionsBar)).not.toContain('absolute')
+    expect(questions?.querySelector('[data-narrow-overlay-close-title]')?.textContent).toBe('Questions')
+  })
+
+  it('pins the multi-tab dismiss button at the end of the tab strip and closes without covering a tab', () => {
+    registerPane('files', 'Files', { collapsible: true, placement: 'right', tabTitleText: () => 'Files' }, 'file tree')
+    registerPane('review', 'Review', { collapsible: true, placement: 'right' }, 'review body')
+    $layoutTree.set(
+      split('row', [group(['workspace'], { id: 'grp-main' }), group(['files', 'review'], { id: 'tools' })])
+    )
+
+    render(<NarrowOverlays />)
+    revealPane('files')
+
+    const overlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="files"]')
+    const tablist = overlay?.querySelector('[role="tablist"]')
+    const close = assertInFlowDismiss(overlay!, 'tabstrip')
+    const strip = tablist?.parentElement
+
+    expect(overlayTab('files')).not.toBeNull()
+    expect(overlayTab('review')).not.toBeNull()
+    expect(close.closest('[data-narrow-overlay-tab]')).toBeNull()
+    expect(close.closest('[role="tab"]')).toBeNull()
+    expect(close.parentElement).toBe(strip)
+    expect(tablist!.compareDocumentPosition(close) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+    expect(strip?.style.height).toBe('2.5rem')
+    expect(classTokens(strip)).toContain('h-10')
+    expect(classTokens(strip)).not.toContain('h-7')
+
+    fireEvent.pointerDown(overlayTab('review')!, { button: 0 })
+    expect(globalThis.document.querySelector('[data-narrow-overlay="review"]')).not.toBeNull()
+    expect(overlayTab('files')).not.toBeNull()
+
+    fireEvent.click(globalThis.document.querySelector('[data-narrow-overlay-close]')!)
+    expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
+
+    revealPane('review')
+    expect(globalThis.document.querySelector('[data-narrow-overlay="review"]')).not.toBeNull()
+    expect(globalThis.document.querySelector('[data-narrow-overlay-close-slot="tabstrip"]')).not.toBeNull()
+  })
+
+  it('shrinks a non-keep-alive sheet body into the space under the dismiss bar', () => {
+    registerPane('files', 'Files', { collapsible: true, placement: 'right' }, 'file tree')
+    $layoutTree.set(split('row', [group(['workspace'], { id: 'grp-main' }), group(['files'], { id: 'tools' })]))
+
+    render(<NarrowOverlays />)
+    revealPane('files')
+
+    const overlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="files"]')
+    const body = overlay?.querySelector<HTMLElement>('[data-testid="files-body"]')
+    const wrapper = body?.parentElement
+    const bar = overlay?.querySelector('[data-narrow-overlay-close-bar]')
+
+    expect(overlay).not.toBeNull()
+    expect(body).not.toBeNull()
+    expect(wrapper).not.toBe(overlay)
+    expect(wrapper?.parentElement).toBe(overlay)
+    expect(classTokens(wrapper)).toEqual(expect.arrayContaining(['min-h-0', 'min-w-0', 'flex-1', 'flex', 'flex-col']))
+    expect(bar!.compareDocumentPosition(wrapper!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
   })
 })

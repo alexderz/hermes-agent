@@ -10,11 +10,13 @@ import { useStore } from '@nanostores/react'
 import { type CSSProperties, type MouseEventHandler, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { useTitlebarHeight } from '@/app/shell/use-touch-titlebar'
+import { Codicon } from '@/components/ui/codicon'
 import { PaneTab, PaneTabLabel, PaneTabStrip } from '@/components/ui/pane-tab'
 import { usePaneTabKeyboard } from '@/components/ui/pane-tab-keyboard'
 import { ContribBoundary, ContribRender } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
 import type { Contribution } from '@/contrib/types'
+import { translateNow } from '@/i18n/runtime'
 import { ESCAPE_PRIORITY, isTopEscapeLayer, pushEscapeLayer } from '@/lib/escape-layers'
 import { hostHas } from '@/lib/host-capabilities'
 import { $touchPointer } from '@/lib/touch-interaction'
@@ -37,6 +39,85 @@ import { fixedTrackSize, paneChrome, type TrackContext } from './track-model'
 
 /** Grace delay before dismissing an unpinned hover-revealed overlay after the pointer leaves. */
 export const HOVER_LEAVE_CLOSE_MS = 500
+
+/** A zone is the Chats drawer when `panes` includes `sessions` (a generated id, alone or beside Bots),
+ *  or its id is `grp-sessions` (layout presets) or `sessions`. */
+export function isSessionsDrawer(zone: { id: string; panes: readonly string[] } | null, revealedId: string): boolean {
+  if (revealedId === 'sessions') {
+    return true
+  }
+
+  if (!zone) {
+    return false
+  }
+
+  return zone.panes.includes('sessions') || zone.id === 'grp-sessions' || zone.id === 'sessions'
+}
+
+/** A dismiss control belongs on a right-side sheet (placement other than `left`, including a preview's
+ *  `main`) and never on the Chats drawer, even when a right-placement mate is stacked into that zone. */
+export function showsNarrowSheetDismiss(
+  zone: { id: string; panes: readonly string[] } | null,
+  pane: { id: string; placement?: string }
+): boolean {
+  return pane.placement !== 'left' && !isSessionsDrawer(zone, pane.id)
+}
+
+function sheetTitleText(pane: Contribution): string {
+  const chrome = paneChrome(pane)
+
+  return chrome.tabTitleText?.() || pane.title || pane.id
+}
+
+const NO_DRAG_STYLE = { WebkitAppRegion: 'no-drag' } as CSSProperties
+
+const SHEET_DISMISS_BUTTON_CLASS =
+  'flex h-full min-h-10 w-10 min-w-10 shrink-0 items-center justify-center rounded-md text-foreground [-webkit-app-region:no-drag] hover:bg-(--ui-control-hover-background) focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-(--ui-accent)'
+
+function SheetDismissButton({ onDismiss, slot }: { onDismiss: () => void; slot: 'bar' | 'tabstrip' }) {
+  return (
+    <button
+      aria-label={translateNow('common.close')}
+      className={SHEET_DISMISS_BUTTON_CLASS}
+      data-narrow-overlay-close=""
+      data-narrow-overlay-close-slot={slot}
+      onClick={event => {
+        event.preventDefault()
+        event.stopPropagation()
+        onDismiss()
+      }}
+      onPointerDown={event => {
+        // Claim the press so a tab strip cannot also activate or drag.
+        event.stopPropagation()
+      }}
+      style={NO_DRAG_STYLE}
+      type="button"
+    >
+      <Codicon name="close" size="1rem" />
+    </button>
+  )
+}
+
+/** In-flow header for a lone right-side sheet. Absolute positioning covered the pane's own
+ *  PREVIEW / SOURCE row, question cards, and body text — this strip sits above the body. */
+function SheetDismissBar({ onDismiss, title }: { onDismiss: () => void; title: string }) {
+  return (
+    <div
+      className="flex h-10 shrink-0 items-center gap-2 border-b border-(--ui-stroke-secondary) ps-3 [-webkit-app-region:no-drag]"
+      data-narrow-overlay-close-bar=""
+      data-narrow-overlay-close-slot="bar"
+      style={NO_DRAG_STYLE}
+    >
+      <span
+        className="min-w-0 flex-1 truncate text-start text-[0.6875rem] font-medium text-foreground"
+        data-narrow-overlay-close-title=""
+      >
+        {title}
+      </span>
+      <SheetDismissButton onDismiss={onDismiss} slot="bar" />
+    </div>
+  )
+}
 
 /** The width a revealed narrow overlay sizes itself to: the SAME resolution
  *  the pane's zone uses while docked — declared max() refined by the live
@@ -148,6 +229,11 @@ export function NarrowOverlays() {
       leaveTimerRef.current = undefined
     }
   }, [])
+
+  const dismissSheet = useCallback(() => {
+    cancelHoverLeave()
+    setReveal(null)
+  }, [cancelHoverLeave])
 
   useEffect(() => cancelHoverLeave, [cancelHoverLeave])
 
@@ -348,17 +434,25 @@ export function NarrowOverlays() {
   // stacks SESSIONS | BOTS): the overlay mirrors the zone's tab strip so a
   // pane docked into a collapsed zone stays reachable on narrow viewports —
   // without this, only the zone's first pane ever surfaces again.
+  const revealedZone = revealed && tree ? findGroupOfPane(tree, revealed.id) : null
   const zonePanes = (() => {
-    if (!revealed || !tree) {
-      return [revealed].filter((p): p is Contribution => Boolean(p))
+    if (!revealed) {
+      return []
     }
 
-    const zone = findGroupOfPane(tree, revealed.id)
-    const mates = zone ? zone.panes.map(id => collapsibles.find(p => p.id === id)) : []
-    const shown = mates.filter((p): p is Contribution => Boolean(p))
+    if (!revealedZone) {
+      return [revealed]
+    }
+
+    const shown = revealedZone.panes
+      .map(id => collapsibles.find(pane => pane.id === id))
+      .filter((pane): pane is Contribution => Boolean(pane))
 
     return shown.length > 0 ? shown : [revealed]
   })()
+  const showSheetDismiss =
+    revealed != null &&
+    showsNarrowSheetDismiss(revealedZone, { id: revealed.id, placement: paneChrome(revealed).placement })
 
   const tabKeyboardProps = usePaneTabKeyboard(
     zonePanes.map(pane => pane.id),
@@ -452,14 +546,26 @@ export function NarrowOverlays() {
           {wcDragOverlap && (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute z-10 [-webkit-app-region:drag]" data-window-controls-drag=""
-              style={{ height: wcDragOverlap.height, left: wcDragOverlap.x, top: wcDragOverlap.y, width: wcDragOverlap.width }}
+              className="pointer-events-none absolute z-10 [-webkit-app-region:drag]"
+              data-window-controls-drag=""
+              style={{
+                height: wcDragOverlap.height,
+                left: wcDragOverlap.x,
+                top: wcDragOverlap.y,
+                width: wcDragOverlap.width
+              }}
             />
           )}
           {/* Zone-mates share the overlay through the zone's own tab strip
-              (SESSIONS | BOTS) — a lone pane keeps the stripless form. */}
+              (SESSIONS | BOTS) — a lone pane keeps the stripless form. A right-side
+              multi-tab sheet pins its dismiss control at the trailing end of that
+              strip; the Chats drawer keeps the strip untouched. */}
           {zonePanes.length > 1 && (
-            <PaneTabStrip>
+            <PaneTabStrip
+              className={showSheetDismiss ? 'h-10' : undefined}
+              style={showSheetDismiss ? { height: '2.5rem' } : undefined}
+              trailing={showSheetDismiss ? <SheetDismissButton onDismiss={dismissSheet} slot="tabstrip" /> : undefined}
+            >
               {zonePanes.map(pane => (
                 <PaneTab
                   {...tabKeyboardProps(pane.id)}
@@ -482,6 +588,9 @@ export function NarrowOverlays() {
               ))}
             </PaneTabStrip>
           )}
+          {zonePanes.length === 1 && showSheetDismiss && revealed && (
+            <SheetDismissBar onDismiss={dismissSheet} title={sheetTitleText(revealed)} />
+          )}
           {stableHosts && paneChrome(revealed).lifecycleKeepAlive ? (
             <div className="relative min-h-0 min-w-0 flex-1">
               <KeepAlivePaneSlot
@@ -495,9 +604,11 @@ export function NarrowOverlays() {
               />
             </div>
           ) : (
-            <ContribBoundary id={revealed.id}>
-              {revealed.render && <ContribRender render={revealed.render} />}
-            </ContribBoundary>
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              <ContribBoundary id={revealed.id}>
+                {revealed.render && <ContribRender render={revealed.render} />}
+              </ContribBoundary>
+            </div>
           )}
         </div>
       )}

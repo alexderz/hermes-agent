@@ -1173,8 +1173,12 @@ export function treeSideOfPane(paneId: string): TreeSide | null {
 /**
  * App intent "show pane X" (a preview target landed, ⌘G opened review, …):
  * open its side, unhide it, and bring it to the front of its group.
+ *
+ * `narrow: false` still fronts the docked pane but does not pin the phone
+ * slide-over. A restored tab must not cover the chat on launch; an explicit
+ * open keeps the default and pins the sheet.
  */
-export function revealTreePane(paneId: string) {
+export function revealTreePane(paneId: string, opts?: { narrow?: boolean }) {
   // Reveal beats a Close: un-dismiss and let adoption put the pane back.
   if ($dismissedPanes.get().has(paneId)) {
     setDismissed(paneId, false)
@@ -1239,9 +1243,14 @@ export function revealTreePane(paneId: string) {
   }
 
   // An explicit reveal also opens the narrow drawer, not just the hidden tab.
-  const settledTree = $layoutTree.get()
+  // A restore passes narrow:false so a persisted preview cannot cover the chat
+  // on the next phone launch — dismissing the sheet does not delete the tab,
+  // and the next boot would otherwise pin it open again.
+  if (opts?.narrow !== false) {
+    const settledTree = $layoutTree.get()
 
-  requestNarrowReveal(Boolean(settledTree && findGroupOfPane(settledTree, paneId)), paneId, $narrowViewport.get())
+    requestNarrowReveal(Boolean(settledTree && findGroupOfPane(settledTree, paneId)), paneId, $narrowViewport.get())
+  }
 }
 
 /**

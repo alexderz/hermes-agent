@@ -280,7 +280,11 @@ export function watchPreviewTiles(): void {
     const tabId = $rightRailActiveTabId.get()
 
     if (tabId && targetFor(tabId) && !isPreviewSelectionHeld()) {
-      revealTreePane(`${PREVIEW_TILE_PREFIX}:${tabId}`)
+      // Front the docked pane only. Pinning the narrow sheet from here is what
+      // covered the chat on every phone launch: session restore changes the
+      // visible tabs, and this listener treated that as an open. An explicit
+      // open pins the sheet itself ($previewReveal below).
+      revealTreePane(`${PREVIEW_TILE_PREFIX}:${tabId}`, { narrow: false })
     }
   }
 
