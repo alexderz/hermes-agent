@@ -26,6 +26,7 @@ import { serverOwnsComposerQueue } from '@/store/composer-queue'
 import { resetSessionBackground } from '@/store/composer-status'
 import { confirm } from '@/store/confirm'
 import { holdPrompt } from '@/store/held-prompt'
+import { noteDesktopChatSession } from '@/store/native-notifications'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { secretScopeForOwner } from '@/store/prompts'
@@ -955,8 +956,10 @@ export function usePromptActions({
           // agent is ready) is still this comment's arrival boundary: seal the
           // live bubble so later text, tools, and thinking stream below it.
           // keepRunningTools leaves an in-flight tool on that sealed bubble when
-          // the turn itself was not interrupted.
+          // the turn itself was not interrupted. Desktop notification tracking
+          // rides the acceptance, whichever status it took.
           if (status === 'redirected' || status === 'queued') {
+            noteDesktopChatSession(id)
             flushStreamDeltas(id)
             updateSessionState(id, state =>
               sealAcceptedCorrection(state, messageId, {
@@ -1087,8 +1090,10 @@ export function usePromptActions({
       confirmDeepTruncate?: boolean,
       submissionId?: string,
       attachmentRefs?: readonly string[]
-    ) =>
-      runRewindSubmit(
+    ) => {
+      noteDesktopChatSession(sessionId)
+
+      return runRewindSubmit(
         requestGateway,
         sessionId,
         text,
@@ -1098,6 +1103,7 @@ export function usePromptActions({
         {
           storedSessionId: selectedStoredSessionIdRef.current,
           onSessionRecovered: recoveredId => {
+            noteDesktopChatSession(recoveredId)
             activeSessionIdRef.current = recoveredId
             setActiveSessionId(recoveredId)
           }
@@ -1108,7 +1114,8 @@ export function usePromptActions({
         confirmDeepTruncate,
         submissionId,
         attachmentRefs
-      ),
+      )
+    },
     [activeSessionIdRef, requestGateway, selectedStoredSessionIdRef]
   )
 

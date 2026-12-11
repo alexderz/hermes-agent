@@ -15,20 +15,22 @@ vi.mock('../app/shell/shell-sheet', () => ({ installShellSheetAttribute: vi.fn()
 vi.mock('../store/portal-accent', () => ({ installPortalAccentAttribute: vi.fn() }))
 vi.mock('../store/portal-density', () => ({ installPortalDensityAttribute: vi.fn() }))
 vi.mock('../store/portal-reading-width', () => ({ installPortalReadingWidthAttribute: vi.fn() }))
+vi.mock('../store/portal-sidebar-style', () => ({ installPortalSidebarStyleAttribute: vi.fn() }))
 
 const shellKey = 'hermes.desktop.agentShell.v1'
 const cleanups: (() => void)[] = []
 
 type Installers = Record<
-  'accent' | 'density' | 'readingWidth' | 'artwork' | 'scale' | 'sheet' | 'chrome' | 'touchDrawer',
+  'accent' | 'density' | 'readingWidth' | 'sidebarStyle' | 'artwork' | 'scale' | 'sheet' | 'chrome' | 'touchDrawer',
   Mock
 >
 
 async function importInstallers(): Promise<Installers> {
-  const [accent, density, readingWidth, artwork, scale, sheet, chrome, touchDrawer] = await Promise.all([
+  const [accent, density, readingWidth, sidebarStyle, artwork, scale, sheet, chrome, touchDrawer] = await Promise.all([
     import('../store/portal-accent'),
     import('../store/portal-density'),
     import('../store/portal-reading-width'),
+    import('../store/portal-sidebar-style'),
     import('../app/redesign/artwork'),
     import('../app/redesign/layout-scale'),
     import('../app/shell/shell-sheet'),
@@ -40,6 +42,7 @@ async function importInstallers(): Promise<Installers> {
     accent: accent.installPortalAccentAttribute as Mock,
     density: density.installPortalDensityAttribute as Mock,
     readingWidth: readingWidth.installPortalReadingWidthAttribute as Mock,
+    sidebarStyle: sidebarStyle.installPortalSidebarStyleAttribute as Mock,
     artwork: artwork.installArtworkAttributes as Mock,
     scale: scale.installLayoutScale as Mock,
     sheet: sheet.installShellSheetAttribute as Mock,

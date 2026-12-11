@@ -20,6 +20,27 @@ _LINUX_ONLY = pytest.mark.skipif(
 )
 
 
+class _FakeSock:
+    def __init__(self, sendall):
+        self.sendall = sendall
+
+    def close(self):
+        return None
+
+
+def _capture_send(client, sock, sent, on_payload=None):
+    """Hook the post-merge send path. ``socket.sendall`` is read-only, so install a fake sock."""
+    del sock
+
+    def sendall(data):
+        payload = json.loads(bytes(data).decode().strip())
+        sent.append(payload)
+        if on_payload is not None:
+            on_payload(payload)
+
+    client._sock = _FakeSock(sendall)
+
+
 @_LINUX_ONLY
 def test_stdio_client_frame_history_is_bounded():
     """The frame log keeps only recent diagnostics, not the whole session."""
@@ -43,15 +64,13 @@ def test_stdio_client_retires_waiter_after_call():
     client = uds.StdioBridgeClient()
     sent = []
 
-    def _write(payload):
-        sent.append(payload)
+    def _deliver(payload):
         client._on_frame(
             {"type": "tool_result", "id": payload["id"], "ok": True, "text": "ok-1"}
         )
 
     sock, peer = socket.socketpair()
-    client._sock = sock
-    client._write = _write
+    _capture_send(client, sock, sent, _deliver)
     try:
         assert client.tool_call("todo_list", {"merge": False}, timeout=1) == "ok-1"
         assert sent and sent[0]["type"] == "tool_call"
@@ -70,8 +89,7 @@ def test_stdio_client_retires_waiter_after_timeout():
     sent = []
 
     sock, peer = socket.socketpair()
-    client._sock = sock
-    client._write = lambda payload: sent.append(payload)
+    _capture_send(client, sock, sent)
     try:
         result = json.loads(client.tool_call("todo_list", {"merge": False}, timeout=0.05))
         assert result["error"] == "tool_timeout"
@@ -97,8 +115,7 @@ def test_stdio_client_close_wakes_inflight_call():
     box: dict[str, str] = {}
 
     sock, peer = socket.socketpair()
-    client._sock = sock
-    client._write = lambda _payload: wrote.set()
+    _capture_send(client, sock, [], lambda _payload: wrote.set())
 
     def _run() -> None:
         box["result"] = client.tool_call("todo_list", {"merge": False}, timeout=5)
@@ -131,12 +148,12 @@ def test_stdio_client_retires_waiter_on_write_oserror():
 
     client = uds.StdioBridgeClient()
 
+    sock, peer = socket.socketpair()
+
     def _fail(_payload):
         raise OSError("broken pipe")
 
-    sock, peer = socket.socketpair()
-    client._sock = sock
-    client._write = _fail
+    _capture_send(client, sock, [], _fail)
     try:
         result = json.loads(
             client.tool_call("todo_list", {"merge": False}, timeout=1)
@@ -195,8 +212,7 @@ def test_stdio_client_duplicate_frame_does_not_overwrite_delivered_result():
         )
 
     sock, peer = socket.socketpair()
-    client._sock = sock
-    client._write = _write
+    _capture_send(client, sock, [], _write)
     try:
         assert client.tool_call("todo_list", {"merge": False}, timeout=1) == "first"
         assert client._waiters == {}
@@ -225,8 +241,7 @@ def test_stdio_client_close_after_delivery_preserves_response():
         client.close()
 
     sock, peer = socket.socketpair()
-    client._sock = sock
-    client._write = _write
+    _capture_send(client, sock, [], _write)
     try:
         assert client.tool_call("todo_list", {"merge": False}, timeout=1) == "delivered"
         assert client._waiters == {}

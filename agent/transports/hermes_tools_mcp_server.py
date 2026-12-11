@@ -336,14 +336,38 @@ def _build_server() -> Any:
     except ImportError as exc:  # pragma: no cover - install hint
         raise ImportError(f"hermes-tools MCP server requires the 'mcp' package: {exc}") from exc
 
+    from agent.skill_utils import parse_config_string_list
     from agent.transports import mcp_schema
     from agent.transports.delegated_mcp_tools import SESSION_TOOL_NAMES
+    from hermes_cli.config import load_config_readonly
+    from tools.schemas import get_tool_definitions
 
     mcp = MCPServer(HERMES_TOOLS_MCP_SERVER_NAME, instructions=_STATELESS_INSTRUCTIONS)
     session_names = set(SESSION_TOOL_NAMES)
     _ensure_exposed_tools_discovered()
 
+    # A tool in agent.disabled_toolsets is never registered, so it is neither listed nor callable
+    # (#165766). The curated EXPOSED_TOOLS list still supplies schemas through the registry; only an
+    # explicit disable drops a name, so a tool the catalog has not published yet stays exposed.
+    agent_cfg = load_config_readonly().get("agent") or {}
+    disabled = parse_config_string_list(agent_cfg.get("disabled_toolsets")) or None
+
+    def _catalog_names(disabled_toolsets):
+        return {
+            td["function"]["name"]
+            for td in (get_tool_definitions(disabled_toolsets=disabled_toolsets, quiet_mode=True) or [])
+            if isinstance(td, dict) and td.get("type") == "function"
+            and isinstance(td.get("function"), dict) and td["function"].get("name")
+        }
+
+    enabled_names = _catalog_names(disabled)
+    disabled_names = (_catalog_names(None) - enabled_names) if disabled else set()
+
+    exposed_count = 0
     for name in EXPOSED_TOOLS:
+        if name in disabled_names:
+            logger.debug("skipping %s — disabled by agent.disabled_toolsets", name)
+            continue
         description, parameters = _exposed_spec(name)
         props = parameters.get("properties") if isinstance(parameters, dict) else None
         declared_params = frozenset(props.keys()) if isinstance(props, dict) else frozenset()
@@ -354,6 +378,7 @@ def _build_server() -> Any:
             parameters=parameters,
             handler=_stateless_handler(name, declared_params=declared_params),
         )
+        exposed_count += 1
 
     async def list_tools():
         _attach_session_tools(mcp)
@@ -366,7 +391,7 @@ def _build_server() -> Any:
 
     mcp.list_tools = list_tools
     mcp.call_tool = call_tool
-    logger.info("hermes-tools MCP server registered %d/%d tools", len(EXPOSED_TOOLS), len(EXPOSED_TOOLS))
+    logger.info("hermes-tools MCP server registered %d/%d tools", exposed_count, len(EXPOSED_TOOLS))
     return mcp
 
 

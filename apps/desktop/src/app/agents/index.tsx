@@ -399,10 +399,7 @@ export function SubagentRow({ node, depth = 0, nowMs }: { node: SubagentNode; de
             </FadeText>
           ) : null}
           <span
-            className={cn(
-              'wrap-anywhere text-[0.82rem] font-medium leading-[1.1rem] text-foreground/90 transition-colors group-hover:text-foreground',
-              running && 'shimmer text-foreground/65'
-            )}
+            className="wrap-anywhere text-[0.82rem] font-medium leading-[1.1rem] text-foreground/90 transition-colors group-hover:text-foreground"
             data-slot="subagent-goal"
           >
             {node.goal}

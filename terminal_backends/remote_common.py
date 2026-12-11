@@ -11,8 +11,11 @@ import threading
 import time
 from typing import Callable, Iterable
 
+from agent import secret_scope
 from terminal_backends.environment_session_env import _SHELL_ENV_NAME_RE
-from terminal_backends.local_env_policy import _is_hermes_internal_secret, _is_provider_env_blocklisted
+from terminal_backends.local_env_policy import (
+    _is_hermes_internal_secret, _is_provider_env_blocklisted, _plugin_terminal_env_strip_folded)
+from hermes_cli import profile_env
 
 logger = logging.getLogger(__name__)
 
@@ -41,15 +44,13 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
     passthrough_keys: set[str] = set()
     resolve_passthrough_value = None
     multiplex_active = False
-    is_global_env = lambda _name: False
     get_isolated_delegated_env_names = lambda *_args, **_kwargs: frozenset()
     try:
         from terminal_backends.env_passthrough import (  # health: allow PLC0415 -- env_passthrough import cycle
             get_all_passthrough, get_isolated_delegated_env_names,
             resolve_passthrough_value,
         )
-        from agent.secret_scope import _is_global_env as is_global_env, is_multiplex_active
-        multiplex_active = is_multiplex_active()
+        multiplex_active = secret_scope.is_multiplex_active()
         passthrough_keys = set(get_all_passthrough())
     except Exception:
         pass
@@ -58,8 +59,9 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
     isolated_folded = {
         name.casefold() for name in isolated_names if isinstance(name, str)
     }
+    explicit = set(explicit_forward)
     forward_keys = {
-        k for k in set(explicit_forward) | {
+        k for k in explicit | {
             k for k in implicit_forward if not _is_provider_env_blocklisted(k)
         }
         if not (
@@ -67,16 +69,23 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
             and (k in isolated_names or k.casefold() in isolated_folded)
         )
     }
-    hermes_env = hermes_env_loader() if forward_keys else {}
+    # A plugin-declared credential name never rides implicit passthrough, as on the local terminal.
+    # It stays a scoped name with no value: under multiplex it is unset like one the routed profile
+    # lacks, so the remote shell's own (or an earlier profile's) value cannot answer for it.
+    strip = _plugin_terminal_env_strip_folded()
+    withheld = {k for k in forward_keys - explicit if k.upper() in strip}
+    hermes_env = hermes_env_loader() if forward_keys - withheld else {}
     exec_env: dict[str, str] = {}
     unset_names: set[str] = set()
     for key in sorted(forward_keys):
-        value = os.getenv(key) or hermes_env.get(key)
-        if resolve_passthrough_value is not None:
-            value = resolve_passthrough_value(key, value)
+        value = None
+        if key not in withheld:
+            value = os.getenv(key) or hermes_env.get(key)
+            if resolve_passthrough_value is not None:
+                value = resolve_passthrough_value(key, value)
         if value is not None:
             exec_env[key] = value
-        elif multiplex_active and not is_global_env(key) and _SHELL_ENV_NAME_RE.fullmatch(key):
+        elif multiplex_active and not profile_env.is_global_env(key) and _SHELL_ENV_NAME_RE.fullmatch(key):
             unset_names.add(key)
     for name in isolated_names:
         if isinstance(name, str) and _SHELL_ENV_NAME_RE.fullmatch(name):

@@ -4,6 +4,7 @@ import { batch } from 'nanostores'
 
 import { clearPlaybackSourceCache } from '@/lib/playback-source-cache'
 import { resetTouchInteractionState } from '@/lib/touch-interaction'
+import { _resetDraftUrlSyncForTests } from '@/store/draft-url-sync'
 
 import { MockApiClient } from './mock-api-client'
 
@@ -192,6 +193,7 @@ export function resetSharedDesktopTestCaches(): void {
   MockApiClient.clearMockResponses()
   clearPlaybackSourceCache()
   resetTouchInteractionState()
+  _resetDraftUrlSyncForTests()
 }
 
 export function flushNanostoresBatchQueue(): void {

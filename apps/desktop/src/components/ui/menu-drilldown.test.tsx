@@ -108,7 +108,7 @@ describe('compact menu drill-down', () => {
     expect(backButton()).not.toBeNull()
     expect(screen.getByRole('menuitem', { name: 'Swatch' })).toBeTruthy()
     expect(screen.queryByRole('menuitem', { name: 'Root row' })).toBeNull()
-    expect(menu?.className).toContain('max-w-[calc(100vw-1rem)]')
+    expect(menu?.className).toContain('max-w-[calc(100vw/var(--browser-ui-scale,1)-1rem)]')
   })
 
   it('drills a context submenu in place on compact and keeps the sideways popper on medium', () => {
@@ -369,7 +369,7 @@ describe('compact menu drill-down', () => {
     expect(menu?.contains(pane)).toBe(true)
     expect(pane.className).toContain('w-48')
     expect(pane.className).toContain('p-2.5')
-    expect(pane.className).toContain('max-w-[calc(100vw-1rem)]')
+    expect(pane.className).toContain('max-w-[calc(100vw/var(--browser-ui-scale,1)-1rem)]')
 
     fireEvent.click(screen.getByRole('button', { name: PROFILE_SWATCHES[0] }))
     expect(onColor).toHaveBeenCalledWith(PROFILE_SWATCHES[0])
