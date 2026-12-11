@@ -68,11 +68,11 @@ export function ChatIdentityMedallion({ identity }: { identity: ResolvedChatVisu
   )
 }
 
-/** Background wallpaper + ambient jewel-tone wash (Layer 1) and 4px left edge stripe (Layer 2). */
+/** Background wallpaper + ambient jewel-tone wash (Layer 1) and a thin complete frame (Layer 2). */
 export function ChatVisualIdentityLayers({ identity }: { identity: ResolvedChatVisualIdentity }) {
   return (
     <>
-      <div aria-hidden="true" className="cvi-edge-stripe" data-slot="chat-identity-stripe" />
+      <div aria-hidden="true" className="cvi-frame" data-slot="chat-identity-frame" />
       <div aria-hidden="true" className="cvi-backdrop" data-slot="chat-identity-backdrop">
         <div className="cvi-ambient-wash" data-slot="chat-identity-wash" />
         <div

@@ -149,7 +149,8 @@ export function TreeSplit({
   rootRow,
   topEdge = false,
   leftEdge = false,
-  rightEdge = false
+  rightEdge = false,
+  bottomEdge = false
 }: {
   node: SplitNode
   root?: boolean
@@ -157,6 +158,7 @@ export function TreeSplit({
   topEdge?: boolean
   leftEdge?: boolean
   rightEdge?: boolean
+  bottomEdge?: boolean
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const panes = useContributions('panes')
@@ -977,6 +979,7 @@ export function TreeSplit({
         const partner = collapsed ? -1 : seamPartner(i)
         const absorbs = i === absorberIndex
         const trackTop = topEdge && (horizontal || i === visibleOrder[0])
+        const trackBottom = bottomEdge && (horizontal || i === visibleOrder[visibleOrder.length - 1])
 
         return (
           <div
@@ -998,6 +1001,7 @@ export function TreeSplit({
             )}
             {!narrowCollapsed && (
               <TreeNode
+                bottomEdge={trackBottom}
                 leftEdge={leftEdge && (!horizontal || i === visibleOrder[0])}
                 node={child}
                 parentAxis={axis}

@@ -171,6 +171,8 @@ describe('chat-visual-identity core resolver', () => {
         expect(resolved.cssVars['--cvi-bubble-border']).toBe(String(expected.bubbleBorder))
         expect(resolved.cssVars['--cvi-composer-ring']).toBe(String(expected.composerRing))
         expect(resolved.cssVars['--cvi-stripe-opacity']).toBe(String(expected.stripeOpacity))
+        expect(resolved.cssVars['--cvi-frame-pct']).toBe(`${Number((expected.stripeOpacity * 0.78 * 100).toFixed(2))}%`)
+        expect(resolved.cssVars['--cvi-frame-width']).toBe(strength === 'subtle' ? '1px' : '1.5px')
         expect(resolved.cssVars['--cvi-hex']).toBe(resolved.hex)
         expect(resolved.cssVars['--cvi-rgb']).toBe(resolved.rgb)
       }

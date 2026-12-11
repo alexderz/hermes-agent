@@ -62,23 +62,173 @@
   border: 1px solid var(--portal-stroke-hairline);
 }
 
-/* ── Layer 2: Slim 4px full-height left edge accent stripe ─────────────────────────────────── */
-:root[data-shell='portal'] [data-chat-surface][data-chat-identity]:not([data-hud-shell] *) .cvi-edge-stripe {
+/* ── Layer 2: Thin complete frame on every side of the chat surface ────────────────────────── */
+/* One hairline, not a left-only stripe. On a phone the card is square, so the stroke is the
+   surface's own border and its top edge is the header divider. From 640px up the workspace
+   card is the rounded frame (portal-shell.css): the zone draws that stroke, and this overlay
+   stands down so it does not sit a pixel inside the card's hairline. */
+:root[data-shell='portal'] [data-chat-surface][data-chat-identity]:not([data-hud-shell] *) .cvi-frame {
   position: absolute;
-  inset-block: 0;
-  inset-inline-start: 0;
+  inset: 0;
   z-index: var(--portal-layer-dock);
-  width: 4px;
-  background: var(--cvi-hex);
-  opacity: var(--cvi-stripe-opacity);
+  box-sizing: border-box;
+  border-style: solid;
+  border-width: var(--cvi-frame-width, 1px);
+  border-color: color-mix(in srgb, var(--cvi-hex) var(--cvi-frame-pct), transparent);
+  border-radius: inherit;
   pointer-events: none;
-  box-shadow: 2px 0 14px color-mix(in srgb, var(--cvi-hex) var(--cvi-stripe-shadow-pct), transparent);
 }
 
-:root[data-shell='portal']:not(.dark)
+/* Keyboard open: the dock floor is 2px, so this stroke sits a pixel under the composer ring
+   and reads as a second line. The frame is absolute, so dropping the bottom edge adds no height. */
+:root[data-shell='portal'][data-virtual-keyboard='open']
   [data-chat-surface][data-chat-identity]:not([data-hud-shell] *)
-  .cvi-edge-stripe {
-  box-shadow: 1px 0 8px color-mix(in srgb, var(--cvi-hex) var(--cvi-stripe-shadow-pct), transparent);
+  .cvi-frame {
+  border-bottom-width: 0;
+}
+
+/* Desktop and unfolded touch (the same min-width as the workspace card). The card is a 15px
+   rounded rect with a 1px hairline and overflow:clip, which clips at the padding edge. A
+   negative margin paints the accent in that clipped band, so Subtle (1px) vanishes and
+   Bold/Vivid lose the outer pixel while the split seam, which is not outset, stays full.
+   The zone paints the accent at the padding edge (margin 0) at the full --cvi-frame-width
+   on every side, outer edges and the split seam alike. The card's own hairline stands down
+   whenever a chat is in the card, so it cannot draw a second stroke outside those edges.
+   A non-chat pane in the same split keeps a 1px neutral hairline on the window edges it
+   touches. Off has no [data-chat-identity], so the card stays stock. Folded phones are
+   below this query and keep the surface frame above. */
+@media (min-width: 640px) {
+  :root[data-shell='portal']
+    [data-slot='layout-tree']
+    [data-tree-group][data-chat-identity]:not([data-pane-host], [data-hud-shell] *) {
+    position: relative;
+    box-sizing: border-box;
+    margin: 0;
+    border-width: 0;
+  }
+
+  /* Chromium snaps a fractional border-width to a whole CSS pixel, so a 1.5px
+     border paints as 1px (2 device px at 2×) and Bold collapses onto Subtle.
+     An inset shadow keeps the authored --cvi-frame-width: 1px is 2 device px,
+     1.5px is 3. It sits above the pane (the header would cover a shadow on the
+     zone itself) and stays inside the card's overflow clip. */
+  :root[data-shell='portal']
+    [data-slot='layout-tree']
+    [data-tree-group][data-chat-identity]:not([data-pane-host], [data-hud-shell] *)::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: var(--portal-layer-dock);
+    border-radius: inherit;
+    pointer-events: none;
+    box-shadow: inset 0 0 0 var(--cvi-frame-width, 1px)
+      color-mix(in srgb, var(--cvi-hex) var(--cvi-frame-pct), transparent);
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']
+    [data-tree-group][data-chat-identity]:not([data-pane-host])[data-window-top][data-window-start] {
+    border-start-start-radius: var(--portal-radius-frame);
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']
+    [data-tree-group][data-chat-identity]:not([data-pane-host])[data-window-top][data-window-end] {
+    border-start-end-radius: var(--portal-radius-frame);
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']
+    [data-tree-group][data-chat-identity]:not([data-pane-host])[data-window-bottom][data-window-start] {
+    border-end-start-radius: var(--portal-radius-frame);
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']
+    [data-tree-group][data-chat-identity]:not([data-pane-host])[data-window-bottom][data-window-end] {
+    border-end-end-radius: var(--portal-radius-frame);
+  }
+
+  /* One stroke. The surface overlay would repeat the zone's sides and floor. */
+  :root[data-shell='portal']
+    [data-slot='layout-tree']
+    [data-tree-group][data-chat-identity]:not([data-pane-host])
+    .cvi-frame {
+    border-width: 0;
+  }
+
+  /* border-box on the card, so dropping the width does not move its outer edge.
+     Radius and overflow:clip stay on the shell rule. */
+  :root[data-shell='portal'] [data-slot='layout-tree']:has([data-chat-identity]) {
+    border-width: 0;
+  }
+
+  /* The card hairline came off the non-chat pane with it. Put that 1px back on the
+     window edges this pane touches, including its outer corners. Not on the seam. */
+  :root[data-shell='portal']
+    [data-slot='layout-tree']:has([data-chat-identity])
+    [data-tree-group]:not([data-chat-identity], [data-pane-host], [data-hud-shell] *) {
+    box-sizing: border-box;
+    border-style: solid;
+    border-color: var(--portal-stroke-hairline);
+    border-width: 0;
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']:has([data-chat-identity])
+    [data-tree-group]:not([data-chat-identity], [data-pane-host])[data-window-top] {
+    border-top-width: 1px;
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']:has([data-chat-identity])
+    [data-tree-group]:not([data-chat-identity], [data-pane-host])[data-window-end] {
+    border-inline-end-width: 1px;
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']:has([data-chat-identity])
+    [data-tree-group]:not([data-chat-identity], [data-pane-host])[data-window-bottom] {
+    border-bottom-width: 1px;
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']:has([data-chat-identity])
+    [data-tree-group]:not([data-chat-identity], [data-pane-host])[data-window-start] {
+    border-inline-start-width: 1px;
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']:has([data-chat-identity])
+    [data-tree-group]:not([data-chat-identity], [data-pane-host])[data-window-top][data-window-start] {
+    border-start-start-radius: var(--portal-radius-frame);
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']:has([data-chat-identity])
+    [data-tree-group]:not([data-chat-identity], [data-pane-host])[data-window-top][data-window-end] {
+    border-start-end-radius: var(--portal-radius-frame);
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']:has([data-chat-identity])
+    [data-tree-group]:not([data-chat-identity], [data-pane-host])[data-window-bottom][data-window-start] {
+    border-end-start-radius: var(--portal-radius-frame);
+  }
+
+  :root[data-shell='portal']
+    [data-slot='layout-tree']:has([data-chat-identity])
+    [data-tree-group]:not([data-chat-identity], [data-pane-host])[data-window-bottom][data-window-end] {
+    border-end-end-radius: var(--portal-radius-frame);
+  }
+
+  /* While typing, the composer ring is the floor. Clip the shadow's bottom edge;
+     the frame is absolute, so the pane does not grow. */
+  :root[data-shell='portal'][data-virtual-keyboard='open']
+    [data-slot='layout-tree']
+    [data-tree-group][data-chat-identity]:not([data-pane-host])::before {
+    clip-path: inset(0 0 var(--cvi-frame-width, 1px) 0);
+  }
 }
 
 /* ── Layer 3: Tinted top chat header bar + colored motif medallion badge ───────────────────── */
@@ -91,9 +241,10 @@
   );
 }
 
+/* The frame's top edge is the divider. A second bar here sat on top of it and made the L. */
 :root[data-shell='portal'] [data-tree-group][data-chat-identity] > [data-panel-header]::after {
-  height: 2px;
-  background-color: color-mix(in srgb, var(--cvi-hex) 78%, transparent);
+  height: 0;
+  background-color: transparent;
 }
 
 :root[data-shell='portal'] [data-tree-group][data-chat-identity] > .portal-simple-panel-toggle-wrap {
@@ -103,7 +254,41 @@
     color-mix(in srgb, var(--cvi-hex) var(--cvi-header-mid-pct), transparent) 58%,
     color-mix(in srgb, var(--cvi-hex) var(--cvi-header-end-pct), transparent) 100%
   );
-  border-bottom: 2px solid color-mix(in srgb, var(--cvi-hex) 78%, transparent);
+  border-bottom-width: 0;
+}
+
+/* Idle header controls sit on the tint with no dark tile. Hover, open, and pressed keep a tint. */
+:root[data-shell='portal']
+  [data-tree-group][data-chat-identity]
+  > :is([data-panel-header], .portal-simple-panel-toggle-wrap)
+  :is(.portal-chrome-button, .portal-simple-panel-toggle):not(
+    :hover,
+    :active,
+    [data-state='open'],
+    [aria-expanded='true'],
+    [aria-pressed='true'],
+    [data-active='true']
+  ) {
+  background-color: transparent;
+  background-image: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+:root[data-shell='portal']
+  [data-tree-group][data-chat-identity]
+  > :is([data-panel-header], .portal-simple-panel-toggle-wrap)
+  :is(.portal-chrome-button, .portal-simple-panel-toggle):is(
+    :hover,
+    :active,
+    [data-state='open'],
+    [aria-expanded='true'],
+    [aria-pressed='true'],
+    [data-active='true']
+  ):not(:disabled) {
+  background-color: color-mix(in srgb, var(--cvi-hex) 20%, transparent);
+  border-color: color-mix(in srgb, var(--cvi-hex) 42%, transparent);
+  color: var(--cvi-hex);
 }
 
 :root[data-shell='portal'] [data-slot='portal-chat-bar-leading'] {
@@ -157,14 +342,19 @@
 }
 
 /* ── Layer 4: Composer border/ring anchor + tinted backing + WCAG-safe Send CTA ────────────── */
+/* One accent stroke. Portal's spectrum edge (portal-composer-edge) is a 2px rainbow bar flush
+   under the card; with a translucent accent border it reads as a second line under the ring.
+   The 3px halo was a second outline around the same card. Both stand down while identity is on. */
+:root[data-shell='portal'] [data-chat-surface][data-chat-identity]:not([data-hud-shell] *) .portal-composer-edge {
+  display: none;
+}
+
 :root[data-shell='portal']
   [data-chat-surface][data-chat-identity]:not([data-hud-shell] *)
   [data-portal-composer]
   [data-slot='composer-surface'] {
   border: 2px solid color-mix(in srgb, var(--cvi-hex) var(--cvi-composer-ring-pct), transparent) !important;
-  box-shadow:
-    0 0 0 3px color-mix(in srgb, var(--cvi-hex) var(--cvi-composer-halo-pct), transparent),
-    0 6px 20px color-mix(in srgb, var(--cvi-hex) var(--cvi-composer-halo-pct), transparent) !important;
+  box-shadow: none !important;
 }
 
 :root[data-shell='portal']
@@ -172,9 +362,7 @@
   [data-portal-composer]
   [data-slot='composer-surface']:focus-within {
   border-color: var(--cvi-hex) !important;
-  box-shadow:
-    0 0 0 3px color-mix(in srgb, var(--cvi-hex) var(--cvi-composer-halo-focus-pct), transparent),
-    0 6px 22px color-mix(in srgb, var(--cvi-hex) var(--cvi-composer-halo-focus-pct), transparent) !important;
+  box-shadow: none !important;
 }
 
 :root[data-shell='portal']
@@ -231,9 +419,7 @@
 }
 
 /* ── Layer 5: Tinted user prompt bubbles (opaque stage backing + crisp 1.5px colored border) ─ */
-:root[data-shell='portal']
-  [data-chat-surface][data-chat-identity]:not([data-hud-shell] *)
-  .composer-human-message {
+:root[data-shell='portal'] [data-chat-surface][data-chat-identity]:not([data-hud-shell] *) .composer-human-message {
   background:
     linear-gradient(
       135deg,
@@ -268,8 +454,14 @@
 
 /* Smooth transitions when switching chats (respects reduced motion). */
 @media (prefers-reduced-motion: no-preference) {
-  :root[data-shell='portal'] [data-chat-surface][data-chat-identity] .cvi-wallpaper-tile,
-  :root[data-shell='portal'] [data-chat-surface][data-chat-identity] .cvi-edge-stripe {
+  :root[data-shell='portal'] [data-chat-surface][data-chat-identity] .cvi-wallpaper-tile {
     transition: opacity var(--portal-motion-fast) var(--portal-ease);
+  }
+
+  :root[data-shell='portal'] [data-chat-surface][data-chat-identity] .cvi-frame,
+  :root[data-shell='portal'] [data-tree-group][data-chat-identity]:not([data-pane-host])::before {
+    transition:
+      border-color var(--portal-motion-fast) var(--portal-ease),
+      box-shadow var(--portal-motion-fast) var(--portal-ease);
   }
 }

@@ -7,11 +7,13 @@ import type { Rect } from '../../geometry'
 
 import { paneChrome } from './track-model'
 
-/** Which window edges a zone touches. The split passes left/right in DOM order (inline start/end). */
+/** Which window edges a zone touches. The split passes left/right in DOM order (inline start/end).
+ *  `bottom` is optional: callers that only know the original three edges leave the floor unmarked. */
 export interface ZoneEdges {
   left: boolean
   right: boolean
   top: boolean
+  bottom?: boolean
 }
 
 interface ZoneFrameAttrsInput {
@@ -40,6 +42,7 @@ export function zoneFrameAttrs({ active, activeId, edges, headerVisible, isEmpty
   return {
     ...shared,
     // Window edges, so shell chrome can round only the outer corners of the panel row.
+    'data-window-bottom': edges.bottom || undefined,
     'data-window-end': edges.right || undefined,
     'data-window-start': edges.left || undefined,
     // The active pane shows a full page (not a tab-able surface): shell chrome

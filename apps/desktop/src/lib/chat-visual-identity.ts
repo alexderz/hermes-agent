@@ -719,7 +719,10 @@ export function chatVisualIdentityCssVars(
     '--cvi-composer-halo-focus-pct': pct(Math.min(1, preset.composerRing * 0.28)),
     '--cvi-composer-tint-top-pct': pct(preset.headerTint * 0.34),
     '--cvi-composer-tint-end-pct': pct(preset.headerTint * 0.14),
-    '--cvi-stripe-shadow-pct': pct(preset.stripeOpacity * stripeShadowFactor)
+    '--cvi-stripe-shadow-pct': pct(preset.stripeOpacity * stripeShadowFactor),
+    // Thin complete frame: same strength ladder as the old stripe, drawn as a hairline.
+    '--cvi-frame-pct': pct(preset.stripeOpacity * 0.78),
+    '--cvi-frame-width': identity.strength === 'subtle' ? '1px' : '1.5px'
   }
 }
 

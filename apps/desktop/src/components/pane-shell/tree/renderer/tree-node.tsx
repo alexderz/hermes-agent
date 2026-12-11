@@ -28,7 +28,8 @@ export const TreeNode = memo(function TreeNode({
   rootRow,
   topEdge = false,
   leftEdge = false,
-  rightEdge = false
+  rightEdge = false,
+  bottomEdge = false
 }: {
   node: LayoutNode
   parentAxis?: 'column' | 'row'
@@ -38,11 +39,21 @@ export const TreeNode = memo(function TreeNode({
   topEdge?: boolean
   leftEdge?: boolean
   rightEdge?: boolean
+  bottomEdge?: boolean
 }) {
   return node.type === 'split' ? (
-    <TreeSplit leftEdge={leftEdge} node={node} rightEdge={rightEdge} root={root} rootRow={rootRow} topEdge={topEdge} />
+    <TreeSplit
+      bottomEdge={bottomEdge}
+      leftEdge={leftEdge}
+      node={node}
+      rightEdge={rightEdge}
+      root={root}
+      rootRow={rootRow}
+      topEdge={topEdge}
+    />
   ) : (
     <TreeGroup
+      bottomEdge={bottomEdge}
       leftEdge={leftEdge}
       node={node}
       parentAxis={parentAxis}

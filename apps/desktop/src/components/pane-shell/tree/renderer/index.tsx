@@ -72,6 +72,7 @@ export function LayoutTreeRoot({ children, titlebar = false }: { children?: Reac
       <KeepAlivePanes>
         {tree && (
           <TreeNode
+            bottomEdge={titlebar}
             leftEdge={titlebar}
             node={tree}
             rightEdge={titlebar}
