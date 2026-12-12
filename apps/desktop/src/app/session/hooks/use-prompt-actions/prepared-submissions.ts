@@ -43,12 +43,95 @@ const SPENT_PREFIX = 'hermes.desktop.preparedSubmissions.spent.v2:'
 // The pre-v2 single blob: still honored, drained entry by entry as each tombstone clears.
 const LEGACY_SPENT_KEY = 'hermes.desktop.preparedSubmissions.spent.v1'
 const retired = new Map<string, string>()
+// Browser-only in-memory fallback when localStorage still rejects a write after compacting and
+// evicting stale entries (e.g. origin storage full from unrelated keys or a tiny browser quota).
+// Native Electron journals never use this map: native writes still require durable IPC ACK.
+const browserFallbackEntries = new Map<string, PreparedSubmission>()
+
+const MAX_PERSISTED_THUMBNAIL_CHARS = 16_384
+const MAX_BROWSER_ENTRIES = 25
+const BLOATED_ENTRY_CHARS = 65_536
+
+function isQuotaExceededError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false
+  }
+  const candidate = error as { code?: unknown; message?: unknown; name?: unknown }
+
+  return (
+    candidate.name === 'QuotaExceededError' ||
+    candidate.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    candidate.code === 22 ||
+    candidate.code === 1014 ||
+    (typeof candidate.message === 'string' && /quota/i.test(candidate.message))
+  )
+}
+
+function compactAttachmentForBrowser(attachment: ComposerAttachment): ComposerAttachment {
+  const dropPreview = Boolean(attachment.previewUrl?.startsWith('data:'))
+  const dropThumb = Boolean(
+    attachment.thumbnailUrl?.startsWith('data:') && attachment.thumbnailUrl.length > MAX_PERSISTED_THUMBNAIL_CHARS
+  )
+
+  if (!dropPreview && !dropThumb) {
+    return attachment
+  }
+  const compacted: ComposerAttachment = { ...attachment }
+
+  if (dropPreview) {
+    delete compacted.previewUrl
+  }
+
+  if (dropThumb) {
+    delete compacted.thumbnailUrl
+  }
+
+  return compacted
+}
+
+function compactEntryForBrowser(entry: PreparedSubmission): PreparedSubmission {
+  if (!Array.isArray(entry.attachments) || !entry.attachments.length) {
+    return entry
+  }
+  let changed = false
+  const attachments = entry.attachments.map(attachment => {
+    if (!attachment || typeof attachment !== 'object') {
+      return attachment
+    }
+    const compacted = compactAttachmentForBrowser(attachment)
+
+    if (compacted !== attachment) {
+      changed = true
+    }
+
+    return compacted
+  })
+
+  return changed ? { ...entry, attachments } : entry
+}
+
+function readLegacyBlobSafe(): Record<string, PreparedSubmission> {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY)
+    const parsed: unknown = raw ? JSON.parse(raw) : {}
+
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, PreparedSubmission>)
+      : {}
+  } catch {
+    return {}
+  }
+}
 
 function readLegacySpent(): Record<string, string> {
-  const raw = window.localStorage.getItem(LEGACY_SPENT_KEY)
-  const parsed: unknown = raw ? JSON.parse(raw) : {}
+  try {
+    const raw = window.localStorage.getItem(LEGACY_SPENT_KEY)
+    const parsed: unknown = raw ? JSON.parse(raw) : {}
 
-  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, string> : {}
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, string>) : {}
+  } catch {
+    return {}
+  }
 }
 
 const PREFIXES = [SPENT_PREFIX, ENTRY_PREFIX] as const
@@ -63,7 +146,9 @@ function listPrefixed(): Listed {
     const key = window.localStorage.key(index)
     const prefix = PREFIXES.find(candidate => key?.startsWith(candidate))
 
-    if (key && prefix) { listed[prefix].push(key.slice(prefix.length)) }
+    if (key && prefix) {
+      listed[prefix].push(key.slice(prefix.length))
+    }
   }
 
   return listed
@@ -76,7 +161,9 @@ function readPrefixed(prefix: string, keys: Iterable<string>): Record<string, st
   for (const key of keys) {
     const value = window.localStorage.getItem(prefix + key)
 
-    if (value) { values[key] = value }
+    if (value) {
+      values[key] = value
+    }
   }
 
   return values
@@ -101,11 +188,16 @@ function writeSpent(key: string, id: string | undefined): void {
   window.localStorage.removeItem(SPENT_PREFIX + key)
   const legacy = readLegacySpent()
 
-  if (!(key in legacy)) { return }
+  if (!(key in legacy)) {
+    return
+  }
   delete legacy[key]
 
-  if (Object.keys(legacy).length) { window.localStorage.setItem(LEGACY_SPENT_KEY, JSON.stringify(legacy)) }
-  else { window.localStorage.removeItem(LEGACY_SPENT_KEY) }
+  if (Object.keys(legacy).length) {
+    window.localStorage.setItem(LEGACY_SPENT_KEY, JSON.stringify(legacy))
+  } else {
+    window.localStorage.removeItem(LEGACY_SPENT_KEY)
+  }
 }
 
 // A journal, not an automatic outbox. Only an explicit retry may reuse an
@@ -113,9 +205,7 @@ function writeSpent(key: string, id: string | undefined): void {
 async function readJournal(): Promise<Record<string, PreparedSubmission>> {
   const native = window.hermesDesktop?.preparedSubmissions
 
-  const parsed: unknown = JSON.parse(native
-    ? await native.read()
-    : window.localStorage.getItem(STORAGE_KEY) || '{}')
+  const parsed: unknown = JSON.parse(native ? await native.read() : window.localStorage.getItem(STORAGE_KEY) || '{}')
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Invalid prepared submission journal')
@@ -131,7 +221,10 @@ async function readJournal(): Promise<Record<string, PreparedSubmission>> {
     if (journal[key]?.id === id) {
       delete journal[key]
       // Storage may have recovered since: finish the retirement so the stale entry stops lingering.
-      await retireJournalEntry(key, id).then(() => clearSpent(key), error => console.warn('[prepared-submission-retire]', error))
+      await retireJournalEntry(key, id).then(
+        () => clearSpent(key),
+        error => console.warn('[prepared-submission-retire]', error)
+      )
     } else {
       // No entry read under this key carries the spent id: it is gone, or what reads there now is a
       // different send (under its own key, or the earlier build's blob). Nothing is left to hide.
@@ -143,20 +236,46 @@ async function readJournal(): Promise<Record<string, PreparedSubmission>> {
 }
 
 // The entries under their own keys, over the legacy blob's entries not yet retired.
-function readBrowserJournal(legacy: Record<string, PreparedSubmission>, listed: string[]): Record<string, PreparedSubmission> {
+function readBrowserJournal(
+  legacy: Record<string, PreparedSubmission>,
+  listed: string[]
+): Record<string, PreparedSubmission> {
   // Only a key the blob holds can carry a marker that matters, so each is read by name, not listed.
   for (const [key, id] of Object.entries(readPrefixed(LEGACY_RETIRED_PREFIX, Object.keys(legacy)))) {
-    if (legacy[key]?.id === id) { delete legacy[key] }
+    if (legacy[key]?.id === id) {
+      delete legacy[key]
+    }
   }
 
-  const entries = Object.entries(readPrefixed(ENTRY_PREFIX, listed)).map(([key, entry]) => [key, JSON.parse(entry)])
+  const entries: Record<string, PreparedSubmission> = {}
 
-  return { ...legacy, ...Object.fromEntries(entries) }
+  for (const [key, raw] of Object.entries(readPrefixed(ENTRY_PREFIX, listed))) {
+    try {
+      const parsed: unknown = JSON.parse(raw)
+
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        entries[key] = parsed as PreparedSubmission
+      }
+    } catch {
+      try {
+        window.localStorage.removeItem(ENTRY_PREFIX + key)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  return { ...legacy, ...entries, ...Object.fromEntries(browserFallbackEntries) }
 }
 
 function clearSpent(key: string): void {
   retired.delete(key)
-  writeSpent(key, undefined)
+
+  try {
+    writeSpent(key, undefined)
+  } catch (error) {
+    console.warn('[prepared-submission-tombstone-clear]', error)
+  }
 }
 
 async function retireJournalEntry(key: string, id: string): Promise<void> {
@@ -168,12 +287,25 @@ async function retireJournalEntry(key: string, id: string): Promise<void> {
     return
   }
 
+  browserFallbackEntries.delete(key)
   // Remove first: under a full quota, the space this frees can let the marker write succeed.
   window.localStorage.removeItem(ENTRY_PREFIX + key)
-  const legacy: Record<string, PreparedSubmission> = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '{}')
+  const legacy = readLegacyBlobSafe()
 
   // Only the entry carrying this id: the blob may hold a different send an earlier-build tab wrote.
-  if (legacy[key]?.id === id) { window.localStorage.setItem(LEGACY_RETIRED_PREFIX + key, id) }
+  // Never swallow a persistent quota error here: callers must skip clearSpent(key) so the spent
+  // tombstone stays active and hides the legacy entry until retirement actually succeeds.
+  if (legacy[key]?.id === id) {
+    try {
+      window.localStorage.setItem(LEGACY_RETIRED_PREFIX + key, id)
+    } catch (error) {
+      if (!isQuotaExceededError(error)) {
+        throw error
+      }
+      pruneOrphanedMarkers(scanBrowserStorage(key), key)
+      window.localStorage.setItem(LEGACY_RETIRED_PREFIX + key, id)
+    }
+  }
 }
 
 export function preparedSubmissionKey(
@@ -203,9 +335,14 @@ export async function listPreparedImageDrafts(target: string, scopeKey: string) 
     // An ordinary draft restores with its own identity, so sending it again is the
     // explicit retry of that entry. Queue and slash submissions own their recovery
     // (historical slash keys omit submissionId; the retained invocation is excluded).
-    return scope === scopeKey && session === target && !displayKind && !fromQueue &&
-      (!submissionId || submissionId === entry.id) && !String(text).trimStart().startsWith('/') &&
-      !entry.legacyAttempted && entry.attachments.some(attachment => attachment.kind === 'image')
+    return scope === scopeKey &&
+      session === target &&
+      !displayKind &&
+      !fromQueue &&
+      (!submissionId || submissionId === entry.id) &&
+      !String(text).trimStart().startsWith('/') &&
+      !entry.legacyAttempted &&
+      entry.attachments.some(attachment => attachment.kind === 'image')
       ? [{ key, id: entry.id, text: String(text), attachments: entry.attachments }]
       : []
   })
@@ -232,7 +369,9 @@ const webLocks = () => (typeof navigator === 'undefined' ? undefined : navigator
 function holdPreparedSubmission(key: string): Promise<boolean> {
   const locks = webLocks()
 
-  if (owned.has(key)) { return Promise.resolve(true) }
+  if (owned.has(key)) {
+    return Promise.resolve(true)
+  }
 
   if (!locks) {
     owned.set(key, () => undefined)
@@ -278,27 +417,265 @@ export async function adoptPreparedSubmission(
     .sort()
 
   for (const key of keys) {
-    if (await holdPreparedSubmission(key)) { return { key, entry: journal[key] } }
+    if (await holdPreparedSubmission(key)) {
+      return { key, entry: journal[key] }
+    }
   }
 
   return undefined
 }
 
 // `crypto.randomUUID` exists only in secure contexts; `getRandomValues` exists in every context.
-const sendNonce = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+const sendNonce = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
 
 /** A journal key for a NEW send of `intent`, held by this window. Never another live window's
  *  entry, so a separate send from another window cannot overwrite or share its identity. Without
  *  Web Locks no window can tell which keys a live one holds, so every send gets a fresh key: a
  *  slash command's intent carries no submission id, and two tabs would otherwise share it. */
 export async function preparedSubmissionSlot(intent: string): Promise<string> {
-  if (!webLocks()) { return JSON.stringify([...JSON.parse(intent), sendNonce()]) }
+  if (!webLocks()) {
+    return JSON.stringify([...JSON.parse(intent), sendNonce()])
+  }
 
-  if (!(await readJournal())[intent] && (await holdPreparedSubmission(intent))) { return intent }
+  if (!(await readJournal())[intent] && (await holdPreparedSubmission(intent))) {
+    return intent
+  }
   const key = JSON.stringify([...JSON.parse(intent), randomUuid()])
   await holdPreparedSubmission(key)
 
   return key
+}
+
+interface BrowserStorageScan {
+  entries: { key: string; size: number }[]
+  legacy: Record<string, PreparedSubmission>
+  legacyRetired: string[]
+  spent: string[]
+}
+
+function scanBrowserStorage(excludeKey: string): BrowserStorageScan {
+  const entries: { key: string; size: number }[] = []
+  const spent: string[] = []
+  const legacyRetired: string[] = []
+  const legacy = readLegacyBlobSafe()
+
+  for (let index = 0; index < window.localStorage.length; index += 1) {
+    const fullKey = window.localStorage.key(index)
+
+    if (!fullKey) {
+      continue
+    }
+
+    if (fullKey.startsWith(ENTRY_PREFIX)) {
+      const suffix = fullKey.slice(ENTRY_PREFIX.length)
+
+      if (suffix !== excludeKey) {
+        entries.push({ key: suffix, size: (window.localStorage.getItem(fullKey) ?? '').length })
+      }
+    } else if (fullKey.startsWith(SPENT_PREFIX)) {
+      spent.push(fullKey.slice(SPENT_PREFIX.length))
+    } else if (fullKey.startsWith(LEGACY_RETIRED_PREFIX)) {
+      legacyRetired.push(fullKey.slice(LEGACY_RETIRED_PREFIX.length))
+    }
+  }
+
+  return { entries, legacy, legacyRetired, spent }
+}
+
+function pruneOrphanedMarkers(scan: BrowserStorageScan, excludeKey: string): void {
+  const liveEntries = new Set(scan.entries.map(item => item.key))
+
+  for (const key of scan.spent) {
+    if (key !== excludeKey && !liveEntries.has(key) && !(key in scan.legacy)) {
+      window.localStorage.removeItem(SPENT_PREFIX + key)
+    }
+  }
+
+  for (const key of scan.legacyRetired) {
+    if (!(key in scan.legacy)) {
+      window.localStorage.removeItem(LEGACY_RETIRED_PREFIX + key)
+    }
+  }
+}
+
+// Self-heal browser storage that accumulated bloated inline-image entries or stale keys in earlier
+// builds so sending a new screenshot recovers automatically without wiping site data.
+function selfHealBrowserStorage(excludeKey: string): void {
+  const scan = scanBrowserStorage(excludeKey)
+  pruneOrphanedMarkers(scan, excludeKey)
+
+  for (const item of scan.entries) {
+    if (item.size <= BLOATED_ENTRY_CHARS) {
+      continue
+    }
+    const fullKey = ENTRY_PREFIX + item.key
+    const raw = window.localStorage.getItem(fullKey)
+
+    if (!raw) {
+      continue
+    }
+
+    try {
+      const parsed: unknown = JSON.parse(raw)
+
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        window.localStorage.removeItem(fullKey)
+        item.size = 0
+        continue
+      }
+
+      const compacted = compactEntryForBrowser(parsed as PreparedSubmission)
+      const nextRaw = JSON.stringify(compacted)
+
+      if (nextRaw.length < raw.length) {
+        // Remove the bloated entry first so an already-full store has room for the smaller record.
+        window.localStorage.removeItem(fullKey)
+
+        try {
+          window.localStorage.setItem(fullKey, nextRaw)
+          item.size = nextRaw.length
+        } catch {
+          item.size = 0
+        }
+      }
+    } catch {
+      window.localStorage.removeItem(fullKey)
+      item.size = 0
+    }
+  }
+
+  const remaining = scan.entries.filter(item => item.size > 0)
+
+  if (remaining.length < MAX_BROWSER_ENTRIES) {
+    return
+  }
+
+  const evictable = remaining.filter(item => !owned.has(item.key)).sort((a, b) => b.size - a.size)
+  let excess = remaining.length - (MAX_BROWSER_ENTRIES - 1)
+
+  for (const item of evictable) {
+    if (excess <= 0) {
+      break
+    }
+    window.localStorage.removeItem(ENTRY_PREFIX + item.key)
+    excess -= 1
+  }
+}
+
+function releaseOwnedLock(key: string): void {
+  owned.get(key)?.()
+  owned.delete(key)
+}
+
+function storeBrowserFallbackEntry(key: string, entry: PreparedSubmission): void {
+  browserFallbackEntries.delete(key)
+  browserFallbackEntries.set(key, entry)
+
+  while (browserFallbackEntries.size > MAX_BROWSER_ENTRIES) {
+    const oldestNonOwned = [...browserFallbackEntries.keys()].find(
+      candidate => candidate !== key && !owned.has(candidate)
+    )
+    const victim = oldestNonOwned ?? [...browserFallbackEntries.keys()].find(candidate => candidate !== key)
+
+    if (!victim) {
+      break
+    }
+    browserFallbackEntries.delete(victim)
+    releaseOwnedLock(victim)
+  }
+}
+
+function tryWriteWithQuotaEviction(key: string, serialized: string): boolean {
+  const fullKey = ENTRY_PREFIX + key
+  const attempt = (): boolean => {
+    try {
+      window.localStorage.setItem(fullKey, serialized)
+
+      return true
+    } catch (error) {
+      if (!isQuotaExceededError(error)) {
+        throw error
+      }
+
+      return false
+    }
+  }
+
+  if (attempt()) {
+    return true
+  }
+
+  // First free orphaned markers and evict other entries largest-first (non-owned before owned).
+  const scan = scanBrowserStorage(key)
+  pruneOrphanedMarkers(scan, key)
+
+  if (attempt()) {
+    return true
+  }
+
+  const ordered = [
+    ...scan.entries.filter(item => !owned.has(item.key)).sort((a, b) => b.size - a.size),
+    ...scan.entries.filter(item => owned.has(item.key)).sort((a, b) => b.size - a.size)
+  ]
+
+  for (const item of ordered) {
+    const evictedKey = ENTRY_PREFIX + item.key
+    const isOwned = owned.has(item.key)
+    let demoted: PreparedSubmission | undefined
+
+    if (isOwned) {
+      const raw = window.localStorage.getItem(evictedKey)
+
+      if (raw) {
+        try {
+          const parsed: unknown = JSON.parse(raw)
+
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            demoted = compactEntryForBrowser(parsed as PreparedSubmission)
+          }
+        } catch {
+          /* unreadable entry cannot be demoted */
+        }
+      }
+    }
+
+    window.localStorage.removeItem(evictedKey)
+
+    if (isOwned) {
+      if (demoted) {
+        storeBrowserFallbackEntry(item.key, demoted)
+      } else {
+        releaseOwnedLock(item.key)
+      }
+    }
+
+    if (attempt()) {
+      return true
+    }
+  }
+
+  // Drop the legacy v1 blob only if every entry in it is already retired.
+  const legacyKeys = Object.keys(scan.legacy)
+
+  if (legacyKeys.length) {
+    const retiredMarkers = readPrefixed(LEGACY_RETIRED_PREFIX, legacyKeys)
+    const allRetired = legacyKeys.every(legacyKey => scan.legacy[legacyKey]?.id === retiredMarkers[legacyKey])
+
+    if (allRetired) {
+      window.localStorage.removeItem(STORAGE_KEY)
+
+      for (const legacyKey of legacyKeys) {
+        window.localStorage.removeItem(LEGACY_RETIRED_PREFIX + legacyKey)
+      }
+
+      if (attempt()) {
+        return true
+      }
+    }
+  }
+
+  return false
 }
 
 export async function writePreparedSubmission(key: string, entry: PreparedSubmission): Promise<void> {
@@ -313,7 +690,27 @@ export async function writePreparedSubmission(key: string, entry: PreparedSubmis
 
   // Browser-only clients retain reload recovery, not a process-crash guarantee.
   // Native write failures never fall back here: sending requires their ACK.
-  window.localStorage.setItem(ENTRY_PREFIX + key, JSON.stringify(entry))
+  selfHealBrowserStorage(key)
+  const compacted = compactEntryForBrowser(entry)
+  const serialized = JSON.stringify(compacted)
+
+  if (tryWriteWithQuotaEviction(key, serialized)) {
+    browserFallbackEntries.delete(key)
+    clearSpent(key)
+
+    return
+  }
+
+  // Even after eviction, this single entry could not fit in localStorage (e.g. origin storage
+  // is filled by unrelated keys or a tiny browser cap). Keep the authoritative entry in memory
+  // for this tab so attaching and sending never abort on QuotaExceededError.
+  try {
+    window.localStorage.removeItem(ENTRY_PREFIX + key)
+  } catch {
+    /* ignore */
+  }
+  storeBrowserFallbackEntry(key, compacted)
+  console.warn('[prepared-submission-quota] Falling back to in-memory prepared submission journal for key', key)
   clearSpent(key)
 }
 
@@ -324,9 +721,12 @@ export async function removePreparedSubmission(key: string, id: string): Promise
   retired.set(key, id)
 
   // The tombstone store failing too (quota) leaves the in-memory mark; the removal still runs.
-  try { writeSpent(key, id) } catch (error) { console.warn('[prepared-submission-tombstone]', error) }
+  try {
+    writeSpent(key, id)
+  } catch (error) {
+    console.warn('[prepared-submission-tombstone]', error)
+  }
   await retireJournalEntry(key, id)
   clearSpent(key)
-  owned.get(key)?.()
-  owned.delete(key)
+  releaseOwnedLock(key)
 }
