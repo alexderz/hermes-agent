@@ -370,6 +370,9 @@
   [data-portal-composer]
   [data-slot='composer-surface']
   > div[aria-hidden] {
+  /* portal-composer.css lifts the backing by bottom: 2px after .portal-composer-edge; since the
+     spectrum edge is hidden above, restore bottom: 0 so no 2px transparent slit sits inside the card. */
+  bottom: 0;
   background:
     linear-gradient(
       180deg,
@@ -405,17 +408,29 @@
   box-shadow: none;
 }
 
-/* Blend the composer dock dissolve band seamlessly into the ambient wash. */
+/* Drop the opaque composer dock dissolve apron while identity is active: the dock sits at z-30
+   over the chat frame, so its shaded ::before rectangle stepped on the thin bottom frame and
+   framed the input twice. With content: none, the canvas wash, wallpaper, and outer frame run
+   cleanly behind the composer and only the card's own rounded outline frames the input, while
+   the opaque backing above still blocks scrolling turns inside the box. */
 :root[data-shell='portal']
   [data-chat-surface][data-chat-identity]:not([data-hud-shell] *)
   [data-slot='composer-dock'][data-redesigned-composer]:not([data-popped-out])::before {
-  background:
-    linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--cvi-hex) var(--cvi-wash-bottom-pct), transparent),
-      color-mix(in srgb, var(--cvi-hex) var(--cvi-wash-top-pct), transparent)
-    ),
-    var(--portal-surface-stage);
+  content: none;
+}
+
+/* Under keyboard-open compression, 8px height bucketing can report equal dock and surface heights
+   (--thread-viewport-height: 100%). Clamping at calc(100% - 0.5rem) ends the scroll viewport 4px
+   inside the opaque composer card above its 2px floor and 2px border, costing 0px of visible thread. */
+:root[data-shell='portal'][data-virtual-keyboard='open']
+  [data-chat-surface][data-chat-identity]:not([data-hud-shell] *) {
+  --thread-viewport-height: max(
+    0rem,
+    min(
+      calc(100% - var(--composer-measured-height) + var(--composer-surface-measured-height)),
+      calc(100% - 0.5rem)
+    )
+  );
 }
 
 /* ── Layer 5: Tinted user prompt bubbles (opaque stage backing + crisp 1.5px colored border) ─ */

@@ -298,4 +298,30 @@ describe('chat frame geometry', () => {
       expect(rule).toContain(`${corner}: var(--portal-radius-frame);`)
     }
   })
+
+  it('drops the outer composer dock shade while keeping the opaque composer card backing', () => {
+    const dockRule = frameCss.match(
+      /:root\[data-shell='portal'\]\s+\[data-chat-surface\]\[data-chat-identity\]:not\(\[data-hud-shell\] \*\)\s+\[data-slot='composer-dock'\]\[data-redesigned-composer\]:not\(\[data-popped-out\]\)::before\s*\{[^}]*\}/
+    )?.[0]
+
+    expect(dockRule).toBeDefined()
+    expect(dockRule).toContain('content: none;')
+    expect(dockRule).not.toContain('--portal-surface-stage')
+
+    const backingRule = frameCss.match(
+      /:root\[data-shell='portal'\]\s+\[data-chat-surface\]\[data-chat-identity\]:not\(\[data-hud-shell\] \*\)\s+\[data-portal-composer\]\s+\[data-slot='composer-surface'\]\s+>\s+div\[aria-hidden\]\s*\{[^}]*\}/
+    )?.[0]
+
+    expect(backingRule).toBeDefined()
+    expect(backingRule).toContain('bottom: 0;')
+    expect(backingRule).toContain('var(--portal-composer-fill)')
+
+    const keyboardClampRule = frameCss.match(
+      /:root\[data-shell='portal'\]\[data-virtual-keyboard='open'\]\s+\[data-chat-surface\]\[data-chat-identity\]:not\(\[data-hud-shell\] \*\)\s*\{[^}]*\}/
+    )?.[0]
+
+    expect(keyboardClampRule).toBeDefined()
+    expect(keyboardClampRule).toContain('--thread-viewport-height:')
+    expect(keyboardClampRule).toContain('calc(100% - 0.5rem)')
+  })
 })
