@@ -10,6 +10,19 @@
 
   function fmtPct(v) { return v == null ? "–" : Math.round(v) + "%"; }
 
+  function isAgy(c) { return !!(c && (c.id === "agy" || c.display_only)); }
+
+  var PICK_LABELS = {
+    claude: "Claude",
+    codex: "ChatGPT",
+    supergrok: "SuperGrok",
+    agy: "Antigravity",
+    "agy-gemini": "Antigravity Gemini",
+    "agy-3p": "Antigravity Claude/GPT",
+    cheaperinference: "Cheaper Inference",
+    openrouter: "OpenRouter"
+  };
+
   function agyPercent(value) {
     if (typeof value !== "number" || !isFinite(value)) return "–";
     if (value > 0 && value < 1) return "<1%";
@@ -46,18 +59,30 @@
         var word = bucket.window === "5h" ? "5-hour" : (bucket.window || "window");
         return word + " " + agyPercent(bucket.remaining_percent) + " remaining, resets " + (bucket.reset_label || "?");
       });
-      return group.name + (bits.length ? ": " + bits.join("; ") : "");
+      var pace = typeof group.pace_delta === "number" && isFinite(group.pace_delta)
+        ? " (P: " + (group.pace_delta > 0 ? "+" : "") + Math.round(group.pace_delta) + "%)"
+        : "";
+      var note = group.eligible === false && group.reason
+        ? " [" + group.reason + "]"
+        : (group.reserve_only ? " [" + (group.reason || "in reserve") + "]" : "");
+      var mark = group.picked ? " [pick]" : "";
+      return group.name + pace + mark + (bits.length ? ": " + bits.join("; ") : "") + note;
     });
-    return h("div", { className: "mr-card mr-stale" },
-      h("div", { className: "mr-head" }, h("span", { className: "mr-name" }, "Antigravity")),
+    var summary = c.fresh ? c.summary : null;
+    var over = summary && typeof summary.pace_delta === "number" && summary.pace_delta < 0;
+    var tone = !c.fresh ? "mr-stale" : !c.eligible ? "mr-blocked" : c.reserve_only ? "mr-stale" : over ? "mr-over" : "mr-under";
+    return h("div", { className: "mr-card " + tone + (c.picked ? " mr-picked" : "") },
+      h("div", { className: "mr-head" },
+        h("span", { className: "mr-name" }, "Antigravity"),
+        c.picked ? h("span", { className: "mr-pick" }, "current pick") : null),
       h("div", { className: "mr-sub" }, lines.length ? lines.join(" · ") : (c.reason || "quota unavailable")));
   }
 
   function Card(props) {
     const c = props.card;
     const over = c.pace_delta != null && c.pace_delta < 0;
-    const tone = !c.fresh ? "mr-stale" : !c.eligible ? "mr-blocked" : over ? "mr-over" : "mr-under";
-    const word = !c.fresh ? "no data" : !c.eligible ? "not eligible" : over ? "over pace" : "under pace";
+    const tone = !c.fresh ? "mr-stale" : !c.eligible ? "mr-blocked" : c.reserve_only ? "mr-stale" : over ? "mr-over" : "mr-under";
+    const word = !c.fresh ? "no data" : !c.eligible ? "not eligible" : c.reserve_only ? (c.reason || "in reserve") : over ? "over pace" : "under pace";
     const delta = c.pace_delta == null ? "" : (c.pace_delta > 0 ? "+" : "") + Math.round(c.pace_delta) + "%";
     return h("div", { className: "mr-card " + tone + (c.picked ? " mr-picked" : "") },
       h("div", { className: "mr-head" },
@@ -97,7 +122,7 @@
         ? h("div", { className: "mr-warn" }, "Warning: usage data unavailable for " + data.warning.subscriptions.join(", "))
         : null,
       h("div", { className: "mr-grid" }, (data.cards || []).map(function (c) {
-        return h(c.display_only ? DisplayCard : Card, { key: c.id, card: c });
+        return h(isAgy(c) ? DisplayCard : Card, { key: c.id, card: c });
       })),
       h("div", { className: "mr-card mr-od" },
         h("div", { className: "mr-head" }, h("span", { className: "mr-name" }, "OpenRouter (pay per use)")),
@@ -106,8 +131,13 @@
         h("div", { className: "mr-sub" }, "$" + (o.today || 0).toFixed(2) + " today · $" + (o.month || 0).toFixed(2) +
           " this month · balance $" + (o.balance || 0).toFixed(2))),
       h("p", { className: "mr-foot" },
-        (data.on_demand && data.on_demand.active ? "Routing would use on-demand OpenRouter. " :
-          pick ? "Routing would pick " + pick.subscription + " (" + pick.model + "). " : "No routing pick. ") +
+        (data.on_demand && data.on_demand.active
+          ? (pick
+              ? "Routing would use on-demand " + (PICK_LABELS[pick.subscription] || pick.subscription) +
+                (pick.model ? " (" + pick.model + ")" : "") + ". "
+              : "No routing pick (on-demand unavailable). ")
+          : pick ? "Routing would pick " + (PICK_LABELS[pick.subscription] || pick.subscription) +
+            (pick.model ? " (" + pick.model + ")" : "") + ". " : "No routing pick. ") +
         "Advisory only for now. Read " + (data.written_at ? SDK.utils.isoTimeAgo(data.written_at) : "never") + "."));
   }
 
@@ -130,10 +160,10 @@
     const SHORT = { claude: "Claude", codex: "GPT", supergrok: "Grok" };
     const o = data.openrouter || {};
     const items = data.cards.map(function (c) {
-      if (c.display_only) return agyChip(c);
+      if (isAgy(c)) return agyChip(c);
       const over = c.pace_delta != null && c.pace_delta < 0;
-      const tone = !c.fresh ? "mr-stale" : !c.eligible ? "mr-blocked" : over ? "mr-over" : "mr-under";
-      const word = !c.fresh ? "no data" : !c.eligible ? "not eligible" : over ? "over pace" : "under pace";
+      const tone = !c.fresh ? "mr-stale" : !c.eligible ? "mr-blocked" : c.reserve_only ? "mr-stale" : over ? "mr-over" : "mr-under";
+      const word = !c.fresh ? "no data" : !c.eligible ? "not eligible" : c.reserve_only ? (c.reason || "in reserve") : over ? "over pace" : "under pace";
       const p = c.pace_delta == null ? "" : " P" + (c.pace_delta > 0 ? "+" : "") + Math.round(c.pace_delta);
       return h("span", { key: c.id, className: "mr-hchip " + tone, title: c.name + ": " + word },
         h("span", { className: "mr-dot" }), (SHORT[c.id] || c.name) + " " + fmtPct(c.used_percent) + p);

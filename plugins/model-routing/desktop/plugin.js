@@ -10,7 +10,16 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const ID = 'model-routing'
 const KEY = [ID, 'state']
 const MODELS_24H_KEY = [ID, 'models-24h']
-const SHORT = { claude: 'Claude', codex: 'GPT', supergrok: 'Grok' }
+const SHORT = {
+  claude: 'Claude',
+  codex: 'GPT',
+  supergrok: 'Grok',
+  agy: 'Antigravity',
+  'agy-gemini': 'Antigravity Gemini',
+  'agy-3p': 'Antigravity Claude/GPT',
+  cheaperinference: 'Cheaper Inference',
+  openrouter: 'OpenRouter'
+}
 
 const TONE_COLOR = {
   good: 'var(--ui-accent, #3b82f6)',
@@ -22,6 +31,7 @@ const TONE_COLOR = {
 function tone(c) {
   if (!c.fresh) return ['muted', 'no data']
   if (!c.eligible) return ['bad', c.reason || 'not eligible']
+  if (c.reserve_only) return ['muted', c.reason || 'in reserve']
   if (c.pace_delta != null && c.pace_delta < 0) return ['warn', 'over pace']
   return ['good', 'under pace']
 }
@@ -147,10 +157,11 @@ function agyAccess(c) {
   const windowKind = windowWord(summary.window)
   const pace = agyPace(c)
   const paceText = pace == null ? '' : ` Pace headroom ${signed(pace)}.`
+  const reserveText = c.reserve_only ? ' In reserve.' : ''
   if (summary.remaining_percent === 0) {
-    return `Antigravity ${summary.group_name} ${windowKind} allowance is exhausted, 0% remaining.${paceText} Other model groups are separate.`
+    return `Antigravity ${summary.group_name} ${windowKind} allowance is exhausted, 0% remaining.${paceText}${reserveText} Other model groups are separate.`
   }
-  return `Antigravity ${summary.group_name} ${windowKind} ${pct(summary.remaining_percent)} remaining.${paceText} Other model groups are separate.`
+  return `Antigravity ${summary.group_name} ${windowKind} ${pct(summary.remaining_percent)} remaining.${paceText}${reserveText} Other model groups are separate.`
 }
 
 // Pace is the meter's contract: the icon follows the Gemini pool's pace when it has one, and
@@ -163,6 +174,8 @@ function agyTone(c) {
   if (!summary || !Number.isFinite(summary.remaining_percent)) return 'muted'
   const left = summary.remaining_percent
   if (left <= 0) return 'bad'
+  if (c.display_only === false && c.eligible === false) return c.reason === 'disabled' ? 'muted' : 'bad'
+  if (c.reserve_only) return 'muted'
   if (Number.isFinite(summary.pace_delta)) return summary.pace_delta < 0 ? 'warn' : 'good'
   if (left <= AGY_BAD_REMAINING) return 'bad'
   if (left <= AGY_WARN_REMAINING) return 'warn'
@@ -278,19 +291,35 @@ function AgyDetails({ c }) {
       ] }),
       groups.length ? groups.map(group => {
         const metric = groupMetric(group)
+        const groupPace = paceChip(group.pace_delta)
+        const groupTone = group.eligible === false ? 'bad' : (group.reserve_only ? 'muted' : (Number.isFinite(group.pace_delta) && group.pace_delta < 0 ? 'warn' : 'good'))
         return jsxs('div', {
           'data-agy-group': group.name,
           style: { minWidth: 0, marginTop: 3, paddingLeft: 6, borderLeft: '2px solid var(--ui-stroke-secondary)' },
           children: [
             jsxs('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '2px 8px', alignItems: 'baseline' }, children: [
-              jsx('div', { style: { fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' }, children: group.name }),
-              metric ? jsx('div', { 'data-agy-metric': metric.id, style: { fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: pct(metric.remaining_percent) }) : null
+              jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 5, fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' }, children: [
+                group.name,
+                group.picked ? jsx('span', { 'data-agy-group-pick': group.pool_id || group.name, style: { fontSize: 10, color: 'var(--ui-accent)', flexShrink: 0 }, children: '· pick' }) : null
+              ] }),
+              metric ? jsxs('div', { 'data-agy-metric': metric.id, style: { fontWeight: 700, fontVariantNumeric: 'tabular-nums', textAlign: 'right' }, children: [
+                pct(metric.remaining_percent),
+                groupPace != null ? ' ' : null,
+                groupPace != null ? jsx('span', { style: { fontSize: 11, fontWeight: 600, marginLeft: 3, ...(valueStyle(groupTone) || { color: 'var(--ui-text-secondary)' }) }, children: groupPace }) : null
+              ] }) : null
             ] }),
             ...(group.buckets || []).map(bucket => jsx('div', {
               'data-agy-bucket': bucket.id,
               style: { color: 'var(--ui-text-tertiary)', fontSize: 10.5, minWidth: 0, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' },
               children: `${windowWord(bucket.window)} ${pct(bucket.remaining_percent)} remaining, resets ${bucket.reset_label || '?'}`
-            }, bucket.id))
+            }, bucket.id)),
+            group.eligible === false && group.reason ? jsx('div', {
+              style: { color: TONE_COLOR.bad, fontSize: 10, minWidth: 0, overflowWrap: 'anywhere' },
+              children: group.reason
+            }) : group.reserve_only ? jsx('div', {
+              style: { color: TONE_COLOR.muted, fontSize: 10, minWidth: 0, overflowWrap: 'anywhere' },
+              children: group.reason || 'in reserve'
+            }) : null
           ]
         }, group.name)
       }) : jsx('div', {
@@ -308,6 +337,8 @@ function PaygSection({ data }) {
     .filter(row => String(row.id).startsWith('deepseek') && !String(row.id).endsWith('-ultrafast'))
     .slice(0, 2)
   const spend = ci.status === 'ok' ? (ci.spend || null) : null
+  const odActive = Boolean(data.on_demand && data.on_demand.active)
+  const pickSub = data.pick && data.pick.subscription
   const shortModel = id => String(id).replace(/^deepseek-v4\.1-flash-/, '').replace(/-/g, ' ')
   return jsx(Section, { label: 'Pay per use', children: [
     jsxs('div', {
@@ -316,7 +347,8 @@ function PaygSection({ data }) {
         borderBottom: '1px dotted var(--ui-stroke-secondary)', minWidth: 0 },
       children: [
         jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0 }, children: [
-          jsx(ProviderIcon, { id: 'openrouter', tone: orTone(o) }), 'OpenRouter'
+          jsx(ProviderIcon, { id: 'openrouter', tone: orTone(o) }), 'OpenRouter',
+          odActive && pickSub === 'openrouter' ? jsx('span', { 'data-payg-pick': 'openrouter', style: { fontSize: 10, color: 'var(--ui-accent)' }, children: '· pick' }) : null
         ] }),
         jsx('div', { style: { fontWeight: 700, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `D ${money(o.today)}  W ${money(o.week)}` }),
         jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: 10.5 }, children: 'UTC spend' }),
@@ -329,7 +361,8 @@ function PaygSection({ data }) {
         borderBottom: '1px dotted var(--ui-stroke-secondary)', minWidth: 0 },
       children: [
         jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0 }, children: [
-          jsx(ProviderIcon, { id: 'cheaperinference', tone: ciTone(spend) }), 'Cheaper Inference'
+          jsx(ProviderIcon, { id: 'cheaperinference', tone: ciTone(spend) }), 'Cheaper Inference',
+          odActive && pickSub === 'cheaperinference' ? jsx('span', { 'data-payg-pick': 'cheaperinference', style: { fontSize: 10, color: 'var(--ui-accent)' }, children: '· pick' }) : null
         ] }),
         jsx('div', { style: { fontWeight: 700, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children:
           spend ? `D ${money(spend.today)}  W ${money(spend.week)}` : '–' }),
@@ -458,13 +491,16 @@ function Panel({ data, ctx }) {
     ] }),
     jsx(PaygSection, { data }),
     jsx(Models24hSection, { stats: models24h }),
-    jsx('div', { style: { color: 'var(--ui-text-quaternary)', fontSize: 10, margin: '6px 0 6px' }, children:
-      (data.on_demand && data.on_demand.active ? 'Routing: on-demand OpenRouter. '
+    jsx('div', { 'data-routing-summary': '', style: { color: 'var(--ui-text-quaternary)', fontSize: 10, margin: '6px 0 6px' }, children:
+      (data.on_demand && data.on_demand.active
+        ? (pick
+            ? `Routing: on-demand ${SHORT[pick.subscription] || pick.subscription}${pick.model ? ` (${pick.model})` : ''}. `
+            : 'No routing pick (on-demand unavailable). ')
         : pick ? `Routing: ${SHORT[pick.subscription] || pick.subscription}${pick.model ? ` (${pick.model})` : ''}. ` : 'No routing pick. ') +
       'Quota percentages are remaining; +/- is pace headroom in percentage points.' }),
     jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' }, children: [
       jsx('span', { style: { color: 'var(--ui-text-quaternary)', fontSize: 10 },
-        children: 'Antigravity groups are separate; Gemini pace uses its own week.' }),
+        children: 'Antigravity pools are separate; each is paced on its own week.' }),
       jsx(Button, { variant: 'ghost', size: 'sm', disabled: busy, onClick: refresh, children: busy ? 'Reading…' : 'Refresh' })
     ] })
   ] })

@@ -26,6 +26,8 @@ const fixture = vi.hoisted(() => ({
       { id: 'codex', name: 'ChatGPT', used_percent: 70, fresh: true, eligible: true, pace_delta: 3 },
       { id: 'supergrok', name: 'SuperGrok', used_percent: 15, fresh: true, eligible: true, pace_delta: 4 }
     ],
+    pick: null as Record<string, unknown> | null,
+    on_demand: { active: false, reason: '' } as Record<string, unknown>,
     openrouter: { week: 12.34 as number | null | undefined, today: 1.23 as number | null | undefined, month: 35.04, balance: 92.66 },
     cheaperinference: {
       status: 'ok' as string,
@@ -238,6 +240,8 @@ function agyCard(overrides: Record<string, unknown> = {}) {
 
 afterEach(() => {
   fixture.data.cards = fixture.data.cards.filter(item => item.id !== 'agy')
+  fixture.data.pick = null
+  fixture.data.on_demand = { active: false, reason: '' }
 })
 
 it('shows Antigravity remaining percent when unpaced and signed pace when paced', () => {
@@ -362,4 +366,105 @@ it('shows Cheaper Inference rates and last-24h model usage in the popup', () => 
   fixture.models24h.totals = null
   rerender(meter())
   expect(getByTestId('usage-panel').querySelector('[data-models-24h]')).toBeNull()
+})
+
+it('shows the picked Antigravity pool or on-demand Cheaper Inference DeepSeek clearly in the popup', () => {
+  fixture.showPanel = true
+  const scoredGroups = [
+    { ...agyGroups[0], pool_id: 'agy-gemini', pace_delta: 36.9, eligible: true, picked: true, reason: '' },
+    { ...agyGroups[1], pool_id: 'agy-3p', pace_delta: -48.8, eligible: false, picked: false, reason: 'Five Hour Limit Remaining nearly empty (0% left)' }
+  ]
+  showAgy(agyCard({
+    display_only: false,
+    eligible: true,
+    picked: true,
+    picked_pool: 'agy-gemini',
+    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 39.1, pace_delta: 36.9, pace_used_percent: 97.9 },
+    groups: scoredGroups
+  }))
+  fixture.data.pick = { subscription: 'agy-gemini', provider: 'hermes-agy', model: 'gemini-4-neon' }
+  fixture.data.on_demand = { active: false, reason: '' }
+
+  const { container, getByTestId, rerender } = render(meter())
+  const panel = getByTestId('usage-panel')
+  expect(panel.querySelector('[data-agy-group-pick="agy-gemini"]')?.textContent).toContain('pick')
+  expect(panel.querySelector('[data-agy-details]')?.textContent).toContain('nearly empty')
+  expect(panel.querySelector('[data-routing-summary]')?.textContent).toContain('Routing: Antigravity Gemini (gemini-4-neon).')
+
+  // Switch to on-demand Cheaper Inference DeepSeek when all big subs are negative pace
+  showAgy(agyCard({
+    display_only: false,
+    eligible: true,
+    picked: false,
+    picked_pool: null,
+    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 45, pace_delta: -5, pace_used_percent: 50 },
+    groups: scoredGroups.map(g => ({ ...g, picked: false }))
+  }))
+  fixture.data.pick = { subscription: 'cheaperinference', provider: 'custom:cheaperinference', model: 'deepseek-v4.1-flash-1017' }
+  fixture.data.on_demand = { active: true, reason: 'all eligible subscriptions are over pace' }
+  rerender(meter())
+
+  const updated = getByTestId('usage-panel')
+  expect(updated.querySelector('[data-payg-pick="cheaperinference"]')?.textContent).toContain('pick')
+  expect(updated.querySelector('[data-routing-summary]')?.textContent).toContain('Routing: on-demand Cheaper Inference (deepseek-v4.1-flash-1017).')
+
+  // Reserve-only subscription renders muted "in reserve" instead of green "under pace",
+  // mixed Antigravity reserve keeps non-muted chip tone, and total outage renders neutral text.
+  Object.assign(fixture.data.cards[0], { reserve_only: true, reason: 'in reserve', pace_delta: 20 })
+  showAgy(agyCard({
+    display_only: false,
+    eligible: true,
+    reserve_only: false,
+    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 45, pace_delta: -5, pace_used_percent: 50 },
+    groups: [
+      { ...agyGroups[0], pool_id: 'agy-gemini', pace_delta: -5, eligible: true, reserve_only: false, picked: false, reason: '' },
+      { ...agyGroups[1], pool_id: 'agy-3p', pace_delta: 25, eligible: true, reserve_only: true, picked: false, reason: 'in reserve' }
+    ]
+  }))
+  fixture.data.pick = null
+  fixture.data.on_demand = { active: true, reason: 'no eligible subscriptions' }
+  rerender(meter())
+
+  const outage = getByTestId('usage-panel')
+  const claudeRow = within(outage).getByText('Claude').parentElement!
+  expect(claudeRow.textContent).toContain('in reserve')
+  expect(claudeRow.querySelector('[data-provider-icon="claude"]')?.getAttribute('data-tone')).toBe('muted')
+  expect(container.querySelector('[data-usage-compact] [data-agy-chip] [data-provider-icon="agy"]')?.getAttribute('data-tone')).toBe('warn')
+  expect(outage.querySelector('[data-agy-details]')?.textContent).toContain('in reserve')
+  expect(outage.querySelector('[data-routing-summary]')?.textContent).toContain('No routing pick (on-demand unavailable).')
+  expect(outage.querySelector('[data-routing-summary]')?.textContent).not.toContain('Cheaper Inference')
+
+  // All eligible Antigravity pools in reserve -> muted tone even with positive pace, plus "In reserve." aria-label.
+  showAgy(agyCard({
+    display_only: false,
+    eligible: true,
+    reserve_only: true,
+    reason: 'in reserve',
+    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 75, pace_delta: 25, pace_used_percent: 50 },
+    groups: [
+      { ...agyGroups[0], pool_id: 'agy-gemini', pace_delta: 25, eligible: true, reserve_only: true, picked: false, reason: 'in reserve' },
+      { ...agyGroups[1], pool_id: 'agy-3p', pace_delta: 20, eligible: true, reserve_only: true, picked: false, reason: 'in reserve' }
+    ]
+  }))
+  rerender(meter())
+  const reserveChip = container.querySelector('[data-usage-compact] [data-agy-chip]')!
+  expect(reserveChip.querySelector('[data-provider-icon="agy"]')?.getAttribute('data-tone')).toBe('muted')
+  expect(reserveChip.getAttribute('aria-label')).toContain('In reserve.')
+
+  // All Antigravity pools benched (display_only=false, eligible=false) -> bad tone even with positive weekly pace.
+  showAgy(agyCard({
+    display_only: false,
+    eligible: false,
+    reserve_only: false,
+    reason: 'Five Hour Limit Remaining nearly empty (0% left)',
+    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 75, pace_delta: 25, pace_used_percent: 50 },
+    groups: [
+      { ...agyGroups[0], pool_id: 'agy-gemini', pace_delta: 25, eligible: false, reserve_only: false, picked: false, reason: 'Five Hour Limit Remaining nearly empty (0% left)' }
+    ]
+  }))
+  rerender(meter())
+  expect(container.querySelector('[data-usage-compact] [data-agy-chip] [data-provider-icon="agy"]')?.getAttribute('data-tone')).toBe('bad')
+
+  delete (fixture.data.cards[0] as Record<string, unknown>).reserve_only
+  delete (fixture.data.cards[0] as Record<string, unknown>).reason
 })

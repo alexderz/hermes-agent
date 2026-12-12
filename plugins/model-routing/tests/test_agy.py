@@ -1,6 +1,6 @@
-"""Antigravity quota is display-only. The official CLI /usage command is not a model call.
+"""Antigravity two-pool quota scoring and card tests. The official CLI /usage command is not a model call.
 
-Run from the repo root: python3 -I -m unittest discover -s plugins/model-routing/tests
+Run from the repo root: PYTHONPATH=. python3 -m unittest discover -s plugins/model-routing/tests
 """
 
 import json
@@ -400,60 +400,136 @@ def tempting_agy():
 
 
 class AgyCollectTests(unittest.TestCase):
-    def test_display_data_does_not_change_routing(self):
+    def test_agy_pools_participate_in_routing_scores_and_pick(self):
         orr = lambda: {
             "id": "openrouter",
             "status": "ok",
             "observed_at": NOW.isoformat(),
             "spend": {"today": 1.0},
         }
+        agy_positive = {
+            "id": "agy",
+            "status": "ok",
+            "observed_at": NOW.isoformat(),
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-weekly", "name": "Week", "window": "weekly",
+                         "remaining_fraction": 0.90, "reset_at": (NOW + timedelta(hours=84)).isoformat()},
+                        {"id": "gemini-5h", "name": "Five hours", "window": "5h",
+                         "remaining_fraction": 0.90, "reset_at": (NOW + timedelta(hours=2)).isoformat()},
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"id": "3p-weekly", "name": "Week", "window": "weekly",
+                         "remaining_fraction": 0.80, "reset_at": (NOW + timedelta(hours=84)).isoformat()},
+                        {"id": "3p-5h", "name": "Five hours", "window": "5h",
+                         "remaining_fraction": 0.0, "reset_at": (NOW + timedelta(hours=2)).isoformat()},
+                    ],
+                },
+            ],
+        }
         with tempfile.TemporaryDirectory() as tmp:
-            plain = core.collect(
-                now=NOW,
-                read=routed_readers(),
-                read_openrouter=orr,
-                read_cheaper=offline_cheaper,
-                path=Path(tmp) / "plain.json",
-            )
             shown = core.collect(
                 now=NOW,
-                read={**routed_readers(), "agy": tempting_agy},
+                read={**routed_readers(), "agy": lambda: agy_positive},
                 read_openrouter=orr,
                 read_cheaper=offline_cheaper,
                 path=Path(tmp) / "shown.json",
+                cfg={},
             )
-        for key in ("scores", "latch", "pick", "on_demand", "warning"):
-            self.assertEqual(plain[key], shown[key], key)
-        self.assertNotIn("agy", shown["scores"])
-        self.assertNotEqual(shown["pick"]["subscription"], "agy")
         self.assertIn("agy", shown["subscriptions"])
+        self.assertIn("agy-gemini", shown["scores"])
+        self.assertIn("agy-3p", shown["scores"])
+        self.assertTrue(shown["scores"]["agy-gemini"]["eligible"])
+        self.assertFalse(shown["scores"]["agy-3p"]["eligible"])  # 3p-5h is 0%
+        self.assertEqual(shown["pick"], {
+            "subscription": "agy-gemini",
+            "provider": "hermes-agy",
+            "model": "gemini-4-neon",
+        })
 
-    def test_on_demand_still_starts_when_agy_is_present(self):
+    def test_on_demand_starts_only_when_agy_pools_are_also_negative_or_benched(self):
         orr = lambda: {
             "id": "openrouter",
             "status": "ok",
             "observed_at": NOW.isoformat(),
             "spend": {},
         }
+        agy_positive = {
+            "id": "agy",
+            "status": "ok",
+            "observed_at": NOW.isoformat(),
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-weekly", "name": "Week", "window": "weekly",
+                         "remaining_fraction": 0.80, "reset_at": (NOW + timedelta(hours=84)).isoformat()},
+                        {"id": "gemini-5h", "name": "Five hours", "window": "5h",
+                         "remaining_fraction": 0.90, "reset_at": (NOW + timedelta(hours=2)).isoformat()},
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"id": "3p-weekly", "name": "Week", "window": "weekly",
+                         "remaining_fraction": 0.20, "reset_at": (NOW + timedelta(hours=84)).isoformat()},
+                        {"id": "3p-5h", "name": "Five hours", "window": "5h",
+                         "remaining_fraction": 0.80, "reset_at": (NOW + timedelta(hours=2)).isoformat()},
+                    ],
+                },
+            ],
+        }
+        agy_negative = {
+            "id": "agy",
+            "status": "ok",
+            "observed_at": NOW.isoformat(),
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-weekly", "name": "Week", "window": "weekly",
+                         "remaining_fraction": 0.20, "reset_at": (NOW + timedelta(hours=84)).isoformat()},
+                        {"id": "gemini-5h", "name": "Five hours", "window": "5h",
+                         "remaining_fraction": 0.90, "reset_at": (NOW + timedelta(hours=2)).isoformat()},
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"id": "3p-weekly", "name": "Week", "window": "weekly",
+                         "remaining_fraction": 0.20, "reset_at": (NOW + timedelta(hours=84)).isoformat()},
+                        {"id": "3p-5h", "name": "Five hours", "window": "5h",
+                         "remaining_fraction": 0.80, "reset_at": (NOW + timedelta(hours=2)).isoformat()},
+                    ],
+                },
+            ],
+        }
         with tempfile.TemporaryDirectory() as tmp:
-            plain = core.collect(
+            kept_on_sub = core.collect(
                 now=NOW,
-                read=over_pace_readers(),
+                read={**over_pace_readers(), "agy": lambda: agy_positive},
                 read_openrouter=orr,
                 read_cheaper=offline_cheaper,
-                path=Path(tmp) / "plain.json",
+                path=Path(tmp) / "sub.json",
+                cfg={},
             )
-            shown = core.collect(
+            went_od = core.collect(
                 now=NOW,
-                read={**over_pace_readers(), "agy": tempting_agy},
+                read={**over_pace_readers(), "agy": lambda: agy_negative},
                 read_openrouter=orr,
                 read_cheaper=offline_cheaper,
-                path=Path(tmp) / "shown.json",
+                path=Path(tmp) / "od.json",
+                cfg={},
             )
-        self.assertTrue(plain["on_demand"]["active"])
-        self.assertEqual(plain["on_demand"], shown["on_demand"])
-        self.assertEqual(plain["pick"], shown["pick"])
-        self.assertEqual(plain["warning"], shown["warning"])
+        self.assertFalse(kept_on_sub["on_demand"]["active"])
+        self.assertEqual(kept_on_sub["pick"]["subscription"], "agy-gemini")
+        self.assertTrue(went_od["on_demand"]["active"])
+        self.assertEqual(went_od["pick"]["provider"], "openrouter")
 
     def test_failed_read_keeps_last_good_but_the_card_is_unknown(self):
         orr = lambda: {
@@ -482,6 +558,7 @@ class AgyCollectTests(unittest.TestCase):
                 read_openrouter=orr,
                 read_cheaper=offline_cheaper,
                 path=path,
+                cfg={},
             )
             second = core.collect(
                 now=NOW + timedelta(minutes=15),
@@ -489,16 +566,17 @@ class AgyCollectTests(unittest.TestCase):
                 read_openrouter=orr,
                 read_cheaper=offline_cheaper,
                 path=path,
+                cfg={},
             )
             history = (Path(tmp) / "history.jsonl").read_text().splitlines()
-        card = next(item for item in core.cards(first, now=NOW) if item["id"] == "agy")
+        card = next(item for item in core.cards(first, now=NOW, cfg={}) if item["id"] == "agy")
         self.assertTrue(card["fresh"])
         self.assertEqual(card["summary"]["group_name"], "Gemini Models")
         self.assertEqual(card["summary"]["tag"], "G")
         self.assertAlmostEqual(card["summary"]["remaining_percent"], 42.0)
         hidden = next(
             item
-            for item in core.cards(second, now=NOW + timedelta(minutes=15))
+            for item in core.cards(second, now=NOW + timedelta(minutes=15), cfg={})
             if item["id"] == "agy"
         )
         self.assertFalse(hidden["fresh"])
@@ -508,8 +586,10 @@ class AgyCollectTests(unittest.TestCase):
         kept = second["subscriptions"]["agy"]
         self.assertEqual(kept["status"], "failed")
         self.assertEqual(kept["groups"][2]["buckets"][0]["remaining_fraction"], 0.004)
-        self.assertFalse(second["warning"]["active"])
-        self.assertNotIn("agy", json.loads(history[-1])["slack"])
+        self.assertTrue(second["warning"]["active"])
+        self.assertEqual(second["warning"]["subscriptions"], ["agy"])
+        self.assertIn("agy-gemini", json.loads(history[-1])["slack"])
+        self.assertIn("agy-3p", json.loads(history[-1])["slack"])
 
     def test_stale_ok_reading_does_not_display_a_number(self):
         observed = (NOW - timedelta(hours=3)).isoformat()
@@ -525,7 +605,7 @@ class AgyCollectTests(unittest.TestCase):
                 },
             },
         }
-        card = next(item for item in core.cards(state, now=NOW) if item["id"] == "agy")
+        card = next(item for item in core.cards(state, now=NOW, cfg={}) if item["id"] == "agy")
         self.assertFalse(card["fresh"])
         self.assertEqual(card["reason"], "reading stale")
         self.assertIsNone(card["summary"])
@@ -561,6 +641,7 @@ class AgyCollectTests(unittest.TestCase):
                     read_openrouter=orr,
                     read_cheaper=offline_cheaper,
                     path=path,
+                    cfg={},
                 )
             raw = path.read_text()
         self.assertEqual(
@@ -579,13 +660,15 @@ class AgyCollectTests(unittest.TestCase):
         saved = json.loads(raw)
         self.assertEqual(set(saved["subscriptions"]), set(state["subscriptions"]))
         self.assertEqual(set(saved["scores"]), set(state["scores"]))
-        self.assertNotIn("agy", saved["scores"])
+        self.assertIn("agy-gemini", saved["scores"])
+        self.assertIn("agy-3p", saved["scores"])
+        self.assertFalse(saved["scores"]["agy-3p"]["eligible"])
         self.assertNotIn(str(10**400), raw)
         self.assertNotIn(SECRET_STDERR, raw)
         self.assertNotIn(SECRET_PROSE, raw)
         moment = pace.parse_ts(agy["observed_at"])
         card = next(
-            item for item in core.cards(state, now=moment) if item["id"] == "agy"
+            item for item in core.cards(state, now=moment, cfg={}) if item["id"] == "agy"
         )
         self.assertTrue(card["fresh"])
         unknown = card["groups"][1]["buckets"][0]["remaining_percent"]
@@ -594,7 +677,7 @@ class AgyCollectTests(unittest.TestCase):
         self.assertEqual(card["groups"][0]["buckets"][0]["remaining_percent"], 42.0)
         self.assertAlmostEqual(card["groups"][2]["buckets"][0]["remaining_percent"], 0.4)
         self.assertEqual(card["summary"]["group_name"], "Gemini Models")
-        text = core.render_text(state, now=moment)
+        text = core.render_text(state, now=moment, cfg={})
         self.assertIn("Gemini Models", text)
         unknown_line = next(
             line
@@ -622,7 +705,7 @@ class AgyCardTests(unittest.TestCase):
                 },
             },
         }
-        cards = core.cards(state, now=NOW)
+        cards = core.cards(state, now=NOW, cfg={})
         self.assertEqual([item["id"] for item in cards], ["claude", "codex", "agy"])
         self.assertLess(cards[0]["pace_delta"], 0)
         self.assertGreater(cards[1]["pace_delta"], 0)
@@ -632,11 +715,11 @@ class AgyCardTests(unittest.TestCase):
         card = self.card(stored_groups())
         self.assertEqual(card["name"], "Antigravity")
         self.assertIsNone(card["plan"])
-        self.assertTrue(card["display_only"])
-        self.assertFalse(card["eligible"])
-        self.assertIsNone(card["pace_delta"])
-        self.assertIsNone(card["pace_used_percent"])
-        self.assertIsNone(card["used_percent"])
+        self.assertFalse(card["display_only"])
+        self.assertTrue(card["eligible"])
+        self.assertIsNotNone(card["pace_delta"])
+        self.assertIsNotNone(card["pace_used_percent"])
+        self.assertAlmostEqual(card["used_percent"], 58.0)
         self.assertEqual(card["summary"]["window"], "weekly")
         self.assertEqual(card["summary"]["bucket_id"], "gemini-weekly")
         self.assertNotEqual(card["summary"]["remaining_percent"], 0)
@@ -645,6 +728,11 @@ class AgyCardTests(unittest.TestCase):
             names, ["Gemini Models", "Claude and GPT models", "Gemini 4 Argon"]
         )
         self.assertEqual([group["tag"] for group in card["groups"]], ["G", "CG", "Ar"])
+        self.assertEqual(card["groups"][0]["pool_id"], "agy-gemini")
+        self.assertTrue(card["groups"][0]["eligible"])
+        self.assertEqual(card["groups"][1]["pool_id"], "agy-3p")
+        self.assertFalse(card["groups"][1]["eligible"])  # 3p-5h is 0%
+        self.assertIsNone(card["groups"][2]["pool_id"])
         argon = card["groups"][2]
         self.assertEqual([bucket["window"] for bucket in argon["buckets"]], ["weekly"])
         five_hour = card["groups"][1]["buckets"][1]
@@ -667,16 +755,11 @@ class AgyCardTests(unittest.TestCase):
                 },
             },
             now=NOW,
-        )
-        agy_lines = "\n".join(
-            line
-            for line in text.splitlines()
-            if "Antigravity" in line or line.startswith("    ")
+            cfg={},
         )
         self.assertIn("Gemini 4 Argon", text)
         self.assertIn("separate", text)
-        self.assertNotIn("over pace", agy_lines)
-        self.assertNotIn("P:", agy_lines)
+        self.assertIn("P:", text)
 
     def test_tiny_positive_fraction_is_not_shown_as_zero(self):
         payload = envelope([
@@ -707,7 +790,7 @@ class AgyCardTests(unittest.TestCase):
             "scores": {"codex": pace.assess(reading("codex", 10, 84), NOW, CFG)},
             "subscriptions": {"agy": {"id": "agy", "status": "ok", "observed_at": NOW.isoformat(),
                                       "groups": parsed["groups"]}},
-        }, now=NOW)
+        }, now=NOW, cfg={})
         gemini = next(line for line in text.splitlines() if line.startswith("    Gemini Models"))
         short = next(line for line in text.splitlines() if "5-hour" in line)
         self.assertIn("<1%", gemini)
@@ -724,7 +807,7 @@ class AgyCardTests(unittest.TestCase):
         self.assertAlmostEqual(card["summary"]["pace_delta"], expected["p_points"])
         self.assertAlmostEqual(card["summary"]["pace_used_percent"], expected["pace_used_percent"])
         self.assertLess(card["summary"]["pace_delta"], 0)
-        self.assertIsNone(card["pace_delta"])
+        self.assertAlmostEqual(card["pace_delta"], expected["p_points"])
 
     def test_zero_weekly_keeps_the_other_groups(self):
         sample = stored_groups()
@@ -738,7 +821,8 @@ class AgyCardTests(unittest.TestCase):
 
     def test_missing_agy_card_is_unknown_rather_than_omitted(self):
         cards = core.cards(
-            {"written_at": NOW.isoformat(), "scores": {}, "subscriptions": {}}
+            {"written_at": NOW.isoformat(), "scores": {}, "subscriptions": {}},
+            cfg={},
         )
         card = next(item for item in cards if item["id"] == "agy")
         self.assertFalse(card["fresh"])
@@ -777,13 +861,13 @@ class AgyCardTests(unittest.TestCase):
                 }
             },
         }
-        cards = core.cards(state)
+        cards = core.cards(state, cfg={})
         card = next(item for item in cards if item["id"] == "agy")
         self.assertFalse(card["fresh"])
         self.assertEqual(card["reason"], "reading stale")
         self.assertIsNone(card["summary"])
         self.assertEqual(card["groups"], [])
-        text = core.render_text(state)
+        text = core.render_text(state, cfg={})
         self.assertIn("Antigravity: reading stale", text)
         self.assertNotIn("Gemini", text)
         paced = next(item for item in cards if item["id"] == "claude")
@@ -805,14 +889,14 @@ class AgyCardTests(unittest.TestCase):
                 }
             },
         }
-        card = next(item for item in core.cards(state, now=NOW) if item["id"] == "agy")
+        card = next(item for item in core.cards(state, now=NOW, cfg={}) if item["id"] == "agy")
         self.assertTrue(card["fresh"])
         self.assertEqual(card["summary"]["group_name"], "Gemini Models")
         self.assertEqual(card["reason"], "")
-        text = core.render_text(state, now=NOW)
+        text = core.render_text(state, now=NOW, cfg={})
         self.assertIn("Gemini 4 Argon", text)
         self.assertNotIn("reading stale", text)
-        paced = next(item for item in core.cards(state, now=NOW) if item["id"] == "claude")
+        paced = next(item for item in core.cards(state, now=NOW, cfg={}) if item["id"] == "claude")
         self.assertLess(paced["pace_delta"], 0)
 
     def test_explicit_clock_is_stale_when_the_saved_write_is_recent(self):
@@ -830,12 +914,12 @@ class AgyCardTests(unittest.TestCase):
                 }
             },
         }
-        card = next(item for item in core.cards(state, now=NOW) if item["id"] == "agy")
+        card = next(item for item in core.cards(state, now=NOW, cfg={}) if item["id"] == "agy")
         self.assertFalse(card["fresh"])
         self.assertEqual(card["reason"], "reading stale")
         self.assertIsNone(card["summary"])
         self.assertEqual(card["groups"], [])
-        text = core.render_text(state, now=NOW)
+        text = core.render_text(state, now=NOW, cfg={})
         self.assertIn("Antigravity: reading stale", text)
         self.assertNotIn("Gemini", text)
         self.assertIn("P: ", text)
@@ -870,6 +954,7 @@ class AgyCardTests(unittest.TestCase):
                 },
             },
             now=NOW,
+            cfg={},
         )
         argon_line = next(
             line for line in text.splitlines() if line.startswith("    Gemini 4 Argon")

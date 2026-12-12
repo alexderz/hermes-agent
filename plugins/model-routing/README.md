@@ -1,6 +1,6 @@
 # model-routing (fork-only bundled plugin)
 
-Limit-aware model routing for Alex's subscriptions: Claude Max 20x, ChatGPT Pro Lite and SuperGrok Heavy, with OpenRouter as the pay-per-use tier.
+Limit-aware model routing across subscriptions (Claude Max 20x, ChatGPT Pro Lite, SuperGrok Heavy, and both Antigravity pools: Gemini Models and Claude/GPT models), with Cheaper Inference DeepSeek (falling back to OpenRouter) as the on-demand tier whenever all eligible big subscriptions are at negative pace.
 
 - **Where it lives:** only in the fork `alexderz/hermes-agent`, on branch `alex/model-routing`. That branch is merged into the deployed branch `alex/v0.22.0-mobile-fixes`.
 - **Linear:** DER-675.
@@ -18,7 +18,7 @@ Limit-aware model routing for Alex's subscriptions: Claude Max 20x, ChatGPT Pro 
   - **Desktop app:** a status-bar meter with a detail popover (`desktop/plugin.js`).
   - `/routing` in any session, or `hermes model-routing status`.
 - The meter shows `Claude 16% P+7`: the percent of the weekly quota used, then the headroom against the weekly pace line. Minus means over pace. The dot colour always comes with this text.
-- Antigravity is display-only. The official `agy --print /usage` command reports each model group's own remaining fraction. The chip is the lowest weekly group, labeled with that group, not an account total. It has no pace and does not change the latch or on-demand routing.
+- Antigravity's two model pools (`Gemini Models` -> `agy-gemini` / `gemini-4-neon`, and `Claude and GPT models` -> `agy-3p` / `claude-opus-5-5`) are scored independently with their own weekly pace and 5-hour benching, alongside Codex, SuperGrok, and Claude. Any eligible pool with non-negative pace (`>= 0` pp) is preferred; when all eligible big subscriptions are negative pace (or none are eligible), routing switches immediately to Cheaper Inference DeepSeek until an eligible big subscription recovers back to `>= 0` pp.
 - `POST /api/plugins/model-routing/refresh` reads every provider immediately. It runs at most once a minute.
 - Nothing changes which model a session uses yet.
 

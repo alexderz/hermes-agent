@@ -84,8 +84,8 @@ class CollectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
             state = core.collect(now=NOW, read=self.subscriptions(), read_openrouter=self.openrouter,
-                                 read_cheaper=self.cheaper, path=path)
-            text = core.render_text(state, now=NOW)
+                                 read_cheaper=self.cheaper, path=path, cfg={})
+            text = core.render_text(state, now=NOW, cfg={})
         self.assertEqual(state["cheaperinference"]["models"][0]["id"], "b")
         self.assertIn("Cheaper Inference", text)
         self.assertIn("$0.075 in / $0.24 out", text)
@@ -95,10 +95,10 @@ class CollectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
             first = core.collect(now=NOW, read=self.subscriptions(), read_openrouter=self.openrouter,
-                                 read_cheaper=self.cheaper, path=path)
+                                 read_cheaper=self.cheaper, path=path, cfg={})
             failing = lambda: {"id": "cheaperinference", "status": "failed", "error": "HTTP 503"}
             second = core.collect(now=NOW, read=self.subscriptions(), read_openrouter=self.openrouter,
-                                  read_cheaper=failing, path=path)
+                                  read_cheaper=failing, path=path, cfg={})
         self.assertEqual(first["cheaperinference"]["status"], "ok")
         self.assertEqual(second["cheaperinference"]["status"], "failed")
         self.assertEqual(second["cheaperinference"]["models"][0]["id"], "b")
@@ -110,7 +110,7 @@ class CollectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
             state = core.collect(now=NOW, read=self.subscriptions(), read_openrouter=self.openrouter,
-                                 read_cheaper=boom, path=path)
+                                 read_cheaper=boom, path=path, cfg={})
             self.assertTrue(path.exists())
         self.assertEqual(state["cheaperinference"]["status"], "failed")
         self.assertEqual(state["cheaperinference"]["error"], "RuntimeError")
