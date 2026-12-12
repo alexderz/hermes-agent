@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom'
 import { $widthClass } from '@/app/redesign/breakpoints'
 import { Codicon } from '@/components/ui/codicon'
 import { usePopoverPortalContainer } from '@/components/ui/dialog-portal-context'
+import { useWindowChromeCollision } from '@/components/ui/window-chrome-collision'
 import { cn } from '@/lib/utils'
 
 import {
@@ -66,6 +67,7 @@ function ContextMenuContent({
   className,
   collisionPadding,
   onKeyDown,
+  ref,
   style,
   submenuBehavior = 'auto',
   ...props
@@ -77,7 +79,9 @@ function ContextMenuContent({
   const compact = useStore($widthClass) === 'compact'
   const drillEnabled = compact && submenuBehavior !== 'side'
   const drill = useMenuDrill(drillEnabled)
-  const drilledPadding = drill.drilled ? (collisionPadding ?? 8) : collisionPadding
+  const drilledPadding = drill.drilled ? (collisionPadding ?? 8) : (collisionPadding ?? 0)
+  // A right-click near the window top must not open the menu under the window controls.
+  const chrome = useWindowChromeCollision(drilledPadding, ref)
 
   return (
     <ContextMenuPrimitive.Portal container={container}>
@@ -87,13 +91,14 @@ function ContextMenuContent({
           drill.drilled && 'max-w-[calc(100vw-1rem)]',
           className
         )}
-        collisionPadding={drilledPadding}
+        collisionPadding={chrome.collisionPadding}
         data-menu-drill={drillEnabled ? (drill.drilled ? 'sub' : 'root') : undefined}
         data-slot="context-menu-content"
         onKeyDown={event => {
           onKeyDown?.(event)
           drill.onArrowLeft(event)
         }}
+        ref={chrome.ref}
         style={drill.drilled ? { maxWidth: 'calc(100vw - 1rem)', width: 'max-content', ...style } : style}
         {...props}
       >
@@ -265,10 +270,12 @@ function ContextMenuSubContent({
   children,
   className,
   collisionPadding = 8,
+  ref,
   style,
   ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.SubContent>) {
   const container = usePopoverPortalContainer()
+  const chrome = useWindowChromeCollision(collisionPadding, ref)
   const drill = React.useContext(DrillContext)
   const drillSub = React.useContext(DrillSubContext)
   const inPlace = Boolean(drill?.enabled && drillSub?.drills)
@@ -316,8 +323,9 @@ function ContextMenuSubContent({
           container ? 'z-(--z-modal-popover)' : 'z-50',
           className
         )}
-        collisionPadding={collisionPadding}
+        collisionPadding={chrome.collisionPadding}
         data-slot="context-menu-sub-content"
+        ref={chrome.ref}
         style={{ ...(container ? { pointerEvents: 'auto' } : null), ...style }}
         {...props}
       >

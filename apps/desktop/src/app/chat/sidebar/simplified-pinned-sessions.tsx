@@ -5,12 +5,12 @@ import { useI18n } from '@/i18n'
 import { $portalPinnedSectionOpen } from '@/store/agent-sidebar-preferences'
 import { recordIaAction } from '@/store/ia-metrics'
 
+import { FocusedSessionList } from './focused-session-list'
 import { PortalSectionHeader } from './portal/portal-section-header'
-import { SimplifiedSessionList } from './simplified-session-list'
 
 /** Pinned is drawn only while it holds rows (HADESK-132); an empty one is the sidebar's own drop
  *  shelf (see PortalPinnedShelf). */
-export function SimplifiedPinnedSessions(props: ComponentProps<typeof SimplifiedSessionList>) {
+export function SimplifiedPinnedSessions(props: ComponentProps<typeof FocusedSessionList>) {
   const { t } = useI18n()
   const pinsOpen = useStore($portalPinnedSectionOpen)
 
@@ -32,7 +32,7 @@ export function SimplifiedPinnedSessions(props: ComponentProps<typeof Simplified
       />
       {pinsOpen && (
         <div className="portal-section-scroll">
-          <SimplifiedSessionList {...props} showAgent />
+          <FocusedSessionList {...props} showAgent />
         </div>
       )}
     </section>

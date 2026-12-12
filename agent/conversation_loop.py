@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.codex_responses_adapter import _summarize_user_message_for_log, extract_developer_prompt
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
+from agent.iteration_budget import allows_another_model_call
 from agent.message_metadata import append_message, without_persistence_fields
 from agent.message_sanitization import _repair_tool_call_arguments, _sanitize_surrogates
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, _estimate_tools_tokens_rough
@@ -363,7 +364,9 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
         # as assistant text the model echoes it (#81841).
         append_message(messages, {"role": "assistant", "content": visible} if visible else hidden_interrupt_placeholder_row())
     # Transcript shows the user's own words; the provider replays the scaffolded form.
-    append_message(messages, {"role": "user", "content": text, "api_content": correction})
+    row = {"role": "user", "content": text, "api_content": correction}
+    from agent.voice_turn_route import flag_spoken_redirect
+    append_message(messages, flag_spoken_redirect(agent, row))
 
     # Stateful scrubber for <memory-context> spans split across stream deltas (#5719).  sanitize_context()
     # alone can't survive chunk boundaries because the block regex needs both tags in one string.
@@ -1481,6 +1484,7 @@ class _LoopState:
     _should_review_memory: Any
     _plugin_user_context: Any
     _ext_prefetch_cache: Any
+    _spoken_reply_note: Any
     # Turn-scoped state (rebound by the phases).
     messages: Any
     active_system_prompt: Any
@@ -1547,7 +1551,7 @@ class _LoopState:
 _CTX_FIELDS = frozenset({
     "user_message", "original_user_message", "conversation_history", "effective_task_id", "turn_id",
     "_should_review_memory", "_plugin_user_context", "_ext_prefetch_cache", "messages",
-    "active_system_prompt", "current_turn_user_idx", "_preflight_compression_blocked",
+    "active_system_prompt", "current_turn_user_idx", "_preflight_compression_blocked", "_spoken_reply_note",
 })
 # Keyword names each phase helper takes (minus ``agent``), cached per function object.
 _PHASE_PARAMS: dict[Any, tuple] = {}
@@ -1751,20 +1755,34 @@ def _delegated_runtime_turn(agent: Any, s: Any, spec: Any) -> Optional[dict[str,
         host_id = "stdio"
         if spec.lease_host_id is not None:
             host_id = spec.lease_host_id(agent)
+        from types import SimpleNamespace
         from agent.delegated_mcp_scope import issue_lease
 
-        lease = issue_lease(
-            agent,
-            turn_id=str(s.turn_id),
-            host_id=host_id,
-            project=_turn_project(agent),
-            cwd=_turn_cwd(agent),
-        )
+        try:
+            lease = issue_lease(
+                agent,
+                turn_id=str(s.turn_id),
+                host_id=host_id,
+                project=_turn_project(agent),
+                cwd=_turn_cwd(agent),
+            )
+        except TypeError:
+            # Bare SimpleNamespace stubs in codex_app_server unit tests cannot be weak-referenced.
+            if type(agent) is not SimpleNamespace or spec.api_mode != "codex_app_server":
+                raise
+            lease = None
         agent._delegated_mcp_lease = lease
-        _notify_stdio_lease_set(agent, lease)
+        if lease is not None:
+            _notify_stdio_lease_set(agent, lease)
+        # Delegated threads take no api_content sidecar and keep every input, so only the spoken-reply
+        # note rides them (the reply must be brief); per-turn pre_llm_call context would pile up there.
+        user_input = s.user_message
+        spoken_note = getattr(s, "_spoken_reply_note", None)
+        if isinstance(user_input, str) and spoken_note:
+            user_input = f"{user_input}\n\n{spoken_note}"
         delegated_result = spec.run_turn(
             agent,
-            user_message=s.user_message,
+            user_message=user_input,
             original_user_message=s.original_user_message,
             messages=s.messages,
             effective_task_id=s.effective_task_id,
@@ -1909,9 +1927,7 @@ def _run_conversation_turn(
     _prelude_action, _prelude_result = play_prelude(agent, s, prelude)
     if _prelude_action == "return":
         return _prelude_result
-    while _prelude_action != "break" and (
-        (s.api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call
-    ):
+    while _prelude_action != "break" and allows_another_model_call(agent, s.api_call_count):
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
         _run_phase(prepare_iteration, agent, s)

@@ -13,25 +13,43 @@ function readDesktop(rel: string): string {
 }
 
 function mediaBlock(css: string, query: string): string {
-  const start = css.indexOf(query)
+  const blocks: string[] = []
+  let searchFrom = 0
 
-  expect(start).toBeGreaterThanOrEqual(0)
-  const open = css.indexOf('{', start)
-  let depth = 0
+  while (true) {
+    const start = css.indexOf(query, searchFrom)
 
-  for (let i = open; i < css.length; i += 1) {
-    if (css[i] === '{') {
-      depth += 1
-    } else if (css[i] === '}') {
-      depth -= 1
+    if (start < 0) {
+      break
+    }
 
-      if (depth === 0) {
-        return css.slice(open, i + 1)
+    const open = css.indexOf('{', start)
+    let depth = 0
+    let closed = false
+
+    for (let i = open; i < css.length; i += 1) {
+      if (css[i] === '{') {
+        depth += 1
+      } else if (css[i] === '}') {
+        depth -= 1
+
+        if (depth === 0) {
+          blocks.push(css.slice(open, i + 1))
+          searchFrom = i + 1
+          closed = true
+          break
+        }
       }
+    }
+
+    if (!closed) {
+      throw new Error(`unclosed ${query}`)
     }
   }
 
-  throw new Error(`unclosed ${query}`)
+  expect(blocks.length).toBeGreaterThan(0)
+
+  return blocks.join('\n')
 }
 
 interface StyleRule {

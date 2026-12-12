@@ -1011,8 +1011,9 @@ class AuthorityConnection:
         ref = place_submission(self, ref, close_aware=close_aware)
         # ``unless_closed_by_user`` is a control, never stored payload text.
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
-                                   'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'display_kind', 'title_preview',
-                                   'turn_author', 'api_text', 'model_override', 'clarify_batch', 'unless_closed_by_user'}
+                                   'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside',
+                                   'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override',
+                                   'clarify_batch', 'unless_closed_by_user'}
         if forbidden:
             raise AuthorityRefusal('invalid_params')
         request_id = params.get('submission_id') or params.get('input_id')

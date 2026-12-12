@@ -16,6 +16,11 @@ from agent.i18n import t
 # leaves; the completion notification in the transcript is the durable record.
 RETAIN_SECONDS = 60
 
+# "starting" only means "just spawned, nothing printed yet". A daemon whose output goes to a
+# file (`exec x11vnc ... >log 2>&1`) never prints, so past this window a silent live process
+# reads as running, matching what `process_manage(action='list')` reports.
+STARTING_GRACE_SECONDS = 10
+
 # Reader-thread exits report "exited"; `kill_process` / `kill_all` stamp "killed".
 _STATUS_BY_REASON = {"killed": "killed", "lost": "lost"}
 _NAMED_ATTENTION = frozenset({"waiting", "running", "ready", "failed", "lost"})
@@ -165,11 +170,12 @@ _VERDICT_KEYS = {
 
 
 def _live_activity(row: dict) -> str:
-    tail = (
-        t("cli.dock.last_output", detail=row["detail"])
-        if row["detail"]
-        else t("cli.dock.starting")
-    )
+    if row["detail"]:
+        tail = t("cli.dock.last_output", detail=row["detail"])
+    elif row["elapsed"] < STARTING_GRACE_SECONDS:
+        tail = t("cli.dock.starting")
+    else:
+        tail = t("cli.dock.running")
     if row["status"] == "waiting":
         return f"{row['elapsed']}s · {t('cli.dock.verdict_waiting')} · {tail}"
     return f"{row['elapsed']}s · {tail}"

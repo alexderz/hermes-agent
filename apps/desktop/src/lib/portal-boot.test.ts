@@ -10,6 +10,7 @@ vi.mock('../store/desktop-metrics', () => ({
 vi.mock('../app/redesign/artwork', () => ({ installArtworkAttributes: vi.fn() }))
 vi.mock('../app/redesign/browser-chrome', () => ({ installPortalBrowserChrome: vi.fn() }))
 vi.mock('../app/redesign/layout-scale', () => ({ installLayoutScale: vi.fn() }))
+vi.mock('../app/redesign/page-scrollbar-gutter', () => ({ installPageScrollbarGutter: vi.fn() }))
 vi.mock('../app/redesign/portal-touch-drawer', () => ({ installPortalTouchDrawerAttribute: vi.fn() }))
 vi.mock('../app/shell/shell-sheet', () => ({ installShellSheetAttribute: vi.fn() }))
 vi.mock('../store/portal-accent', () => ({ installPortalAccentAttribute: vi.fn() }))
@@ -21,12 +22,12 @@ const shellKey = 'hermes.desktop.agentShell.v1'
 const cleanups: (() => void)[] = []
 
 type Installers = Record<
-  'accent' | 'density' | 'readingWidth' | 'sidebarStyle' | 'artwork' | 'scale' | 'sheet' | 'chrome' | 'touchDrawer',
+  'accent' | 'density' | 'readingWidth' | 'sidebarStyle' | 'artwork' | 'scale' | 'sheet' | 'chrome' | 'touchDrawer' | 'gutter',
   Mock
 >
 
 async function importInstallers(): Promise<Installers> {
-  const [accent, density, readingWidth, sidebarStyle, artwork, scale, sheet, chrome, touchDrawer] = await Promise.all([
+  const [accent, density, readingWidth, sidebarStyle, artwork, scale, sheet, chrome, touchDrawer, gutter] = await Promise.all([
     import('../store/portal-accent'),
     import('../store/portal-density'),
     import('../store/portal-reading-width'),
@@ -35,7 +36,8 @@ async function importInstallers(): Promise<Installers> {
     import('../app/redesign/layout-scale'),
     import('../app/shell/shell-sheet'),
     import('../app/redesign/browser-chrome'),
-    import('../app/redesign/portal-touch-drawer')
+    import('../app/redesign/portal-touch-drawer'),
+    import('../app/redesign/page-scrollbar-gutter')
   ])
 
   return {
@@ -47,7 +49,8 @@ async function importInstallers(): Promise<Installers> {
     scale: scale.installLayoutScale as Mock,
     sheet: sheet.installShellSheetAttribute as Mock,
     chrome: chrome.installPortalBrowserChrome as Mock,
-    touchDrawer: touchDrawer.installPortalTouchDrawerAttribute as Mock
+    touchDrawer: touchDrawer.installPortalTouchDrawerAttribute as Mock,
+    gutter: gutter.installPageScrollbarGutter as Mock
   }
 }
 

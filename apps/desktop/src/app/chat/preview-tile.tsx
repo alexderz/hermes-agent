@@ -15,6 +15,7 @@ import { useStore } from '@nanostores/react'
 import {
   $developerToolShown,
   DEVELOPER_TOOL_PANEL_WIDTH,
+  hiddenByPanelToggle,
   inDeveloperToolPanel,
   portalPreviewHostPane,
   prepareDeveloperToolPanel
@@ -278,13 +279,16 @@ export function watchPreviewTiles(): void {
   // switching tabs changes only the active id.
   const reveal = () => {
     const tabId = $rightRailActiveTabId.get()
+    const paneId = `${PREVIEW_TILE_PREFIX}:${tabId}`
 
-    if (tabId && targetFor(tabId) && !isPreviewSelectionHeld()) {
+    // A tab the panel toggle hid in this chat stays hidden: an explicit open reveals through
+    // `$previewReveal` below.
+    if (tabId && targetFor(tabId) && !isPreviewSelectionHeld() && !hiddenByPanelToggle(paneId)) {
       // Front the docked pane only. Pinning the narrow sheet from here is what
       // covered the chat on every phone launch: session restore changes the
       // visible tabs, and this listener treated that as an open. An explicit
       // open pins the sheet itself ($previewReveal below).
-      revealTreePane(`${PREVIEW_TILE_PREFIX}:${tabId}`, { narrow: false })
+      revealTreePane(paneId, { narrow: false })
     }
   }
 
