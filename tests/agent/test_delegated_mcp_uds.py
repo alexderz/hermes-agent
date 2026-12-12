@@ -72,6 +72,7 @@ def _shutdown(uds) -> None:
             uds.release_listener()
         except Exception:
             break
+    uds._BOUND_NAME = None
     children = getattr(uds, "_children", None)
     if isinstance(children, list):
         children.clear()
@@ -378,6 +379,133 @@ def test_stale_socket_unlinked_when_ours(bridge):
         assert "lease" not in raw.hello
     finally:
         raw.close()
+
+
+def test_live_peer_socket_is_never_stolen(bridge):
+    """A second Hermes process binds its own name instead of unlinking a live peer.
+
+    Regression: one fixed ``bridge.sock`` let a standalone worker unlink the
+    gateway's listener. The gateway kept serving an unlinked inode, so every
+    session tool on a bridge runtime (delegate_task, intercom, session_role)
+    returned ``session_tool_unavailable`` for the whole host.
+    """
+    home = Path(os.environ["HERMES_HOME"])
+    bridge_dir = home / "run" / "delegated-mcp"
+    bridge_dir.mkdir(parents=True)
+    os.chmod(bridge_dir, 0o700)
+    peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    peer.bind(str(bridge_dir / "bridge.sock"))
+    peer.listen(8)
+    peer_inode = os.lstat(bridge_dir / "bridge.sock").st_ino
+    agent = _Agent("peer-owner")
+    secret = bridge.register_child(agent)
+    try:
+        assert bridge.acquire_listener() is True
+        bound = bridge.bridge_path()
+        assert bound.name == f"bridge-{os.getpid()}.sock"
+        assert os.lstat(bridge_dir / "bridge.sock").st_ino == peer_inode
+        raw = _Raw(bridge, secret)
+        try:
+            assert raw.hello["type"] == "hello_ok"
+        finally:
+            raw.close()
+    finally:
+        _shutdown(bridge)
+        peer.close()
+
+
+def test_dead_per_process_sockets_are_swept(bridge):
+    home = Path(os.environ["HERMES_HOME"])
+    bridge_dir = home / "run" / "delegated-mcp"
+    bridge_dir.mkdir(parents=True)
+    os.chmod(bridge_dir, 0o700)
+    dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    dead.bind(str(bridge_dir / "bridge-999999.sock"))
+    dead.close()
+    assert (bridge_dir / "bridge-999999.sock").exists()
+    assert bridge.acquire_listener() is True
+    assert bridge.bridge_path().name == "bridge.sock"
+    assert not (bridge_dir / "bridge-999999.sock").exists()
+
+
+def test_losing_bind_never_unlinks_the_winner(bridge):
+    """The loser of a bind race must not delete the winner's socket.
+
+    Regression: `_create_socket` unlinked on any OSError, including EADDRINUSE,
+    so two processes starting together could both walk away with nothing — the
+    same orphaned-listener outcome as the shared-name bug.
+    """
+    home = Path(os.environ["HERMES_HOME"])
+    bridge_dir = home / "run" / "delegated-mcp"
+    bridge_dir.mkdir(parents=True)
+    os.chmod(bridge_dir, 0o700)
+    winner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    winner.bind(str(bridge_dir / "bridge.sock"))  # bound, deliberately not listening
+    inode = os.lstat(bridge_dir / "bridge.sock").st_ino
+    dir_fd = os.open(str(bridge_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        runtime, reason = bridge._create_socket(
+            dir_fd, "bridge.sock", bridge_dir / "bridge.sock"
+        )
+    finally:
+        os.close(dir_fd)
+    try:
+        assert runtime is None
+        assert reason == "busy"
+        assert os.lstat(bridge_dir / "bridge.sock").st_ino == inode
+    finally:
+        winner.close()
+
+
+def test_lost_bind_falls_back_to_a_process_name(bridge, monkeypatch):
+    home = Path(os.environ["HERMES_HOME"])
+    bridge_dir = home / "run" / "delegated-mcp"
+    bridge_dir.mkdir(parents=True)
+    os.chmod(bridge_dir, 0o700)
+    winner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    winner.bind(str(bridge_dir / "bridge.sock"))
+    # Claim succeeds (the race window), bind then loses: the loop must continue.
+    monkeypatch.setattr(bridge, "_claim_name", lambda dir_fd, name, **_kw: "ok")
+    agent = _Agent("race-owner")
+    secret = bridge.register_child(agent)
+    try:
+        assert bridge.acquire_listener() is True
+        assert bridge.bridge_path().name == f"bridge-{os.getpid()}.sock"
+        raw = _Raw(bridge, secret)
+        try:
+            assert raw.hello["type"] == "hello_ok"
+        finally:
+            raw.close()
+    finally:
+        _shutdown(bridge)
+        winner.close()
+
+
+def test_shutdown_never_unlinks_a_successor(bridge):
+    """Shutdown unlinks only the inode this process bound.
+
+    Regression: `_shutdown_runtime` closed the listener, then unlinked its path
+    by name. A closed socket reads as stale, so a new process could reclaim the
+    name in between and lose its fresh listener to our unlink — the shared-name
+    failure moved to restart.
+    """
+    bridge.register_child(_Agent("holder"))
+    assert bridge.acquire_listener() is True
+    path = bridge.bridge_path()
+    runtime = bridge._runtime
+    assert runtime is not None and runtime.inode is not None
+    runtime.sock.close()  # what shutdown does before it unlinks
+    os.unlink(path)  # a successor reclaims the dead name
+    successor = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    successor.bind(str(path))
+    successor.listen(1)
+    successor_inode = os.lstat(path).st_ino
+    try:
+        bridge.release_listener()
+        assert os.lstat(path).st_ino == successor_inode
+    finally:
+        _shutdown(bridge)
+        successor.close()
 
 
 def test_post_create_mode_mismatch_unlinks_owned_socket(bridge, monkeypatch):

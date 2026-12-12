@@ -10,6 +10,8 @@ substitute.
 from __future__ import annotations
 
 import atexit
+import contextlib
+import errno
 import hmac
 import json
 import logging
@@ -25,6 +27,11 @@ import time
 import weakref
 from pathlib import Path
 from typing import Any
+
+try:  # POSIX: serializes bind/claim/sweep against other Hermes processes
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    fcntl = None  # type: ignore[assignment]
 
 SOCKET_ENV = "HERMES_DELEGATED_MCP_SOCKET"
 BOOTSTRAP_ENV = "HERMES_DELEGATED_MCP_BOOTSTRAP"
@@ -43,6 +50,7 @@ _CANCEL_ATTR = "_delegated_mcp_cancel"
 logger = logging.getLogger(__name__)
 
 _SOCK_NAME = "bridge.sock"
+_LOCK_NAME = ".bridge.lock"
 _DUMMY_BOOTSTRAP = secrets.token_urlsafe(32)
 
 _state = threading.Lock()
@@ -63,9 +71,12 @@ _lease_calls: dict[str, list[dict]] = {}
 
 
 class _Runtime:
-    def __init__(self, sock: socket.socket, path: Path) -> None:
+    def __init__(self, sock: socket.socket, path: Path, inode: int | None = None) -> None:
         self.sock = sock
         self.path = path
+        # Inode this process bound. Shutdown unlinks only this one: a successor
+        # may already own the name (it reclaims a closed socket as stale).
+        self.inode = inode
         self.stop = threading.Event()
         self.thread = threading.Thread(
             target=_demux, args=(self,), name="delegated-mcp-bridge", daemon=True,
@@ -102,11 +113,23 @@ class _Worker:
         )
 
 
+_BOUND_NAME: str | None = None
+
+
 def bridge_path() -> Path:
-    """``<HERMES_HOME>/run/delegated-mcp/bridge.sock``. One socket per process."""
+    """``<HERMES_HOME>/run/delegated-mcp/<name>.sock`` for the socket this process bound.
+
+    The name is per process: ``bridge.sock`` when it is free or stale, otherwise
+    ``bridge-<pid>.sock`` (plus a random suffix if that is taken too). Several
+    Hermes processes share one HERMES_HOME — the long-lived server process,
+    standalone workers, one-shot runs — and a single fixed name let the newest
+    process unlink a live listener, orphaning it on an unlinked inode so every
+    child that connected afterwards got no session tools (``delegate_task``,
+    ``intercom``, ``session_role``).
+    """
     from hermes_constants import get_hermes_home
 
-    return Path(get_hermes_home()) / "run" / "delegated-mcp" / _SOCK_NAME
+    return Path(get_hermes_home()) / "run" / "delegated-mcp" / (_BOUND_NAME or _SOCK_NAME)
 
 
 def peer_credentials_supported() -> bool:
@@ -176,28 +199,55 @@ def _socket_mode_ok(st: os.stat_result) -> bool:
     return _socket_owned(st) and stat.S_IMODE(st.st_mode) == 0o600
 
 
-def _clear_stale_socket(dir_fd: int) -> bool:
-    """Unlink a stale socket only when ``lstat`` proves ``S_ISSOCK`` and our uid."""
+def _socket_is_live(dir_fd: int, name: str) -> bool:
+    """True when something is accepting on ``name``.
+
+    A refused connection proves the socket is stale. Any other failure counts as
+    live: an unknown state must never cost another process its listener, which is
+    exactly how a second Hermes process used to orphan a live one.
+    """
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        st = os.lstat(_SOCK_NAME, dir_fd=dir_fd)
+        probe.settimeout(0.2)
+        probe.connect(f"/proc/self/fd/{dir_fd}/{name}")
+        return True
+    except (ConnectionRefusedError, FileNotFoundError):
+        return False
+    except OSError:
+        return True
+    finally:
+        try:
+            probe.close()
+        except OSError:
+            pass
+
+
+def _clear_stale_socket(dir_fd: int, name: str = _SOCK_NAME) -> bool:
+    """Unlink a stale socket only when ``lstat`` proves ours and nothing is listening."""
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
     except FileNotFoundError:
         return True
     except OSError:
         return False
     if not _socket_owned(st):
         return False
+    if _socket_is_live(dir_fd, name):
+        return False
     try:
-        os.unlink(_SOCK_NAME, dir_fd=dir_fd)
+        os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return True  # a peer removed the name first: it is free either way
     except OSError:
         return False
     return True
 
 
-def _fchmod_socket(dir_fd: int, sock: socket.socket) -> None:
+def _fchmod_socket(dir_fd: int, sock: socket.socket, name: str) -> None:
     # Linux open() of a socket pathname returns ENXIO. fchmod the bound fd,
     # which is the same inode the directory-fd bind created.
     try:
-        fd = os.open(_SOCK_NAME, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
     except OSError:
         os.fchmod(sock.fileno(), 0o600)
         return
@@ -207,48 +257,159 @@ def _fchmod_socket(dir_fd: int, sock: socket.socket) -> None:
         os.close(fd)
 
 
-def _unlink_owned_name(dir_fd: int) -> None:
+def _unlink_owned_name(dir_fd: int, name: str) -> None:
     try:
-        st = os.lstat(_SOCK_NAME, dir_fd=dir_fd)
+        st = os.lstat(name, dir_fd=dir_fd)
     except OSError:
         return
     if _socket_owned(st):
         try:
-            os.unlink(_SOCK_NAME, dir_fd=dir_fd)
+            os.unlink(name, dir_fd=dir_fd)
         except OSError:
             pass
 
 
-def _create_socket(dir_fd: int, path: Path) -> _Runtime | None:
+def _create_socket(dir_fd: int, name: str, path: Path) -> tuple[_Runtime | None, str]:
+    """Bind and listen on ``name``. ``("busy")`` when the name is taken by a peer.
+
+    A name this call did not bind is never unlinked: the loser of a bind race
+    must not delete the winner's socket, which is the only thing that made the
+    old single-name design lose the listener outright.
+    """
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    ready = False
+    bound = False
+    handed_off = False
     try:
         previous = os.umask(0o177)
         try:
-            sock.bind(f"/proc/self/fd/{dir_fd}/{_SOCK_NAME}")
+            sock.bind(f"/proc/self/fd/{dir_fd}/{name}")
+            bound = True
+        except OSError as exc:
+            return None, "busy" if exc.errno == errno.EADDRINUSE else "error"
         finally:
             os.umask(previous)
-        _fchmod_socket(dir_fd, sock)
-        st = os.lstat(_SOCK_NAME, dir_fd=dir_fd)
+        _fchmod_socket(dir_fd, sock, name)
+        st = os.lstat(name, dir_fd=dir_fd)
         if not _socket_mode_ok(st):
-            _unlink_owned_name(dir_fd)
-            return None
+            _unlink_owned_name(dir_fd, name)  # ours: this call bound it
+            return None, "error"
         sock.listen(16)
         sock.setblocking(False)
-        ready = True
-        return _Runtime(sock, path)
+        handed_off = True
+        return _Runtime(sock, path, st.st_ino), "ok"
     except OSError:
-        _unlink_owned_name(dir_fd)
-        return None
+        if bound:
+            _unlink_owned_name(dir_fd, name)
+        return None, "error"
     finally:
-        if not ready:
+        if not handed_off:
             try:
                 sock.close()
             except OSError:
                 pass
 
 
+def _candidate_names() -> tuple[str, ...]:
+    """Socket names to try, most conventional first. Never the same name twice."""
+    names = [
+        _SOCK_NAME,
+        f"bridge-{os.getpid()}.sock",
+        f"bridge-{os.getpid()}-{secrets.token_hex(4)}.sock",
+    ]
+    return tuple(dict.fromkeys(names))
+
+
+def _claim_name(dir_fd: int, name: str, *, may_unlink: bool = True) -> str:
+    """``"ok"`` (bindable here), ``"busy"`` (a live peer serves it), or ``"refuse"``.
+
+    ``refuse`` means the entry at ``name`` is not a socket we own — a symlink, a
+    plain file, or another uid's socket. That fails the whole bind closed, the
+    same as before this change: a hostile entry at the canonical path is a
+    misconfiguration, not a second Hermes process. ``busy`` is the normal
+    multi-process case (a long-lived server, a standalone worker, a one-shot run all
+    share one HERMES_HOME) and falls back to a per-process name.
+
+    ``may_unlink`` is False when the bind lock could not be taken. Reclaiming a
+    name then would be a blind unlink with no serialization, so an existing
+    socket reads as busy and this process takes its own name instead.
+    """
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return "ok"
+    except OSError:
+        return "refuse"
+    if not _socket_owned(st):
+        return "refuse"
+    if _socket_is_live(dir_fd, name):
+        return "busy"
+    if not may_unlink:
+        return "busy"
+    return "ok" if _clear_stale_socket(dir_fd, name) else "refuse"
+
+
+def _sweep_dead_sockets(dir_fd: int, *, keep: str) -> None:
+    """Best-effort removal of our own bridge sockets with no listener behind them.
+
+    Runs under ``_bind_lock``, so a cooperating process cannot be sitting between
+    ``bind()`` and ``listen()`` while this looks: a refused connection here means
+    the owner is gone, not mid-bind.
+    """
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    for name in names:
+        if name == keep or not name.endswith(".sock"):
+            continue
+        if name != _SOCK_NAME and not name.startswith("bridge-"):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if not _socket_owned(st) or _socket_is_live(dir_fd, name):
+            continue
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _bind_lock(dir_fd: int):
+    """Serialize claim/unlink/bind/listen/sweep across Hermes processes.
+
+    Yields ``True`` when the lock is actually held. Without it, two processes can
+    interleave while the winner sits between ``bind()`` and ``listen()``: the
+    loser sees a refused connection, calls the socket stale and unlinks the
+    winner, and neither ends up serving.
+    """
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    locked = False
+    try:
+        fd = os.open(_LOCK_NAME, flags, 0o600, dir_fd=dir_fd)
+    except OSError:
+        fd = -1
+    if fd >= 0 and fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        except OSError:
+            locked = False
+    try:
+        yield locked
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _bind_listener() -> _Runtime | None:
+    global _BOUND_NAME
     path = bridge_path()
     if not _ensure_dir(path.parent.parent, require_mode=False):
         return None
@@ -275,26 +436,64 @@ def _bind_listener() -> _Runtime | None:
             or stat.S_IMODE(st.st_mode) != 0o700
         ):
             return None
-        if not _clear_stale_socket(dir_fd):
+        with _bind_lock(dir_fd) as locked:
+            for name in _candidate_names():
+                verdict = _claim_name(dir_fd, name, may_unlink=locked)
+                if verdict == "busy":
+                    continue  # another live process serves this name: take our own
+                if verdict != "ok":
+                    if name == _SOCK_NAME:
+                        return None  # hostile or unreadable entry on the canonical path
+                    continue
+                runtime, reason = _create_socket(dir_fd, name, path.parent / name)
+                if runtime is None:
+                    if name == _SOCK_NAME and reason != "busy":
+                        return None  # claimed it and still could not bind: fail closed
+                    continue
+                _BOUND_NAME = name
+                if locked:
+                    _sweep_dead_sockets(dir_fd, keep=name)
+                return runtime
             return None
-        return _create_socket(dir_fd, path)
     finally:
         os.close(dir_fd)
 
 
-def _unlink_ours(path: Path) -> None:
+def _unlink_if_own_inode(path: Path, inode: int | None) -> None:
+    """Unlink ``path`` only when it is still the socket inode this process bound.
+
+    Shutdown closes the listener before it unlinks, and a closed socket still
+    looks stale to a peer: the name can already belong to a successor. Removing
+    that successor's inode is the same orphaned-listener failure as the shared
+    name, just on restart instead of startup.
+    """
+    parent = path.parent
     try:
-        st = os.lstat(path)
+        dir_fd = os.open(
+            os.fspath(parent),
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0),
+        )
     except OSError:
         return
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
-        return
-    if st.st_uid != os.geteuid():
-        return
     try:
-        os.unlink(path)
-    except OSError:
-        pass
+        with _bind_lock(dir_fd) as locked:
+            if not locked:
+                return  # cannot serialize: never unlink on a guess
+            try:
+                st = os.lstat(path.name, dir_fd=dir_fd)
+            except OSError:
+                return
+            if not _socket_owned(st):
+                return
+            if inode is not None and st.st_ino != inode:
+                return  # a successor owns the name now: leave it alone
+            try:
+                os.unlink(path.name, dir_fd=dir_fd)
+            except OSError:
+                pass
+    finally:
+        os.close(dir_fd)
 
 
 def _stop_workers() -> None:
@@ -328,7 +527,7 @@ def _shutdown_runtime(runtime: _Runtime) -> None:
             conn.sock.close()
         except OSError:
             pass
-    _unlink_ours(runtime.path)
+    _unlink_if_own_inode(runtime.path, runtime.inode)
 
 
 def _atexit_release() -> None:
