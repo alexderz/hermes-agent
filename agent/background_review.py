@@ -801,7 +801,7 @@ def _action_lines(data: dict, detail: dict, verbose: bool) -> list[str]:
     label = t(f"display.review.label.{label_key}") if label_key else target
     if verbose:
         return [_verbose_skill_line(data, detail, message)] if is_skill else _verbose_memory_lines(label, detail)
-    hit = any(k in lower for k in ("added", "replaced", "removed", "applied")) or (target and "add" in lower)
+    hit = any(k in lower for k in ("added", "patched", "replaced", "removed", "applied")) or (target and "add" in lower)
     return [t("display.review.label_updated", label=label)] if hit else []
 
 

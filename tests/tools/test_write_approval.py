@@ -430,3 +430,191 @@ def test_staged_hint_keeps_command_for_chat_gateway_platform(hermes_home, monkey
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
     r = _stage_one_memory_write()
     assert "/memory pending" in r["message"], r["message"]
+
+
+# ---------------------------------------------------------------------------
+# Foreground patch pinning, timestamps, and stale-record auto-pruning
+# ---------------------------------------------------------------------------
+
+def test_foreground_patch_with_write_approval_on_stages_pinned_and_approves(hermes_home):
+    """When write_approval is on, foreground patch still stages with matched_entry pinned
+    and replays cleanly via /memory approve."""
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools.memory_tool import MemoryStore, load_on_disk_store, memory_tool
+
+    store = MemoryStore()
+    store.load_from_disk()
+    assert store.add("memory", "Deploy target: cluster-alpha")["success"]
+
+    _set_approval("memory", True)
+    r = json.loads(memory_tool(
+        action="patch", target="memory", old_text="cluster-alpha", content="cluster-beta", store=store,
+    ))
+    assert r["success"] is True and r["staged"] is True
+    rec = wa.get_pending(wa.MEMORY, r["pending_id"])
+    assert rec["payload"]["matched_entry"] == "Deploy target: cluster-alpha"
+    pending_out = handle_pending_subcommand(wa.MEMORY, ["pending"], memory_store=load_on_disk_store())
+    assert "patches entry: Deploy target: cluster-alpha" in pending_out, pending_out
+
+    out = handle_pending_subcommand(wa.MEMORY, ["approve", r["pending_id"]], memory_store=load_on_disk_store())
+    assert "Approved 1" in out, out
+    assert load_on_disk_store().memory_entries == ["Deploy target: cluster-beta"]
+
+
+def test_pending_list_shows_record_timestamps(hermes_home):
+    from datetime import datetime
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+
+    rec = wa.stage_write(
+        wa.MEMORY, {"action": "add", "target": "memory", "content": "fact"},
+        summary="add fact", origin="foreground",
+    )
+    expected = datetime.fromtimestamp(rec["created_at"]).strftime("%Y-%m-%d %H:%M")
+    out = handle_pending_subcommand(wa.MEMORY, ["pending"])
+    assert expected in out, out
+
+
+def test_pending_list_auto_prunes_stale_records_when_store_provided(hermes_home):
+    """When memory_store is passed (CLI / gateway), /memory pending drops permanently-dead
+    stale_entry records and keeps live ones (including chained batches and add-only writes)."""
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools.memory_tool import load_on_disk_store, memory_tool
+
+    store, stale_batch = _review_stages_remove("batch")
+    stale_single = wa.stage_write(
+        wa.MEMORY,
+        {"action": "remove", "target": "memory", "old_text": "Staging DB", "matched_entry": _REVIEWED},
+        summary="fg remove stale",
+        origin="foreground",
+    )["id"]
+    newer = "Staging DB: pg-staging-3 (migrated)"
+    assert json.loads(memory_tool(action="patch", old_text=_REVIEWED, content=newer, store=store))["success"]
+
+    live_add = wa.stage_write(
+        wa.MEMORY, {"action": "add", "target": "memory", "content": "keep me"},
+        summary="add keep me", origin="foreground",
+    )
+    chained = wa.stage_write(
+        wa.MEMORY,
+        {
+            "action": "batch",
+            "target": "memory",
+            "operations": [
+                {"action": "patch", "old_text": "make test", "content": "pytest", "matched_entry": _KEPT},
+                {
+                    "action": "patch",
+                    "old_text": "~/src/app",
+                    "content": "~/src/svc",
+                    "matched_entry": "Repo lives in ~/src/app; tests via pytest",
+                },
+            ],
+        },
+        summary="chained patch",
+        origin="foreground",
+    )
+
+    out = handle_pending_subcommand(wa.MEMORY, ["pending"], memory_store=load_on_disk_store())
+    assert "Pruned 2 stale memory write(s)" in out, out
+    assert live_add["id"] in out
+    assert chained["id"] in out
+    assert wa.get_pending(wa.MEMORY, stale_single) is None
+    assert wa.get_pending(wa.MEMORY, stale_batch) is None
+    assert wa.get_pending(wa.MEMORY, live_add["id"]) is not None
+    assert wa.get_pending(wa.MEMORY, chained["id"]) is not None
+
+
+def test_approve_all_prunes_stale_and_superseded_duplicates_without_error_wall(hermes_home):
+    """approve all drops permanently-stale records (including duplicates invalidated by an
+    earlier op in the same approve all) instead of leaving zombies stuck in pending/."""
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools.memory_tool import load_on_disk_store, memory_tool
+
+    store, stale_pid = _review_stages_remove("batch")
+    newer = "Staging DB: pg-staging-3 (migrated)"
+    assert json.loads(memory_tool(action="patch", old_text=_REVIEWED, content=newer, store=store))["success"]
+
+    # Two pending records targeting the SAME live entry (_KEPT): first applies, second becomes stale.
+    first_patch = wa.stage_write(
+        wa.MEMORY,
+        {"action": "patch", "target": "memory", "old_text": "make test", "content": "pytest", "matched_entry": _KEPT},
+        summary="patch kept 1",
+        origin="foreground",
+    )
+    dup_patch = wa.stage_write(
+        wa.MEMORY,
+        {"action": "patch", "target": "memory", "old_text": "make test", "content": "tox", "matched_entry": _KEPT},
+        summary="patch kept 2",
+        origin="foreground",
+    )
+    # Unpinned legacy destructive write is NOT stale_entry — it stays in Failed: for inspection.
+    unpinned = wa.stage_write(
+        wa.MEMORY,
+        {"action": "remove", "target": "memory", "old_text": "pg-staging-3"},
+        summary="legacy unpinned",
+        origin="foreground",
+    )
+
+    out = handle_pending_subcommand(wa.MEMORY, ["approve", "all"], memory_store=load_on_disk_store())
+    assert "Approved 1 memory write(s)." in out, out
+    assert "Pruned 2 stale memory write(s)" in out, out
+    assert "Failed:" in out and unpinned["id"] in out
+    assert wa.get_pending(wa.MEMORY, stale_pid) is None
+    assert wa.get_pending(wa.MEMORY, first_patch["id"]) is None
+    assert wa.get_pending(wa.MEMORY, dup_patch["id"]) is None
+    assert wa.get_pending(wa.MEMORY, unpinned["id"]) is not None
+    assert load_on_disk_store().memory_entries == [
+        "Repo lives in ~/src/app; tests via pytest",
+        newer,
+    ]
+
+
+def test_stale_check_handles_corrupt_payloads_and_lock_oserror(hermes_home, monkeypatch):
+    from contextlib import contextmanager
+    from tools.memory_tool import MemoryStore, apply_memory_pending, is_memory_pending_stale
+
+    store = MemoryStore()
+    store.load_from_disk()
+    assert store.add("memory", "live entry")["success"]
+
+    # Hybrid batch with a stale pinned op AND an unpinned destructive op stays legacy (not stale).
+    hybrid = {
+        "action": "batch",
+        "target": "memory",
+        "operations": [
+            {"action": "remove", "old_text": "gone", "matched_entry": "gone entry"},
+            {"action": "remove", "old_text": "live"},
+        ],
+    }
+    assert is_memory_pending_stale(hybrid, store) is False
+    assert "predates entry pinning" in apply_memory_pending(hybrid, store)["error"]
+
+    # Corrupt non-string fields and non-list operations must not raise.
+    assert is_memory_pending_stale({"action": "batch", "target": "memory", "operations": "corrupt"}, store) is False
+    assert is_memory_pending_stale(
+        {
+            "action": "batch",
+            "target": "memory",
+            "operations": [
+                {"action": "add", "content": 123},
+                {"action": "patch", "old_text": ["bad"], "content": 456, "matched_entry": "live entry"},
+            ],
+        },
+        store,
+    ) is False
+
+    # OSError while locking/reading disk fails safe (never classifies as stale).
+    @contextmanager
+    def _boom_lock(_path):
+        raise OSError("symlink loop")
+        yield
+
+    monkeypatch.setattr(MemoryStore, "_file_lock", staticmethod(_boom_lock))
+    assert store.current_entries_for("memory") is None
+    assert is_memory_pending_stale(
+        {"action": "remove", "target": "memory", "old_text": "gone", "matched_entry": "gone entry"},
+        store,
+    ) is False

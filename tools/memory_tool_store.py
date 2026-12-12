@@ -310,6 +310,21 @@ class MemoryStore:
     def _entries_for(self, target: str) -> list[str]:
         return self.user_entries if target == "user" else self.memory_entries
 
+    def current_entries_for(self, target: str) -> Optional[list[str]]:
+        """Fresh entries for *target* without mutating the frozen prompt snapshot.
+        Returns None if the on-disk file exists but cannot be read or locked (fail-safe)."""
+        path = self._path_for(target)
+        try:
+            if not path.exists():
+                return list(self._entries_for(target))
+            with self._file_lock(path):
+                raw, read_ok = self._read_raw_checked(path)
+                if not read_ok:
+                    return None
+                return list(dict.fromkeys(self._parse_entries(raw)))
+        except OSError:
+            return None
+
     def _set_entries(self, target: str, entries: list[str]):
         setattr(self, "user_entries" if target == "user" else "memory_entries", entries)
 

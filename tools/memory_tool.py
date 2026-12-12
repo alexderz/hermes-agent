@@ -72,7 +72,7 @@ def _pin_matched_entries(store: MemoryStore, payload: dict[str, Any]) -> Optiona
         if result.get("success"):
             payload["operations"] = [op if entry is None else {**op, "matched_entry": entry}
                                      for op, entry in zip(payload["operations"], result["matched_entries"])]
-    elif payload.get("action") in _BG_DELETE_ACTIONS:
+    elif payload.get("action") in _PIN_ACTIONS:
         result = store.resolve_entry(target, payload.get("old_text") or "", payload["action"])
         if result.get("success"):
             payload["matched_entry"] = result["matched_entry"]
@@ -96,8 +96,11 @@ def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[
         return tool_error(decision.message, success=False)
     if (unmatched := _pin_matched_entries(store, payload)) is not None:
         return unmatched
+    origin = wa.current_origin()
     FAILURE_CLASS.set("staged")
-    record = wa.stage_write(wa.MEMORY, payload, summary=f"{summary}: {detail[:120]}", origin=wa.current_origin())
+    record = wa.stage_write(wa.MEMORY, payload, summary=f"{summary}: {detail[:120]}", origin=origin)
+    if origin == "background_review":
+        _prune_background_pending(store, payload, keep_id=record["id"])
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"], "message": decision.message},
                       ensure_ascii=False)
 
@@ -164,26 +167,130 @@ def _validate_single_op(store, action, target, content, old_text) -> Optional[st
 
 # 'replace' is no longer offered to the model; it stays here so writes staged before its
 # removal still pin, display and replay.
-_BG_DELETE_ACTIONS = ("replace", "remove", "patch")
+# _PIN_ACTIONS: every entry-mutating action that must carry a pinned matched_entry when staged
+# (including 'patch' when write_approval is on or in a batch with 'remove').
+# _BG_DELETE_ACTIONS: full-entry delete/rewrite actions that unattended background review
+# must stage instead of applying directly ('add' and 'patch' apply directly when write_approval
+# is off).
+_PIN_ACTIONS = ("replace", "remove", "patch")
+_BG_DELETE_ACTIONS = ("replace", "remove")
 _REPLACE_REMOVED = ("'replace' is not available; use 'patch'. old_text is the exact span to change and "
                     "content is its new text; the rest of the entry is kept. To rewrite a whole entry, "
                     "set old_text to the whole entry. Nothing was written.")
 
 
+def _is_batch_payload(payload: dict[str, Any]) -> bool:
+    """True for canonical batch payloads and legacy staged payloads that carry
+    ``operations`` as a list without an explicit ``action: 'batch'``."""
+    return (
+        isinstance(payload.get("operations"), list)
+        and payload.get("action") in ("batch", "", None)
+    )
+
+
 def destructive_ops(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """The replace/remove ops of a staged memory payload, single-op or batch shape."""
-    ops = (payload.get("operations") or []) if payload.get("action") == "batch" else [payload]
-    return [op for op in ops if (op or {}).get("action") in _BG_DELETE_ACTIONS]
+    """The entry-mutating (replace/remove/patch) ops of a staged memory payload, single-op
+    or batch shape, that require a pinned ``matched_entry`` before replay."""
+    ops = (payload.get("operations") or []) if _is_batch_payload(payload) else [payload]
+    return [op for op in ops if isinstance(op, dict) and op.get("action") in _PIN_ACTIONS]
+
+
+def _pinned_targets(payload: dict[str, Any]) -> set[tuple[str, str]]:
+    """``{(target, matched_entry), ...}`` for every pinned destructive op in *payload*."""
+    target = payload.get("target")
+    if not isinstance(target, str):
+        return set()
+    return {
+        (target, op["matched_entry"])
+        for op in destructive_ops(payload)
+        if isinstance(op.get("matched_entry"), str) and op["matched_entry"]
+    }
+
+
+def is_memory_pending_stale(payload: dict[str, Any], store: Optional[MemoryStore]) -> bool:
+    """True iff *payload* has a pinned destructive op whose ``matched_entry`` is no
+    longer present in *store* (so replay will permanently fail with ``stale_entry``)."""
+    if not isinstance(payload, dict) or store is None:
+        return False
+    target = payload.get("target")
+    if target not in {"memory", "user"}:
+        return False
+    # Unpinned destructive writes are refused as legacy before replay, never as stale_entry.
+    if any(not op.get("matched_entry") for op in destructive_ops(payload)):
+        return False
+    getter = getattr(store, "current_entries_for", None)
+    if callable(getter):
+        entries = getter(target)
+    elif hasattr(store, "_entries_for"):
+        entries = list(store._entries_for(target))
+    else:
+        return False
+    if entries is None:
+        return False
+    if _is_batch_payload(payload):
+        working = list(entries)
+        for op in payload.get("operations") or []:
+            if not isinstance(op, dict):
+                continue
+            act = str(op.get("action") or "")
+            raw_content = op.get("content") if op.get("content") is not None else op.get("new_text")
+            raw_old = op.get("old_text")
+            content = raw_content if isinstance(raw_content, str) else ""
+            old_text = raw_old if isinstance(raw_old, str) else ""
+            if act != "patch":
+                content, old_text = content.strip(), old_text.strip()
+            if act == "add":
+                if content and content not in working:
+                    working.append(content)
+                continue
+            if act not in _PIN_ACTIONS:
+                continue
+            matched_entry = op.get("matched_entry")
+            if not isinstance(matched_entry, str) or not matched_entry:
+                return False
+            if matched_entry not in working:
+                return True
+            err, _prev, _fc, _after = MemoryStore._apply_batch_op(
+                working, act, content, old_text, "op", matched_entry)
+            if err is not None:
+                return False
+        return False
+    if payload.get("action") in _PIN_ACTIONS:
+        matched_entry = payload.get("matched_entry")
+        return isinstance(matched_entry, str) and bool(matched_entry) and matched_entry not in entries
+    return False
+
+
+def _prune_background_pending(store: MemoryStore, payload: dict[str, Any], *, keep_id: str) -> None:
+    """Best-effort cleanup after staging a ``background_review`` proposal: drop older
+    ``background_review`` records that are already stale or target the same pinned entry
+    so repeated unattended reviews supersede instead of stacking dead copies."""
+    try:
+        from approval import write_approval as wa
+
+        new_pins = _pinned_targets(payload)
+        for rec in wa.list_pending(wa.MEMORY):
+            if rec.get("id") == keep_id or rec.get("origin") != "background_review":
+                continue
+            old_payload = rec.get("payload")
+            if not isinstance(old_payload, dict):
+                continue
+            if is_memory_pending_stale(old_payload, store) or (
+                new_pins and bool(new_pins & _pinned_targets(old_payload))
+            ):
+                wa.discard_pending(wa.MEMORY, rec["id"])
+    except Exception:
+        logger.debug("Best-effort background pending cleanup failed", exc_info=True)
 
 
 def _background_delete_gate(store, action, operations, target="memory", content=None,
                             old_text=None) -> Optional[str]:
     """Fail-closed operation gate for unattended background-review forks (#105921): ``add``
-    stays available (it is all any review prompt asks for), while ``patch``/``remove`` —
-    single or inside a batch — are never applied unattended. The op is staged in the pending
-    store instead of merely denied: the fork's own review summary is never published back, so
-    a plain denial would drop the consolidation request with no surfacing path at all. A
-    staging failure fails closed to a plain denial."""
+    and ``patch`` stay available unattended, while full-entry ``remove`` (and legacy
+    ``replace``) — single or inside a batch — are never applied unattended. The op is
+    staged in the pending store instead of merely denied: the fork's own review summary
+    is never published back, so a plain denial would drop the consolidation request with
+    no surfacing path at all. A staging failure fails closed to a plain denial."""
     from tools.skill_provenance import is_unattended_review
 
     if not is_unattended_review():
@@ -191,7 +298,7 @@ def _background_delete_gate(store, action, operations, target="memory", content=
     payload = ({"action": "batch", "target": target, "operations": operations}
                if operations is not None else
                {"action": action, "target": target, "content": content, "old_text": old_text})
-    if not destructive_ops(payload):
+    if not any(op.get("action") in _BG_DELETE_ACTIONS for op in destructive_ops(payload)):
         return None
     detail = ("; ".join(_batch_op_line(op) for op in operations) if operations is not None
               else _batch_op_line({"action": action, "content": content, "old_text": old_text}))
@@ -199,12 +306,15 @@ def _background_delete_gate(store, action, operations, target="memory", content=
         if (unmatched := _pin_matched_entries(store, payload)) is not None:
             return unmatched
         from approval import write_approval as wa
+        origin = wa.current_origin()
         FAILURE_CLASS.set("staged")
         record = wa.stage_write(
             wa.MEMORY, payload,
             summary=(f"background review consolidation ({'batch' if operations is not None else action} "
                      f"on {target}): {detail}")[:200],
-            origin=wa.current_origin())
+            origin=origin)
+        if origin == "background_review":
+            _prune_background_pending(store, payload, keep_id=record["id"])
         return json.dumps({
             "success": True, "staged": True, "proposal_staged": True, "pending_id": record["id"],
             "message": ("Background review may not delete memory entries unattended. The proposed "
@@ -215,8 +325,8 @@ def _background_delete_gate(store, action, operations, target="memory", content=
         logger.warning("Failed to stage background-review consolidation; denying", exc_info=True)
         FAILURE_CLASS.set("gate_refused")
         return tool_error(
-            "Background review may not delete memory entries ('patch'/'remove', including in a "
-            "batch); 'add' is still available.", success=False)
+            "Background review may not delete memory entries ('remove', including in a "
+            "batch); 'add' and 'patch' are still available.", success=False)
 
 
 def memory_tool(action: str | None = None, target: str = "memory", content: str | None = None, old_text: str | None = None,
@@ -365,7 +475,7 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
     if any(not op.get("matched_entry") for op in destructive_ops(payload)):
         return {"success": False, "error": "This destructive pending write predates entry pinning and cannot be "
                                            "verified; nothing was applied. Reject it and recreate the change."}
-    if action == "batch":
+    if _is_batch_payload(payload):
         return store.apply_batch(str(target or ""), payload.get("operations") or [])
     if action not in _STORE_ACTIONS:
         return {"success": False, "error": f"Unknown staged action '{action}'."}

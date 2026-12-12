@@ -990,34 +990,122 @@ class TestBackgroundReviewDeleteGate:
         assert record["payload"]["action"] == "remove"
         assert record["origin"] == "background_review"
 
-    def test_patch_staged_in_background_review(self, store, tmp_path, monkeypatch):
+    def test_patch_allowed_in_background_review(self, store, tmp_path, monkeypatch):
+        """Unattended background review may patch spans directly when write_approval is off."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        store.add("memory", "entry the fork must not rewrite")
+        store.add("memory", "entry the fork can refine")
         token = set_current_write_origin("background_review")
         try:
-            result = json.loads(memory_tool(
-                action="patch", old_text="entry the fork", content="rewritten by fork", store=store))
+            single = json.loads(memory_tool(
+                action="patch", old_text="can refine", content="refined cleanly", store=store))
+            batch = json.loads(memory_tool(
+                operations=[
+                    {"action": "patch", "old_text": "refined cleanly", "content": "refined twice"},
+                    {"action": "add", "content": "second fact from review"},
+                ],
+                store=store,
+            ))
         finally:
             reset_current_write_origin(token)
-        assert result["staged"] is True
-        assert result["proposal_staged"] is True
-        # Fail-closed: the original entry is untouched.
-        assert "entry the fork must not rewrite" in store._entries_for("memory")
+        assert single["success"] is True and single.get("staged") is None
+        assert batch["success"] is True and batch.get("staged") is None
+        assert store._entries_for("memory") == [
+            "entry the fork refined twice",
+            "second fact from review",
+        ]
+        from approval.write_approval import MEMORY, pending_count
+        assert pending_count(MEMORY) == 0
 
-    def test_batch_containing_remove_staged_whole_batch(self, store, tmp_path, monkeypatch):
+    def test_batch_containing_remove_stages_whole_batch_with_all_pins(self, store, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         store.add("memory", "rule one")
+        store.add("memory", "rule two: v1")
         token = set_current_write_origin("background_review")
         try:
             result = json.loads(memory_tool(operations=[
                 {"action": "remove", "old_text": "rule one"},
+                {"action": "patch", "old_text": "v1", "content": "v2"},
                 {"action": "add", "content": "fork consolidation"},
             ], store=store))
         finally:
             reset_current_write_origin(token)
         assert result["staged"] is True
-        # Atomic: the batch is only a proposal — its add must not land either.
-        assert "fork consolidation" not in store._entries_for("memory")
+        # Atomic: the batch is only a proposal — neither patch nor add may land yet.
+        assert store._entries_for("memory") == ["rule one", "rule two: v1"]
+        from approval.write_approval import MEMORY, get_pending
+        rec = get_pending(MEMORY, result["pending_id"])
+        ops = rec["payload"]["operations"]
+        assert ops[0]["matched_entry"] == "rule one"
+        assert ops[1]["matched_entry"] == "rule two: v1"
+
+    def test_background_review_supersedes_duplicate_and_prunes_stale_proposals(self, store, tmp_path, monkeypatch):
+        from approval.write_approval import MEMORY, list_pending, stage_write
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        store.add("memory", "entry A")
+        store.add("memory", "entry B")
+        store.add("memory", "entry C")
+        # Foreground pending write targeting entry A must NOT be touched by background cleanup.
+        fg = stage_write(
+            MEMORY,
+            {"action": "remove", "target": "memory", "old_text": "entry A", "matched_entry": "entry A"},
+            summary="fg remove A",
+            origin="foreground",
+        )
+        # Pre-existing stale background proposal (entry Z no longer exists).
+        stale_bg = stage_write(
+            MEMORY,
+            {"action": "remove", "target": "memory", "old_text": "entry Z", "matched_entry": "entry Z"},
+            summary="stale bg Z",
+            origin="background_review",
+        )
+        token = set_current_write_origin("background_review")
+        try:
+            first_a = json.loads(memory_tool(action="remove", old_text="entry A", store=store))
+            first_b = json.loads(memory_tool(action="remove", old_text="entry B", store=store))
+            second_a = json.loads(memory_tool(
+                operations=[
+                    {"action": "remove", "old_text": "entry A"},
+                    {"action": "add", "content": "merged A"},
+                ],
+                store=store,
+            ))
+        finally:
+            reset_current_write_origin(token)
+
+        ids = {r["id"] for r in list_pending(MEMORY)}
+        assert fg["id"] in ids
+        assert stale_bg["id"] not in ids
+        assert first_a["pending_id"] not in ids  # superseded by second_a
+        assert first_b["pending_id"] in ids  # unrelated target kept
+        assert second_a["pending_id"] in ids
+
+    def test_apply_memory_pending_handles_legacy_missing_action_batches(self, store):
+        from tools.memory_tool import apply_memory_pending, destructive_ops
+
+        store.add("memory", "existing note")
+        # Legacy delegated-MCP add-only batch missing top-level action replays safely.
+        ok = apply_memory_pending(
+            {"target": "memory", "operations": [{"action": "add", "content": "legacy fact"}]},
+            store,
+        )
+        assert ok["success"] is True, ok
+        assert "legacy fact" in store._entries_for("memory")
+
+        # Legacy missing-action batch with an unpinned patch/remove is still refused safely.
+        legacy_destructive = {
+            "target": "memory",
+            "operations": [{"action": "patch", "old_text": "existing", "content": "changed"}],
+        }
+        assert len(destructive_ops(legacy_destructive)) == 1
+        refused = apply_memory_pending(legacy_destructive, store)
+        assert refused["success"] is False
+        assert "predates entry pinning" in refused["error"]
+
+        # Malformed payload with non-list operations fails clearly without crashing.
+        malformed = apply_memory_pending({"target": "memory", "operations": "not-a-list"}, store)
+        assert malformed["success"] is False
+        assert "Unknown staged action" in malformed["error"]
 
     def test_add_still_allowed_in_background_review(self, store):
         token = set_current_write_origin("background_review")
@@ -1036,17 +1124,21 @@ class TestBackgroundReviewDeleteGate:
 
     def test_attended_review_keeps_full_operation_set(self, store):
         # A user-requested /refine fork keeps the background_review origin (skill guards still
-        # apply) but is attended, so patch/remove keep working on that supervised surface.
+        # apply) but is attended, so both patch and remove apply directly instead of staging.
         from tools.skill_provenance import reset_review_attended, set_review_attended
         store.add("memory", "entry an explicit refine may rewrite")
+        store.add("memory", "entry an explicit refine may remove")
         token = set_current_write_origin("background_review")
         att = set_review_attended(True)
         try:
-            result = json.loads(memory_tool(
+            patched = json.loads(memory_tool(
                 action="patch", old_text="entry an explicit refine may rewrite", content="rewritten by refine",
                 store=store))
+            removed = json.loads(memory_tool(
+                action="remove", old_text="may remove", store=store))
         finally:
             reset_review_attended(att)
             reset_current_write_origin(token)
-        assert result["success"] is True
-        assert "rewritten by refine" in store._entries_for("memory")
+        assert patched["success"] is True and patched.get("staged") is None
+        assert removed["success"] is True and removed.get("staged") is None
+        assert store._entries_for("memory") == ["rewritten by refine"]

@@ -315,15 +315,10 @@ def test_intercom_ask_returns_public_error_when_send_fails(monkeypatch):
     assert "delivery down" not in json.dumps(body)
 
 
-def test_memory_returns_stage_write_receipt(monkeypatch):
-    def _stage(subsystem, payload, *, summary, origin):
-        return {"id": "staged-1", "subsystem": subsystem, "payload": payload, "summary": summary, "origin": origin}
+def test_memory_writes_directly_when_write_approval_is_off(tmp_path):
+    from approval import write_approval as wa
+    from tools.memory_tool import load_on_disk_store
 
-    def _memory_tool(**kwargs):
-        raise AssertionError("memory writes must not apply or poll")
-
-    monkeypatch.setattr(tools, "_stage_memory", _stage)
-    monkeypatch.setattr("tools.memory_tool.memory_tool", _memory_tool)
     _agent, lease = _lease()
     body = _body(invoke_session_tool(
         "memory",
@@ -331,16 +326,156 @@ def test_memory_returns_stage_write_receipt(monkeypatch):
             "target": "user",
             "operations": [{"action": "add", "content": "likes tea"}],
             "session_id": "spoof",
-            "action": "add",
-            "content": "likes tea",
         },
         lease,
     ))
-    assert body["id"] == "staged-1"
-    assert body["subsystem"] == "memory"
-    assert body["payload"]["target"] == "user"
-    assert body["payload"]["operations"][0]["action"] == "add"
-    assert "session_id" not in body["payload"]
+    assert body["success"] is True, body
+    assert body.get("staged") is None
+    assert wa.pending_count(wa.MEMORY) == 0
+    assert load_on_disk_store().user_entries == ["likes tea"]
+
+    patched = _body(invoke_session_tool(
+        "memory",
+        {
+            "target": "user",
+            "operations": [{"action": "patch", "old_text": "tea", "content": "oolong tea"}],
+        },
+        lease,
+    ))
+    assert patched["success"] is True, patched
+    assert load_on_disk_store().user_entries == ["likes oolong tea"]
+
+
+def test_memory_stages_pinned_batch_when_write_approval_on_without_polling():
+    import hermes_cli.config as cfg
+    from approval import write_approval as wa
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools.memory_tool import load_on_disk_store
+    from tools.terminal_tool import set_approval_callback
+
+    store = load_on_disk_store()
+    assert store.add("memory", "Build system: uses make test")["success"]
+
+    config = cfg.load_config()
+    config.setdefault("memory", {})["write_approval"] = True
+    cfg.save_config(config)
+
+    prompted = []
+
+    def _never_prompt(*args, **kwargs):
+        prompted.append((args, kwargs))
+        raise AssertionError("delegated MCP memory must never poll inline approval")
+
+    set_approval_callback(_never_prompt)
+    try:
+        _agent, lease = _lease()
+        body = _body(invoke_session_tool(
+            "memory",
+            {
+                "target": "memory",
+                "operations": [
+                    {"action": "patch", "old_text": "make test", "content": "pytest"},
+                    {"action": "add", "content": "Prefers concise replies"},
+                ],
+                "session_id": "spoof",
+            },
+            lease,
+        ))
+    finally:
+        set_approval_callback(None)
+
+    assert prompted == []
+    assert body["success"] is True, body
+    assert body["staged"] is True
+    pid = body["pending_id"]
+    rec = wa.get_pending(wa.MEMORY, pid)
+    assert rec is not None
+    assert rec["payload"]["action"] == "batch"
+    assert rec["payload"]["target"] == "memory"
+    assert rec["payload"]["operations"][0]["matched_entry"] == "Build system: uses make test"
+    assert "session_id" not in rec["payload"]
+
+    out = handle_pending_subcommand(wa.MEMORY, ["approve", pid], memory_store=load_on_disk_store())
+    assert "Approved 1" in out, out
+    assert wa.pending_count(wa.MEMORY) == 0
+    assert load_on_disk_store().memory_entries == [
+        "Build system: uses pytest",
+        "Prefers concise replies",
+    ]
+
+
+def test_memory_rejects_invalid_args_before_staging():
+    import hermes_cli.config as cfg
+    from approval import write_approval as wa
+
+    config = cfg.load_config()
+    config.setdefault("memory", {})["write_approval"] = True
+    cfg.save_config(config)
+
+    _agent, lease = _lease()
+    missing_target = _body(invoke_session_tool(
+        "memory",
+        {"operations": [{"action": "add", "content": "orphan"}]},
+        lease,
+    ))
+    assert missing_target["success"] is False
+    assert wa.pending_count(wa.MEMORY) == 0
+
+    unmatched = _body(invoke_session_tool(
+        "memory",
+        {"target": "memory", "operations": [{"action": "patch", "old_text": "nope", "content": "x"}]},
+        lease,
+    ))
+    assert unmatched["success"] is False
+    assert wa.pending_count(wa.MEMORY) == 0
+
+
+def test_memory_forbids_subagent_and_disabled_memory_toolset():
+    from tools.memory_tool import load_on_disk_store
+
+    sub_agent = _Agent("sess-sub")
+    sub_agent._delegate_depth = 1
+    _a, sub_lease = _lease(sub_agent)
+    assert sub_lease.caller_kind == "subagent"
+    sub_res = _body(invoke_session_tool(
+        "memory",
+        {"target": "memory", "operations": [{"action": "add", "content": "subagent leak"}]},
+        sub_lease,
+    ))
+    assert sub_res == {"error": "caller_forbidden", "tool": "memory"}
+
+    disabled_agent = _Agent("sess-disabled")
+    disabled_agent.enabled_toolsets = ["hermes-cli"]
+    disabled_agent.disabled_toolsets = ["memory"]
+    _a, disabled_lease = _lease(disabled_agent)
+    disabled_res = _body(invoke_session_tool(
+        "memory",
+        {"target": "memory", "operations": [{"action": "add", "content": "disabled leak"}]},
+        disabled_lease,
+    ))
+    assert disabled_res == {"error": "caller_forbidden", "tool": "memory"}
+
+    narrow_agent = _Agent("sess-narrow")
+    narrow_agent.enabled_toolsets = ["web"]
+    _a, narrow_lease = _lease(narrow_agent)
+    narrow_res = _body(invoke_session_tool(
+        "memory",
+        {"target": "memory", "operations": [{"action": "add", "content": "narrow leak"}]},
+        narrow_lease,
+    ))
+    assert narrow_res == {"error": "caller_forbidden", "tool": "memory"}
+    assert load_on_disk_store().memory_entries == []
+
+    allowed_agent = _Agent("sess-ok")
+    allowed_agent.enabled_toolsets = ["hermes-cli"]
+    _a, allowed_lease = _lease(allowed_agent)
+    ok_res = _body(invoke_session_tool(
+        "memory",
+        {"target": "memory", "operations": [{"action": "add", "content": "operator fact"}]},
+        allowed_lease,
+    ))
+    assert ok_res["success"] is True, ok_res
+    assert load_on_disk_store().memory_entries == ["operator fact"]
 
 
 def test_session_context_identity_redaction_and_failure(monkeypatch):

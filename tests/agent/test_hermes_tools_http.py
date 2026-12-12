@@ -2342,6 +2342,9 @@ class TestDmt4HttpSessionLease:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import agent.delegated_mcp_scope as scope
+        import hermes_cli.config as cfg
+        from approval import write_approval as wa
+        from tools.memory_tool import load_on_disk_store
 
         _patch_live(monkeypatch, _local_host_config())
         store_path = tmp_path / "tokens.json"
@@ -2349,22 +2352,9 @@ class TestDmt4HttpSessionLease:
         app = _app(store_path, broker=scope)
         agent = _agent("sess-memory")
         lease = _issue(agent, "local")
-        seen: list[tuple[Any, ...]] = []
-        receipt = {"id": "staged-1", "subsystem": "memory", "summary": "memory write"}
-
-        def _stage(
-            subsystem: str,
-            payload: dict[str, Any],
-            *,
-            summary: str,
-            origin: str,
-        ) -> dict[str, Any]:
-            seen.append((subsystem, payload, summary, origin))
-            return receipt
-
-        monkeypatch.setattr("approval.write_approval.stage_write", _stage)
         async with _open_asgi_client(app) as client:
-            response = await client.post(
+            # Default write_approval=false writes directly via memory_tool().
+            direct = await client.post(
                 "/mcp",
                 headers=_lease_headers(created["token"], lease.token),
                 json=_rpc(
@@ -2373,15 +2363,47 @@ class TestDmt4HttpSessionLease:
                         "name": "memory",
                         "arguments": {
                             "target": "memory",
-                            "action": "add",
-                            "content": "note",
+                            "operations": [{"action": "add", "content": "note"}],
                         },
                     },
                 ),
             )
-        assert _result(response)["isError"] is False
-        assert json.loads(_tool_text(response)) == receipt
-        assert len(seen) == 1
+            assert _result(direct)["isError"] is False
+            direct_body = json.loads(_tool_text(direct))
+            assert direct_body["success"] is True
+            assert direct_body.get("staged") is None
+            assert load_on_disk_store().memory_entries == ["note"]
+            assert wa.pending_count(wa.MEMORY) == 0
+
+            # With write_approval=true, stages a canonical pinned batch without polling.
+            config = cfg.load_config()
+            config.setdefault("memory", {})["write_approval"] = True
+            cfg.save_config(config)
+
+            staged = await client.post(
+                "/mcp",
+                headers=_lease_headers(created["token"], lease.token),
+                json=_rpc(
+                    "tools/call",
+                    {
+                        "name": "memory",
+                        "arguments": {
+                            "target": "memory",
+                            "operations": [
+                                {"action": "patch", "old_text": "note", "content": "updated note"},
+                            ],
+                        },
+                    },
+                ),
+            )
+            assert _result(staged)["isError"] is False
+            staged_body = json.loads(_tool_text(staged))
+            assert staged_body["success"] is True
+            assert staged_body["staged"] is True
+            rec = wa.get_pending(wa.MEMORY, staged_body["pending_id"])
+            assert rec is not None
+            assert rec["payload"]["action"] == "batch"
+            assert rec["payload"]["operations"][0]["matched_entry"] == "note"
 
     @pytest.mark.asyncio
     async def test_intercom_ask_clamps_99999(

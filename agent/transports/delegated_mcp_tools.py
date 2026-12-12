@@ -470,24 +470,42 @@ def _intercom(lease: Any, args: dict[str, Any]) -> str:
     return _run(lease, _body)
 
 
-def _stage_memory(subsystem: str, payload: dict[str, Any], *, summary: str, origin: str) -> dict[str, Any]:
-    from approval.write_approval import stage_write
+def _memory_forbidden(lease: Any) -> str | None:
+    if lease.caller_kind == "subagent":
+        return tool_error("memory", "caller_forbidden")
+    agent = lease.agent_ref()
+    if agent is None:
+        return None
+    enabled_toolsets, disabled_toolsets = _agent_toolsets(agent)
+    if enabled_toolsets is not None or disabled_toolsets:
+        from tools.toolsets import _select_tool_names
 
-    return stage_write(subsystem, payload, summary=summary, origin=origin)
+        if "memory" not in _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode=True):
+            return tool_error("memory", "caller_forbidden")
+    return None
+
+
+def _memory_tool(**kwargs: Any) -> str:
+    from approval.write_approval import suppress_inline_prompt
+    from tools.memory_tool import load_on_disk_store, memory_tool
+
+    with suppress_inline_prompt():
+        return memory_tool(store=load_on_disk_store(), **kwargs)
 
 
 def _memory(lease: Any, args: dict[str, Any]) -> str:
-    from approval.write_approval import MEMORY
-
-    payload = {
-        key: args[key]
-        for key in ("target", "operations", "action", "content", "old_text", "new_text")
-        if key in args
-    }
+    if (refused := _memory_forbidden(lease)) is not None:
+        return refused
 
     def _body() -> str:
-        receipt = _stage_memory(MEMORY, payload, summary="memory write", origin="foreground")
-        return json.dumps(receipt, ensure_ascii=False)
+        return _memory_tool(
+            action=args.get("action", ""),
+            target=args.get("target"),
+            content=args.get("content"),
+            old_text=args.get("old_text"),
+            new_text=args.get("new_text"),
+            operations=args.get("operations"),
+        )
 
     return _run(lease, _body)
 

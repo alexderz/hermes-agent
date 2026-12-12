@@ -14,6 +14,7 @@ the write under
 
 from __future__ import annotations
 
+import contextvars
 import difflib
 import json
 import logging
@@ -21,7 +22,7 @@ import os
 import re
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -219,6 +220,21 @@ def evaluate_gate(subsystem: str, *, inline_summary: str = "", inline_detail: st
     return GateDecision(blocked=True, message="Memory write denied by user. The change was not saved.")
 
 
+_SUPPRESS_INLINE_PROMPT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "write_approval_suppress_inline_prompt", default=False,
+)
+
+
+@contextmanager
+def suppress_inline_prompt():
+    """Force write_approval to stage instead of blocking on an inline CLI prompt."""
+    token = _SUPPRESS_INLINE_PROMPT.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_INLINE_PROMPT.reset(token)
+
+
 def _prompt_inline_memory_approval(summary: str, detail: str) -> Optional[bool]:
     """Prompt inline for a memory write: True approved, False denied, None → stage. Uses the per-thread
     CLI approval callback (``tools.terminal_tool.set_approval_callback``) directly, not
@@ -229,6 +245,8 @@ def _prompt_inline_memory_approval(summary: str, detail: str) -> Optional[bool]:
     ``hermes chat -q`` (and so every kanban worker), cron and unattended platforms can register a callback too,
     but nobody answers it: stage at once instead of waiting the approval timeout. See #15216.
     """
+    if _SUPPRESS_INLINE_PROMPT.get():
+        return None
     from approval.context import _no_user_can_answer
     if _no_user_can_answer():
         return None
