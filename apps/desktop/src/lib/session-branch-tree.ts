@@ -13,6 +13,11 @@ export interface FlattenSessionsOptions {
    * their parent; sibling branches stay ordered by their own recency.
    */
   preserveOrder?: boolean
+  /**
+   * Optional per-root priority (higher sorts first) applied ahead of recency
+   * within a project list. Ties fall back to the existing order.
+   */
+  priority?: (session: SessionInfo) => number
 }
 
 const recency = (session: SessionInfo): number => session.last_active || session.started_at || 0
@@ -249,11 +254,35 @@ export function flattenSessionsWithBranches(
 
   const roots = sessions.filter(session => !nestedIds.has(session.id)).map((session, index) => ({ index, session }))
 
-  if (!options.preserveOrder) {
-    roots.sort((a, b) => groupRecency(b.session) - groupRecency(a.session) || a.index - b.index)
-  }
+  if (options.priority) {
+    const priorityOf = (session: SessionInfo): number => {
+      try {
+        const score = options.priority!(session)
 
-  roots.forEach(({ session }) => emit(session))
+        return typeof score === 'number' && Number.isFinite(score) ? score : 0
+      } catch {
+        return 0
+      }
+    }
+
+    const scored = roots.map(entry => ({ ...entry, score: priorityOf(entry.session) }))
+
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        (options.preserveOrder
+          ? a.index - b.index
+          : groupRecency(b.session) - groupRecency(a.session) || a.index - b.index)
+    )
+
+    scored.forEach(({ session }) => emit(session))
+  } else {
+    if (!options.preserveOrder) {
+      roots.sort((a, b) => groupRecency(b.session) - groupRecency(a.session) || a.index - b.index)
+    }
+
+    roots.forEach(({ session }) => emit(session))
+  }
 
   for (const session of sessions) {
     if (!seen.has(session.id)) {

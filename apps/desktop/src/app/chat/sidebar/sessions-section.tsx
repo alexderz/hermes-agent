@@ -10,6 +10,7 @@ import { SidebarGroup, SidebarGroupContent } from '@/components/ui/sidebar'
 import type { HermesGitWorktree } from '@/global'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { partitionPrioritizedEntries, type ProjectSessionPriority } from '@/lib/project-session-order'
 import { flattenSessionsWithBranches } from '@/lib/session-branch-tree'
 import {
   groupEntriesByRecency,
@@ -147,6 +148,8 @@ interface SidebarSessionsSectionProps {
   projectOverview?: SidebarProjectTree[]
   // Per-project preview rows (from the backend tree), keyed by project id.
   projectOverviewPreviews?: Record<string, SessionInfo[]>
+  // Optional project-session promoter (e.g. project owners first) applied inside real projects only.
+  projectSessionPriority?: ProjectSessionPriority
   // The exclusion the previews were built with (pins, filter misses, removed
   // ids) plus how many of each project's `sessionCount` it hides — applied
   // again when a row hydrates its full lanes on "Show all".
@@ -232,6 +235,7 @@ export function SidebarSessionsSection({
   projectOverview,
   projectOverviewPreviews,
   projectOverviewHidden,
+  projectSessionPriority,
   projectsLoading = false,
   onEnterProject,
   projectContent,
@@ -399,20 +403,29 @@ export function SidebarSessionsSection({
     [renderRow]
   )
 
+  const renderProjectRows = useCallback(
+    (items: SessionInfo[], priority?: ProjectSessionPriority) =>
+      flattenSessionsWithBranches(items, {
+        preserveOrder: Boolean(manualOrderIds?.length),
+        ...(priority ? { priority } : {})
+      }).map(({ branchStem, session }) => renderRow(session, false, branchStem)),
+    [manualOrderIds, renderRow]
+  )
+
   // Limit complete groups, not sessions, so a burst and its branches stay
   // together. Compute boundaries from the whole pool, just like Updated.
   const renderPreviewRows = useCallback(
-    (items: SessionInfo[], projectId: string) => {
-      const rows = groupEntriesByRecency(
-        flattenSessionsWithBranches(items),
-        undefined,
-        undefined,
-        showAllSessions ? Infinity : 2
-      ).map(row => (row.kind === 'divider' ? { ...row, key: `project:${projectId}:${row.key}` } : row))
+    (items: SessionInfo[], projectId: string, priority?: ProjectSessionPriority) => {
+      const entries = flattenSessionsWithBranches(items, priority ? { priority } : undefined)
+      const { promoted, regular } = partitionPrioritizedEntries(entries, priority)
+      const regularRows = groupEntriesByRecency(regular, undefined, undefined, showAllSessions ? Infinity : 2).map(
+        row => (row.kind === 'divider' ? { ...row, key: `project:${projectId}:${row.key}` } : row)
+      )
 
-      const ordered = manualOrderIds?.length ? orderRowsWithinGroups(rows, manualOrderIds) : rows
+      const orderedRegular = manualOrderIds?.length ? orderRowsWithinGroups(regularRows, manualOrderIds) : regularRows
+      const rows = promoted.length ? [...toSessionRows(promoted), ...orderedRegular] : orderedRegular
 
-      return hideCollapsedGroupRows(ordered, isListGroupOpen).map(row => renderListRow(row, false))
+      return hideCollapsedGroupRows(rows, isListGroupOpen).map(row => renderListRow(row, false))
     },
     [isListGroupOpen, manualOrderIds, renderListRow, showAllSessions]
   )
@@ -421,14 +434,19 @@ export function SidebarSessionsSection({
   // entered-project lanes so a lane spanning multiple days reads
   // chronologically, matching the flat recents list.
   const renderRowsDated = useCallback(
-    (items: SessionInfo[]) => {
-      const entries = flattenSessionsWithBranches(items)
-
-      const rows = grouping === 'date' ? groupEntriesByRecency(entries) : toSessionRows(entries)
+    (items: SessionInfo[], priority?: ProjectSessionPriority) => {
+      const preserveOrder = grouping !== 'date' && Boolean(manualOrderIds?.length)
+      const entries = flattenSessionsWithBranches(
+        items,
+        priority || preserveOrder ? { preserveOrder, ...(priority ? { priority } : {}) } : undefined
+      )
+      const { promoted, regular } = partitionPrioritizedEntries(entries, priority)
+      const regularRows = grouping === 'date' ? groupEntriesByRecency(regular) : toSessionRows(regular)
+      const rows = promoted.length ? [...toSessionRows(promoted), ...regularRows] : regularRows
 
       return hideCollapsedGroupRows(rows, isListGroupOpen).map(row => renderListRow(row, false))
     },
-    [grouping, isListGroupOpen, renderListRow]
+    [grouping, isListGroupOpen, manualOrderIds, renderListRow]
   )
 
   // Flat recents as list rows: grouped by recency when enabled, plain otherwise.
@@ -514,10 +532,15 @@ export function SidebarSessionsSection({
             paging={projectContentPaging}
             project={projectContent}
             removedSessionIds={removedSessionIds}
-            renderRows={renderRowsDated}
+            renderRows={items =>
+              renderRowsDated(items, projectContent.isNoProject ? undefined : projectSessionPriority)
+            }
             repoWorktrees={projectRepoWorktrees}
+            sessionPriority={projectContent.isNoProject ? undefined : projectSessionPriority}
           />
-        ) : emptyState}
+        ) : (
+          emptyState
+        )}
       </>
     )
   } else if (showEmptyState) {
@@ -532,24 +555,33 @@ export function SidebarSessionsSection({
     const projectsDraggable = sortableProjects.length > 1 && !!onReorderProjects
     const Row = projectsDraggable ? SortableProjectOverviewRow : ProjectOverviewRow
 
-    const projectRow = (project: SidebarProjectTree, Component: typeof ProjectOverviewRow) => (
-      <Component
-        activeProjectId={activeProjectId}
-        hiddenSessionCount={projectOverviewHidden?.counts[project.id]}
-        isSessionHidden={projectOverviewHidden?.isHidden}
-        key={project.id}
-        onEnter={onEnterProject}
-        onNewSession={onNewSessionInWorkspace}
-        onNewSessionSplit={onNewSessionSplit}
-        // Keyed by project ID to match the producer: `overlayLivePreviews`
-        // writes `out[node.id]` (workspace-groups.ts). A path key made Home
-        // (path: null) and any id/path-divergent project fall back to stale
-        // preview rows instead of the live overlay.
-        previewSessions={projectOverviewPreviews?.[project.id]}
-        project={project}
-        renderRows={showAllSessions ? items => renderPreviewRows(items, project.id) : renderRows}
-      />
-    )
+    const projectRow = (project: SidebarProjectTree, Component: typeof ProjectOverviewRow) => {
+      const priority = project.isNoProject ? undefined : projectSessionPriority
+
+      return (
+        <Component
+          activeProjectId={activeProjectId}
+          hiddenSessionCount={projectOverviewHidden?.counts[project.id]}
+          isSessionHidden={projectOverviewHidden?.isHidden}
+          key={project.id}
+          onEnter={onEnterProject}
+          onNewSession={onNewSessionInWorkspace}
+          onNewSessionSplit={onNewSessionSplit}
+          // Keyed by project ID to match the producer: `overlayLivePreviews`
+          // writes `out[node.id]` (workspace-groups.ts). A path key made Home
+          // (path: null) and any id/path-divergent project fall back to stale
+          // preview rows instead of the live overlay.
+          previewSessions={projectOverviewPreviews?.[project.id]}
+          project={project}
+          renderRows={
+            showAllSessions
+              ? items => renderPreviewRows(items, project.id, priority)
+              : items => renderProjectRows(items, priority)
+          }
+          sessionPriority={priority}
+        />
+      )
+    }
 
     const rows = sortableProjects.map(project => projectRow(project, Row))
 

@@ -724,6 +724,7 @@ def _is_other_live_named_profile(entry: Path, active: Path) -> bool:
 def _merge_home(
     assignments: dict[str, Any],
     segments: dict[str, Any],
+    profiles: dict[str, Any],
     home: Path,
     profile_name: str,
 ) -> None:
@@ -741,6 +742,10 @@ def _merge_home(
     try:
         sibling = _read_sibling_state(home)
         _absorb_sibling(assignments, segments, profile_name, sibling)
+        profiles[profile_name] = {
+            "assignments": dict(sibling.get("assignments") or {}),
+            "active_segment_to_root": dict(sibling.get("active_segment_to_root") or {}),
+        }
     except Exception:
         logger.debug(
             "session-roles sibling profile skipped: %s",
@@ -791,14 +796,22 @@ def _merge_sibling_profile_states(state: dict[str, Any]) -> None:
     The active home's rows and ``state["roles"]`` stay as
     ``_build_single_home_state`` wrote them.
     """
-    if not _multiplex_profiles_enabled():
-        return
+    active = get_hermes_home()
+    active_name = _active_profile_name(active, _canonical_host_root(active)) or "default"
     assignments = state.setdefault("assignments", {})
     segments = state.setdefault("active_segment_to_root", {})
     if not isinstance(assignments, dict) or not isinstance(segments, dict):
         return
-    for home, name in _sibling_homes(get_hermes_home()):
-        _merge_home(assignments, segments, home, name)
+    profiles = state.setdefault("profiles", {})
+    if isinstance(profiles, dict):
+        profiles[active_name] = {
+            "assignments": dict(assignments),
+            "active_segment_to_root": dict(segments),
+        }
+    if not _multiplex_profiles_enabled():
+        return
+    for home, name in _sibling_homes(active):
+        _merge_home(assignments, segments, profiles, home, name)
 
 
 def build_state() -> dict[str, Any]:

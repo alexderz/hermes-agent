@@ -5,6 +5,7 @@ import type { HermesGitWorktree } from '@/global'
 import type { SessionInfo } from '@/hermes'
 import { desktopGit, desktopGitFor } from '@/lib/desktop-git'
 import { mapPool } from '@/lib/pool'
+import { prioritizeProjectSessions, type ProjectSessionPriority } from '@/lib/project-session-order'
 import { $sidebarWorkspaceNodeOpen, toggleWorkspaceNodeCollapsed } from '@/store/layout'
 import { $worktreeRefreshToken } from '@/store/projects'
 
@@ -62,17 +63,29 @@ const projectActivityTime = (project: SidebarProjectTree): number =>
   )
 
 // The project's most-recent sessions, for the overview preview under each row.
-export const latestProjectSessions = (project: SidebarProjectTree, limit: number): SessionInfo[] =>
-  [...projectSessions(project)].sort((a, b) => sessionRecency(b) - sessionRecency(a)).slice(0, limit)
+export const latestProjectSessions = (
+  project: SidebarProjectTree,
+  limit: number,
+  priority?: ProjectSessionPriority
+): SessionInfo[] =>
+  prioritizeProjectSessions(
+    [...projectSessions(project)].sort((a, b) => sessionRecency(b) - sessionRecency(a)),
+    project.isNoProject ? undefined : priority
+  ).slice(0, limit)
 
 // The overview payload carries only the most-recent preview rows per project.
 // Once the user asks for the rest, the project's full lanes are fetched on
 // demand; fold them under the (live-overlaid) preview so a just-created
 // session keeps its place and nothing renders twice.
-export const expandedProjectSessions = (preview: SessionInfo[], hydrated: SidebarProjectTree): SessionInfo[] => {
+export const expandedProjectSessions = (
+  preview: SessionInfo[],
+  hydrated: SidebarProjectTree,
+  priority?: ProjectSessionPriority
+): SessionInfo[] => {
   const seen = new Set(preview.map(session => session.id))
+  const merged = [...preview, ...latestProjectSessions(hydrated, Infinity).filter(session => !seen.has(session.id))]
 
-  return [...preview, ...latestProjectSessions(hydrated, Infinity).filter(session => !seen.has(session.id))]
+  return prioritizeProjectSessions(merged, hydrated.isNoProject ? undefined : priority)
 }
 
 // Home is a fixture, not a project: it always leads the overview, above the

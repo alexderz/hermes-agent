@@ -1801,6 +1801,15 @@ export type { PixelIconName } from '@/lib/pixel-icon-registry'
  *  instead of literal hex, which can't follow the theme. */
 export { PORTAL_AGENT_MASKS, portalAgentSwatch } from '@/lib/portal-profile-color'
 export { PROFILE_SWATCHES, profileColor, profileColorSoft } from '@/lib/profile-color'
+/** Project session ordering: register a `data` contribution for
+ *  `PROJECT_SESSION_ORDER_AREA` to stably promote sessions (e.g. project owners)
+ *  to the top of their project's session list without changing global Pinned or
+ *  non-project flat lists. */
+export {
+  PROJECT_SESSION_ORDER_AREA,
+  type ProjectSessionOrderContribution,
+  type ProjectSessionPriorityTarget
+} from '@/lib/project-session-order'
 /** The shared client itself, for invalidation OUTSIDE React (e.g. a
  *  `ctx.socket` frame invalidating a query). Inside components keep using
  *  `useQueryClient`. */

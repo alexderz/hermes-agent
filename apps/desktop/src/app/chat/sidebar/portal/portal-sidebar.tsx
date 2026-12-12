@@ -16,6 +16,7 @@ import { $sessionTileDragging } from '@/components/pane-shell/tree/store'
 import { Sidebar, SidebarContent } from '@/components/ui/sidebar'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { prioritizeProjectSessions, useProjectSessionPriority } from '@/lib/project-session-order'
 import { forkParentId } from '@/lib/session-branch-tree'
 import {
   $portalAgentChatOrder,
@@ -443,6 +444,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
   const snapshotRefreshing = useStore($sidebarSnapshotRefreshing)
   const activeConnection = useStore($activeConnectionId)
   const activeProfile = useStore($activeGatewayProfile)
+  const projectSessionPriority = useProjectSessionPriority()
 
   // Warm registered Projects and trigger one-time repo discovery per (gateway, profile)
   // so the composer project picker, Cmd+K, and Move-to-project menu show scanned repos
@@ -751,9 +753,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
               const backendSupportsProjectId = ownerSupportsProjectMembership(owner, sessions, backendSupport)
               const resolvedMap = resolvedProjectsByAgent.get(agentKey(agent))
               const backendOwnerMap = backendOwnersByAgent.get(agentKey(agent))
-              const allAgentSessionsById = new Map(
-                sessions.filter(row => !row.provisional).map(row => [row.id, row])
-              )
+              const allAgentSessionsById = new Map(sessions.filter(row => !row.provisional).map(row => [row.id, row]))
               const loadedByProject = new Map<string, typeof ordered>()
               const looseSessions: typeof ordered = []
 
@@ -815,7 +815,10 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                     removedIds: removedSessionIds,
                     searching
                   })
-                  const sortedProjectSessions = sortPortalSessions(view.sessions, ordering, dotStates, chatOrder[key])
+                  const sortedProjectSessions = prioritizeProjectSessions(
+                    sortPortalSessions(view.sessions, ordering, dotStates, chatOrder[key]),
+                    projectSessionPriority
+                  )
                   sessionsByProject.set(project.id, sortedProjectSessions)
                   projectCounts.set(project.id, view.count)
                   projectHasMore.set(project.id, view.hasMore)

@@ -27,6 +27,7 @@ import { useContributions } from '@/contrib/react/use-contributions'
 import { type SessionInfo, type SessionSearchResult } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { comboTokens } from '@/lib/keybinds/combo'
+import { useProjectSessionPriority } from '@/lib/project-session-order'
 import { sessionMatchesSearch } from '@/lib/session-search'
 import { normalizeSessionSource, sessionSourceLabel } from '@/lib/session-source'
 import { cn } from '@/lib/utils'
@@ -392,6 +393,7 @@ export function ChatSidebar({
   const cardRows = useStore($sidebarCardRows)
   const archivedSessions = useStore($archivedSessions)
   const dotStates = useStore($sessionDotStateById)
+  const projectSessionPriority = useProjectSessionPriority()
   // The active sort key as an id order. The flat list applies it within its
   // dividers; groups apply it to their own lanes.
   const sortOrderIds = useStore($sidebarSessionRankIds)
@@ -521,7 +523,10 @@ export function ChatSidebar({
   // Archived rows are excluded from the sessions query, so Archived is a view of
   // its own set rather than a filter over this one — a flat list of archived
   // rows, no project tree, no date or status dividers.
-  const { filterRows, hideMessaging, isHiddenRow, visibleMessagingSessions } = useClassicMessagingFilter(messagingSessions, displayScope)
+  const { filterRows, hideMessaging, isHiddenRow, visibleMessagingSessions } = useClassicMessagingFilter(
+    messagingSessions,
+    displayScope
+  )
 
   const scopedSessions = useMemo(() => {
     const pool = showArchived ? archivedSessions : sessions
@@ -600,7 +605,12 @@ export function ChatSidebar({
   // Index sessions by every id a pin might be stored under — recents, cron,
   // messaging, AND project shelf rows (so pinned chats beyond page 1 resolve).
   const sessionByAnyId = useMemo(
-    () => buildSessionByAnyId(mergeWithProjectShelf(visibleSessions, projectTree, hideMessaging), visibleCronSessions, visibleMessagingSessions),
+    () =>
+      buildSessionByAnyId(
+        mergeWithProjectShelf(visibleSessions, projectTree, hideMessaging),
+        visibleCronSessions,
+        visibleMessagingSessions
+      ),
     [visibleSessions, projectTree, hideMessaging, visibleCronSessions, visibleMessagingSessions]
   )
 
@@ -613,10 +623,23 @@ export function ChatSidebar({
       resolvePinnedSessions(
         pinnedSessionIds,
         sessionByAnyId,
-        [...mergeWithProjectShelf(visibleSessions, projectTree, hideMessaging), ...cronSessions, ...visibleMessagingSessions],
+        [
+          ...mergeWithProjectShelf(visibleSessions, projectTree, hideMessaging),
+          ...cronSessions,
+          ...visibleMessagingSessions
+        ],
         unconfirmedPinWrites
       ),
-    [pinnedSessionIds, sessionByAnyId, visibleSessions, projectTree, hideMessaging, cronSessions, visibleMessagingSessions, unconfirmedPinWrites]
+    [
+      pinnedSessionIds,
+      sessionByAnyId,
+      visibleSessions,
+      projectTree,
+      hideMessaging,
+      cronSessions,
+      visibleMessagingSessions,
+      unconfirmedPinWrites
+    ]
   )
 
   // Every id a pin is reachable under: the raw stored ids, plus BOTH identities
@@ -654,7 +677,8 @@ export function ChatSidebar({
   // anything the active filters exclude, so filtering works the same whether
   // you're looking at the flat list or the lanes.
   const isHiddenFromProjects = useCallback(
-    (session: SessionInfo) => isHiddenRow(session) || isPinnedSession(session) || (filtersNarrow && !sessionMatchesFilters(session)),
+    (session: SessionInfo) =>
+      isHiddenRow(session) || isPinnedSession(session) || (filtersNarrow && !sessionMatchesFilters(session)),
     [isHiddenRow, isPinnedSession, filtersNarrow, sessionMatchesFilters]
   )
 
@@ -971,8 +995,18 @@ export function ChatSidebar({
 
   // Entering a project lazily hydrates its full lanes (repo -> lane -> sessions)
   // from the backend — same grouping/ids as the overview, just with rows.
-  const entered = useEnteredProjectSessions(enteredProjectId, gatewayReady, projectTree, `${activeConnectionId}:${profileScope}`)
-  const { project: enteredProjectTree, failed: projectLoadFailed, loading: projectLoading, retry: retryProject } = entered
+  const entered = useEnteredProjectSessions(
+    enteredProjectId,
+    gatewayReady,
+    projectTree,
+    `${activeConnectionId}:${profileScope}`
+  )
+  const {
+    project: enteredProjectTree,
+    failed: projectLoadFailed,
+    loading: projectLoading,
+    retry: retryProject
+  } = entered
 
   // Prefer the hydrated tree; fall back to the overview node (empty lanes) while
   // the drill-in fetch is in flight, so the header/structure render immediately.
@@ -1123,13 +1157,23 @@ export function ChatSidebar({
         showAllSessions ? Infinity : PROJECT_PREVIEW_COUNT,
         {
           ownerKey,
+          priority: projectSessionPriority,
           removed: removedSessionIds,
           // Rank before the trim, so "3 priciest in this project" isn't "3 most
           // recent, priciest first".
           rankIds: sortOrderIds
         }
       ),
-    [projectOverview, agentSessions, projects, removedSessionIds, sortOrderIds, showAllSessions, ownerKey]
+    [
+      projectOverview,
+      agentSessions,
+      projects,
+      removedSessionIds,
+      sortOrderIds,
+      showAllSessions,
+      ownerKey,
+      projectSessionPriority
+    ]
   )
 
   // A row's "Show all" hydrates raw backend lanes, which — like the drill-in —
@@ -1875,6 +1919,7 @@ export function ChatSidebar({
                 projectOverviewHidden={overviewHidden}
                 projectOverviewPreviews={overviewPreviews}
                 projectRepoWorktrees={inProject ? scopedRepoWorktrees : undefined}
+                projectSessionPriority={projectSessionPriority}
                 projectsLoading={worktreeGroupingActive ? projectTreeLoading : false}
                 removedSessionIds={inProject ? removedSessionIds : undefined}
                 rootClassName={cn(

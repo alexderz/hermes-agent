@@ -1,5 +1,6 @@
 import type { HermesGitBranch, HermesGitWorktree } from '@/global'
 import type { ProjectInfo, SessionInfo } from '@/hermes'
+import { prioritizeProjectSessions, type ProjectSessionPriority } from '@/lib/project-session-order'
 import { normalize } from '@/lib/text'
 
 import { rankSessions } from '../order'
@@ -1173,9 +1174,7 @@ export function overlayLiveLanes(
   authoritativeOwners: ReadonlyMap<string, string> = NO_OWNERS,
   ownerKey?: SessionOwnerKey
 ): SidebarProjectTree {
-  const shelfActive = (project.shelfSessions ?? []).filter(
-    session => session.is_active && !removed.has(session.id)
-  )
+  const shelfActive = (project.shelfSessions ?? []).filter(session => session.is_active && !removed.has(session.id))
   const combinedLive = shelfActive.length ? uniqueConversations([...live, ...shelfActive], ownerKey) : live
 
   if (project.isNoProject) {
@@ -1242,6 +1241,7 @@ export function reconcileEnteredProjectSessions(
 }
 
 interface PreviewOverlayOptions {
+  priority?: ProjectSessionPriority
   ownerKey?: SessionOwnerKey
   removed?: ReadonlySet<string>
   /** The active sort key as an id order; recency when empty. */
@@ -1254,7 +1254,7 @@ export function overlayLivePreviews(
   live: SessionInfo[],
   explicitProjects: ProjectInfo[],
   limit: number,
-  { ownerKey, removed = NO_REMOVED, rankIds }: PreviewOverlayOptions = {}
+  { ownerKey, removed = NO_REMOVED, rankIds, priority }: PreviewOverlayOptions = {}
 ): Record<string, SessionInfo[]> {
   const byProject = new Map<string, SessionInfo[]>()
   const authoritativeOwners = projectOwnerBySessionId(projects)
@@ -1292,7 +1292,10 @@ export function overlayLivePreviews(
       (a, b) => sessionRecency(b) - sessionRecency(a)
     )
 
-    out[node.id] = rankSessions(pool, rankIds).slice(0, limit)
+    out[node.id] = prioritizeProjectSessions(
+      rankSessions(pool, rankIds),
+      node.isNoProject ? undefined : priority
+    ).slice(0, limit)
   }
 
   return out
@@ -1432,10 +1435,7 @@ function repoSessionIds(repos: readonly SidebarWorkspaceTree[]): Set<string> {
  *  Resets cleanly to `freshHead` when the project shrank (possible external deletion on an older page)
  *  or when `freshHead` has zero overlap with previously loaded rows while `freshHead.hasMore` is true
  *  (a >=page-size burst where preserving the old tail cursor would permanently skip the gap). */
-export function mergePagedProjectHead(
-  existing: SidebarProjectTree,
-  freshHead: SidebarProjectTree
-): SidebarProjectTree {
+export function mergePagedProjectHead(existing: SidebarProjectTree, freshHead: SidebarProjectTree): SidebarProjectTree {
   const freshIds = repoSessionIds(freshHead.repos)
   const existingIds = repoSessionIds(existing.repos)
   const hadLoadedTail = existingIds.size > freshIds.size

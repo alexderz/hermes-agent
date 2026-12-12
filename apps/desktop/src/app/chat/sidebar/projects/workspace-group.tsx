@@ -7,6 +7,7 @@ import { ProfileGlyph } from '@/components/ui/profile-glyph'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { displayPath } from '@/lib/display-path'
+import { prioritizeProjectSessions, type ProjectSessionPriority } from '@/lib/project-session-order'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { $sidebarShowAllSessions, setWorkspaceNodeOpen } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
@@ -38,6 +39,8 @@ interface SidebarWorkspaceGroupProps {
   onRemove?: () => void
   /** Another gateway's project: the lane's branch switch runs on that gateway's git. */
   owner?: AgentProfileRoute
+  /** Optional project-session promoter (applied before lane paging, never for profile groups). */
+  sessionPriority?: ProjectSessionPriority
 }
 
 // Main-checkout lanes are branch-labeled views over the same repo root path.
@@ -76,7 +79,8 @@ export function SidebarWorkspaceGroup({
   onNewSession,
   onNewSessionSplit,
   onRemove,
-  owner
+  owner,
+  sessionPriority
 }: SidebarWorkspaceGroupProps) {
   const { t } = useI18n()
   const s = t.sidebar
@@ -97,7 +101,8 @@ export function SidebarWorkspaceGroup({
 
   // A lane ranks by whatever the sort key says before it trims itself, so the
   // rows it hides are the ones the sort ranked last.
-  const sessions = rankSessions(group.sessions, rankIds)
+  const rankedSessions = rankSessions(group.sessions, rankIds)
+  const sessions = isProfileGroup ? rankedSessions : prioritizeProjectSessions(rankedSessions, sessionPriority)
   // A lane opens on its first few rows and pages the rest in on demand.
   const lane = useRevealedRows(sessions, SIDEBAR_GROUP_PAGE)
 
@@ -254,7 +259,9 @@ export function SidebarWorkspaceGroup({
       )}
       {open && (
         <>
-          {visibleSessions.length === 0 ? laneEmptyPlaceholder(group.sessionCount, s.noSessions) : renderRows(visibleSessions)}
+          {visibleSessions.length === 0
+            ? laneEmptyPlaceholder(group.sessionCount, s.noSessions)
+            : renderRows(visibleSessions)}
           {nextCount > 0 && (
             <WorkspaceShowMoreRow label={s.showMoreIn(nextCount, group.label)} onClick={lane.showMore} />
           )}

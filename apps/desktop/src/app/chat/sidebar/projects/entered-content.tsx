@@ -8,6 +8,7 @@ import type { HermesGitWorktree } from '@/global'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { displayPath } from '@/lib/display-path'
+import type { ProjectSessionPriority } from '@/lib/project-session-order'
 import { confirm } from '@/store/confirm'
 import {
   $dismissedWorktreeIds,
@@ -48,7 +49,8 @@ export function EnteredProjectContent({
   repoWorktrees,
   liveSessions,
   removedSessionIds,
-  paging
+  paging,
+  sessionPriority
 }: {
   project: SidebarProjectTree
   renderRows: (sessions: SessionInfo[]) => React.ReactNode
@@ -59,6 +61,7 @@ export function EnteredProjectContent({
   liveSessions?: SessionInfo[]
   removedSessionIds?: ReadonlySet<string>
   paging?: { hasMore: boolean; loadingMore: boolean; loadOlder: () => void }
+  sessionPriority?: ProjectSessionPriority
 }) {
   const { t } = useI18n()
   const knownSnapshotIds = useMemo(() => new Set(project.sessionIds ?? []), [project.sessionIds])
@@ -66,11 +69,7 @@ export function EnteredProjectContent({
   const effectiveHasMore = hasMore || Boolean(project.hasMore)
   const pageTail = useMemo(
     () =>
-      project.pageTail !== undefined
-        ? project.pageTail
-        : effectiveHasMore
-          ? computeProjectPageTail(project)
-          : null,
+      project.pageTail !== undefined ? project.pageTail : effectiveHasMore ? computeProjectPageTail(project) : null,
     [effectiveHasMore, project]
   )
   const loadingMore = Boolean(paging?.loadingMore)
@@ -113,6 +112,7 @@ export function EnteredProjectContent({
           removedSessionIds={removedSessionIds}
           renderRows={renderRows}
           repo={repo}
+          sessionPriority={sessionPriority}
           showHeader={!single}
         />
       ))}
@@ -172,7 +172,8 @@ function RepoFlatSection({
   liveSessions,
   owner,
   pageTail,
-  removedSessionIds
+  removedSessionIds,
+  sessionPriority
 }: {
   repo: SidebarWorkspaceTree
   showHeader: boolean
@@ -187,6 +188,7 @@ function RepoFlatSection({
   owner?: AgentProfileRoute
   pageTail?: ProjectPageTail | null
   removedSessionIds?: ReadonlySet<string>
+  sessionPriority?: ProjectSessionPriority
 }) {
   const { t } = useI18n()
   const s = t.sidebar
@@ -272,6 +274,7 @@ function RepoFlatSection({
           onRemove={group.isMain || group.isKanban ? undefined : () => void requestRemove(group)}
           owner={owner}
           renderRows={renderRows}
+          sessionPriority={sessionPriority}
         />
       ))}
     </>
@@ -316,11 +319,7 @@ function RepoFlatSection({
   }
 
   if (!showHeader) {
-    return (
-      <>
-        {body}
-      </>
-    )
+    return <>{body}</>
   }
 
   return (

@@ -7,6 +7,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { prioritizeProjectSessions, type ProjectSessionPriority } from '@/lib/project-session-order'
 import { cn } from '@/lib/utils'
 import { $sidebarShowAllSessions } from '@/store/layout'
 import type { AgentProfileRoute } from '@/store/profile'
@@ -92,6 +93,8 @@ interface ProjectOverviewRowProps {
   renderRows?: (sessions: SessionInfo[]) => React.ReactNode
   activeProjectId?: null | string
   previewSessions?: SessionInfo[]
+  /** Optional priority promoter (e.g. project owners first) applied before preview caps and on expansion. */
+  sessionPriority?: ProjectSessionPriority
   /** What the project tree drops (pins, filter misses, just-deleted rows) —
    *  the same predicate `previewSessions` was built with, so a "Show all"
    *  hydration can't resurrect them. */
@@ -193,6 +196,7 @@ export function ProjectOverviewRow({
   renderRows,
   activeProjectId,
   previewSessions,
+  sessionPriority,
   isSessionHidden,
   hiddenSessionCount = 0,
   reorderable = false,
@@ -218,13 +222,14 @@ export function ProjectOverviewRow({
     showAllSessions,
     onEnter
   )
+  const priority = project.isNoProject ? undefined : sessionPriority
   const limit = showAllSessions || expanded ? Infinity : PROJECT_PREVIEW_COUNT
-  const fetched = (previewSessions ?? []).slice(0, limit)
-  const recent = fetched.length ? fetched : latestProjectSessions(project, limit)
+  const fetched = prioritizeProjectSessions(previewSessions ?? [], priority).slice(0, limit)
+  const recent = fetched.length ? fetched : latestProjectSessions(project, limit, priority)
   // The hydrated lanes come straight from the backend, so — like the drill-in
   // (index.tsx) — they haven't been through the tree's exclusion filter yet.
   const visible = expanded && isSessionHidden ? excludeProjectSessions(expanded, isSessionHidden) : expanded
-  const preview = renderRows ? (visible ? expandedProjectSessions(recent, visible) : recent) : []
+  const preview = renderRows ? (visible ? expandedProjectSessions(recent, visible, priority) : recent) : []
   // Once hydrated, the whole project is reachable but mounts a page at a time
   // (a project can hold thousands of chats; the collapsed preview stays 3).
   const page = useRevealedRows(preview, PROJECT_SESSION_PAGE)

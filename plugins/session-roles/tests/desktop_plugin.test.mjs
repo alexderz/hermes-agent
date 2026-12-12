@@ -10,6 +10,7 @@ const dir = mkdtempSync(join(tmpdir(), 'session-roles-desktop-'))
 writeFileSync(
   join(dir, 'sdk-stub.js'),
   `
+export const PROJECT_SESSION_ORDER_AREA = 'projectSession.order'
 export const SESSION_ROW_AREAS = {
   lead: 'sessionRow.lead',
   leading: 'sessionRow.leading',
@@ -17,13 +18,35 @@ export const SESSION_ROW_AREAS = {
 }
 export function Tip(props) { return props }
 export const host = {
-  state: { profile: { get() { return 'default' } } },
+  state: {
+    profile: { get() { return globalThis.__PROFILE || 'default' }, listen(fn) { globalThis.__PROFILE_LISTENER = fn; return () => { globalThis.__PROFILE_LISTENER = null } } },
+    connectionId: { get() { return globalThis.__CONNECTION ?? null }, listen(fn) { globalThis.__CONN_LISTENER = fn; return () => { globalThis.__CONN_LISTENER = null } } },
+    gateway: { get() { return globalThis.__GATEWAY || 'open' }, listen(fn) { globalThis.__GW_LISTENER = fn; return () => { globalThis.__GW_LISTENER = null } } },
+  },
   request() { return Promise.resolve(globalThis.__QUERY_DATA) },
 }
 export const queryClient = {
   invalidateQueries(arg) { globalThis.__INVALIDATED = arg },
+  getQueryData(key) { return globalThis.__CACHE_BY_KEY ? globalThis.__CACHE_BY_KEY[JSON.stringify(key)] : globalThis.__QUERY_DATA },
+  fetchQuery(opts) {
+    globalThis.__FETCHED = (globalThis.__FETCHED || 0) + 1
+    globalThis.__LAST_FETCH_KEY = opts.queryKey
+    return Promise.resolve(opts.queryFn()).then((data) => {
+      if (globalThis.__CACHE_BY_KEY) globalThis.__CACHE_BY_KEY[JSON.stringify(opts.queryKey)] = data
+      if (globalThis.__CACHE_LISTENER) globalThis.__CACHE_LISTENER({ type: 'updated', query: { queryKey: opts.queryKey } })
+      return data
+    })
+  },
+  getQueryCache() {
+    return {
+      subscribe(fn) {
+        globalThis.__CACHE_LISTENER = fn
+        return () => { globalThis.__CACHE_LISTENER = null }
+      },
+    }
+  },
 }
-export function useQuery() { return globalThis.__QUERY }
+export function useQuery(opts) { globalThis.__LAST_USE_QUERY_OPTS = opts; return globalThis.__QUERY }
 export function useValue(atom) { return atom.get() }
 `,
 )
@@ -54,6 +77,9 @@ const {
   resolveBadge,
   renderBadge,
   RoleBadge,
+  lookupAssignmentForSession,
+  resolveProjectSessionPriority,
+  stateQueryKey,
   default: descriptor,
 } = plugin
 
@@ -318,6 +344,10 @@ assert(globalThis.__INVALIDATED.queryKey[0] === 'session-roles', 'invalidate pre
 assert(seen.slots[0].id === 'session-roles.badge', 'slot id')
 assert(seen.slots[0].area === 'sessionRow.lead', 'lead area')
 assert(seen.slots[0].data.render({ sessionId: 'root', dotState: 'idle', projectColor: null, fallback: fallbackDot }).type === RoleBadge, 'data.render')
+assert(seen.slots[1].id === 'session-roles.project-order', 'project order slot id')
+assert(seen.slots[1].area === 'projectSession.order', 'project order area')
+assert(typeof seen.slots[1].data.priority === 'function', 'project order priority fn')
+assert(typeof seen.slots[1].data.subscribe === 'function', 'project order subscribe fn')
 assert(source.includes('dangerouslySetInnerHTML') === false, 'source has no innerHTML')
 
 // Prototype-named role slugs stay safe (fall back to hexagon instead of Object.prototype methods)
@@ -358,6 +388,7 @@ const legacyPlugin = (await import(pathToFileURL(join(legacyDir, 'plugin.js')).h
 const legacySlots = []
 legacyPlugin.register({ onEvent() {}, register(slot) { legacySlots.push(slot) } })
 assert(legacySlots[0].area === 'sessionRow.leading', 'legacy host falls back to leading area')
+assert(legacySlots.length === 1, 'legacy host without PROJECT_SESSION_ORDER_AREA skips order slot')
 
 const multiplexState = {
   assignments: {
@@ -400,5 +431,138 @@ const builtinPeer = resolveBadge(multiplexState, 'builtinPeer', { dotState: 'idl
 assert(builtinPeer.paths[0] === chiefHouse && builtinPeer.iconColor === '#f59e0b', 'builtin sibling icon stays the locked chief')
 const fallbackPeer = resolveBadge(multiplexState, 'fallbackPeer', { dotState: 'idle', projectColor: null })
 assert(fallbackPeer.paths[0] === HEXAGON.paths[0] && fallbackPeer.iconColor === '#38bdf8', 'fallback sibling icon does not use loose geometry')
+
+// Project-session priority resolution: owner === 1, all other roles/untagged === 0, profile & connection isolated
+assert(
+  JSON.stringify(stateQueryKey(null, 'default')) === JSON.stringify(['session-roles', 'state', 'local', 'default']),
+  'local connection normalizes to local in query key'
+)
+assert(
+  JSON.stringify(stateQueryKey('remote-box', 'default')) === JSON.stringify(['session-roles', 'state', 'remote-box', 'default']),
+  'remote connection scoped in query key'
+)
+assert(
+  JSON.stringify(globalThis.__LAST_USE_QUERY_OPTS.queryKey) === JSON.stringify(['session-roles', 'state', 'local', 'default']),
+  'RoleBadge includes normalized connection in query key'
+)
+
+const scopedState = {
+  assignments: {
+    shared: { role: 'worker', source: 'explicit', invalid_reason: null },
+    defaultOwnerRoot: { role: 'owner', source: 'explicit', invalid_reason: null },
+    peerOnlyOwner: { role: 'owner', source: 'explicit', invalid_reason: null, profile: 'peer' },
+  },
+  active_segment_to_root: {
+    defaultOwnerTip: 'defaultOwnerRoot',
+  },
+  profiles: {
+    default: {
+      assignments: {
+        shared: { role: 'worker', source: 'explicit', invalid_reason: null },
+        defaultOwnerRoot: { role: 'owner', source: 'explicit', invalid_reason: null },
+        managerChat: { role: 'manager', source: 'explicit', invalid_reason: null },
+        clearedChat: { role: null, source: 'explicit', invalid_reason: null },
+      },
+      active_segment_to_root: {
+        defaultOwnerTip: 'defaultOwnerRoot',
+      },
+    },
+    peer: {
+      assignments: {
+        shared: { role: 'owner', source: 'explicit', invalid_reason: null },
+        peerOnlyOwner: { role: 'owner', source: 'explicit', invalid_reason: null },
+      },
+      active_segment_to_root: {
+        peerTip: 'peerOnlyOwner',
+      },
+    },
+  },
+}
+assert(resolveProjectSessionPriority(scopedState, { id: 'defaultOwnerRoot', profile: 'default' }) === 1, 'owner root gets 1')
+assert(resolveProjectSessionPriority(scopedState, { id: 'defaultOwnerTip', profile: 'default' }) === 1, 'owner segment tip gets 1')
+assert(resolveProjectSessionPriority(scopedState, { id: 'rotated', _lineage_root_id: 'defaultOwnerRoot', profile: 'default' }) === 1, 'owner via lineage root gets 1')
+assert(resolveProjectSessionPriority(scopedState, { id: 'managerChat', profile: 'default' }) === 0, 'manager gets 0')
+assert(resolveProjectSessionPriority(scopedState, { id: 'clearedChat', profile: 'default' }) === 0, 'cleared tombstone gets 0')
+assert(resolveProjectSessionPriority(scopedState, { id: 'shared', profile: 'default' }) === 0, 'default shared-id worker gets 0')
+assert(resolveProjectSessionPriority(scopedState, { id: 'shared', profile: 'peer' }) === 1, 'peer colliding shared-id owner gets 1')
+assert(resolveProjectSessionPriority(scopedState, { id: 'peerTip', profile: 'peer' }) === 1, 'peer segment tip gets 1')
+assert(resolveProjectSessionPriority(scopedState, { id: 'peerTip', profile: 'default' }) === 0, 'peer segment never leaks to default')
+assert(resolveProjectSessionPriority(scopedState, { id: 'defaultOwnerRoot', profile: 'default', connection_id: 'remote-box' }) === 0, 'foreign connection never borrows local owner')
+assert(resolveProjectSessionPriority(scopedState, { id: 'defaultOwnerRoot', profile: 'default', connection_id: 'local' }) === 1, 'local connection matches local gateway')
+assert(resolveProjectSessionPriority(null, { id: 'defaultOwnerRoot', profile: 'default' }) === 0, 'empty state fails open')
+
+// Legacy backend without `profiles` map still isolates by entry.profile vs activeProfile
+const flatOnlyState = {
+  assignments: {
+    defOwner: { role: 'owner', source: 'explicit', invalid_reason: null },
+    peerOwner: { role: 'owner', source: 'explicit', invalid_reason: null, profile: 'peer' },
+  },
+  active_segment_to_root: {},
+}
+assert(resolveProjectSessionPriority(flatOnlyState, { id: 'defOwner', profile: 'default' }, { activeProfile: 'default' }) === 1, 'flat default owner matches default')
+assert(resolveProjectSessionPriority(flatOnlyState, { id: 'defOwner', profile: 'peer' }, { activeProfile: 'default' }) === 0, 'flat default owner does not bleed into peer')
+assert(resolveProjectSessionPriority(flatOnlyState, { id: 'peerOwner', profile: 'peer' }, { activeProfile: 'default' }) === 1, 'flat peer owner matches peer')
+assert(resolveProjectSessionPriority(flatOnlyState, { id: 'peerOwner', profile: 'default' }, { activeProfile: 'default' }) === 0, 'flat peer owner does not bleed into default')
+assert(lookupAssignmentForSession(scopedState, { id: 'defaultOwnerRoot', profile: 'toString' }) === null, 'prototype profile key stays safe')
+
+// Reactive subscription notifies on data change and ignores non-data cache events
+globalThis.__PROFILE = 'default'
+globalThis.__CONNECTION = null
+globalThis.__GATEWAY = 'open'
+globalThis.__CACHE_BY_KEY = {}
+globalThis.__FETCHED = 0
+globalThis.__QUERY_DATA = scopedState
+const orderEvents = {}
+const orderSlots = []
+descriptor.register({
+  onEvent(name, fn) { orderEvents[name] = fn },
+  register(slot) { orderSlots.push(slot) },
+})
+const orderSlot = orderSlots.find((s) => s.id === 'session-roles.project-order')
+const snapBefore = orderSlot.data.getSnapshot()
+let notifications = 0
+const unsub = orderSlot.data.subscribe(() => { notifications += 1 })
+await new Promise((r) => setTimeout(r, 0))
+assert(notifications === 1, 'initial async state load notifies subscriber once')
+assert(orderSlot.data.getSnapshot() !== snapBefore, 'snapshot token advances when state loads')
+assert(orderSlot.data.priority({ id: 'defaultOwnerRoot', profile: 'default' }) === 1, 'priority reads loaded query data')
+// Non-data cache events (e.g. observerAdded) do not trigger spurious re-sorts
+globalThis.__CACHE_LISTENER({ type: 'observerAdded', query: { queryKey: stateQueryKey('local', 'default') } })
+assert(notifications === 1, 'observerAdded ignored')
+
+// Switching connections (local -> remote-box, both profile 'default') never bleeds local cached roles and triggers a fresh fetch
+const fetchesBeforeSwitch = globalThis.__FETCHED
+globalThis.__CONNECTION = 'remote-box'
+globalThis.__QUERY_DATA = {
+  assignments: { remoteOwner: { role: 'owner', source: 'explicit', invalid_reason: null } },
+  active_segment_to_root: {},
+  profiles: {
+    default: {
+      assignments: { remoteOwner: { role: 'owner', source: 'explicit', invalid_reason: null } },
+      active_segment_to_root: {},
+    },
+  },
+}
+globalThis.__CONN_LISTENER('remote-box')
+// Immediately after switch (before remote fetch settles): local's cached owner must NOT bleed onto remote-box
+assert(orderSlot.data.priority({ id: 'defaultOwnerRoot', profile: 'default', connection_id: 'remote-box' }) === 0, 'local cached owner does not bleed after connection switch')
+assert(globalThis.__FETCHED === fetchesBeforeSwitch + 1, 'connection switch triggers fresh fetch under remote query key')
+assert(
+  JSON.stringify(globalThis.__LAST_FETCH_KEY) === JSON.stringify(['session-roles', 'state', 'remote-box', 'default']),
+  'remote fetch uses remote connection query key'
+)
+await new Promise((r) => setTimeout(r, 0))
+assert(orderSlot.data.priority({ id: 'remoteOwner', profile: 'default', connection_id: 'remote-box' }) === 1, 'remote owner resolves after remote fetch')
+assert(orderSlot.data.priority({ id: 'defaultOwnerRoot', profile: 'default', connection_id: 'remote-box' }) === 0, 'local owner still absent on remote connection')
+
+// Live role clear event refetches and notifies subscriber
+globalThis.__QUERY_DATA = { assignments: {}, active_segment_to_root: {}, profiles: { default: { assignments: {}, active_segment_to_root: {} } } }
+const notificationsBeforeClear = notifications
+orderEvents['plugin.session-roles.assignments.changed']()
+await new Promise((r) => setTimeout(r, 0))
+assert(notifications === notificationsBeforeClear + 1, 'assignments.changed refetches and notifies subscriber')
+assert(orderSlot.data.priority({ id: 'remoteOwner', profile: 'default', connection_id: 'remote-box' }) === 0, 'cleared owner drops back to 0')
+unsub()
+assert(globalThis.__CACHE_LISTENER === null, 'unsubscribe cleans up cache listener')
 
 console.log('desktop plugin checks passed')

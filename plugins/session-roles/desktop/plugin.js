@@ -1,5 +1,7 @@
-import { SESSION_ROW_AREAS, Tip, host, queryClient, useQuery, useValue } from '@hermes/plugin-sdk'
+import * as pluginSdk from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
+
+const { PROJECT_SESSION_ORDER_AREA, SESSION_ROW_AREAS, Tip, host, queryClient, useQuery, useValue } = pluginSdk
 
 const PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\s]+$/
 const COLORS = {
@@ -143,17 +145,101 @@ export function validateIconSpec(spec) {
   return { paths: cleanPaths, circles, color }
 }
 
-function lookupAssignment(state, sessionId) {
-  if (!state || !sessionId) return null
-  const assignments = state.assignments || {}
-  if (Object.prototype.hasOwnProperty.call(assignments, sessionId)) {
-    return assignments[sessionId]
+function lookupAssignmentInMap(assignments, segments, sessionId) {
+  if (!sessionId) return null
+  const map = assignments && typeof assignments === 'object' ? assignments : {}
+  if (Object.prototype.hasOwnProperty.call(map, sessionId)) {
+    return map[sessionId]
   }
-  const mapped = (state.active_segment_to_root || {})[sessionId]
-  if (mapped && Object.prototype.hasOwnProperty.call(assignments, mapped)) {
-    return assignments[mapped]
+  const segMap = segments && typeof segments === 'object' ? segments : {}
+  const mapped = Object.prototype.hasOwnProperty.call(segMap, sessionId) ? segMap[sessionId] : null
+  if (mapped && Object.prototype.hasOwnProperty.call(map, mapped)) {
+    return map[mapped]
   }
   return null
+}
+
+function lookupAssignment(state, sessionId) {
+  if (!state || typeof state !== 'object' || !sessionId) return null
+  return lookupAssignmentInMap(state.assignments, state.active_segment_to_root, sessionId)
+}
+
+function normalizeProfileName(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : 'default'
+}
+
+function normalizeConnectionName(value) {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  return !trimmed || trimmed === 'local' ? 'local' : trimmed
+}
+
+export function stateQueryKey(connection, profile) {
+  return ['session-roles', 'state', normalizeConnectionName(connection), normalizeProfileName(profile)]
+}
+
+const NO_CONNECTION_ATOM = {
+  get() {
+    return null
+  },
+  listen() {
+    return () => {}
+  },
+}
+
+function candidateSessionIds(session) {
+  if (!session || typeof session !== 'object') return []
+  const ids = []
+  const push = (value) => {
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      if (trimmed && !ids.includes(trimmed)) ids.push(trimmed)
+    }
+  }
+  push(session._lineage_root_id)
+  push(session.id)
+  if (Array.isArray(session._lineage_ids)) {
+    for (const alias of session._lineage_ids) push(alias)
+  }
+  return ids
+}
+
+export function lookupAssignmentForSession(state, session, options) {
+  if (!state || typeof state !== 'object' || !session || typeof session !== 'object') return null
+  const opts = options || {}
+  const activeProfile = normalizeProfileName(opts.activeProfile)
+  const activeConnection = normalizeConnectionName(opts.activeConnection)
+  const rowConnection = typeof session.connection_id === 'string' ? session.connection_id.trim() : ''
+  if (rowConnection && normalizeConnectionName(rowConnection) !== activeConnection) {
+    return null
+  }
+  const sessionProfile = normalizeProfileName(session.profile)
+  const ids = candidateSessionIds(session)
+  if (ids.length === 0) return null
+
+  const profiles = state.profiles
+  if (profiles && typeof profiles === 'object' && !Array.isArray(profiles)) {
+    if (!Object.prototype.hasOwnProperty.call(profiles, sessionProfile)) return null
+    const bucket = profiles[sessionProfile]
+    if (!bucket || typeof bucket !== 'object') return null
+    for (const id of ids) {
+      const entry = lookupAssignmentInMap(bucket.assignments, bucket.active_segment_to_root, id)
+      if (entry) return entry
+    }
+    return null
+  }
+
+  for (const id of ids) {
+    const entry = lookupAssignment(state, id)
+    if (!entry) continue
+    const entryProfile = normalizeProfileName(entry.profile || activeProfile)
+    if (entryProfile === sessionProfile) return entry
+  }
+  return null
+}
+
+export function resolveProjectSessionPriority(state, session, options) {
+  const entry = lookupAssignmentForSession(state, session, options)
+  return entry && entry.role === 'owner' ? 1 : 0
 }
 
 function roleIcon(state, name) {
@@ -277,8 +363,9 @@ export function renderBadge(model) {
 
 export function RoleBadge({ sessionId, dotState, projectColor, statusLabel, fallback = null }) {
   const profile = useValue(host.state.profile)
+  const connection = useValue((host.state && host.state.connectionId) || NO_CONNECTION_ATOM)
   const query = useQuery({
-    queryKey: ['session-roles', 'state', profile],
+    queryKey: stateQueryKey(connection, profile),
     queryFn: () => host.request('plugin.session-roles.state', {}),
     staleTime: 15000,
     refetchInterval: 60000,
@@ -292,12 +379,168 @@ export function RoleBadge({ sessionId, dotState, projectColor, statusLabel, fall
   }
 }
 
+function readAtom(atomLike, fallback) {
+  try {
+    return atomLike && typeof atomLike.get === 'function' ? atomLike.get() : fallback
+  } catch {
+    return fallback
+  }
+}
+
 const plugin = {
   id: 'session-roles',
   name: 'Session Roles',
   register(ctx) {
+    const orderListeners = new Set()
+    let upstreamDisposers = []
+    let lastNotifiedData
+    let snapshotConn
+    let snapshotProf
+    let snapshotData
+    let snapshotToken = 0
+
+    const activeProfile = () => normalizeProfileName(readAtom(host && host.state && host.state.profile, 'default'))
+    const activeConnection = () => normalizeConnectionName(readAtom(host && host.state && host.state.connectionId, null))
+    const currentStateData = () =>
+      queryClient && typeof queryClient.getQueryData === 'function'
+        ? queryClient.getQueryData(stateQueryKey(activeConnection(), activeProfile()))
+        : undefined
+    const getOrderSnapshot = () => {
+      const conn = activeConnection()
+      const prof = activeProfile()
+      const data = currentStateData()
+      if (conn !== snapshotConn || prof !== snapshotProf || data !== snapshotData) {
+        snapshotConn = conn
+        snapshotProf = prof
+        snapshotData = data
+        snapshotToken += 1
+      }
+      return snapshotToken
+    }
+    const gatewayOpen = () => {
+      const atomLike = host && host.state && host.state.gateway
+      if (!atomLike || typeof atomLike.get !== 'function') return true
+      return readAtom(atomLike, 'open') === 'open'
+    }
+    const notifyOrder = () => {
+      for (const listener of [...orderListeners]) {
+        try {
+          listener()
+        } catch {
+          // Isolate listener errors.
+        }
+      }
+    }
+    const notifyIfDataChanged = () => {
+      const nextData = currentStateData()
+      if (nextData !== lastNotifiedData) {
+        lastNotifiedData = nextData
+        notifyOrder()
+      }
+    }
+    const ensureOrderState = (force) => {
+      if (!gatewayOpen()) return
+      if (!queryClient || typeof queryClient.fetchQuery !== 'function') return
+      const key = stateQueryKey(activeConnection(), activeProfile())
+      try {
+        Promise.resolve(
+          queryClient.fetchQuery({
+            queryKey: key,
+            queryFn: () => host.request('plugin.session-roles.state', {}),
+            staleTime: force ? 0 : 15000,
+          })
+        ).catch(() => undefined)
+      } catch {
+        // Non-fatal: normal ordering applies when role state is unavailable.
+      }
+    }
+    const attachUpstream = () => {
+      lastNotifiedData = currentStateData()
+      const disposers = []
+      const cache = queryClient && typeof queryClient.getQueryCache === 'function' ? queryClient.getQueryCache() : null
+      if (cache && typeof cache.subscribe === 'function') {
+        disposers.push(
+          cache.subscribe((event) => {
+            if (!event || (event.type !== 'updated' && event.type !== 'removed')) return
+            const key = event.query && event.query.queryKey
+            if (Array.isArray(key) && key[0] === 'session-roles' && key[1] === 'state') {
+              notifyIfDataChanged()
+            }
+          })
+        )
+      }
+      const profileAtom = host && host.state && host.state.profile
+      if (profileAtom && typeof profileAtom.listen === 'function') {
+        disposers.push(
+          profileAtom.listen(() => {
+            lastNotifiedData = currentStateData()
+            notifyOrder()
+            ensureOrderState(false)
+          })
+        )
+      }
+      const connectionAtom = host && host.state && host.state.connectionId
+      if (connectionAtom && typeof connectionAtom.listen === 'function') {
+        disposers.push(
+          connectionAtom.listen(() => {
+            lastNotifiedData = currentStateData()
+            notifyOrder()
+            ensureOrderState(false)
+          })
+        )
+      }
+      const gatewayAtom = host && host.state && host.state.gateway
+      if (gatewayAtom && typeof gatewayAtom.listen === 'function') {
+        disposers.push(
+          gatewayAtom.listen((nextState) => {
+            if (nextState === 'open') {
+              ensureOrderState(false)
+            }
+          })
+        )
+      }
+      upstreamDisposers = disposers
+    }
+    const detachUpstream = () => {
+      const list = upstreamDisposers
+      upstreamDisposers = []
+      for (const dispose of list) {
+        try {
+          if (typeof dispose === 'function') dispose()
+        } catch {
+          // Ignore teardown errors.
+        }
+      }
+    }
+    const subscribeOrder = (listener) => {
+      if (typeof listener !== 'function') return () => {}
+      orderListeners.add(listener)
+      if (orderListeners.size === 1) {
+        attachUpstream()
+      }
+      ensureOrderState(false)
+      return () => {
+        orderListeners.delete(listener)
+        if (orderListeners.size === 0) {
+          detachUpstream()
+        }
+      }
+    }
+    const projectSessionPriority = (session) => {
+      const profile = activeProfile()
+      const connection = activeConnection()
+      const state = currentStateData()
+      return resolveProjectSessionPriority(state, session, {
+        activeProfile: profile,
+        activeConnection: connection,
+      })
+    }
+
     const invalidate = () => {
       queryClient.invalidateQueries({ queryKey: ['session-roles', 'state'] })
+      if (orderListeners.size > 0) {
+        ensureOrderState(true)
+      }
     }
     ctx.onEvent('plugin.session-roles.assignments.changed', invalidate)
     ctx.onEvent('plugin.session-roles.roles.changed', invalidate)
@@ -308,6 +551,17 @@ const plugin = {
         render: (props) => jsx(RoleBadge, props),
       },
     })
+    if (PROJECT_SESSION_ORDER_AREA) {
+      ctx.register({
+        id: 'session-roles.project-order',
+        area: PROJECT_SESSION_ORDER_AREA,
+        data: {
+          getSnapshot: getOrderSnapshot,
+          priority: projectSessionPriority,
+          subscribe: subscribeOrder,
+        },
+      })
+    }
   },
 }
 

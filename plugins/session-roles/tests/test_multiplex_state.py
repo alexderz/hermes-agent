@@ -581,3 +581,40 @@ def test_markerless_subagent_child_is_not_a_sibling_segment(hermes_home):
     assert state["active_segment_to_root"]["chain-root"] == "chain-root"
     assert "markerless-worker" not in state["active_segment_to_root"]
 
+
+def test_multiplex_profiles_map_isolates_colliding_session_ids(hermes_home):
+    _enable(hermes_home)
+    write_role_file("worker", "Execute tasks.")
+    handle = open_profile_persistence()
+    try:
+        compression_pair(handle, root="shared-id", tip="default-tip")
+    finally:
+        handle.close()
+    put_assignment("shared-id", explicit_entry("worker"))
+
+    peer = hermes_home / "profiles" / "peer"
+    peer.mkdir(parents=True)
+    _mark_live(peer)
+    token = set_hermes_home_override(str(peer))
+    try:
+        write_role_file("owner", "Own the project.")
+        peer_handle = open_profile_persistence()
+        try:
+            compression_pair(peer_handle, root="shared-id", tip="peer-tip")
+        finally:
+            peer_handle.close()
+        put_assignment("shared-id", explicit_entry("owner"))
+    finally:
+        reset_hermes_home_override(token)
+
+    state = service.build_state()
+
+    # Backwards-compatible flat assignments keep the launch profile entry.
+    assert state["assignments"]["shared-id"]["role"] == "worker"
+    # Profile-scoped map preserves both profiles without collision.
+    assert state["profiles"]["default"]["assignments"]["shared-id"]["role"] == "worker"
+    assert state["profiles"]["default"]["active_segment_to_root"]["default-tip"] == "shared-id"
+    assert state["profiles"]["peer"]["assignments"]["shared-id"]["role"] == "owner"
+    assert state["profiles"]["peer"]["active_segment_to_root"]["peer-tip"] == "shared-id"
+
+
