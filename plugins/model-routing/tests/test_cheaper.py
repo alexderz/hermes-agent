@@ -65,6 +65,28 @@ class ParseTests(unittest.TestCase):
                "providers": {"cheaperinference": {"models": ["one"]}}}
         self.assertIsNone(readers.cheaper_active_model(cfg))
 
+    def test_configured_models_reads_every_supported_shape(self):
+        # dict rows (per-model extra_body), [{id: ...}] rows and plain ids all name models.
+        cfg = {"model": {"default": "c", "provider": "custom:cheaperinference"},
+               "providers": {"cheaperinference": {"models": {
+                   "a": {}, "b": {"extra_body": {"zdr": None}}}}}}
+        self.assertEqual(readers.cheaper_configured_models(cfg), ["a", "b", "c"])
+        cfg = {"providers": {"cheaperinference": {"models": [
+            {"id": "a"}, {"id": "b", "extra_body": {"zdr": None}}, "c"]}}}
+        self.assertEqual(readers.cheaper_configured_models(cfg), ["a", "b", "c"])
+        cfg = {"providers": {"cheaperinference": {"models": ["a", "b"]}}}
+        self.assertEqual(readers.cheaper_configured_models(cfg), ["a", "b"])
+
+    def test_blank_id_falls_back_to_the_name(self):
+        cfg = {"providers": {"cheaperinference": {"models": [
+            {"id": "   ", "name": "named"}, {"name": "no-id"}]}}}
+        self.assertEqual(readers.cheaper_configured_models(cfg), ["named", "no-id"])
+
+    def test_configured_models_ignores_sentinel_and_blank_rows(self):
+        cfg = {"providers": {"cheaperinference": {"models": {
+            "__discovered_model_catalog__": True, "a": {}, "  ": {}}}}}
+        self.assertEqual(readers.cheaper_configured_models(cfg), ["a"])
+
 
 class CollectTests(unittest.TestCase):
     def cheaper(self):

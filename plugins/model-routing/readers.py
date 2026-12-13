@@ -333,6 +333,29 @@ def _cheaper_token() -> Optional[str]:
     return None
 
 
+def _configured_model_ids(value: Any) -> list[str]:
+    """Model ids from a ``models:`` block in any supported shape.
+
+    ``[model-a, model-b]``, ``[{id: model-a}, {id: model-b}]`` and
+    ``{model-a: {}, model-b: {extra_body: {...}}}`` all read the same way, so a per-model
+    body (or other metadata) never hides a configured model from the reader.
+    """
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, dict):
+        return [str(k).strip() for k in value if str(k).strip() and not str(k).startswith("__")]
+    ids: list[str] = []
+    for item in value if isinstance(value, (list, tuple)) else ():
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+            continue
+        if isinstance(item, dict):
+            model_id = item.get("id") if isinstance(item.get("id"), str) and item.get("id").strip() else item.get("name")
+            if isinstance(model_id, str) and model_id.strip():
+                ids.append(model_id.strip())
+    return ids
+
+
 def cheaper_configured_models(cfg: Optional[dict[str, Any]] = None) -> list[str]:
     """The model ids this Hermes routes through Cheaper Inference, in config order."""
     if cfg is None:
@@ -342,7 +365,7 @@ def cheaper_configured_models(cfg: Optional[dict[str, Any]] = None) -> list[str]
         except Exception:
             cfg = {}
     entry = ((cfg or {}).get("providers") or {}).get("cheaperinference") or {}
-    models = [m for m in entry.get("models") or [] if isinstance(m, str) and m.strip()]
+    models = _configured_model_ids(entry.get("models"))
     default = (cfg or {}).get("model") or {}
     default_model = default.get("default") if isinstance(default, dict) else None
     if isinstance(default_model, str) and default_model and default_model not in models:

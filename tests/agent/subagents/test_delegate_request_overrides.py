@@ -242,3 +242,64 @@ def test_merge_helper_non_dict_runtime_extra_body_replaced():
         {"extra_body": "junk"}, {"extra_body": {"a": 1}}
     )
     assert merged == {"extra_body": {"a": 1}}
+
+
+# ── an inheriting child that overrides only the model ──────────────────────────────────────
+#
+# A custom entry supplies ``extra_body`` per model. A child that keeps the parent's route but
+# runs another model must not carry the parent model's body: a ZDR opt-in on the parent's
+# compliant model would be sent for a model that forbids it.
+
+CHEAPER_URL = "https://cheaper.example.test/v1"
+ZDR_PROVIDERS = [{
+    "provider_key": "cheaperinference",
+    "name": "Cheaper Inference",
+    "base_url": CHEAPER_URL,
+    "extra_body": {"zdr": True},
+    "models": {"deepseek-v4.1-flash-1017": {}, "glm-5.3-flash-uncensored": {"extra_body": {"zdr": None}}},
+}]
+
+
+def _custom_parent(request_overrides, model="deepseek-v4.1-flash-1017"):
+    parent = _parent(request_overrides=request_overrides)
+    parent.model = model
+    parent.provider = "custom"
+    parent.base_url = CHEAPER_URL
+    parent._custom_providers = ZDR_PROVIDERS
+    return parent
+
+
+def test_inherited_child_on_an_opted_out_model_drops_the_parents_body():
+    parent = _custom_parent({"extra_body": {"zdr": True}, "service_tier": "priority"})
+    creds = _resolve_delegation_credentials({"model": "glm-5.3-flash-uncensored"}, parent)
+    assert creds["request_overrides"] == {"service_tier": "priority"}
+
+
+def test_inherited_child_on_the_same_model_keeps_the_body():
+    parent = _custom_parent({"extra_body": {"zdr": True}})
+    creds = _resolve_delegation_credentials({}, parent)
+    assert creds["request_overrides"] == {"extra_body": {"zdr": True}}
+
+
+def test_inherited_child_body_layers_under_explicit_overrides():
+    parent = _custom_parent({"extra_body": {"zdr": True}})
+    cfg = {"model": "glm-5.3-flash-uncensored", "request_overrides": {"extra_body": {"prompt_cache": True}}}
+    creds = _resolve_delegation_credentials(cfg, parent)
+    assert creds["request_overrides"] == {"extra_body": {"prompt_cache": True}}
+
+
+def test_spawn_side_helper_scrubs_with_the_resolved_route():
+    """``_build_child_agent`` passes the child's resolved route, not the parent's attributes."""
+    from agent.subagents.config import _inherited_request_overrides
+    parent = _custom_parent({"extra_body": {"zdr": True}, "speed": "fast"})
+    request_overrides = _inherited_request_overrides(
+        parent, "glm-5.3-flash-uncensored", provider="custom", base_url=CHEAPER_URL)
+    assert request_overrides == {"speed": "fast"}
+
+
+def test_inherited_child_on_a_non_custom_route_is_unchanged():
+    parent = _parent(request_overrides={"extra_body": {"service_tier": "flex"}})
+    parent.model, parent.provider, parent.base_url = "gpt-5.5", "openai", "https://api.openai.com/v1"
+    parent._custom_providers = []
+    creds = _resolve_delegation_credentials({"model": "gpt-5.6"}, parent)
+    assert creds["request_overrides"] == {"extra_body": {"service_tier": "flex"}}

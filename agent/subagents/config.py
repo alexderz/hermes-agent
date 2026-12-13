@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterator, List, NamedTuple, Optional
 from utils import base_url_hostname, is_truthy_value
 from hermes_cli.config import resolve_turn_limit
 from hermes_cli.fallback_config import scoped_fallback_chain
+from hermes_cli.runtime_provider_custom import rescope_inherited_request_overrides
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
 
@@ -388,6 +389,26 @@ def _credential_bundle(model, provider, base_url, api_key, api_mode, request_ove
         "request_overrides": request_overrides, **extra,
     }
 
+
+def _inherited_request_overrides(parent_agent, model: Optional[str], *, provider: Optional[str] = None,
+                                base_url: Optional[str] = None) -> dict[str, Any]:
+    """The parent's ``request_overrides`` re-scoped to a child that inherits the route.
+
+    A custom entry supplies ``extra_body`` per model, so a child that only overrides ``model``
+    must not keep the parent model's body (a ZDR opt-in on a model that forbids it). Every
+    non-custom override is kept; see ``rescope_inherited_request_overrides``.
+    """
+    parent_model = str(getattr(parent_agent, "model", "") or "")
+    return rescope_inherited_request_overrides(
+        getattr(parent_agent, "request_overrides", None),
+        parent_model=parent_model,
+        provider=str(provider if provider is not None else getattr(parent_agent, "provider", "") or ""),
+        model=str(model or parent_model),
+        base_url=str(base_url if base_url is not None else getattr(parent_agent, "base_url", "") or ""),
+        custom_providers=getattr(parent_agent, "_custom_providers", None),
+    )
+
+
 def _direct_endpoint_credentials(v: dict, explicit_request_overrides) -> dict:
     """``delegation.base_url`` branch: provider/api_mode from URL heuristics."""
     # Shared URL-based api_mode detector so Anthropic-compatible direct endpoints (/anthropic suffix: Azure AI
@@ -515,10 +536,12 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
             return named
         return _direct_endpoint_credentials(values, explicit_request_overrides)
     if not values["provider"]:
-        # Pure inherit; explicit request_overrides still merge OVER the parent's.
+        # Pure inherit; the parent's custom per-model body is re-scoped to the child's model, then
+        # explicit request_overrides still merge OVER it.
         return _credential_bundle(
             values["model"], None, None, None, None,
-            _merge_request_overrides(getattr(parent_agent, "request_overrides", None), explicit_request_overrides),
+            _merge_request_overrides(
+                _inherited_request_overrides(parent_agent, values["model"]), explicit_request_overrides),
         )
     return _runtime_provider_credentials(values, explicit_request_overrides)
 

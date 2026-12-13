@@ -115,3 +115,93 @@ def test_switch_endpoint_mismatch_does_not_inherit():
     )
     arh._apply_switched_provider_request_overrides(a, "custom:main-think")
     assert "extra_body" not in a.request_overrides  # base_url mismatch -> cleared
+
+
+# ── the switch's own snapshot must carry the switched-to model's body ─────────────────────
+#
+# ``switch_model`` re-derives ``request_overrides`` for the target model in ``_finish_switch``
+# and then records ``_primary_runtime`` — the route a fallback turn / recovery / ``--once``
+# restores. Taking the snapshot first recorded the PRE-switch body, so a switch to a model that
+# opts out of ``zdr`` cleared ``agent.request_overrides`` but left ``zdr: true`` in the snapshot
+# for the next restore to resurrect.
+
+import types
+
+BASE_URL = "https://cheaper.example.test/v1"
+PLAIN_MODEL = "deepseek-v4.1-flash-1017"
+UNCENSORED_MODEL = "glm-5.3-flash-uncensored"
+
+ZDR_ENTRY = {
+    "provider_key": "cheaperinference",
+    "name": "Cheaper Inference",
+    "base_url": BASE_URL,
+    "extra_body": {"zdr": True},
+    "models": {PLAIN_MODEL: {}, UNCENSORED_MODEL: {"extra_body": {"zdr": None}}},
+}
+
+
+def _switch_agent(model, overrides):
+    a = types.SimpleNamespace(
+        model=model, provider="custom", requested_provider="custom:cheaperinference",
+        base_url=BASE_URL, api_mode="chat_completions", api_key="sk-test",
+        _client_kwargs={"base_url": BASE_URL}, _use_prompt_caching=False, _use_native_cache_layout=False,
+        reasoning_config=None, _reasoning_echo_flag=False, request_overrides=overrides,
+        runtime_capabilities={}, _custom_providers=[ZDR_ENTRY], _fallback_chain=[], _fallback_model=None,
+        _anthropic_prompt_cache_policy=lambda **_k: (False, False),
+        _reconcile_credits_after_switch=lambda: None,
+    )
+    return a
+
+
+def _install_switch_stubs(monkeypatch):
+    """Keep the real override derivation + snapshot; stub the unrelated heavy steps."""
+    def _swap(agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm):
+        agent.model, agent.provider, agent.requested_provider = new_model, new_provider, new_provider
+        agent.base_url, agent.api_mode, agent.api_key = base_url, api_mode, api_key
+
+    monkeypatch.setattr(arh, "_resolve_switch_destination", lambda *a, **k: ("chat_completions", BASE_URL, {}))
+    monkeypatch.setattr(arh, "_snapshot_switch_state", lambda agent: {})
+    monkeypatch.setattr(arh, "_swap_switch_runtime", _swap)
+    monkeypatch.setattr(arh, "_resolve_switch_context_length", lambda agent, snapshot: (None, None))
+    monkeypatch.setattr(arh, "_persist_switch_billing_route", lambda agent: None)
+    monkeypatch.setattr("agent.chat_completion_helpers._reset_stale_streak", lambda agent: None)
+    monkeypatch.setattr("hermes_constants.resolve_reasoning_config", lambda cfg, model: None)
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: {})
+    monkeypatch.setattr("agent.primary_runtime_snapshot.runtime_entry_owner", lambda *a, **k: None)
+
+
+def test_switch_snapshot_carries_the_target_models_opt_out(monkeypatch):
+    _install_switch_stubs(monkeypatch)
+    a = _switch_agent(PLAIN_MODEL, {"extra_body": {"zdr": True}})
+
+    arh.switch_model(a, new_model=UNCENSORED_MODEL, new_provider="custom:cheaperinference",
+                     api_key="sk-test", base_url=BASE_URL, api_mode="chat_completions")
+
+    assert "extra_body" not in a.request_overrides
+    assert "extra_body" not in a._primary_runtime["request_overrides"]
+    # A restore reads the snapshot back onto the agent (what a later fallback/--once turn does).
+    arh._apply_primary_runtime_fields(a, a._primary_runtime)
+    assert "extra_body" not in a.request_overrides
+
+
+def test_switch_snapshot_restores_the_body_on_the_way_back(monkeypatch):
+    _install_switch_stubs(monkeypatch)
+    a = _switch_agent(UNCENSORED_MODEL, {})
+
+    arh.switch_model(a, new_model=PLAIN_MODEL, new_provider="custom:cheaperinference",
+                     api_key="sk-test", base_url=BASE_URL, api_mode="chat_completions")
+
+    assert a.request_overrides["extra_body"] == {"zdr": True}
+    assert a._primary_runtime["request_overrides"]["extra_body"] == {"zdr": True}
+    arh._apply_primary_runtime_fields(a, a._primary_runtime)
+    assert a.request_overrides["extra_body"] == {"zdr": True}
+
+
+def test_switch_snapshot_without_a_custom_entry_keeps_other_overrides(monkeypatch):
+    _install_switch_stubs(monkeypatch)
+    a = _switch_agent(PLAIN_MODEL, {"extra_body": {"zdr": True}, "service_tier": "priority"})
+
+    arh.switch_model(a, new_model=UNCENSORED_MODEL, new_provider="custom:cheaperinference",
+                     api_key="sk-test", base_url=BASE_URL, api_mode="chat_completions")
+
+    assert a._primary_runtime["request_overrides"] == {"service_tier": "priority"}

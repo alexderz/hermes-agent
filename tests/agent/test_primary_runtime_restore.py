@@ -829,9 +829,20 @@ class TestRateLimitCooldown:
 
 
 class TestSwitchModelRequestOverridesSnapshot:
-    """switch_model rebuilds _primary_runtime; it must carry request_overrides
-    so a post-switch transport recovery or fallback restore reinstates the
-    switched-to identity's overrides, not a stale or empty set."""
+    """switch_model rebuilds _primary_runtime from the state the switch leaves live, so a
+    post-switch transport recovery or fallback restore reinstates the switched-to identity's
+    overrides — not the pre-switch body, which may belong to another model on the same entry.
+
+    The snapshot is taken AFTER the switch's ``request_overrides`` re-derivation: a stale
+    ordering recorded the old body and a later restore resurrected it (a ``zdr`` opt-in the
+    new model forbids)."""
+
+    ENTRY = {
+        "name": "local", "provider_key": "local", "base_url": "https://my-llm.example.com/v1",
+        "model": "local-model",
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
+    }
+    SWITCHED_BODY = {"extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}
 
     def _switch(self, agent, **kwargs):
         from agent.agent_runtime_helpers import switch_model
@@ -852,17 +863,21 @@ class TestSwitchModelRequestOverridesSnapshot:
             )
 
 
-    def test_switch_then_recover_restores_current_overrides(self):
+    def test_switch_then_recover_restores_current_overrides(self, monkeypatch):
         """After /model switch, a transport recovery must reinstate the
-        overrides that were live at switch time — not drop them."""
-        overrides = {"extra_body": {"reasoning": {"effort": "high"}}}
-        agent = _make_agent(provider="custom", request_overrides=overrides)
+        overrides the switch left live — not drop them, and not resurrect the pre-switch body."""
+        agent = _make_agent(provider="custom",
+                            request_overrides={"extra_body": {"reasoning": {"effort": "high"}}})
+        # The switch re-reads the entry list from config: give it this test's entry.
+        monkeypatch.setattr("hermes_cli.config.get_compatible_custom_providers",
+                            lambda *_a, **_k: [dict(self.ENTRY)])
         self._switch(
             agent,
             new_model="local-model",
             new_provider="custom",
             base_url="https://my-llm.example.com/v1",
         )
+        assert agent.request_overrides == self.SWITCHED_BODY  # re-derived by the switch
         # A fallback activation mid-turn clobbers the live overrides…
         agent.request_overrides = {"extra_body": {"fallback_only": True}}
         error = _make_transport_error("ReadTimeout")
@@ -872,12 +887,15 @@ class TestSwitchModelRequestOverridesSnapshot:
                 error, retry_count=3, max_retries=3,
             )
         assert result is True
-        # …and recovery restores the switch-time snapshot.
-        assert agent.request_overrides == overrides
+        # …and recovery restores the snapshot the switch recorded.
+        assert agent.request_overrides == self.SWITCHED_BODY
 
-    def test_switch_then_restore_restores_current_overrides(self):
-        overrides = {"extra_body": {"reasoning": {"effort": "high"}}}
-        agent = _make_agent(provider="custom", request_overrides=overrides)
+    def test_switch_then_restore_restores_current_overrides(self, monkeypatch):
+        agent = _make_agent(provider="custom",
+                            request_overrides={"extra_body": {"reasoning": {"effort": "high"}}})
+        # The switch re-reads the entry list from config: give it this test's entry.
+        monkeypatch.setattr("hermes_cli.config.get_compatible_custom_providers",
+                            lambda *_a, **_k: [dict(self.ENTRY)])
         self._switch(
             agent,
             new_model="local-model",
@@ -889,4 +907,4 @@ class TestSwitchModelRequestOverridesSnapshot:
         with patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()):
             result = agent._restore_primary_runtime()
         assert result is True
-        assert agent.request_overrides == overrides
+        assert agent.request_overrides == self.SWITCHED_BODY

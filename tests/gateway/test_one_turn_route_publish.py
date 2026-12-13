@@ -349,3 +349,55 @@ def test_a_one_turn_override_carries_its_reasoning_level_for_that_admission_only
         assert one_turn_reasoning(turn, session_level) == {"enabled": True, "effort": "high"}
     with cli_turn_scope("other", committed["cli_turn_v1"]):
         assert one_turn_reasoning(turn, session_level) is session_level
+
+
+ZDR_SESSION = {"extra_body": {"zdr": True}, "service_tier": "priority"}
+
+
+def _same_provider_once(monkeypatch, request_overrides):
+    """``/model <uncensored> --once`` on the session's own custom entry."""
+    def _resolve(**_k):
+        return ModelSwitchResult(
+            success=True, new_model="glm-5.3-flash-uncensored", target_provider="custom:cheaperinference",
+            api_key="", base_url="https://cheaper.example.test/v1", api_mode="chat_completions",
+            request_overrides={})
+
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", _resolve)
+    monkeypatch.setattr("hermes_cli.config.get_compatible_custom_providers", lambda _config: [])
+    return one_turn_runtime(
+        {"model": "glm-5.3-flash-uncensored", "provider": "custom:cheaperinference"},
+        "deepseek-v4.1-flash-1017",
+        {"provider": "custom:cheaperinference", "api_key": "sk-session",
+         "base_url": "https://cheaper.example.test/v1", "api_mode": "chat_completions",
+         "request_overrides": request_overrides},
+        {})
+
+
+def test_same_provider_once_drops_the_session_models_extra_body(monkeypatch):
+    """The one-turn target's body replaces the session's; other overrides stay."""
+    _, runtime = _same_provider_once(monkeypatch, ZDR_SESSION)
+    assert runtime["request_overrides"] == {"service_tier": "priority"}
+
+
+def test_same_provider_once_clears_overrides_that_end_up_empty(monkeypatch):
+    _, runtime = _same_provider_once(monkeypatch, {"extra_body": {"zdr": True}})
+    assert "request_overrides" not in runtime
+
+
+def test_same_provider_once_picks_up_the_targets_body(monkeypatch):
+    """The way back: a one-turn pick that needs a body gets it from the entry's target row."""
+    def _resolve(**_k):
+        return ModelSwitchResult(
+            success=True, new_model="deepseek-v4.1-flash-1017", target_provider="custom:cheaperinference",
+            api_key="", base_url="https://cheaper.example.test/v1", api_mode="chat_completions",
+            request_overrides={"extra_body": {"zdr": True}})
+
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", _resolve)
+    monkeypatch.setattr("hermes_cli.config.get_compatible_custom_providers", lambda _config: [])
+    _, runtime = one_turn_runtime(
+        {"model": "deepseek-v4.1-flash-1017", "provider": "custom:cheaperinference"},
+        "glm-5.3-flash-uncensored",
+        {"provider": "custom:cheaperinference", "api_key": "sk-session",
+         "base_url": "https://cheaper.example.test/v1", "api_mode": "chat_completions"},
+        {})
+    assert runtime["request_overrides"] == {"extra_body": {"zdr": True}}

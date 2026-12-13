@@ -146,6 +146,15 @@ def one_turn_runtime(override, model, runtime_kwargs, config):
         runtime['api_mode'] = api_mode
         if runtime.get('base_url') and opencode_provider_family(result.target_provider):
             runtime['base_url'] = normalize_opencode_base_url(result.target_provider, api_mode, runtime['base_url'])
+        # The target model's own body replaces the session's: another model on the same entry can add
+        # or opt out of keys (``extra_body``), while every non-body override (fast-mode ``service_tier``,
+        # ``speed``) is the caller's and stays.
+        _overrides = {k: v for k, v in (runtime.get('request_overrides') or {}).items() if k != 'extra_body'}
+        _overrides.update(result.request_overrides or {})
+        if _overrides:
+            runtime['request_overrides'] = _overrides
+        else:
+            runtime.pop('request_overrides', None)
     else:
         # A different provider, or an alias that names its own endpoint and key (``model_aliases``), does
         # not keep this session's pool, endpoint, or key: the route ``switch_model`` resolved runs whole.

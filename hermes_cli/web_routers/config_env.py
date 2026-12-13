@@ -454,10 +454,13 @@ def _resolve_custom_endpoint_entry(providers: Any, endpoint_id: str) -> tuple[An
 
 
 def _models_from_custom_endpoint_entry(entry: dict[str, Any]) -> list[str]:
+    # One reader for every ``models:`` shape the runtime accepts — ``[{id: ...}]`` rows and
+    # the mapping form (per-model ``extra_body``/``context_length``) both list their ids.
+    from hermes_cli.model_switch import _declared_model_ids
     models: list[str] = []
     raw_models = entry.get("models")
     if isinstance(raw_models, (dict, list)):
-        models.extend(str(model).strip() for model in raw_models)
+        models.extend(_declared_model_ids(raw_models))
 
     default_model = str(entry.get("model") or entry.get("default_model") or "").strip()
     if default_model:

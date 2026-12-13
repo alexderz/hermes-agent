@@ -356,3 +356,26 @@ def test_provider_is_plugin_facing_only():
     props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]
     exposed = set(props) | set(props["tasks"]["items"]["properties"])
     assert not exposed & {"provider", "model", "base_url", "api_key"}
+
+
+def test_model_only_request_rescopes_the_inherited_route(routing_lifecycle, monkeypatch):
+    """A model-only launch still hands the model to delegation resolution.
+
+    Without it the child inherits the parent's custom-provider ``extra_body`` (a ZDR opt-in on a
+    model that forbids it); the loaded delegation section is a shared config cache, so the model
+    goes into a copy, never into the caller's dict.
+    """
+    from agent.subagents.config import _resolve_delegation_credentials
+
+    service, build, config, _resolve = routing_lifecycle
+    delegation = {"model": None}
+    config.return_value = delegation
+    spy = Mock(wraps=_resolve_delegation_credentials)
+    monkeypatch.setattr("agent.subagents.config._resolve_delegation_credentials", spy)
+    monkeypatch.setattr("hermes_cli.runtime_provider_custom._configured_custom_providers", list)
+
+    handle = service.launch(SubagentLaunchRequest(goal="route", model="glm-5.3-flash-uncensored"))
+    assert service.wait(handle, timeout_seconds=2).state is SubagentState.SUCCEEDED
+    assert spy.call_args.args[0]["model"] == "glm-5.3-flash-uncensored"
+    assert build.call_args.kwargs["model"] == "glm-5.3-flash-uncensored"
+    assert delegation == {"model": None}  # the loaded section is untouched

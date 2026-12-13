@@ -1778,7 +1778,7 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
     try:
         from hermes_cli.runtime_provider import _get_named_custom_provider, _custom_provider_request_overrides
         cp_for_ro = _get_named_custom_provider(st.target_provider)
-        request_overrides = _custom_provider_request_overrides(cp_for_ro) or None if cp_for_ro else None
+        request_overrides = _custom_provider_request_overrides(cp_for_ro, st.new_model) or None if cp_for_ro else None
     except Exception:
         request_overrides = None
     return ModelSwitchResult(

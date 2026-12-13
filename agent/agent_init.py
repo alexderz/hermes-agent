@@ -159,57 +159,26 @@ def _resolve_compression_threshold(
     return model_cthresh, None
 
 
-def _normalized_custom_base_url(value: Any) -> str:
-    if not isinstance(value, str):
-        return ""
-    return value.strip().rstrip("/")
-
-
 def _custom_provider_model_matches(agent_model: str, entry: dict[str, Any]) -> bool:
-    agent_model_norm = str(agent_model or "").strip().lower()
-    # Multi-model entries (`providers.<name>.models` mapping / legacy `models:` list):
-    # matching ANY catalog entry counts, else a provider whose `model` differs from the
-    # session model drops its extra_body (e.g. OpenAI service_tier) → wrong billing tier.
-    models = entry.get("models")
-    catalog = [str(m).strip().lower() for m in models] if isinstance(models, (dict, list, tuple)) else []
-    if catalog and agent_model_norm in catalog:
+    """Whether *entry* serves *agent_model*: a catalog or ``model`` match, else a provider-wide entry."""
+    from hermes_cli.runtime_provider_custom import _entry_serves_model, _normalized_entry_models
+    if _entry_serves_model(entry, str(agent_model or "").strip().lower()):
         return True
-    provider_model = str(entry.get("model", "") or "").strip().lower()
-    return (not provider_model and not catalog) or provider_model == agent_model_norm
+    return not str(entry.get("model", "") or "").strip() and not _normalized_entry_models(entry)
 
 
 def _custom_provider_extra_body_for_agent(
     *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]]
 ) -> Optional[dict[str, Any]]:
-    provider_norm = (provider or "").strip().lower()
-    if provider_norm != "custom" and not provider_norm.startswith("custom:"):
-        return None
-    provider_key_filter = provider_norm.partition(":")[2].strip()
-    target_url = _normalized_custom_base_url(base_url)
-    if not target_url:
-        return None
+    """The ``extra_body`` this route's custom entry sends for *model* (per-model rows included).
 
-    fallback: Optional[dict[str, Any]] = None
-    for entry in custom_providers or []:
-        if not isinstance(entry, dict):
-            continue
-        entry_keys = {
-            str(entry.get("provider_key", "") or "").strip().lower(),
-            str(entry.get("name", "") or "").strip().lower(),
-        }
-        if provider_key_filter and provider_key_filter not in entry_keys:
-            continue
-        if _normalized_custom_base_url(entry.get("base_url")) != target_url:
-            continue
-        extra_body = entry.get("extra_body")
-        if not isinstance(extra_body, dict) or not extra_body:
-            continue
-        if str(entry.get("model", "") or "").strip():
-            if _custom_provider_model_matches(model, entry):
-                return dict(extra_body)
-        elif fallback is None:
-            fallback = dict(extra_body)
-    return fallback
+    ``None`` when no entry owns the route, when the entry serving this model opts out, or when
+    its catalog declares other models only — an opt-out never falls through to another entry
+    sharing the URL. See ``hermes_cli.runtime_provider_custom.custom_route_extra_body``.
+    """
+    from hermes_cli.runtime_provider_custom import custom_route_extra_body
+    return custom_route_extra_body(
+        provider=provider, model=model, base_url=base_url, custom_providers=custom_providers)
 
 
 def _merge_custom_provider_extra_body(agent, custom_providers: list[dict[str, Any]]) -> None:

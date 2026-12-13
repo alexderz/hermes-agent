@@ -7,6 +7,7 @@ keeps working for moved bodies."""
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -198,11 +199,183 @@ def _filter_capabilities(value: Any) -> dict[str, bool]:
     return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, bool)}
 
 
+def _normalized_entry_models(entry: dict[str, Any]) -> dict[str, Any]:
+    """``entry["models"]`` as ``{model_id: {...}}``, whatever shape the config wrote.
+
+    Always rebuilt through :func:`_normalize_provider_models`, so a cached
+    ``load_config_readonly()`` mapping is never aliased and the legacy in-mapping sentinels
+    (``__discovered_model_catalog__``, ``__explicit_model_allowlist__``) are stripped. The copy
+    is shallow: the per-model dicts still alias the config, so callers must only read (and copy
+    what they hand out).
+    """
+    from hermes_cli.config_providers import _normalize_provider_models
+    models = entry.get("models")
+    normalized, _discovered = _normalize_provider_models(list(models) if isinstance(models, tuple) else models)
+    return normalized
+
+
+def _model_row(models: Any, model_name: Optional[str]) -> Any:
+    """The ``models:`` row for *model_name*: exact key first, then a case/space-insensitive match.
+
+    ``agent_init`` matches models case-insensitively, so an id spelled ``GLM-5.3-FLASH-UNCENSORED``
+    (or padded in YAML) must find its row here too — else it slips past the row's opt-out and
+    inherits the provider-level body.
+    """
+    wanted = _clean(model_name)
+    if not isinstance(models, dict) or not wanted:
+        return None
+    if wanted in models:
+        return models[wanted]
+    folded = wanted.lower()
+    for key, row in models.items():
+        if isinstance(key, str) and key.strip().lower() == folded:
+            return row
+    return None
+
+
+def merge_model_extra_body(provider_extra: Any, model_cfg: Any) -> dict[str, Any]:
+    """The provider-level ``extra_body`` with one model row's ``extra_body`` applied over it.
+
+    A row adds keys, drops an inherited one by setting it to ``null`` (so an opted-out
+    switch such as ``zdr`` is omitted from the request instead of sent as ``false``), or
+    clears the whole inherited body with ``extra_body: null``. Values are deep-copied: a
+    nested dict (``chat_template_kwargs``, ``provider``) must never alias the cached config.
+    """
+    merged = {k: copy.deepcopy(v) for k, v in provider_extra.items()} if isinstance(provider_extra, dict) else {}
+    if not isinstance(model_cfg, dict) or "extra_body" not in model_cfg:
+        return merged
+    row_extra = model_cfg["extra_body"]
+    if row_extra is None:
+        return {}
+    if not isinstance(row_extra, dict):
+        return merged
+    for key, value in row_extra.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def custom_provider_extra_body(entry: dict[str, Any], model_name: Optional[str]) -> dict[str, Any]:
+    """The ``extra_body`` a request for *model_name* through *entry* sends.
+
+    One entry can serve several models with different requirements (a provider-level body
+    plus a per-model opt-out), so the provider-level ``extra_body`` is merged with the
+    model's own row. Reads the config entry's dicts, never mutates them.
+    """
+    if not isinstance(entry, dict):
+        return {}
+    model_cfg = _model_row(_normalized_entry_models(entry), model_name)
+    return merge_model_extra_body(entry.get("extra_body"), model_cfg)
+
+
+def _entry_declares_model(model_name: Optional[str], entry: dict[str, Any]) -> bool:
+    """Whether *entry* declares *model_name* as its default model or in its ``models:`` rows."""
+    return _entry_serves_model(entry, _clean(model_name).lower())
+
+
+def custom_provider_key_for_name(name: str, custom_providers: Any) -> str:
+    """The config key of the custom entry a bare *name* routes to, ``""`` when none does.
+
+    ``fallback_providers`` and ``delegation`` entries are often written ``provider: my-endpoint``
+    rather than ``custom:my-endpoint``; the runtime resolves that spelling to the ``providers:``
+    entry, so the per-model ``extra_body`` must be found by the same spellings
+    (:func:`custom_provider_aliases`).
+    """
+    wanted = _normalize_custom_provider_name(name)
+    if not wanted or wanted in {"auto", "custom"}:
+        return ""
+    for entry in custom_providers if isinstance(custom_providers, (list, tuple)) else ():
+        if not isinstance(entry, dict):
+            continue
+        key = _clean(entry.get("provider_key"))
+        if wanted in custom_provider_aliases(_clean(entry.get("name")), key):
+            return _normalize_custom_provider_name(key or _clean(entry.get("name")))
+    return ""
+
+
+def custom_route_extra_body(
+    *, provider: str, model: str, base_url: str, custom_providers: Any,
+) -> Optional[dict[str, Any]]:
+    """The ``extra_body`` the custom entry behind *provider* / *base_url* sends for *model*.
+
+    ``provider`` accepts ``custom:key`` and the entry's own spellings (a bare ``my-endpoint``
+    from ``fallback_providers``). ``None`` when no entry owns the route, when the entry serving
+    this model merges to nothing (its opt-out IS the answer — an empty body must never fall
+    through to another entry sharing the URL), or when the entry's catalog declares other
+    models only.
+    """
+    provider_norm = _clean(provider).lower()
+    key_filter = provider_norm.partition(":")[2].strip()
+    if provider_norm != "custom" and not provider_norm.startswith("custom:"):
+        key_filter = custom_provider_key_for_name(provider_norm, custom_providers)
+        if not key_filter:
+            return None
+    target_url = _normalize_base_url_for_match(base_url)
+    if not target_url:
+        return None
+    fallback: Optional[dict[str, Any]] = None
+    for entry in custom_providers if isinstance(custom_providers, (list, tuple)) else ():
+        if not isinstance(entry, dict):
+            continue
+        entry_keys = custom_provider_aliases(_clean(entry.get("name")), _clean(entry.get("provider_key")))
+        if key_filter and key_filter not in entry_keys:
+            continue
+        if _normalize_base_url_for_match(entry.get("base_url")) != target_url:
+            continue
+        body = custom_provider_extra_body(entry, model) or None
+        if _entry_declares_model(model, entry):
+            return body
+        if _clean(entry.get("model") or entry.get("default_model")) or _normalized_entry_models(entry):
+            continue  # a body declared for other models is never lent to this one
+        if fallback is None:
+            fallback = body
+    return fallback
+
+
+def _configured_custom_providers() -> list[dict[str, Any]]:
+    """The active profile's normalized custom-provider entries, best effort (never raises)."""
+    try:
+        from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
+        return list(get_compatible_custom_providers(load_config_readonly()) or ())
+    except Exception:  # health: allow BLE001 -- an unreadable config means "no custom entry", not a crash
+        logger.debug("custom providers unreadable; treating the route as non-custom", exc_info=True)
+        return []
+
+
+def rescope_inherited_request_overrides(
+    overrides: Any, *, parent_model: str, provider: str, model: str, base_url: str, custom_providers: Any = None,
+) -> dict[str, Any]:
+    """Parent ``request_overrides`` for a child that runs *model* on *provider*.
+
+    A custom entry contributes ``extra_body`` per model, so a child that only changes the model
+    must not inherit the parent model's body: the keys that entry injected for the parent's model
+    are dropped, the child model's merged body is applied, and every other inherited override is
+    kept.
+    """
+    merged = copy.deepcopy(overrides) if isinstance(overrides, dict) else {}
+    if _clean(model) == _clean(parent_model):
+        return merged
+    entries = _configured_custom_providers() if custom_providers is None else custom_providers
+    parent_body = custom_route_extra_body(
+        provider=provider, model=parent_model, base_url=base_url, custom_providers=entries) or {}
+    child_body = custom_route_extra_body(
+        provider=provider, model=model, base_url=base_url, custom_providers=entries) or {}
+    existing = merged.get("extra_body")
+    kept = {k: v for k, v in existing.items() if k not in parent_body} if isinstance(existing, dict) else {}
+    kept.update(child_body)
+    if kept:
+        merged["extra_body"] = kept
+    else:
+        merged.pop("extra_body", None)
+    return merged
+
+
 def _lift_model_capabilities(entry: dict[str, Any], model: Optional[str], result: dict[str, Any]) -> None:
     """Copy explicit boolean per-model capabilities into the runtime."""
     capabilities = _filter_capabilities(entry.get("capabilities"))
-    models = entry.get("models")
-    model_config = models.get(model) if isinstance(models, dict) and model else None
+    model_config = _model_row(_normalized_entry_models(entry), model)
     if isinstance(model_config, dict):
         capabilities.update(_filter_capabilities(model_config))
     if capabilities:
@@ -227,6 +400,11 @@ def _lift_common_custom_fields(entry: dict[str, Any], result: dict[str, Any], *,
     extra_body = entry.get("extra_body")
     if isinstance(extra_body, dict):
         result["extra_body"] = dict(extra_body)
+    # Per-model rows (``models.<id>``) stay on the intermediate entry: ``extra_body`` overrides
+    # and capabilities are read from them per model, and the built runtime dict never carries them.
+    models = _normalized_entry_models(entry)
+    if models:
+        result["models"] = models
     _lift_extra_headers(entry, result)
     if api_mode:
         result["api_mode"] = api_mode
@@ -538,15 +716,13 @@ def find_custom_provider_identity_by_model(model: str) -> Optional[str]:
 
 
 def _entry_serves_model(entry: dict[str, Any], target: str) -> bool:
+    if not target:
+        return False  # an absent model matches nothing, including a row with an empty id
     if any(_model_id_matches(entry.get(key), target) for key in ("model", "default_model")):
         return True
-    models = entry.get("models")
-    if isinstance(models, dict):
-        return any(str(mid).strip().lower() == target for mid in models)
-    if isinstance(models, list):
-        return any(_model_id_matches(item.get("id") or item.get("name") if isinstance(item, dict) else item, target)
-                   for item in models)
-    return False
+    # One reader for every ``models:`` shape: tuple/id-list/``[{id: ...}]``/mapping, whitespace-only
+    # ``id`` falling back to ``name``, case folding and sentinel stripping all live there.
+    return _model_row(_normalized_entry_models(entry), target) is not None
 
 
 def routed_custom_identity(base_url: Optional[str], model: Optional[str],
@@ -798,11 +974,41 @@ def _try_resolve_from_custom_pool(
                        base_url, pool_api_key, source=f"pool:{pool_key}", credential_pool=pool)
 
 
-def _custom_provider_request_overrides(custom_provider: dict[str, Any]) -> dict[str, Any]:
-    extra_body = custom_provider.get("extra_body")
-    if not isinstance(extra_body, dict) or not extra_body:
+def _custom_provider_request_overrides(
+    custom_provider: dict[str, Any], target_model: Optional[str] = None,
+) -> dict[str, Any]:
+    """``request_overrides`` carrying the ``extra_body`` this route's request sends.
+
+    The model the request targets decides: its ``models.<id>.extra_body`` row is merged over
+    the provider-level body (see :func:`custom_provider_extra_body`), so one entry can keep
+    ``extra_body`` for its compliant models and omit it for the ones that reject it.
+    """
+    merged = custom_provider_extra_body(custom_provider, target_model or _clean(custom_provider.get("model")))
+    if not merged:
         return {}
-    return {"extra_body": dict(extra_body)}
+    return {"extra_body": merged}
+
+
+def _route_default_model(custom_provider: dict[str, Any]) -> str:
+    """``model.default`` as a *lookup* key for this custom route, ``""`` when it names another route.
+
+    Only ever a lookup key (capabilities, ``extra_body`` row), never a result model: an entry with
+    no ``default_model`` must not report the profile's own default — often another provider's model
+    — as the model this route runs.
+    """
+    try:
+        model_cfg = _rp()._get_model_config() or {}
+    except Exception:  # health: allow BLE001 -- an unreadable config is simply no default to look up
+        return ""
+    default_model = _clean(model_cfg.get("default") if isinstance(model_cfg, dict) else "")
+    if not default_model:
+        return ""
+    provider = _clean(model_cfg.get("provider")).lower()
+    names = custom_provider_aliases(
+        _clean(custom_provider.get("name")), _normalize_custom_provider_name(_clean(custom_provider.get("provider_key"))))
+    if provider and provider.removeprefix("custom:") in names:
+        return default_model
+    return default_model if _entry_declares_model(default_model, custom_provider) else ""
 
 
 def _apply_custom_provider_extras(custom_provider: dict[str, Any], target_model: Optional[str], result: dict[str, Any]) -> None:
@@ -810,14 +1016,15 @@ def _apply_custom_provider_extras(custom_provider: dict[str, Any], target_model:
     resolved custom runtime. An explicit ``target_model`` wins over the provider's configured
     default (auxiliary slots / background-review resolve a concrete model and must not fall back to
     ``default_model``). ``extra_headers`` may carry credentials — NEVER log them."""
-    model_name = target_model or custom_provider.get("model")
-    if model_name:
-        result["model"] = model_name
+    explicit_model = target_model or custom_provider.get("model")
+    if explicit_model:
+        result["model"] = explicit_model
+    model_name = explicit_model or _route_default_model(custom_provider)
     _lift_model_capabilities(custom_provider, model_name, result)
 
     if custom_provider.get("extra_headers"):
         result["extra_headers"] = dict(custom_provider["extra_headers"])
-    request_overrides = _custom_provider_request_overrides(custom_provider)
+    request_overrides = _custom_provider_request_overrides(custom_provider, model_name)
     if request_overrides:
         result["request_overrides"] = {**(result.get("request_overrides") or {}), **request_overrides}
 

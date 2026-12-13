@@ -291,8 +291,15 @@ class SubagentLifecycleService:
         # Lazy: delegate construction stays internal, plugins never import private delegation helpers.
         from agent.subagents.spawn import _build_child_preserving_parent_tools, _credential_overrides
         from agent.subagents.config import _get_max_iterations, _load_config, _resolve_delegation_credentials
-        # Routing precedence: request.provider > delegation config > parent.
-        routing_cfg = {"provider": request.provider, "model": request.model or ""} if request.provider is not None else _load_config()
+        # Routing precedence: request.provider > delegation config > parent. A model-only request
+        # still re-scopes the inherited custom-provider ``extra_body`` for that model, so it goes
+        # into a copy: ``_load_config`` hands back the shared config cache, never mutate it.
+        if request.provider is not None:
+            routing_cfg = {"provider": request.provider, "model": request.model or ""}
+        else:
+            routing_cfg = dict(_load_config())
+            if request.model:
+                routing_cfg["model"] = request.model
         try:
             creds = _resolve_delegation_credentials(routing_cfg, parent)
         except ValueError as exc:

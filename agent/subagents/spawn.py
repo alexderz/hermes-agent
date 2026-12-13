@@ -32,7 +32,7 @@ from agent.subagents.child_run import (
 from agent.subagents.config import (
     _get_max_concurrent_children,
     _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled,
-    _inherit_parent_capabilities, _merge_request_overrides, _resolve_child_credential_pool,
+    _inherit_parent_capabilities, _inherited_request_overrides, _merge_request_overrides, _resolve_child_credential_pool,
     _resolve_child_runtime,
     _subagent_auto_approve, _subagent_auto_deny,
 )
@@ -298,7 +298,10 @@ def _build_child_agent(
             # _resolve_delegation_credentials already merged OVER the parent's
             request_overrides = dict(override_request_overrides)
         else:
-            request_overrides = {} if override_provider else dict(getattr(parent_agent, "request_overrides", {}) or {})
+            # An inheriting child may still run another model: the parent's custom per-model body is
+            # re-scoped to it (a parent's ZDR opt-in must not ride onto a model that forbids it).
+            request_overrides = {} if override_provider else _inherited_request_overrides(
+                parent_agent, rt.get("model"), provider=rt.get("provider"), base_url=rt.get("base_url"))
         parent_sid = getattr(parent_agent, "session_id", None)
         child_session_db = _open_child_session_db(parent_agent)
         # Children run provider-less. Under compression.checkpoint_required the child arms the same gate
