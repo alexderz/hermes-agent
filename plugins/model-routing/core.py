@@ -17,16 +17,14 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 try:  # loaded as a Hermes plugin package
-    from . import pace, readers
+    from . import pace, policy, readers
 except ImportError:  # loaded flat (tests)
     import pace  # type: ignore
+    import policy  # type: ignore
     import readers  # type: ignore
 
-SCHEMA = 1
+SCHEMA = 2
 HISTORY_MAX_BYTES = 2 * 1024 * 1024
-
-DEFAULT_CHEAPER_MODEL = "deepseek-v4.1-flash-1017"
-DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 
 SUBSCRIPTIONS: dict[str, dict[str, Any]] = {
     "claude": {"name": "Claude", "plan": "Max 20x", "provider": "claude-subscription-directsdk-experimental",
@@ -41,7 +39,6 @@ SUBSCRIPTIONS: dict[str, dict[str, Any]] = {
 
 DISPLAY_ONLY: frozenset[str] = frozenset()
 DISPLAY_NAMES = {"agy": "Antigravity"}
-ON_DEMAND_NAMES = {"cheaperinference": "Cheaper Inference", "openrouter": "OpenRouter"}
 
 
 def _load_plugin_config() -> dict[str, Any]:
@@ -60,8 +57,8 @@ def _load_plugin_config() -> dict[str, Any]:
         if isinstance(block, dict):
             out.update(block)
     for key in (
-        "stale_after_s", "reset_grace_s", "latch_lead", "latch_samples",
-        "on_demand_enter", "on_demand_exit", "short_window_min_left",
+        "stale_after_s", "reset_grace_s", "short_window_min_left",
+        "short_window_warn_left", "hot_pace_delta",
         "reserve", "reserve_only", "disabled_subscriptions",
     ):
         if key in entry:
@@ -90,44 +87,6 @@ def _effective_cfg(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         else:
             merged[list_key] = frozenset()
     return merged
-
-
-def _cheaper_pick_model(cheaper: dict[str, Any]) -> str:
-    active = cheaper.get("active_model")
-    if isinstance(active, str) and active.strip():
-        return active.strip()
-    for row in cheaper.get("models") or []:
-        if not isinstance(row, dict):
-            continue
-        mid = row.get("id")
-        if isinstance(mid, str) and mid.startswith("deepseek") and not mid.endswith("-ultrafast"):
-            return mid
-    return DEFAULT_CHEAPER_MODEL
-
-
-def _select_on_demand_pick(cheaper: dict[str, Any], orr: dict[str, Any]) -> Optional[dict[str, Any]]:
-    if cheaper.get("status") == "ok":
-        return {
-            "subscription": "cheaperinference",
-            "provider": "custom:cheaperinference",
-            "model": _cheaper_pick_model(cheaper),
-        }
-    if orr.get("status") == "ok":
-        return {
-            "subscription": "openrouter",
-            "provider": "openrouter",
-            "model": DEFAULT_OPENROUTER_MODEL,
-        }
-    return None
-
-
-def _pick_label(pick: dict[str, Any]) -> str:
-    sub = pick.get("subscription") or ""
-    if sub in SUBSCRIPTIONS:
-        return str(SUBSCRIPTIONS[sub]["name"])
-    if sub in ON_DEMAND_NAMES:
-        return ON_DEMAND_NAMES[sub]
-    return sub or "unknown"
 
 
 def _hermes_home() -> Path:
@@ -209,7 +168,7 @@ def collect(*, now: Optional[datetime] = None, read: Optional[dict[str, Callable
             read_cheaper: Optional[Callable[[], dict]] = None,
             path: Optional[Path] = None,
             cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Read every subscription once, score, advance the latch and write the state file."""
+    """Read every subscription once, score it and write the state file."""
     eff_cfg = _effective_cfg(cfg)
     path = path or data_dir() / "state.json"
     prev = load_state(path)
@@ -240,9 +199,11 @@ def collect(*, now: Optional[datetime] = None, read: Optional[dict[str, Callable
         else:
             scored_inputs[sub_id] = reading
     scores = {k: pace.assess(v, now, eff_cfg) for k, v in scored_inputs.items()}
-    observed = {k: v.get("observed_at") for k, v in scored_inputs.items() if v.get("status") == "ok"}
-    latch = pace.update_latch(prev.get("latch") or {}, scores, observed, eff_cfg)
-    on_demand, od_reason = pace.update_on_demand(bool((prev.get("on_demand") or {}).get("active")), scores, eff_cfg)
+    policy_doc = policy.load_policy()
+    for pool_id, score in scores.items():
+        status = policy.pool_status(policy_doc, pool_id)
+        score["policy_status"] = status
+        score["health"] = pace.pool_health(score, policy_status=status, cfg=eff_cfg)
     unavailable = sorted({"agy" if k.startswith("agy-") else k for k, s in scores.items() if not s["fresh"]})
     prev_warn = prev.get("warning") or {}
     warning = {"active": bool(unavailable), "subscriptions": unavailable,
@@ -253,25 +214,15 @@ def collect(*, now: Optional[datetime] = None, read: Optional[dict[str, Callable
         transition = "usage data unavailable"
     elif prev_warn.get("active") and not warning["active"]:
         transition = "usage data back to normal"
-    pick = None
-    if on_demand:
-        pick = _select_on_demand_pick(cheaper, orr)
-        if pick is None and latch.get("incumbent"):
-            t = SUBSCRIPTIONS.get(latch["incumbent"], {})
-            pick = {"subscription": latch["incumbent"], "provider": t.get("provider"), "model": t.get("model")}
-            on_demand = False
-            od_reason = "pay-per-use unavailable; falling back to subscription"
-    elif latch.get("incumbent"):
-        t = SUBSCRIPTIONS.get(latch["incumbent"], {})
-        pick = {"subscription": latch["incumbent"], "provider": t.get("provider"), "model": t.get("model")}
     state = {"schema": SCHEMA, "written_at": now.isoformat(), "subscriptions": subs, "scores": scores,
-             "openrouter": orr, "cheaperinference": cheaper, "latch": latch, "pick": pick,
-             "on_demand": {"active": on_demand, "reason": od_reason}, "warning": warning,
-             "last_transition": transition or prev.get("last_transition")}
+             "openrouter": orr, "cheaperinference": cheaper,
+             "pick": None, "on_demand": {"active": False, "reason": "fuel-gauge mode"},
+             "policy": policy.summarize_policy(policy_doc),
+             "warning": warning, "last_transition": transition or prev.get("last_transition")}
     _write_atomic(path, state)
     _append_history(path.parent / "history.jsonl", {
-        "ts": now.isoformat(), "pick": (pick or {}).get("subscription"), "event": latch.get("event"),
-        "on_demand": on_demand, "transition": transition,
+        "ts": now.isoformat(), "health": {k: s.get("health") for k, s in scores.items()},
+        "transition": transition,
         "slack": {k: s.get("slack") for k, s in scores.items()},
         "used": {k: s.get("used_percent") for k, s in scores.items()},
         "fresh": {k: s["fresh"] for k, s in scores.items()}})
@@ -437,14 +388,13 @@ def _agy_fresh(sub: Optional[dict[str, Any]], now: datetime, cfg: dict[str, Any]
     return True, ""
 
 
-def agy_view(sub: Optional[dict[str, Any]], now: datetime, cfg: Optional[dict[str, Any]] = None, *,
-             pick: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+def agy_view(sub: Optional[dict[str, Any]], now: datetime, cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Antigravity card covering both scored pools (Gemini and Claude/GPT) and any extra groups."""
     eff_cfg = _effective_cfg(cfg)
     disabled = eff_cfg.get("disabled_subscriptions") or frozenset()
+    policy_doc = policy.load_policy()
     fresh, reason = _agy_fresh(sub, now, eff_cfg)
     groups = _agy_group_cards(sub) if fresh and sub else []
-    pick_sub = (pick or {}).get("subscription") if isinstance(pick, dict) else None
     pool_scores: dict[str, dict[str, Any]] = {}
     if fresh and sub and "agy" not in disabled:
         for pid, pr in pace.agy_pool_readings(sub).items():
@@ -452,24 +402,29 @@ def agy_view(sub: Optional[dict[str, Any]], now: datetime, cfg: Optional[dict[st
                 pool_scores[pid] = pace.assess(pr, now, eff_cfg)
     for group in groups:
         pool_id = pace.agy_group_pool_id(group)
+        status = policy.pool_status(policy_doc, pool_id) if pool_id else "normal"
+        group["pool_id"] = pool_id
+        group["policy_status"] = status
+        group["picked"] = False
         if pool_id and (pool_id in disabled or "agy" in disabled):
-            group["pool_id"] = pool_id
             group["pace_delta"] = None
             group["pace_used_percent"] = None
             group["eligible"] = False
             group["reserve_only"] = False
             group["disabled"] = True
-            group["picked"] = False
             group["reason"] = "disabled"
+            group["health"] = "disabled"
+            group["short_left_percent"] = None
             continue
         ps = pool_scores.get(pool_id) if pool_id else None
-        group["pool_id"] = pool_id
         group["pace_delta"] = ps.get("p_points") if ps else None
         group["pace_used_percent"] = ps.get("pace_used_percent") if ps else None
         group["eligible"] = ps["eligible"] if ps else None
         group["reserve_only"] = bool(ps.get("reserve_only")) if ps else False
-        group["picked"] = bool(fresh and pool_id and pick_sub == pool_id)
         group["reason"] = ps.get("reason", "") if ps else ""
+        group["short_left_percent"] = ps.get("short_left_percent") if ps else None
+        group["health"] = (pace.pool_health(ps, policy_status=status, cfg=eff_cfg) if ps
+                           else ("ok" if group.get("buckets") else "error"))
     active_groups = [] if ("agy" in disabled or not pool_scores) else [g for g in groups if not g.get("disabled")]
     scored_active_groups = [g for g in active_groups if g.get("pool_id")]
     summary = (
@@ -497,8 +452,6 @@ def agy_view(sub: Optional[dict[str, Any]], now: datetime, cfg: Optional[dict[st
     eligible_pools = [ps for ps in pool_scores.values() if ps.get("eligible")]
     eligible = bool(eligible_pools) if fresh else False
     reserve_only = bool(eligible_pools and all(ps.get("reserve_only") for ps in eligible_pools)) if fresh else False
-    picked_pool = pick_sub if fresh and pick_sub in ("agy-gemini", "agy-3p") else None
-    picked = bool(picked_pool or (fresh and pick_sub == "agy"))
     card_reason = reason
     if fresh and not eligible:
         if "agy" in disabled or not pool_scores:
@@ -509,6 +462,15 @@ def agy_view(sub: Optional[dict[str, Any]], now: datetime, cfg: Optional[dict[st
             )
     elif fresh and reserve_only:
         card_reason = "in reserve"
+    if "agy" in disabled or (fresh and not pool_scores):
+        card_health, card_status = "disabled", "normal"
+    elif not fresh:
+        card_health = "stale" if reason == "reading stale" else "error"
+        card_status = "normal"
+    else:
+        card_status = policy.pool_status(policy_doc, primary_pool) if primary_pool else "normal"
+        card_health = (pace.pool_health(primary_score, policy_status=card_status, cfg=eff_cfg)
+                       if primary_score else ("ok" if summary else "error"))
     reset_at = primary_score.get("reset_at") if primary_score else None
     return {
         "id": "agy", "name": DISPLAY_NAMES["agy"], "plan": None, "display_only": False,
@@ -518,32 +480,40 @@ def agy_view(sub: Optional[dict[str, Any]], now: datetime, cfg: Optional[dict[st
         "reset_at": reset_at, "reset_label": _fmt_reset(reset_at) if reset_at else None,
         "eligible": eligible, "reserve_only": reserve_only, "fresh": fresh, "reason": card_reason,
         "short_used_percent": short_used,
+        "short_left_percent": primary_score.get("short_left_percent") if primary_score else None,
         "observed_at": sub.get("observed_at") if sub else None,
-        "picked": picked, "picked_pool": picked_pool,
+        "health": card_health, "policy_status": card_status,
+        "picked": False, "picked_pool": None,
         "summary": summary, "groups": groups,
     }
 
 
 def _render_agy(card: dict[str, Any]) -> list[str]:
+    label = card.get("health") or "ok"
     if not card.get("fresh") or not card.get("groups"):
-        return [f"  Antigravity: {card.get('reason') or 'no reading'}"]
-    lines = ["  Antigravity (separate model groups):"]
+        return [f"  Antigravity: {card.get('reason') or 'no reading'} [{label}]"]
+    lines = [f"  Antigravity (separate model groups) [{label}]:"]
     for group in card["groups"]:
-        meta_bits = []
+        meta_bits = [str(group.get("health") or "ok")]
         delta = group.get("pace_delta")
         if delta is not None:
             sign = "+" if delta > 0 else ""
             status = "over pace" if delta < 0 else "under pace"
             meta_bits.append(f"P: {sign}{delta:.0f}% ({status})")
+        short_left = group.get("short_left_percent")
+        if short_left is not None:
+            meta_bits.append(f"5-hour {format_remaining(short_left)} left")
         if group.get("eligible") is False and group.get("reason"):
             meta_bits.append(f"not eligible: {group['reason']}")
         elif group.get("reserve_only"):
             meta_bits.append(group.get("reason") or "in reserve")
+        policy_status = group.get("policy_status")
+        if policy_status and policy_status != "normal":
+            meta_bits.append(f"policy {policy_status}")
         suffix = f" [{'; '.join(meta_bits)}]" if meta_bits else ""
-        mark = "  <- current pick" if group.get("picked") else ""
         buckets = group.get("buckets") or []
         for idx, bucket in enumerate(buckets):
-            tail = f"{suffix}{mark}" if idx == 0 else ""
+            tail = suffix if idx == 0 else ""
             lines.append(f"    {group['name']} {_window_word(bucket.get('window'))}: "
                          f"{format_remaining(bucket.get('remaining_percent'))} remaining, "
                          f"resets {bucket.get('reset_label') or '?'}{tail}")
@@ -562,6 +532,7 @@ def cards(state: dict[str, Any], now: Optional[datetime] = None,
           cfg: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
     """Paced subscriptions first, then the Antigravity multi-pool card when state has readings."""
     eff_cfg = _effective_cfg(cfg)
+    policy_doc = policy.load_policy()
     out = []
     for sub_id, s in (state.get("scores") or {}).items():
         if sub_id in DISPLAY_ONLY or sub_id == "agy" or sub_id.startswith("agy-"):
@@ -571,47 +542,54 @@ def cards(state: dict[str, Any], now: Optional[datetime] = None,
         short = next((w for w in reading.get("windows", []) if w.get("kind") == "short"), None)
         # Alex's format "98%  P: -47%": the sign is headroom against pace (minus = over pace, red).
         delta = s.get("p_points")
+        status = policy.pool_status(policy_doc, sub_id)
         out.append({
             "id": sub_id, "name": meta["name"], "plan": meta.get("plan"), "used_percent": s.get("used_percent"),
             "pace_delta": delta, "pace_used_percent": s.get("pace_used_percent"), "reset_at": s.get("reset_at"),
             "reset_label": _fmt_reset(s.get("reset_at")), "eligible": s["eligible"],
             "reserve_only": bool(s.get("reserve_only")), "fresh": s["fresh"],
-            "reason": s.get("reason") or ("in use" if (state.get("pick") or {}).get("subscription") == sub_id else "ok"),
+            "reason": s.get("reason") or "ok",
             "short_used_percent": short.get("used_percent") if short else None,
+            "short_left_percent": s.get("short_left_percent"),
             "observed_at": reading.get("observed_at"),
-            "picked": (state.get("pick") or {}).get("subscription") == sub_id,
+            "health": pace.pool_health(s, policy_status=status, cfg=eff_cfg),
+            "policy_status": status,
+            "picked": False,
         })
     out.sort(key=lambda c: (c["pace_delta"] is None, c["pace_delta"] or 0))
     if "scores" in state or "subscriptions" in state:
         moment = now or datetime.now(UTC)
-        out.append(agy_view((state.get("subscriptions") or {}).get("agy"), moment, eff_cfg,
-                            pick=state.get("pick")))
+        out.append(agy_view((state.get("subscriptions") or {}).get("agy"), moment, eff_cfg))
     return out
 
 
 def render_text(state: dict[str, Any], now: Optional[datetime] = None,
                 cfg: Optional[dict[str, Any]] = None) -> str:
     if not state:
-        return "Model routing: no usage collected yet (the collector runs every 15 minutes)."
-    lines = ["Subscription usage (weekly), most over pace first:"]
+        text = "Model routing: no usage collected yet (the collector runs every 15 minutes)."
+        policy_text = policy.render_policy_text(policy.load_policy())
+        return text + ("\n" + policy_text if policy_text else "")
+    lines = ["Subscription usage (weekly fuel gauge), most over pace first:"]
     for c in cards(state, now, cfg=cfg):
         if c["id"] == "agy" or c.get("display_only"):
             lines.extend(_render_agy(c))
             continue
         if c["used_percent"] is None:
-            lines.append(f"  {c['name']} {c['plan']}: no reading ({c['reason']})")
+            lines.append(f"  {c['name']} {c['plan']}: no reading ({c['reason']}) [{c['health']}]")
             continue
         sign = "+" if c["pace_delta"] > 0 else ""
         status = "over pace" if c["pace_delta"] < 0 else "under pace"
-        short = f", 5-hour {c['short_used_percent']:.0f}%" if c["short_used_percent"] is not None else ""
-        mark = "  <- current pick" if c["picked"] else ""
+        short_left = c.get("short_left_percent")
+        if short_left is None and c.get("short_used_percent") is not None:
+            short_left = 100.0 - c["short_used_percent"]
+        short = f", 5-hour {format_remaining(short_left)} left" if short_left is not None else ""
         note = ""
         if not c["eligible"]:
             note = " - not eligible: " + c["reason"]
         elif c.get("reserve_only"):
             note = " - " + (c.get("reason") or "in reserve")
         lines.append(f"  {c['name']} {c['plan']}: {c['used_percent']:.0f}%  P: {sign}{c['pace_delta']:.0f}% "
-                     f"({status}{short}), resets {c['reset_label']}{note}{mark}")
+                     f"({status}{short}), resets {c['reset_label']}{note} [{c['health']}]")
     o = (state.get("openrouter") or {}).get("spend") or {}
     if o:
         lines.append(f"  OpenRouter (pay per use): ${o.get('today') or 0:.2f} today, ${o.get('week') or 0:.2f} this week, "
@@ -630,25 +608,14 @@ def render_text(state: dict[str, Any], now: Optional[datetime] = None,
             lines.append("    Model rates ($/M tokens in / out):")
             for row in ci["models"]:
                 off = f", {row['discount']:.0f}% off list" if row.get("discount") else ""
-                mark = "  <- current model" if ci.get("active_model") == row.get("id") else ""
-                lines.append(f"      {row['id']}: ${row['input']:.4g} in / ${row['output']:.4g} out{off}{mark}")
-    pick = state.get("pick")
-    od = state.get("on_demand") or {}
-    if od.get("active"):
-        if pick:
-            model_tail = f" ({pick['provider']} / {pick['model']})" if pick.get("model") else f" ({pick.get('provider')})"
-            lines.append(f"Routing would use on-demand {_pick_label(pick)}{model_tail}: {od.get('reason')}.")
-        else:
-            detail = od.get("reason") or "no providers available"
-            lines.append(f"Routing has no pick (on-demand unavailable: {detail}).")
-    elif pick:
-        lines.append(f"Routing would pick: {_pick_label(pick)} "
-                     f"({pick['provider']} / {pick['model']}); latch: {(state.get('latch') or {}).get('event')}.")
-    else:
-        lines.append("Routing has no pick (no eligible subscription).")
+                lines.append(f"      {row['id']}: ${row['input']:.4g} in / ${row['output']:.4g} out{off}")
+    policy_text = policy.render_policy_text(policy.load_policy())
+    if policy_text:
+        lines.append(policy_text)
     if (state.get("warning") or {}).get("active"):
         lines.append("Warning: usage data unavailable for " + ", ".join(state["warning"]["subscriptions"]) + ".")
-    lines.append(f"Read at {_fmt_reset(state.get('written_at'))} Central. Advisory only: routing does not move work yet.")
+    lines.append(f"Read at {_fmt_reset(state.get('written_at'))} Central. Fuel gauge only: it reports quota "
+                 f"and never chooses or switches a model.")
     return "\n".join(lines)
 
 

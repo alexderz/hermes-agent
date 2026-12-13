@@ -100,7 +100,7 @@ SESSION_TOOL_ORDER: tuple[str, ...] = (
     "session_question_withdraw",
     "session_search",
     "delegate_task",
-    "session_role",
+    "session_role", "model_policy",
     "cronjob_manage",
     "todo_list",
 )

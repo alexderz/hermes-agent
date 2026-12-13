@@ -10,16 +10,6 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const ID = 'model-routing'
 const KEY = [ID, 'state']
 const MODELS_24H_KEY = [ID, 'models-24h']
-const SHORT = {
-  claude: 'Claude',
-  codex: 'GPT',
-  supergrok: 'Grok',
-  agy: 'Antigravity',
-  'agy-gemini': 'Antigravity Gemini',
-  'agy-3p': 'Antigravity Claude/GPT',
-  cheaperinference: 'Cheaper Inference',
-  openrouter: 'OpenRouter'
-}
 
 const TONE_COLOR = {
   good: 'var(--ui-accent, #3b82f6)',
@@ -28,12 +18,57 @@ const TONE_COLOR = {
   muted: 'var(--ui-text-tertiary, #717d94)'
 }
 
+const HOT_PACE_DELTA = -14
+const SHORT_WARN_LEFT = 15
+const SHORT_MIN_LEFT = 3
+const HEALTH_LABEL = {
+  ok: 'ok',
+  hot: 'hot',
+  benched: 'benched',
+  exhausted: 'exhausted',
+  paused: 'paused',
+  manual: 'manual-only',
+  disabled: 'disabled',
+  stale: 'stale',
+  error: 'no data'
+}
+const HEALTH_TONE = {
+  ok: 'good',
+  hot: 'warn',
+  benched: 'bad',
+  exhausted: 'bad',
+  paused: 'muted',
+  manual: 'muted',
+  disabled: 'muted',
+  stale: 'muted',
+  error: 'muted'
+}
+
+function shortLeftOf(c) {
+  if (Number.isFinite(c.short_left_percent)) return c.short_left_percent
+  if (Number.isFinite(c.short_used_percent)) return 100 - c.short_used_percent
+  return null
+}
+
+// Same fuel-gauge contract as pace.pool_health; the server sends health, this fallback keeps
+// older cached state honest without ever inventing a "recommended model".
+function healthOf(c) {
+  if (c.health) return c.health
+  if (c.reason === 'disabled') return 'disabled'
+  if (!c.fresh) return c.reason === 'reading stale' ? 'stale' : 'error'
+  if (c.reserve_only) return 'manual'
+  if (Number.isFinite(c.used_percent) && c.used_percent >= 100) return 'exhausted'
+  if (c.summary && Number.isFinite(c.summary.remaining_percent) && c.summary.remaining_percent <= 0) return 'exhausted'
+  const left = shortLeftOf(c)
+  if (left != null && left < SHORT_MIN_LEFT) return 'benched'
+  if (Number.isFinite(c.pace_delta) && c.pace_delta <= HOT_PACE_DELTA) return 'hot'
+  if (left != null && left <= SHORT_WARN_LEFT) return 'hot'
+  return 'ok'
+}
+
 function tone(c) {
-  if (!c.fresh) return ['muted', 'no data']
-  if (!c.eligible) return ['bad', c.reason || 'not eligible']
-  if (c.reserve_only) return ['muted', c.reason || 'in reserve']
-  if (c.pace_delta != null && c.pace_delta < 0) return ['warn', 'over pace']
-  return ['good', 'under pace']
+  const health = healthOf(c)
+  return [HEALTH_TONE[health] || 'muted', HEALTH_LABEL[health] || health]
 }
 
 const pct = v => (!Number.isFinite(v) ? '–' : v > 0 && v < 1 ? '<1%' : `${Math.round(v)}%`)
@@ -164,22 +199,10 @@ function agyAccess(c) {
   return `Antigravity ${summary.group_name} ${windowKind} ${pct(summary.remaining_percent)} remaining.${paceText}${reserveText} Other model groups are separate.`
 }
 
-// Pace is the meter's contract: the icon follows the Gemini pool's pace when it has one, and
-// falls back to remaining-quota thresholds when the reset is too far out to pace.
-const AGY_WARN_REMAINING = 20
-const AGY_BAD_REMAINING = 10
-
 function agyTone(c) {
-  const summary = agySummary(c)
-  if (!summary || !Number.isFinite(summary.remaining_percent)) return 'muted'
-  const left = summary.remaining_percent
-  if (left <= 0) return 'bad'
-  if (c.display_only === false && c.eligible === false) return c.reason === 'disabled' ? 'muted' : 'bad'
-  if (c.reserve_only) return 'muted'
-  if (Number.isFinite(summary.pace_delta)) return summary.pace_delta < 0 ? 'warn' : 'good'
-  if (left <= AGY_BAD_REMAINING) return 'bad'
-  if (left <= AGY_WARN_REMAINING) return 'warn'
-  return 'good'
+  if (!c.fresh) return 'muted'
+  const health = healthOf(c)
+  return HEALTH_TONE[health] || 'muted'
 }
 
 function orTone(o) {
@@ -228,8 +251,7 @@ function Row({ c }) {
       borderBottom: '1px solid var(--ui-stroke-secondary)', minWidth: 0 },
     children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' }, children: [
-        jsx(ProviderIcon, { id: c.id, tone: t }), `${c.name}${c.plan ? ` ${c.plan}` : ''}`,
-        c.picked ? jsx('span', { style: { fontSize: 10, color: 'var(--ui-accent)' }, children: '· pick' }) : null
+        jsx(ProviderIcon, { id: c.id, tone: t }), `${c.name}${c.plan ? ` ${c.plan}` : ''}`
       ] }),
       jsxs('div', { style: { fontWeight: 700, fontSize: 14, fontVariantNumeric: 'tabular-nums', textAlign: 'right' }, children: [
         pct(remaining(c.used_percent)),
@@ -278,7 +300,8 @@ function AgyDetails({ c }) {
     children: [
       jsxs('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '2px 12px', alignItems: 'center' }, children: [
         jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0 }, children: [
-          jsx(ProviderIcon, { id: 'agy', tone: t }), 'Antigravity'
+          jsx(ProviderIcon, { id: 'agy', tone: t }), 'Antigravity',
+          jsx('span', { 'data-agy-health': c.health || healthOf(c), style: { fontSize: 10, fontWeight: 600, color: TONE_COLOR[t] || TONE_COLOR.muted }, children: HEALTH_LABEL[c.health || healthOf(c)] || c.health || healthOf(c) })
         ] }),
         summary ? jsxs('div', { 'data-agy-summary': '', style: { textAlign: 'right', fontWeight: 700, fontSize: 14, fontVariantNumeric: 'tabular-nums' }, children: [
           pct(summary.remaining_percent),
@@ -292,7 +315,8 @@ function AgyDetails({ c }) {
       groups.length ? groups.map(group => {
         const metric = groupMetric(group)
         const groupPace = paceChip(group.pace_delta)
-        const groupTone = group.eligible === false ? 'bad' : (group.reserve_only ? 'muted' : (Number.isFinite(group.pace_delta) && group.pace_delta < 0 ? 'warn' : 'good'))
+        const groupHealth = group.health || healthOf(group)
+        const groupTone = HEALTH_TONE[groupHealth] || 'muted'
         return jsxs('div', {
           'data-agy-group': group.name,
           style: { minWidth: 0, marginTop: 3, paddingLeft: 6, borderLeft: '2px solid var(--ui-stroke-secondary)' },
@@ -300,7 +324,11 @@ function AgyDetails({ c }) {
             jsxs('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '2px 8px', alignItems: 'baseline' }, children: [
               jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 5, fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' }, children: [
                 group.name,
-                group.picked ? jsx('span', { 'data-agy-group-pick': group.pool_id || group.name, style: { fontSize: 10, color: 'var(--ui-accent)', flexShrink: 0 }, children: '· pick' }) : null
+                jsx('span', {
+                  'data-agy-group-health': group.pool_id || group.name,
+                  style: { fontSize: 10, fontWeight: 600, flexShrink: 0, color: TONE_COLOR[groupTone] || TONE_COLOR.muted },
+                  children: HEALTH_LABEL[groupHealth] || groupHealth
+                })
               ] }),
               metric ? jsxs('div', { 'data-agy-metric': metric.id, style: { fontWeight: 700, fontVariantNumeric: 'tabular-nums', textAlign: 'right' }, children: [
                 pct(metric.remaining_percent),
@@ -337,8 +365,6 @@ function PaygSection({ data }) {
     .filter(row => String(row.id).startsWith('deepseek') && !String(row.id).endsWith('-ultrafast'))
     .slice(0, 2)
   const spend = ci.status === 'ok' ? (ci.spend || null) : null
-  const odActive = Boolean(data.on_demand && data.on_demand.active)
-  const pickSub = data.pick && data.pick.subscription
   const shortModel = id => String(id).replace(/^deepseek-v4\.1-flash-/, '').replace(/-/g, ' ')
   return jsx(Section, { label: 'Pay per use', children: [
     jsxs('div', {
@@ -347,8 +373,7 @@ function PaygSection({ data }) {
         borderBottom: '1px dotted var(--ui-stroke-secondary)', minWidth: 0 },
       children: [
         jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0 }, children: [
-          jsx(ProviderIcon, { id: 'openrouter', tone: orTone(o) }), 'OpenRouter',
-          odActive && pickSub === 'openrouter' ? jsx('span', { 'data-payg-pick': 'openrouter', style: { fontSize: 10, color: 'var(--ui-accent)' }, children: '· pick' }) : null
+          jsx(ProviderIcon, { id: 'openrouter', tone: orTone(o) }), 'OpenRouter'
         ] }),
         jsx('div', { style: { fontWeight: 700, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `D ${money(o.today)}  W ${money(o.week)}` }),
         jsx('div', { style: { color: 'var(--ui-text-tertiary)', fontSize: 10.5 }, children: 'UTC spend' }),
@@ -361,8 +386,7 @@ function PaygSection({ data }) {
         borderBottom: '1px dotted var(--ui-stroke-secondary)', minWidth: 0 },
       children: [
         jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0 }, children: [
-          jsx(ProviderIcon, { id: 'cheaperinference', tone: ciTone(spend) }), 'Cheaper Inference',
-          odActive && pickSub === 'cheaperinference' ? jsx('span', { 'data-payg-pick': 'cheaperinference', style: { fontSize: 10, color: 'var(--ui-accent)' }, children: '· pick' }) : null
+          jsx(ProviderIcon, { id: 'cheaperinference', tone: ciTone(spend) }), 'Cheaper Inference'
         ] }),
         jsx('div', { style: { fontWeight: 700, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children:
           spend ? `D ${money(spend.today)}  W ${money(spend.week)}` : '–' }),
@@ -450,6 +474,30 @@ function Models24hSection({ stats }) {
   })
 }
 
+function RolePolicySection({ policy }) {
+  if (!policy) return null
+  const groups = Array.isArray(policy.role_groups) ? policy.role_groups : []
+  const pools = Object.entries(policy.pools || {}).filter(([, entry]) => entry && entry.status && entry.status !== 'normal')
+  if (!groups.length && !pools.length && !policy.error) return null
+  return jsx(Section, {
+    label: 'Role policy',
+    title: policy.path || 'model-policy.yaml',
+    children: [
+      ...groups.map((group, idx) => jsx('div', {
+        'data-policy-role': idx,
+        style: { fontSize: 10.5, padding: '1.5px 0', minWidth: 0, overflowWrap: 'anywhere' },
+        children: `${group.roles.join(' / ')} -> ${group.model || '?'}`
+      }, `${idx}:${group.roles.join(',')}`)),
+      pools.length ? jsx('div', {
+        'data-policy-pools': '',
+        style: { color: 'var(--ui-text-tertiary)', fontSize: 10, paddingTop: 1 },
+        children: `Pools: ${pools.map(([id, entry]) => `${id} ${entry.status}`).join(' · ')}`
+      }) : null,
+      policy.error ? jsx('div', { style: { color: TONE_COLOR.warn, fontSize: 10 }, children: policy.error }) : null
+    ]
+  })
+}
+
 function Panel({ data, ctx }) {
   const [busy, setBusy] = useState(false)
   const { data: models24h } = useQuery({
@@ -470,7 +518,6 @@ function Panel({ data, ctx }) {
       setBusy(false)
     }
   }
-  const pick = data.pick
   const subs = (data.cards || []).filter(c => !isAgy(c))
   const readable = subs.filter(c => Number.isFinite(remaining(c.used_percent)))
   const blank = subs.filter(c => !Number.isFinite(remaining(c.used_percent)))
@@ -491,13 +538,10 @@ function Panel({ data, ctx }) {
     ] }),
     jsx(PaygSection, { data }),
     jsx(Models24hSection, { stats: models24h }),
+    jsx(RolePolicySection, { policy: data.policy }),
     jsx('div', { 'data-routing-summary': '', style: { color: 'var(--ui-text-quaternary)', fontSize: 10, margin: '6px 0 6px' }, children:
-      (data.on_demand && data.on_demand.active
-        ? (pick
-            ? `Routing: on-demand ${SHORT[pick.subscription] || pick.subscription}${pick.model ? ` (${pick.model})` : ''}. `
-            : 'No routing pick (on-demand unavailable). ')
-        : pick ? `Routing: ${SHORT[pick.subscription] || pick.subscription}${pick.model ? ` (${pick.model})` : ''}. ` : 'No routing pick. ') +
-      'Quota percentages are remaining; +/- is pace headroom in percentage points.' }),
+      'Quota percentages are remaining; +/- is pace headroom in percentage points. ' +
+      'Fuel gauge only: it reports quota and never picks or switches a model.' }),
     jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' }, children: [
       jsx('span', { style: { color: 'var(--ui-text-quaternary)', fontSize: 10 },
         children: 'Antigravity pools are separate; each is paced on its own week.' }),
@@ -526,7 +570,7 @@ function Meter({ ctx }) {
     if (isAgy(c)) {
       const summary = agySummary(c)
       if (!summary) return []
-      const label = agyAccess(c)
+      const label = `${agyAccess(c)} Status ${HEALTH_LABEL[healthOf(c)] || healthOf(c)}.`
       const t = agyTone(c)
       const value = summary.remaining_percent <= 0 ? '0%' : (paceChip(summary.pace_delta) ?? pct(summary.remaining_percent))
       return [jsxs('span', {

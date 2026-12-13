@@ -26,22 +26,29 @@ def _core():
     return importlib.import_module(pkg + ".core")
 
 
+def _policy():
+    _core()
+    return importlib.import_module("_model_routing_dashboard_pkg.policy")
+
+
 _REFRESH_LOCK = threading.Lock()
 _REFRESH_MIN_S = 60.0
 _last_refresh = 0.0
 
 
 def _payload(core, s):
-    od = s.get("on_demand") or {}
+    policy = _policy()
+    document = policy.load_policy()
+    summary = policy.summarize_policy(document)
     return {
         "written_at": s.get("written_at"),
         "cards": core.cards(s) if s else [],
         "openrouter": (s.get("openrouter") or {}).get("spend"),
         "cheaperinference": s.get("cheaperinference") or {},
-        "pick": s.get("pick"),
-        "latch_event": (s.get("latch") or {}).get("event"),
-        "on_demand": od,
+        "pick": None,
+        "on_demand": {"active": False, "reason": "fuel-gauge mode"},
         "warning": s.get("warning"),
+        "policy": summary,
         "text": core.render_text(s),
     }
 
@@ -50,6 +57,22 @@ def _payload(core, s):
 async def state():
     core = _core()
     return _payload(core, core.load_state())
+
+
+@router.get("/policy")
+async def policy_state():
+    """Live role-to-model policy plus every role resolved against it. Read-only."""
+    policy = _policy()
+    document = policy.load_policy()
+    summary = policy.summarize_policy(document)
+    roles = summary["roles"] if summary else {}
+    return {
+        "present": document is not None,
+        "path": str(policy.policy_path()),
+        "policy": summary,
+        "resolved_roles": {name: policy.resolve_role(name, document) for name in roles},
+        "summary": summary,
+    }
 
 
 def _collect_once():

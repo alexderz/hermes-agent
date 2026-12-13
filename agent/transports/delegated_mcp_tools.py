@@ -49,6 +49,7 @@ SESSION_TOOL_NAMES = (
     "session_search",
     "delegate_task",
     "session_role",
+    "model_policy",
     "cronjob_manage",
     "todo_list",
     "tool_search",
@@ -230,6 +231,7 @@ _ALLOWLISTS: dict[str, frozenset[str]] = {
         "action", "name", "content", "session_id", "title", "cwd", "model",
         "provider", "icon", "icon_hint", "auto_icon",
     }),
+    "model_policy": frozenset({"action", "role"}),
     "cronjob_manage": frozenset({
         "action", "job_id", "prompt", "schedule", "name", "repeat", "deliver",
         "failure_deliver", "skills", "paused", "paused_reason", "pinned", "catch_up",
@@ -802,6 +804,23 @@ def _handle_session_role(args: dict[str, Any], session_id: str | None = None, **
     return _plugin("session-roles").handle_session_role(args, session_id=session_id)
 
 
+def _handle_model_policy(args: dict[str, Any], session_id: str | None = None, **kwargs: Any) -> str:
+    return _plugin("model-routing").handle_model_policy(args, session_id=session_id)
+
+
+def _model_policy(lease: Any, args: dict[str, Any]) -> str:
+    """Read-only policy view under the lease's profile context."""
+
+    def _body() -> str:
+        try:
+            return _handle_model_policy(args, session_id=lease.session_id)
+        except Exception:  # health: allow BLE001 -- unavailable becomes a clean public error
+            logger.debug("delegated model_policy unavailable", exc_info=True)
+            return tool_error("model_policy", "unavailable")
+
+    return _run(lease, _body)
+
+
 def _operator_gate(lease: Any, tool_name: str) -> str | None:
     if lease.caller_kind != "operator":
         return tool_error(tool_name, "caller_forbidden")
@@ -1317,6 +1336,7 @@ _HANDLERS: dict[str, Callable[[Any, dict[str, Any]], str]] = {
     "session_search": _search,
     "delegate_task": _delegate,
     "session_role": _session_role,
+    "model_policy": _model_policy,
     "cronjob_manage": _cron,
     "todo_list": _todo,
     "tool_search": _tool_search,
@@ -1674,6 +1694,28 @@ def _cron_parameters() -> dict[str, Any]:
     return parameters
 
 
+_MODEL_POLICY_FALLBACK_SCHEMA: dict[str, Any] = {
+    "description": "Read the live role-to-model policy and resolve role defaults. Read-only.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["get", "resolve"]},
+            "role": {"type": "string"},
+        },
+        "required": [],
+    },
+}
+
+
+def _model_policy_schema() -> dict[str, Any]:
+    """The bundled model-routing schema, or a compatible read-only fallback."""
+    try:
+        return _plugin("model-routing").TOOL_SCHEMA
+    except Exception:  # health: allow BLE001 -- the bridge stays usable without the optional plugin
+        logger.debug("model-routing schema unavailable", exc_info=True)
+        return _MODEL_POLICY_FALLBACK_SCHEMA
+
+
 def _tool_specs() -> list[tuple[str, str, dict[str, Any]]]:
     intercom_schema = _intercom_plugin()._schema
     from tools.cronjob_tools import CRONJOB_SCHEMA
@@ -1684,6 +1726,7 @@ def _tool_specs() -> list[tuple[str, str, dict[str, Any]]]:
 
     intercom = intercom_schema(False, "the user")
     role = _plugin("session-roles").TOOL_SCHEMA
+    model_policy = _model_policy_schema()
     questions = _plugin("session-questions")
     from tools.clarify_tool import clarify_question_base_v1
 
@@ -1704,6 +1747,7 @@ def _tool_specs() -> list[tuple[str, str, dict[str, Any]]]:
         ("session_search", SESSION_SEARCH_SCHEMA["description"], SESSION_SEARCH_SCHEMA["parameters"]),
         ("delegate_task", DELEGATE_TASK_SCHEMA["description"], DELEGATE_TASK_SCHEMA["parameters"]),
         ("session_role", role["description"], role["parameters"]),
+        ("model_policy", model_policy["description"], model_policy["parameters"]),
         ("cronjob_manage", CRONJOB_SCHEMA["description"], _cron_parameters()),
         ("todo_list", TODO_SCHEMA["description"], TODO_SCHEMA["parameters"]),
         ("tool_search", _TOOL_SEARCH_DESCRIPTION, _TOOL_SEARCH_PARAMETERS),

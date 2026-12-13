@@ -1,7 +1,8 @@
 (function () {
   "use strict";
-  // model-routing dashboard tab: one card per subscription, big used percent and the pace delta
-  // ("98%  P: -47%": minus = over pace), most over pace first. Status colour is always paired with a word.
+  // model-routing dashboard tab: one card per subscription showing used percent, the pace delta
+  // ("98%  P: -47%": minus = over pace) and a fuel-gauge health word; Antigravity gets its own card.
+  // Colour is always paired with that word, and this tab never shows a pick or recommendation.
   const SDK = window.__HERMES_PLUGIN_SDK__;
   if (!SDK || !window.__HERMES_PLUGINS__) return;
   const React = SDK.React;
@@ -12,16 +13,41 @@
 
   function isAgy(c) { return !!(c && (c.id === "agy" || c.display_only)); }
 
-  var PICK_LABELS = {
-    claude: "Claude",
-    codex: "ChatGPT",
-    supergrok: "SuperGrok",
-    agy: "Antigravity",
-    "agy-gemini": "Antigravity Gemini",
-    "agy-3p": "Antigravity Claude/GPT",
-    cheaperinference: "Cheaper Inference",
-    openrouter: "OpenRouter"
+  var HOT_PACE_DELTA = -14;
+  var SHORT_WARN_LEFT = 15;
+  var SHORT_MIN_LEFT = 3;
+  var HEALTH_WORD = {
+    ok: "ok", hot: "hot", benched: "benched", exhausted: "exhausted",
+    paused: "paused", manual: "manual-only", disabled: "disabled",
+    stale: "stale", error: "no data"
   };
+  var HEALTH_CLASS = {
+    ok: "mr-under", hot: "mr-over", benched: "mr-blocked", exhausted: "mr-blocked",
+    paused: "mr-stale", manual: "mr-stale", disabled: "mr-stale", stale: "mr-stale", error: "mr-stale"
+  };
+
+  function shortLeftOf(c) {
+    if (typeof c.short_left_percent === "number" && isFinite(c.short_left_percent)) return c.short_left_percent;
+    if (typeof c.short_used_percent === "number" && isFinite(c.short_used_percent)) return 100 - c.short_used_percent;
+    return null;
+  }
+
+  function healthOf(c) {
+    if (c.health) return c.health;
+    if (c.reason === "disabled") return "disabled";
+    if (!c.fresh) return c.reason === "reading stale" ? "stale" : "error";
+    if (c.reserve_only) return "manual";
+    if (typeof c.used_percent === "number" && isFinite(c.used_percent) && c.used_percent >= 100) return "exhausted";
+    if (c.summary && typeof c.summary.remaining_percent === "number" && isFinite(c.summary.remaining_percent) && c.summary.remaining_percent <= 0) return "exhausted";
+    var left = shortLeftOf(c);
+    if (left != null && left < SHORT_MIN_LEFT) return "benched";
+    if (typeof c.pace_delta === "number" && isFinite(c.pace_delta) && c.pace_delta <= HOT_PACE_DELTA) return "hot";
+    if (left != null && left <= SHORT_WARN_LEFT) return "hot";
+    return "ok";
+  }
+
+  function healthClass(c) { return HEALTH_CLASS[healthOf(c)] || "mr-stale"; }
+  function healthWord(c) { var key = healthOf(c); return HEALTH_WORD[key] || key; }
 
   function agyPercent(value) {
     if (typeof value !== "number" || !isFinite(value)) return "–";
@@ -47,7 +73,8 @@
   function agyChip(c) {
     var summary = c.fresh ? c.summary : null;
     var tag = summary && summary.tag ? " " + summary.tag : "";
-    return h("span", { key: c.id, className: "mr-hchip mr-stale", title: agyTitle(c) },
+    var health = healthWord(c);
+    return h("span", { key: c.id, className: "mr-hchip " + healthClass(c), title: agyTitle(c) + " Status " + health + "." },
       "Ag" + tag + " " + agyPercent(summary && summary.remaining_percent));
   }
 
@@ -65,37 +92,49 @@
       var note = group.eligible === false && group.reason
         ? " [" + group.reason + "]"
         : (group.reserve_only ? " [" + (group.reason || "in reserve") + "]" : "");
-      var mark = group.picked ? " [pick]" : "";
-      return group.name + pace + mark + (bits.length ? ": " + bits.join("; ") : "") + note;
+      return group.name + " · " + (HEALTH_WORD[group.health || healthOf(group)] || healthOf(group)) +
+        pace + (bits.length ? ": " + bits.join("; ") : "") + note;
     });
-    var summary = c.fresh ? c.summary : null;
-    var over = summary && typeof summary.pace_delta === "number" && summary.pace_delta < 0;
-    var tone = !c.fresh ? "mr-stale" : !c.eligible ? "mr-blocked" : c.reserve_only ? "mr-stale" : over ? "mr-over" : "mr-under";
-    return h("div", { className: "mr-card " + tone + (c.picked ? " mr-picked" : "") },
+    return h("div", { className: "mr-card " + healthClass(c) },
       h("div", { className: "mr-head" },
         h("span", { className: "mr-name" }, "Antigravity"),
-        c.picked ? h("span", { className: "mr-pick" }, "current pick") : null),
+        h("span", { className: "mr-status" }, healthWord(c))),
       h("div", { className: "mr-sub" }, lines.length ? lines.join(" · ") : (c.reason || "quota unavailable")));
   }
 
   function Card(props) {
     const c = props.card;
-    const over = c.pace_delta != null && c.pace_delta < 0;
-    const tone = !c.fresh ? "mr-stale" : !c.eligible ? "mr-blocked" : c.reserve_only ? "mr-stale" : over ? "mr-over" : "mr-under";
-    const word = !c.fresh ? "no data" : !c.eligible ? "not eligible" : c.reserve_only ? (c.reason || "in reserve") : over ? "over pace" : "under pace";
     const delta = c.pace_delta == null ? "" : (c.pace_delta > 0 ? "+" : "") + Math.round(c.pace_delta) + "%";
-    return h("div", { className: "mr-card " + tone + (c.picked ? " mr-picked" : "") },
+    const shortLeft = shortLeftOf(c);
+    return h("div", { className: "mr-card " + healthClass(c) },
       h("div", { className: "mr-head" },
-        h("span", { className: "mr-name" }, c.name + " " + (c.plan || "")),
-        c.picked ? h("span", { className: "mr-pick" }, "current pick") : null),
+        h("span", { className: "mr-name" }, c.name + " " + (c.plan || ""))),
       h("div", { className: "mr-main" },
         h("span", { className: "mr-used" }, fmtPct(c.used_percent)),
         h("span", { className: "mr-delta" }, "P: " + delta)),
-      h("div", { className: "mr-status" }, word + (c.eligible || !c.reason ? "" : ": " + c.reason)),
+      h("div", { className: "mr-status" }, healthWord(c) + (c.eligible || !c.reason ? "" : ": " + c.reason)),
       h("div", { className: "mr-sub" },
         "Week resets " + c.reset_label +
-        (c.short_used_percent != null ? " · 5-hour " + fmtPct(c.short_used_percent) : "") +
+        (shortLeft != null ? " · 5-hour " + fmtPct(shortLeft) + " left" : "") +
         (c.pace_used_percent != null ? " · pace " + fmtPct(c.pace_used_percent) : "")));
+  }
+
+  function policyBlock(policy) {
+    if (!policy) return null;
+    var groups = Array.isArray(policy.role_groups) ? policy.role_groups : [];
+    var pools = Object.keys(policy.pools || {}).filter(function (id) {
+      var entry = policy.pools[id];
+      return entry && entry.status && entry.status !== "normal";
+    }).map(function (id) { return id + " " + policy.pools[id].status; });
+    if (!groups.length && !pools.length && !policy.error) return null;
+    return h("div", { className: "mr-policy", "data-policy": "roles" },
+      h("h3", { className: "mr-title" }, "Role policy"),
+      groups.map(function (group, idx) {
+        return h("div", { key: "role-" + idx, className: "mr-sub", "data-policy-role": idx },
+          group.roles.join(" / ") + " -> " + (group.model || "?"));
+      }),
+      pools.length ? h("div", { className: "mr-sub", "data-policy-pools": "1" }, "Pools: " + pools.join(" · ")) : null,
+      policy.error ? h("div", { className: "mr-sub", "data-policy-error": "1" }, "Policy warning: " + policy.error) : null);
   }
 
   function UsagePage() {
@@ -115,7 +154,6 @@
     if (err) return h("div", { className: "mr-wrap" }, h("p", null, "Could not load usage: " + err));
     if (!data) return h("div", { className: "mr-wrap" }, h("p", null, "Loading usage…"));
     const o = data.openrouter || {};
-    const pick = data.pick;
     return h("div", { className: "mr-wrap" },
       h("h2", { className: "mr-title" }, "Subscription usage"),
       data.warning && data.warning.active
@@ -130,18 +168,13 @@
           h("span", { className: "mr-delta" }, "this week")),
         h("div", { className: "mr-sub" }, "$" + (o.today || 0).toFixed(2) + " today · $" + (o.month || 0).toFixed(2) +
           " this month · balance $" + (o.balance || 0).toFixed(2))),
+      policyBlock(data.policy),
       h("p", { className: "mr-foot" },
-        (data.on_demand && data.on_demand.active
-          ? (pick
-              ? "Routing would use on-demand " + (PICK_LABELS[pick.subscription] || pick.subscription) +
-                (pick.model ? " (" + pick.model + ")" : "") + ". "
-              : "No routing pick (on-demand unavailable). ")
-          : pick ? "Routing would pick " + (PICK_LABELS[pick.subscription] || pick.subscription) +
-            (pick.model ? " (" + pick.model + ")" : "") + ". " : "No routing pick. ") +
-        "Advisory only for now. Read " + (data.written_at ? SDK.utils.isoTimeAgo(data.written_at) : "never") + "."));
+        "Fuel gauge only: it reports quota and never picks or switches a model. Read " +
+        (data.written_at ? SDK.utils.isoTimeAgo(data.written_at) : "never") + "."));
   }
 
-  // Compact meter: dot + used % + pace sign per subscription, plus OpenRouter spend today.
+  // Compact meter: health dot + used % + pace sign per subscription, plus OpenRouter spend today.
   // Rendered as a footer line under the chat (chat:bottom) and in the sidebar footer (header-right).
   function Meter(props) {
     const [data, setData] = useState(null);
@@ -161,11 +194,8 @@
     const o = data.openrouter || {};
     const items = data.cards.map(function (c) {
       if (isAgy(c)) return agyChip(c);
-      const over = c.pace_delta != null && c.pace_delta < 0;
-      const tone = !c.fresh ? "mr-stale" : !c.eligible ? "mr-blocked" : c.reserve_only ? "mr-stale" : over ? "mr-over" : "mr-under";
-      const word = !c.fresh ? "no data" : !c.eligible ? "not eligible" : c.reserve_only ? (c.reason || "in reserve") : over ? "over pace" : "under pace";
       const p = c.pace_delta == null ? "" : " P" + (c.pace_delta > 0 ? "+" : "") + Math.round(c.pace_delta);
-      return h("span", { key: c.id, className: "mr-hchip " + tone, title: c.name + ": " + word },
+      return h("span", { key: c.id, className: "mr-hchip " + healthClass(c), title: c.name + ": " + healthWord(c) },
         h("span", { className: "mr-dot" }), (SHORT[c.id] || c.name) + " " + fmtPct(c.used_percent) + p);
     });
     items.push(h("span", { key: "or", className: "mr-hchip", title: "OpenRouter spend today" }, "OR $" + (o.today || 0).toFixed(2)));

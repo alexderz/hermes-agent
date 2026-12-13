@@ -1,6 +1,7 @@
 name: model-routing
-version: 0.1.0
-description: "Limit-aware model routing across Claude Max, ChatGPT, SuperGrok, and both Antigravity pools, with Cheaper Inference DeepSeek on-demand fallback. Step 1: read-only usage readers, pace scoring and a status view (/routing and a dashboard tab). Advisory only."
+version: 0.2.0
+description: "Subscription fuel gauge: read-only quota readers, weekly pace and 5-hour health for Claude, ChatGPT, SuperGrok and both independent Antigravity pools, plus the live static role-to-model policy (/routing, dashboard tab, model_policy tool). It reports; it never picks or switches a model."
 author: "Hermius Maximus for @alexderz"
-provides_tools: []
+provides_tools:
+  - model_policy
 provides_hooks: []

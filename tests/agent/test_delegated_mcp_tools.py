@@ -125,7 +125,7 @@ def test_docstring_and_public_codes():
         "session_question_withdraw",
         "session_search",
         "delegate_task",
-        "session_role",
+        "session_role", "model_policy",
         "cronjob_manage",
         "todo_list",
         "tool_search",

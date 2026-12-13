@@ -1,19 +1,17 @@
-"""Pure pace, eligibility, latch and on-demand logic. No I/O; every function takes ``now``.
+"""Pure quota pacing and fuel-gauge health. No I/O; every function takes ``now``.
 
-Policy (Alex, 2026-10-24 .. 2026-12-12):
+Policy (Alex, 2026-12-13): the meter reports fuel, it never picks a model.
 - slack = fraction left minus a straight line from 100% at window start to the reserve at reset.
-- Exhausted, stale, failed or reset-pending readings are never eligible.
-- A subscription inside its reserve (or configured reserve-only) is never preferred over positive-pace
-  big subscriptions or on-demand Cheaper Inference unless nothing else is available.
-- A short (5-hour) window is not paced; it is benched once less than ``short_window_min_left`` is left.
-- Both Antigravity pools (Gemini Models and Claude/GPT models) are scored independently with their own
-  weekly pace and 5-hour benching.
-- Big subscriptions are used whenever any eligible non-reserve pool has non-negative pace (>= 0).
-  The latch moves between positive-pace pools only when a challenger leads by ``latch_lead`` on
-  ``latch_samples`` consecutive fresh samples; a negative-pace or ineligible incumbent drops at once.
-- On-demand (Cheaper Inference DeepSeek, falling back to OpenRouter) activates immediately when every
-  eligible non-reserve big subscription is at negative pace (< 0) or none are eligible, and ends as
-  soon as any eligible non-reserve pool recovers to >= 0 pace.
+- Exhausted, stale, failed or reset-pending readings carry no gauge value.
+- A subscription inside its reserve (or configured reserve-only) reads ``manual``: not an error,
+  just not part of automatic headroom.
+- A short (5-hour) window is not paced: ``benched`` once less than ``short_window_min_left`` is left,
+  ``hot`` once ``short_window_warn_left`` or less remains.
+- Weekly pace is ``hot`` only when it runs at least ``hot_pace_delta`` percentage points ahead of
+  pace (negative delta = over pace): a small normal dip is still ``ok``.
+- Both Antigravity pools (Gemini Models and Claude/GPT models) are gauged independently, each on its
+  own weekly pace and 5-hour window. Pool policy status (``pause``/``manual_only``) overlays the
+  quota reading as ``paused``/``manual``.
 """
 from __future__ import annotations
 
@@ -23,14 +21,15 @@ from typing import Any, Callable, Optional
 
 WEEK_S = 7 * 86400
 
+_PAUSE_STATUSES = frozenset({"pause", "paused"})
+_MANUAL_STATUSES = frozenset({"manual_only", "manual"})
+
 DEFAULTS: dict[str, Any] = {
     "stale_after_s": 2 * 3600,
     "reset_grace_s": 12 * 3600,
-    "latch_lead": 0.10,
-    "latch_samples": 2,
-    "on_demand_enter": 0.0,
-    "on_demand_exit": 0.0,
     "short_window_min_left": 3.0,
+    "short_window_warn_left": 15.0,
+    "hot_pace_delta": -14.0,
     "reserve": {
         "claude": 0.05,
         "supergrok": 0.05,
@@ -176,7 +175,7 @@ def assess(sub: dict[str, Any], now: datetime, cfg: dict[str, Any]) -> dict[str,
     reserve_map = cfg.get("reserve") or {}
     reserve = float(reserve_map.get(name, 0.0))
     out: dict[str, Any] = {"id": name, "eligible": False, "reserve_only": False, "slack": None,
-                           "fresh": False, "reason": ""}
+                           "fresh": False, "reason": "", "short_left_percent": None}
     observed = parse_ts(sub.get("observed_at"))
     if sub.get("status") != "ok" or observed is None:
         out["reason"] = "no reading" if observed is None else f"reading failed ({sub.get('error') or 'unknown'})"
@@ -226,8 +225,11 @@ def assess(sub: dict[str, Any], now: datetime, cfg: dict[str, Any]) -> dict[str,
         if w.get("kind") != "short" or w.get("used_percent") is None:
             continue
         reset = parse_ts(w.get("reset_at"))
+        if reset is not None and reset <= now:
+            continue  # an expired 5-hour bucket says nothing about the running window
         left = 100.0 - float(w["used_percent"])
-        if left < cfg["short_window_min_left"] and (reset is None or reset > now):
+        out["short_left_percent"] = left if out["short_left_percent"] is None else min(out["short_left_percent"], left)
+        if left < cfg["short_window_min_left"]:
             out["reason"] = f"{w.get('label', 'short window')} nearly empty ({left:.0f}% left)"
             out["benched_until"] = reset.isoformat() if reset else None
             return out
@@ -239,77 +241,55 @@ def assess(sub: dict[str, Any], now: datetime, cfg: dict[str, Any]) -> dict[str,
     return out
 
 
-def update_latch(prev: dict[str, Any], scores: dict[str, dict[str, Any]], observed: dict[str, str],
-                 cfg: dict[str, Any]) -> dict[str, Any]:
-    """Advance the latch by one collector sample. ``observed`` maps id -> observed_at of this sample."""
-    latch = {"incumbent": prev.get("incumbent"), "challenger": prev.get("challenger"),
-             "streak": int(prev.get("streak") or 0), "seen": dict(prev.get("seen") or {}),
-             "event": "held"}
-    positive_floor = float(cfg.get("on_demand_exit", 0.0))
-    positive = {
-        k: s for k, s in scores.items()
-        if s.get("eligible") and not s.get("reserve_only") and s.get("slack") is not None
-        and s["slack"] >= positive_floor
-    }
-    if positive:
-        eligible = positive
-    else:
-        eligible = {
-            k: s for k, s in scores.items()
-            if s.get("eligible") and not s.get("reserve_only") and s.get("slack") is not None
-        }
-        if not eligible:
-            eligible = {k: s for k, s in scores.items() if s.get("eligible") and s.get("slack") is not None}
-    if not eligible:
-        latch.update(incumbent=None, challenger=None, streak=0, event="none eligible")
-        latch["seen"].update(observed)
-        return latch
-    best = max(eligible, key=lambda k: eligible[k]["slack"])
-    inc = latch["incumbent"]
-    if inc not in eligible:
-        inc_score = scores.get(inc) if inc else None
-        if inc is None:
-            event = "first pick"
-        elif positive and inc_score and inc_score.get("eligible") and not inc_score.get("reserve_only"):
-            event = f"{inc} over pace"
-        else:
-            event = f"{inc} not eligible"
-        latch.update(incumbent=best, challenger=None, streak=0, event=event)
-    elif best != inc:
-        lead = eligible[best]["slack"] - eligible[inc]["slack"]
-        fresh = all(observed.get(k) and observed.get(k) != latch["seen"].get(k) for k in (best, inc))
-        if lead + 1e-9 < cfg["latch_lead"]:
-            latch.update(challenger=None, streak=0)
-        elif fresh:
-            latch["streak"] = latch["streak"] + 1 if latch["challenger"] == best else 1
-            latch["challenger"] = best
-            if latch["streak"] >= cfg["latch_samples"]:
-                latch.update(incumbent=best, challenger=None, streak=0, event=f"moved from {inc}")
-            else:
-                latch["event"] = f"{best} leads by {lead:.2f} ({latch['streak']}/{cfg['latch_samples']})"
-    else:
-        latch.update(challenger=None, streak=0)
-    latch["seen"].update(observed)
-    return latch
+def _number(value: Any, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
 
 
-def update_on_demand(active: bool, scores: dict[str, dict[str, Any]], cfg: dict[str, Any]) -> tuple[bool, str]:
-    """Return (on_demand, reason).
+def pool_health(score: Optional[dict[str, Any]], *, policy_status: Optional[str] = None,
+                cfg: Optional[dict[str, Any]] = None) -> str:
+    """One fuel-gauge label for a scored pool. Pure: it only reads ``score`` and ``cfg``.
 
-    Big subscriptions are preferred whenever any eligible non-reserve pool has non-negative pace.
-    Failed, stale, disabled, benched or reserve-only subscriptions never block switching to
-    on-demand when every remaining eligible pool is over pace (or none are eligible).
+    ``ok`` is the normal state even at a small negative pace; ``hot`` needs a real lead on pace
+    (``<= hot_pace_delta`` percentage points) or a nearly empty 5-hour window. Policy status that
+    takes a pool out of automatic use wins over the quota reading, so a paused pool is never
+    reported as usable fuel.
     """
-    eligible = [
-        s for s in scores.values()
-        if s.get("fresh", True) and s.get("eligible") and not s.get("reserve_only") and s.get("slack") is not None
-    ]
-    if not eligible:
-        return True, "no eligible subscriptions"
-    if active:
-        if any(s["slack"] >= cfg["on_demand_exit"] for s in eligible):
-            return False, "a subscription is back on pace"
-        return True, "all eligible subscriptions still over pace"
-    if all(s["slack"] < cfg["on_demand_enter"] for s in eligible):
-        return True, "all eligible subscriptions are over pace"
-    return False, ""
+    eff = cfg or DEFAULTS
+    hot_pace = _number(eff.get("hot_pace_delta"), -14.0)
+    short_warn = _number(eff.get("short_window_warn_left"), 15.0)
+    short_min = _number(eff.get("short_window_min_left"), 3.0)
+    status = str(policy_status or "").strip().casefold().replace("-", "_")
+    if isinstance(score, dict) and score.get("disabled"):
+        return "disabled"
+    if status in _PAUSE_STATUSES:
+        return "paused"
+    if status in _MANUAL_STATUSES:
+        return "manual"
+    if status and status not in {"normal", "substitute"}:
+        return "paused"
+    if not isinstance(score, dict):
+        return "error"
+    if score.get("reserve_only"):
+        return "manual"
+    if not score.get("fresh"):
+        reason = str(score.get("reason") or "")
+        return "stale" if "stale" in reason else "error"
+    used = score.get("used_percent")
+    if isinstance(used, (int, float)) and not isinstance(used, bool) and used >= 100.0:
+        return "exhausted"
+    short_left = score.get("short_left_percent")
+    if isinstance(short_left, (int, float)) and not isinstance(short_left, bool):
+        if short_left < short_min:
+            return "benched"
+    points = score.get("p_points")
+    if isinstance(points, (int, float)) and not isinstance(points, bool) and points <= hot_pace:
+        return "hot"
+    if isinstance(short_left, (int, float)) and not isinstance(short_left, bool) and short_left <= short_warn:
+        return "hot"
+    if used is None and points is None:
+        return "error"
+    return "ok"

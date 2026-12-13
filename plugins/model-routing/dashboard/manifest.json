@@ -1,9 +1,9 @@
 {
   "name": "model-routing",
   "label": "Usage",
-  "description": "Subscription usage against weekly pace, and the routing pick.",
+  "description": "Subscription quota as a fuel gauge: remaining percent, pace and 5-hour health per pool, plus the live role policy.",
   "icon": "Activity",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "tab": { "path": "/usage-routing", "position": "end" },
   "entry": "dist/index.js",
   "css": "dist/style.css",

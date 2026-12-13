@@ -19,11 +19,22 @@ import core
 import pace
 import readers
 from hermes_platform.resolver.core import Candidate, Resolution
-from test_routing import CFG, NOW, reading
+from test_routing import CFG, NOW, isolated_home, reading
 
 SECRET_PROSE = "SECRET-PROSE"
 SECRET_STDERR = "SECRET-STDERR"
 USAGE_ARGV = ["--print", "/usage", "--output-format", "json"]
+
+
+class IsolatedHomeMixin(unittest.TestCase):
+    """Card and collector expectations must not depend on the host's live model-policy.yaml."""
+
+    def setUp(self):
+        self._home_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._home_tmp.cleanup)
+        ctx = isolated_home(self._home_tmp.name)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
 
 
 def offline_cheaper():
@@ -399,8 +410,8 @@ def tempting_agy():
     }
 
 
-class AgyCollectTests(unittest.TestCase):
-    def test_agy_pools_participate_in_routing_scores_and_pick(self):
+class AgyCollectTests(IsolatedHomeMixin):
+    def test_agy_pools_gauge_into_the_scores(self):
         orr = lambda: {
             "id": "openrouter",
             "status": "ok",
@@ -446,13 +457,12 @@ class AgyCollectTests(unittest.TestCase):
         self.assertIn("agy-3p", shown["scores"])
         self.assertTrue(shown["scores"]["agy-gemini"]["eligible"])
         self.assertFalse(shown["scores"]["agy-3p"]["eligible"])  # 3p-5h is 0%
-        self.assertEqual(shown["pick"], {
-            "subscription": "agy-gemini",
-            "provider": "hermes-agy",
-            "model": "gemini-4-neon",
-        })
+        self.assertIsNone(shown["pick"])
+        self.assertEqual(shown["on_demand"], {"active": False, "reason": "fuel-gauge mode"})
+        self.assertEqual(shown["scores"]["agy-gemini"]["health"], "ok")
+        self.assertEqual(shown["scores"]["agy-3p"]["health"], "benched")
 
-    def test_on_demand_starts_only_when_agy_pools_are_also_negative_or_benched(self):
+    def test_agy_pool_fuel_gauge_is_independent_of_other_pools(self):
         orr = lambda: {
             "id": "openrouter",
             "status": "ok",
@@ -527,9 +537,11 @@ class AgyCollectTests(unittest.TestCase):
                 cfg={},
             )
         self.assertFalse(kept_on_sub["on_demand"]["active"])
-        self.assertEqual(kept_on_sub["pick"]["subscription"], "agy-gemini")
-        self.assertTrue(went_od["on_demand"]["active"])
-        self.assertEqual(went_od["pick"]["provider"], "openrouter")
+        self.assertFalse(went_od["on_demand"]["active"])
+        self.assertIsNone(kept_on_sub["pick"])
+        self.assertIsNone(went_od["pick"])
+        self.assertEqual(kept_on_sub["scores"]["agy-gemini"]["health"], "ok")
+        self.assertEqual(went_od["scores"]["agy-gemini"]["health"], "hot")
 
     def test_failed_read_keeps_last_good_but_the_card_is_unknown(self):
         orr = lambda: {
@@ -688,7 +700,7 @@ class AgyCollectTests(unittest.TestCase):
         self.assertNotIn("0%", unknown_line)
 
 
-class AgyCardTests(unittest.TestCase):
+class AgyCardTests(IsolatedHomeMixin):
     def card(self, sample):
         state = {
             "written_at": NOW.isoformat(),

@@ -22,12 +22,20 @@ const fixture = vi.hoisted(() => ({
     cards: [
       { id: 'claude', name: 'Claude', used_percent: 40 as number | null | undefined,
         short_used_percent: 15 as number | null | undefined, pace_used_percent: 9 as number | null | undefined,
-        fresh: true, eligible: true, pace_delta: 2 as number | null | undefined },
-      { id: 'codex', name: 'ChatGPT', used_percent: 70, fresh: true, eligible: true, pace_delta: 3 },
-      { id: 'supergrok', name: 'SuperGrok', used_percent: 15, fresh: true, eligible: true, pace_delta: 4 }
+        fresh: true, eligible: true, pace_delta: 2 as number | null | undefined, health: 'ok' as string | undefined },
+      { id: 'codex', name: 'ChatGPT', used_percent: 70, fresh: true, eligible: true, pace_delta: 3, health: 'ok' },
+      { id: 'supergrok', name: 'SuperGrok', used_percent: 15, fresh: true, eligible: true, pace_delta: 4, health: 'ok' }
     ],
     pick: null as Record<string, unknown> | null,
     on_demand: { active: false, reason: '' } as Record<string, unknown>,
+    policy: {
+      path: '/tmp/model-policy.yaml',
+      role_groups: [
+        { roles: ['owner', 'manager', 'architect', 'reviewer'], provider: 'hermes-agy', model: 'gemini-4-neon' },
+        { roles: ['builder', 'worker', 'auxiliary'], provider: 'custom:cheaperinference', model: 'deepseek-v4.1-flash-1017' }
+      ],
+      pools: { 'agy-3p': { status: 'manual_only' }, codex: { status: 'manual_only' } }
+    } as Record<string, unknown> | null,
     openrouter: { week: 12.34 as number | null | undefined, today: 1.23 as number | null | undefined, month: 35.04, balance: 92.66 },
     cheaperinference: {
       status: 'ok' as string,
@@ -61,7 +69,7 @@ vi.mock('@hermes/plugin-sdk', () => ({
 afterEach(() => {
   cleanup()
   fixture.showPanel = false
-  Object.assign(fixture.data.cards[0], { used_percent: 40, short_used_percent: 15, pace_used_percent: 9, pace_delta: 2 })
+  Object.assign(fixture.data.cards[0], { used_percent: 40, short_used_percent: 15, pace_used_percent: 9, pace_delta: 2, health: 'ok' })
   fixture.data.openrouter.week = 12.34
   fixture.data.openrouter.today = 1.23
   fixture.data.openrouter.balance = 92.66
@@ -154,7 +162,7 @@ it('uses remaining quota and signed pace consistently in the bar and popup', () 
   fixture.showPanel = true
   const card = fixture.data.cards[0]
   Object.assign(card, { used_percent: 21, short_used_percent: 15, pace_used_percent: 9, pace_delta: -12 })
-  const { container, getByTestId } = render(meter())
+  const { container, getByTestId, rerender } = render(meter())
   const panel = getByTestId('usage-panel')
   const row = within(panel).getByText('Claude').parentElement!
 
@@ -168,9 +176,19 @@ it('uses remaining quota and signed pace consistently in the bar and popup', () 
   for (const bar of container.querySelectorAll('[data-usage-compact], [data-usage-full]')) {
     const chip = bar.querySelector('[data-sub-chip="claude"]')!
     expect(chip.textContent).toBe('-12')
-    expect(chip.querySelector('[data-provider-icon]')?.getAttribute('data-tone')).toBe('warn')
+    expect(chip.querySelector('[data-provider-icon]')?.getAttribute('data-tone')).toBe('good')
     expect(chip.getAttribute('aria-label')).toContain('79% remaining')
     expect(chip.getAttribute('aria-label')).toContain('-12pp')
+  }
+
+  // Only a real lead on pace turns amber; a small dip stays green.
+  Object.assign(card, { pace_delta: -14, health: 'hot' })
+  rerender(meter())
+
+  for (const bar of container.querySelectorAll('[data-usage-compact], [data-usage-full]')) {
+    const chip = bar.querySelector('[data-sub-chip="claude"]')!
+    expect(chip.textContent).toBe('-14')
+    expect(chip.querySelector('[data-provider-icon]')?.getAttribute('data-tone')).toBe('warn')
   }
 })
 
@@ -246,13 +264,13 @@ afterEach(() => {
 
 it('shows Antigravity remaining percent when unpaced and signed pace when paced', () => {
   fixture.showPanel = true
-  showAgy(agyCard())
+  showAgy(agyCard({ health: 'hot' }))
   const { container, getByTestId, rerender } = render(meter())
 
   for (const selector of ['[data-usage-compact]', '[data-usage-full]']) {
     const chip = container.querySelector(`${selector} [data-agy-chip]`)!
     expect(chip.textContent).toBe('<1%')
-    expect(chip.querySelector('[data-provider-icon="agy"]')?.getAttribute('data-tone')).toBe('bad')
+    expect(chip.querySelector('[data-provider-icon="agy"]')?.getAttribute('data-tone')).toBe('warn')
     const label = chip.getAttribute('aria-label') || ''
     expect(label).toContain('Gemini 4 Argon')
     expect(label).toContain('<1% remaining')
@@ -307,28 +325,26 @@ it('keeps Antigravity unknown, full, tiny and zero distinct and shows every grou
   expect(details.textContent).toContain('resets Sun 4:00 PM')
 })
 
-it('colours the Antigravity icon by the Gemini pace, then remaining quota', () => {
-  const cases: Array<[number, number | null, string]> = [
-    [35, 12, 'good'], [35, -3, 'warn'], [21, -56, 'warn'],
-    [0, -40, 'bad'], [0, 0, 'bad'],
-    [100, null, 'good'], [20, null, 'warn'], [9, null, 'bad'], [0, null, 'bad']
+it('colours the Antigravity icon by its fuel-gauge health, always with a word', () => {
+  const cases: Array<[string, string, string]> = [
+    ['ok', 'good', 'ok'],
+    ['hot', 'warn', 'hot'],
+    ['benched', 'bad', 'benched'],
+    ['exhausted', 'bad', 'exhausted'],
+    ['paused', 'muted', 'paused'],
+    ['manual', 'muted', 'manual-only'],
+    ['error', 'muted', 'no data']
   ]
 
-  for (const [left, pace, tone] of cases) {
-    const summary: Record<string, unknown> = { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: left }
-
-    if (pace != null) {
-      summary.pace_delta = pace
-    }
-
-    showAgy(agyCard({ summary }))
+  for (const [health, tone, word] of cases) {
+    showAgy(agyCard({
+      health,
+      summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 35 }
+    }))
     const { container, unmount } = render(meter())
     const chip = container.querySelector('[data-usage-compact] [data-agy-chip]')!
     expect(chip.querySelector('[data-tone]')?.getAttribute('data-tone')).toBe(tone)
-
-    if (left === 0) {
-      expect(chip.textContent).toBe('0%')
-    }
+    expect(chip.getAttribute('aria-label')).toContain(`Status ${word}.`)
 
     unmount()
   }
@@ -368,98 +384,63 @@ it('shows Cheaper Inference rates and last-24h model usage in the popup', () => 
   expect(getByTestId('usage-panel').querySelector('[data-models-24h]')).toBeNull()
 })
 
-it('shows the picked Antigravity pool or on-demand Cheaper Inference DeepSeek clearly in the popup', () => {
+it('shows fuel-gauge health per pool and the role policy, never a pick', () => {
   fixture.showPanel = true
   const scoredGroups = [
-    { ...agyGroups[0], pool_id: 'agy-gemini', pace_delta: 36.9, eligible: true, picked: true, reason: '' },
-    { ...agyGroups[1], pool_id: 'agy-3p', pace_delta: -48.8, eligible: false, picked: false, reason: 'Five Hour Limit Remaining nearly empty (0% left)' }
+    { ...agyGroups[0], pool_id: 'agy-gemini', health: 'ok', pace_delta: 36.9, eligible: true, reason: '' },
+    { ...agyGroups[1], pool_id: 'agy-3p', health: 'benched', pace_delta: -48.8, eligible: false, reason: 'Five Hour Limit Remaining nearly empty (0% left)' }
   ]
   showAgy(agyCard({
     display_only: false,
     eligible: true,
-    picked: true,
-    picked_pool: 'agy-gemini',
-    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 39.1, pace_delta: 36.9, pace_used_percent: 97.9 },
+    health: 'hot',
+    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 39.1, pace_delta: -16.9, pace_used_percent: 97.9 },
     groups: scoredGroups
   }))
-  fixture.data.pick = { subscription: 'agy-gemini', provider: 'hermes-agy', model: 'gemini-4-neon' }
-  fixture.data.on_demand = { active: false, reason: '' }
 
   const { container, getByTestId, rerender } = render(meter())
   const panel = getByTestId('usage-panel')
-  expect(panel.querySelector('[data-agy-group-pick="agy-gemini"]')?.textContent).toContain('pick')
+  expect(panel.querySelector('[data-agy-group-health="agy-gemini"]')?.textContent).toBe('ok')
+  expect(panel.querySelector('[data-agy-group-health="agy-3p"]')?.textContent).toBe('benched')
   expect(panel.querySelector('[data-agy-details]')?.textContent).toContain('nearly empty')
-  expect(panel.querySelector('[data-routing-summary]')?.textContent).toContain('Routing: Antigravity Gemini (gemini-4-neon).')
+  expect(panel.textContent).not.toMatch(/current pick|· pick/)
+  expect(panel.querySelector('[data-routing-summary]')?.textContent).toContain('Fuel gauge only')
+  expect(panel.querySelector('[data-routing-summary]')?.textContent).not.toMatch(/Routing:/)
 
-  // Switch to on-demand Cheaper Inference DeepSeek when all big subs are negative pace
+  expect(panel.textContent).toContain('Role policy')
+  const roles = panel.querySelectorAll('[data-policy-role]')
+  expect(roles.length).toBe(2)
+  expect(roles[0].textContent).toBe('owner / manager / architect / reviewer -> gemini-4-neon')
+  expect(roles[1].textContent).toBe('builder / worker / auxiliary -> deepseek-v4.1-flash-1017')
+  expect(panel.querySelector('[data-policy-pools]')?.textContent).toContain('agy-3p manual_only')
+
+  // A reserve-only subscription and a paused pool read muted; each keeps its word.
+  Object.assign(fixture.data.cards[0], { reserve_only: true, reason: 'in reserve', pace_delta: 20, health: 'manual' })
   showAgy(agyCard({
     display_only: false,
     eligible: true,
-    picked: false,
-    picked_pool: null,
-    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 45, pace_delta: -5, pace_used_percent: 50 },
-    groups: scoredGroups.map(g => ({ ...g, picked: false }))
+    health: 'paused',
+    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 75 },
+    groups: [{ ...agyGroups[0], pool_id: 'agy-gemini', health: 'paused', eligible: true, reason: '' }]
   }))
-  fixture.data.pick = { subscription: 'cheaperinference', provider: 'custom:cheaperinference', model: 'deepseek-v4.1-flash-1017' }
-  fixture.data.on_demand = { active: true, reason: 'all eligible subscriptions are over pace' }
   rerender(meter())
 
   const updated = getByTestId('usage-panel')
-  expect(updated.querySelector('[data-payg-pick="cheaperinference"]')?.textContent).toContain('pick')
-  expect(updated.querySelector('[data-routing-summary]')?.textContent).toContain('Routing: on-demand Cheaper Inference (deepseek-v4.1-flash-1017).')
-
-  // Reserve-only subscription renders muted "in reserve" instead of green "under pace",
-  // mixed Antigravity reserve keeps non-muted chip tone, and total outage renders neutral text.
-  Object.assign(fixture.data.cards[0], { reserve_only: true, reason: 'in reserve', pace_delta: 20 })
-  showAgy(agyCard({
-    display_only: false,
-    eligible: true,
-    reserve_only: false,
-    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 45, pace_delta: -5, pace_used_percent: 50 },
-    groups: [
-      { ...agyGroups[0], pool_id: 'agy-gemini', pace_delta: -5, eligible: true, reserve_only: false, picked: false, reason: '' },
-      { ...agyGroups[1], pool_id: 'agy-3p', pace_delta: 25, eligible: true, reserve_only: true, picked: false, reason: 'in reserve' }
-    ]
-  }))
-  fixture.data.pick = null
-  fixture.data.on_demand = { active: true, reason: 'no eligible subscriptions' }
-  rerender(meter())
-
-  const outage = getByTestId('usage-panel')
-  const claudeRow = within(outage).getByText('Claude').parentElement!
-  expect(claudeRow.textContent).toContain('in reserve')
+  const claudeRow = within(updated).getByText('Claude').parentElement!
+  expect(claudeRow.textContent).toContain('manual-only')
   expect(claudeRow.querySelector('[data-provider-icon="claude"]')?.getAttribute('data-tone')).toBe('muted')
-  expect(container.querySelector('[data-usage-compact] [data-agy-chip] [data-provider-icon="agy"]')?.getAttribute('data-tone')).toBe('warn')
-  expect(outage.querySelector('[data-agy-details]')?.textContent).toContain('in reserve')
-  expect(outage.querySelector('[data-routing-summary]')?.textContent).toContain('No routing pick (on-demand unavailable).')
-  expect(outage.querySelector('[data-routing-summary]')?.textContent).not.toContain('Cheaper Inference')
+  expect(container.querySelector('[data-usage-compact] [data-agy-chip] [data-provider-icon="agy"]')?.getAttribute('data-tone')).toBe('muted')
+  expect(updated.querySelector('[data-agy-details]')?.textContent).toContain('paused')
 
-  // All eligible Antigravity pools in reserve -> muted tone even with positive pace, plus "In reserve." aria-label.
-  showAgy(agyCard({
-    display_only: false,
-    eligible: true,
-    reserve_only: true,
-    reason: 'in reserve',
-    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 75, pace_delta: 25, pace_used_percent: 50 },
-    groups: [
-      { ...agyGroups[0], pool_id: 'agy-gemini', pace_delta: 25, eligible: true, reserve_only: true, picked: false, reason: 'in reserve' },
-      { ...agyGroups[1], pool_id: 'agy-3p', pace_delta: 20, eligible: true, reserve_only: true, picked: false, reason: 'in reserve' }
-    ]
-  }))
-  rerender(meter())
-  const reserveChip = container.querySelector('[data-usage-compact] [data-agy-chip]')!
-  expect(reserveChip.querySelector('[data-provider-icon="agy"]')?.getAttribute('data-tone')).toBe('muted')
-  expect(reserveChip.getAttribute('aria-label')).toContain('In reserve.')
-
-  // All Antigravity pools benched (display_only=false, eligible=false) -> bad tone even with positive weekly pace.
+  // A benched pool is the only red state here, even with a positive weekly pace.
   showAgy(agyCard({
     display_only: false,
     eligible: false,
-    reserve_only: false,
+    health: 'benched',
     reason: 'Five Hour Limit Remaining nearly empty (0% left)',
-    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 75, pace_delta: 25, pace_used_percent: 50 },
+    summary: { group_name: 'Gemini Models', tag: 'G', window: 'weekly', remaining_percent: 75 },
     groups: [
-      { ...agyGroups[0], pool_id: 'agy-gemini', pace_delta: 25, eligible: false, reserve_only: false, picked: false, reason: 'Five Hour Limit Remaining nearly empty (0% left)' }
+      { ...agyGroups[0], pool_id: 'agy-gemini', health: 'benched', eligible: false, reason: 'Five Hour Limit Remaining nearly empty (0% left)' }
     ]
   }))
   rerender(meter())
