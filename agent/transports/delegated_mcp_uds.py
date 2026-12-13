@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import contextvars
 import errno
 import hmac
 import json
@@ -59,7 +60,7 @@ _worker_lock = threading.Lock()
 _refs = 0
 _runtime: _Runtime | None = None
 _conns: list[_Conn] = []
-_children: list[tuple[str, weakref.ref, Any]] = []
+_children: list[tuple[str, weakref.ref, Any, str | None]] = []
 _workers: dict[int, _Worker] = {}
 _atexit_registered = False
 _stdio_client_for_tests: StdioBridgeClient | None = None
@@ -89,6 +90,7 @@ class _Conn:
         self.buf = bytearray()
         self.outbox: queue.Queue[bytes] = queue.Queue(maxsize=WRITER_QUEUE_MAX)
         self._agent: weakref.ref | None = None
+        self.profile_home: str | None = None
         self.ready = False
         self.closed = False
         self.rejected = False
@@ -98,8 +100,9 @@ class _Conn:
         ref = self._agent
         return None if ref is None else ref()
 
-    def bind(self, agent: Any) -> None:
+    def bind(self, agent: Any, *, profile_home: str | None = None) -> None:
         self._agent = _agent_ref(agent)
+        self.profile_home = profile_home
         self.ready = True
 
 
@@ -127,9 +130,12 @@ def bridge_path() -> Path:
     child that connected afterwards got no session tools (``delegate_task``,
     ``intercom``, ``session_role``).
     """
-    from hermes_constants import get_hermes_home
+    runtime = _runtime
+    if runtime is not None:
+        return runtime.path
+    from hermes_constants import get_process_hermes_home
 
-    return Path(get_hermes_home()) / "run" / "delegated-mcp" / (_BOUND_NAME or _SOCK_NAME)
+    return Path(get_process_hermes_home()) / "run" / "delegated-mcp" / (_BOUND_NAME or _SOCK_NAME)
 
 
 def peer_credentials_supported() -> bool:
@@ -581,13 +587,35 @@ def _agent_ref(agent: Any) -> Any:
         return lambda: agent
 
 
+def _current_override_home() -> str | None:
+    try:
+        from hermes_constants import get_hermes_home_override
+        return get_hermes_home_override()
+    except (ImportError, RuntimeError, OSError):
+        return None
+
+
+def _agent_profile_home(agent: Any, registered_home: str | None = None) -> str | None:
+    if registered_home:
+        return registered_home
+    try:
+        from agent.system_prompt import _agent_home
+        home = _agent_home(agent)
+        if home is not None:
+            return str(home)
+    except (ImportError, AttributeError, RuntimeError, OSError):
+        logger.debug("delegated agent profile home probe failed", exc_info=True)
+    return None
+
+
 def register_child(agent: Any) -> str:
     """Mint a 256-bit bootstrap secret bound to ``agent``. Not written to environ."""
     secret = secrets.token_urlsafe(32)
+    profile_home = _current_override_home()
     with _state:
         # The registry holds the agent until unregister. The connection itself
         # keeps only a weakref, so a dropped peer does not extend that lifetime.
-        _children.append((secret, _agent_ref(agent), agent))
+        _children.append((secret, _agent_ref(agent), agent, profile_home))
     return secret
 
 
@@ -613,22 +641,33 @@ def _digest(left: str, right: str) -> bool:
         return False
 
 
-def _match_bootstrap(presented: Any) -> Any:
-    """Scan every registered secret, then one dummy. No early exit on a hit."""
+def _match_bootstrap_child(presented: Any) -> tuple[Any, str | None]:
+    """Scan every registered secret, then one dummy. Returns ``(agent, profile_home)`` atomically."""
     with _state:
         snapshot = list(_children)
     valid = _bootstrap_comparable(presented)
-    hits: list[weakref.ref] = []
-    for secret, ref, _agent in snapshot:
+    hits: list[tuple[weakref.ref, str | None]] = []
+    for row in snapshot:
+        secret, ref = row[0], row[1]
+        profile_home = row[3] if len(row) >= 4 else None
         if valid and isinstance(presented, str):
             if _digest(presented, secret):
-                hits.append(ref)
+                hits.append((ref, profile_home))
         else:
             _digest(_DUMMY_BOOTSTRAP, secret)
     _digest(_DUMMY_BOOTSTRAP, _DUMMY_BOOTSTRAP)
     if not valid or len(hits) != 1:
-        return None
-    return hits[0]()
+        return None, None
+    ref, profile_home = hits[0]
+    agent = ref()
+    if agent is None:
+        return None, None
+    return agent, profile_home
+
+
+def _match_bootstrap(presented: Any) -> Any:
+    """Scan every registered secret, then one dummy. No early exit on a hit."""
+    return _match_bootstrap_child(presented)[0]
 
 
 def _transmit(sock: socket.socket, data: bytes) -> int | None:
@@ -707,18 +746,54 @@ def _drop(conn: _Conn) -> None:
             _conns.remove(conn)
 
 
+def _inline_secret_capture_for_agent(agent: Any, profile_home: str | None) -> bool:
+    from agent.transports.delegated_mcp_tools import is_inline_secret_capture_enabled
+
+    home = _agent_profile_home(agent, profile_home)
+    lease = getattr(agent, "_delegated_mcp_lease", None)
+    lease_ctx = getattr(lease, "context", None) if lease is not None else None
+    if isinstance(lease_ctx, contextvars.Context):
+        def _read() -> bool:
+            if home:
+                from hermes_constants import get_hermes_home_override
+                if get_hermes_home_override() is None:
+                    from tools.clarify_secret import profile_secret_scope
+                    with profile_secret_scope(home):
+                        return is_inline_secret_capture_enabled() is True
+            return is_inline_secret_capture_enabled() is True
+
+        return lease_ctx.copy().run(_read)
+    if home:
+        from tools.clarify_secret import profile_secret_scope
+        with profile_secret_scope(home):
+            return is_inline_secret_capture_enabled() is True
+    return is_inline_secret_capture_enabled() is True
+
+
+def _expected_home_key_for_conn(conn: _Conn, agent: Any) -> str | None:
+    home = _agent_profile_home(agent, conn.profile_home)
+    if not home:
+        return None
+    try:
+        from hermes_constants import hermes_home_key
+        return hermes_home_key(home)
+    except (RuntimeError, OSError) as exc:
+        logger.debug("delegated profile home key resolution failed", exc_info=True)
+        from agent.delegated_mcp_scope import DelegatedMcpLeaseError
+        raise DelegatedMcpLeaseError("lease rejected") from exc
+
+
 def _hello(conn: _Conn, frame: dict) -> None:
-    agent = _match_bootstrap(frame.get("bootstrap"))
+    agent, profile_home = _match_bootstrap_child(frame.get("bootstrap"))
     if agent is None:
         _error(conn, None, "bootstrap_rejected", direct=True)
         _drop(conn)
         return
-    conn.bind(agent)
+    conn.bind(agent, profile_home=profile_home)
     _ensure_worker(agent)
     body: dict[str, Any] = {"type": "hello_ok", "server_id": secrets.token_hex(8)}
     try:
-        from agent.transports.delegated_mcp_tools import is_inline_secret_capture_enabled
-        enabled = is_inline_secret_capture_enabled()
+        enabled = _inline_secret_capture_for_agent(agent, profile_home)
     except Exception:  # health: allow BLE001 -- a config read must not block hello; default stays closed
         logger.debug("inline secret capture flag read failed", exc_info=True)
         enabled = False
@@ -1058,7 +1133,10 @@ def _validated_secret_lease(agent: Any, item: dict):
     from agent.delegated_mcp_scope import DelegatedMcpLeaseError, validate_lease
 
     try:
-        lease = validate_lease(item["lease"], expected_host_id=HOST_ID)
+        expected_home_key = _expected_home_key_for_conn(item["conn"], agent)
+        lease = validate_lease(
+            item["lease"], expected_host_id=HOST_ID, expected_home_key=expected_home_key,
+        )
     except DelegatedMcpLeaseError:
         _error(item["conn"], item["id"], "lease_revoked")
         return None
@@ -1203,8 +1281,10 @@ def _run_call(agent: Any, item: dict) -> None:
         try:
             from agent.delegated_mcp_scope import DelegatedMcpLeaseError, validate_lease
 
-            lease = validate_lease(item["lease"], expected_host_id=HOST_ID)
-            lease = validate_lease(item["lease"], expected_host_id=HOST_ID)
+            expected_home_key = _expected_home_key_for_conn(conn, agent)
+            lease = validate_lease(
+                item["lease"], expected_host_id=HOST_ID, expected_home_key=expected_home_key,
+            )
         except DelegatedMcpLeaseError:
             _error(conn, call_id, "lease_revoked")
             return

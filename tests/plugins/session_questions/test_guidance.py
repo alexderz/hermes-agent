@@ -34,6 +34,8 @@ def test_guidance_renders_on_interactive_sessions(ctx, plugin):
     assert "session_question_resolve" in expected
     assert "session_question_withdraw" in expected
     assert "secret_kind" in expected
+    assert "secret_capture" in expected
+    assert "plain question" in expected
 
 
 @pytest.mark.parametrize("platform", ["subagent", "cron", "webhook", "curator", "batch", "kanban"])

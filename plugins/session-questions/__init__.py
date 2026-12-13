@@ -366,12 +366,14 @@ _HEADLESS_SOURCES = frozenset({"kanban", "cron", "webhook"})
 _GUIDANCE_SECTION = "session-questions.guidance"
 _GUIDANCE_MAX_CHARS = 800
 _QUESTIONS_GUIDANCE = (
-    "Non-blocking decision, preference, approval, or protected `secret_kind`: "
-    "use `session_question_register`, not `clarify` or `Q1, Q2...`.\n"
-    "Context: `explanation`. Suggestion: `recommendation`. Pros/cons: "
-    "`choice_explanations` (recommended first). Decide reversible details yourself.\n"
-    "Registration never blocks — keep working. If chat answers or supersedes one, "
-    "settle with `session_question_resolve` or `session_question_withdraw`; never repeat secrets."
+    "Non-blocking decision, preference, or approval: use `session_question_register`, "
+    "not `clarify` or `Q1, Q2...`.\n"
+    "Secrets: `secret_kind` when supported, or `secret_capture` on delegated runtimes — "
+    "never a plain question or chat.\n"
+    "Fields: `explanation`, `recommendation`, `choice_explanations` (recommended first); "
+    "decide reversible details.\n"
+    "Never blocks; settle answered/superseded ones via `session_question_resolve` "
+    "or `session_question_withdraw`."
 )
 
 

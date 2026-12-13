@@ -24,6 +24,7 @@ import contextlib
 import logging
 import threading
 import time
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -241,9 +242,20 @@ def secret_prompt_scope(turn, agent):
         yield
         return
     from gateway.session_finite import finite_turn_required
+    from hermes_constants import get_hermes_home_override
     from tools.skills_tool import bind_turn_secret_capture
     authority, session_id, _generation = turn._approval_owner
     wait = finite_turn_required() is not True  # as sudo_prompt_scope: a finite turn stays headless
+    raw_profile_id = getattr(authority, "profile_id", None)
+    authority_home = (
+        Path(str(raw_profile_id))
+        if isinstance(raw_profile_id, (str, Path)) and str(raw_profile_id)
+        else None
+    )
+    if authority_home is not None and authority_home.is_absolute() and authority_home.is_dir():
+        bound_profile_home = str(authority_home)
+    else:
+        bound_profile_home = get_hermes_home_override()
 
     def callback(var_name, prompt, metadata=None):
         from gateway.session_server_requests import ask_viewer_result
@@ -262,42 +274,44 @@ def secret_prompt_scope(turn, agent):
         value = result.get("value") if isinstance(result, dict) else ""
         if not isinstance(value, str) or not value:
             return _skipped(var_name, _unanswered_reason(agent, meta, result), "Secret setup was skipped.")
-        from agent.secret_file_writer import destination_of, secret_file_answer
-        if (destination := destination_of(meta)) is not None:
-            confined = meta.get("delegated_file_confinement") is True
-            lock = _lock_of(meta) if _delegated_write(meta) else None
+        from tools.clarify_secret import profile_secret_scope
+        with profile_secret_scope(bound_profile_home):
+            from agent.secret_file_writer import destination_of, secret_file_answer
+            if (destination := destination_of(meta)) is not None:
+                confined = meta.get("delegated_file_confinement") is True
+                lock = _lock_of(meta) if _delegated_write(meta) else None
 
-            def _guard() -> bool:
-                return commit_admitted(agent, meta)
+                def _guard() -> bool:
+                    return commit_admitted(agent, meta)
 
-            def _committed() -> None:
-                _mark_committed(meta)
+                def _committed() -> None:
+                    _mark_committed(meta)
 
-            stored = secret_file_answer(
-                destination, value, delegated_confinement=confined,
-                commit_guard=_guard if lock is not None else None,
-                commit_lock=lock,
-                on_committed=_committed if lock is not None else None,
-            )
-            if stored.get("reason") == "cancelled":
-                blocked = admission_block_reason(agent, meta)
-                if blocked:
-                    stored = {**stored, "reason": blocked}
-            return stored
-        delegated = isinstance(meta.get("provenance"), dict)
-        if delegated:
-            cleaned = _ascii_env_value(value)
-            if cleaned is None:
-                return _skipped(var_name, "rejected", "Secret setup was skipped.")
-            return _save_delegated_env(agent, var_name, cleaned, result, meta)
-        with _lock_of(meta):
-            if _combined_cancelled(agent, meta):
-                return _skipped(var_name, "cancelled", "Secret setup was skipped.")
-        from hermes_cli.config import save_env_value_secure
-        saved = save_env_value_secure(var_name, value)
-        _mark_committed(meta)
-        return {**saved, "skipped": False,
-                "message": "Secret stored securely. The secret value was not exposed to the model."}
+                stored = secret_file_answer(
+                    destination, value, delegated_confinement=confined,
+                    commit_guard=_guard if lock is not None else None,
+                    commit_lock=lock,
+                    on_committed=_committed if lock is not None else None,
+                )
+                if stored.get("reason") == "cancelled":
+                    blocked = admission_block_reason(agent, meta)
+                    if blocked:
+                        stored = {**stored, "reason": blocked}
+                return stored
+            delegated = isinstance(meta.get("provenance"), dict)
+            if delegated:
+                cleaned = _ascii_env_value(value)
+                if cleaned is None:
+                    return _skipped(var_name, "rejected", "Secret setup was skipped.")
+                return _save_delegated_env(agent, var_name, cleaned, result, meta)
+            with _lock_of(meta):
+                if _combined_cancelled(agent, meta):
+                    return _skipped(var_name, "cancelled", "Secret setup was skipped.")
+            from hermes_cli.config import save_env_value_secure
+            saved = save_env_value_secure(var_name, value)
+            _mark_committed(meta)
+            return {**saved, "skipped": False,
+                    "message": "Secret stored securely. The secret value was not exposed to the model."}
 
     callback.accepts_secret_file = True
     callback.shows_model_provenance = True

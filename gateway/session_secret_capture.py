@@ -216,21 +216,27 @@ def _file_destination(facts: Mapping[str, Any]) -> dict[str, str]:
 def _save(profile_home: str, session_id: str, question_id: str, value: str,
           facts: Mapping[str, Any]) -> dict[str, Any]:
     """Save through the shared ``tools.clarify_secret`` step; return the safe receipt only."""
-    from tools.clarify_secret import SecretCaptureRefusal, capture_env_secret, capture_file_secret
+    from tools.clarify_secret import (
+        SecretCaptureRefusal,
+        capture_env_secret,
+        capture_file_secret,
+        profile_secret_scope,
+    )
 
     kind, details = facts["secret_kind"], facts["secret_facts"]
-    try:
-        if kind == "secret_env":
-            name = details.get("name")
-            if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
-                raise _CaptureRefused("name", "the secret question has no usable environment variable name")
-            return capture_env_secret(name, value, session_id=session_id, question_id=question_id,
-                                      profile_home=profile_home)
-        destination = _file_destination(details)
-        return capture_file_secret(destination, value, session_id=session_id, question_id=question_id,
-                                   profile_home=profile_home)
-    except SecretCaptureRefusal as exc:
-        raise _CaptureRefused("value", str(exc)) from None
+    with profile_secret_scope(profile_home):
+        try:
+            if kind == "secret_env":
+                name = details.get("name")
+                if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
+                    raise _CaptureRefused("name", "the secret question has no usable environment variable name")
+                return capture_env_secret(name, value, session_id=session_id, question_id=question_id,
+                                          profile_home=profile_home)
+            destination = _file_destination(details)
+            return capture_file_secret(destination, value, session_id=session_id, question_id=question_id,
+                                       profile_home=profile_home)
+        except SecretCaptureRefusal as exc:
+            raise _CaptureRefused("value", str(exc)) from None
 
 
 def _result(receipt: Mapping[str, Any]) -> dict[str, Any]:

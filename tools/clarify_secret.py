@@ -13,11 +13,21 @@ draws the destination itself, apart from the model's text (the Webapp and deskto
 dialog), opts in; the CLI and TUI only show prompt text the model writes, so they refuse.
 """
 
+import contextlib
 import json
 import re
 import unicodedata
 
-from hermes_constants import display_hermes_home
+from agent.runtime_scope import bind_profile_scope
+from agent.secret_scope import current_secret_scope, current_secret_scope_home, is_multiplex_active
+from hermes_constants import (
+    display_hermes_home,
+    get_hermes_home,
+    get_hermes_home_override,
+    get_routing_process_hermes_home,
+    hermes_home_key,
+)
+from hermes_scope import current_scope
 from terminal_backends.env_passthrough import record_delegated_env_capture, register_env_passthrough
 from tools.registry import tool_error
 from tools.skills_tool_setup import _ENV_VAR_NAME_RE, resolve_secret_capture_callback
@@ -73,6 +83,47 @@ def _record_capture(secret_kind: str, receipt: dict, *, session_id: str = "", qu
                           question_id=question_id, profile_home=profile_home)
 
 
+def _scope_already_owns(profile_home) -> bool:
+    """True when the active context already owns *profile_home* safely without rebinding."""
+    try:
+        target_key = hermes_home_key(profile_home)
+        active_key = hermes_home_key(get_hermes_home())
+        launch_key = hermes_home_key(get_routing_process_hermes_home())
+    except (RuntimeError, OSError):
+        return False
+    if active_key != target_key:
+        return False
+    if current_secret_scope() is not None:
+        try:
+            scope_home = current_secret_scope_home() or get_routing_process_hermes_home()
+            scope_key = hermes_home_key(scope_home)
+        except (RuntimeError, OSError):
+            return False
+        return scope_key == target_key
+    return (
+        not is_multiplex_active()
+        and get_hermes_home_override() is None
+        and target_key == launch_key
+    )
+
+
+@contextlib.contextmanager
+def profile_secret_scope(profile_home):
+    """Bind *profile_home* (home + non-hydrating secret scope) unless already safely owned."""
+    if not profile_home:
+        yield
+        return
+    current = current_scope()
+    if current is not None and not current.is_local:
+        yield
+        return
+    if _scope_already_owns(profile_home):
+        yield
+        return
+    with bind_profile_scope(profile_home, hydrate_secrets=False):
+        yield
+
+
 def env_secret_receipt(name: str, stored, *, session_id: str = "", question_id: str | None = None,
                        profile_home: str | None = None, delegated: bool = False) -> dict:
     """The one safe ``secret_env`` receipt both capture paths use (and the passthrough join).
@@ -84,10 +135,11 @@ def env_secret_receipt(name: str, stored, *, session_id: str = "", question_id: 
     """
     if not (isinstance(stored, dict) and stored.get("success") and not stored.get("skipped")):
         raise SecretCaptureRefusal(f"{name} was not stored.")
-    if delegated:
-        record_delegated_env_capture(name)
-    else:
-        register_env_passthrough([name])
+    with profile_secret_scope(profile_home):
+        if delegated:
+            record_delegated_env_capture(name)
+        else:
+            register_env_passthrough([name])
     if not session_id or profile_home is None:
         bound_session, bound_home = _capture_origin()
         session_id = session_id or bound_session
@@ -137,21 +189,23 @@ def capture_env_secret(name: str, value: str, *, session_id: str = "",
         raise SecretCaptureRefusal(
             f"{name} was not stored: environment secret values must contain ASCII characters only.")
     from hermes_cli.config import save_env_value_secure
-    try:
-        stored = save_env_value_secure(name, cleaned)
-    except ValueError:
-        raise SecretCaptureRefusal(f"{name} was not stored.") from None
-    return env_secret_receipt(name, stored, session_id=session_id, question_id=question_id,
-                              profile_home=profile_home)
+    with profile_secret_scope(profile_home):
+        try:
+            stored = save_env_value_secure(name, cleaned)
+        except ValueError:
+            raise SecretCaptureRefusal(f"{name} was not stored.") from None
+        return env_secret_receipt(name, stored, session_id=session_id, question_id=question_id,
+                                  profile_home=profile_home)
 
 
 def capture_file_secret(destination: dict, value: str, *, session_id: str = "",
                         question_id: str | None = None, profile_home: str | None = None) -> dict:
     """Save one masked ``secret_file`` value to its planned destination and return the safe receipt."""
     from agent.secret_file_writer import secret_file_answer
-    stored = secret_file_answer(destination, value)
-    return file_secret_receipt(destination, stored, session_id=session_id, question_id=question_id,
-                               profile_home=profile_home)
+    with profile_secret_scope(profile_home):
+        stored = secret_file_answer(destination, value)
+        return file_secret_receipt(destination, stored, session_id=session_id, question_id=question_id,
+                                   profile_home=profile_home)
 
 
 def ask_secret(questions, name: str, interactive: bool) -> str:

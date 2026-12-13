@@ -249,10 +249,18 @@ _LEASE: contextvars.ContextVar[Any] = contextvars.ContextVar(
 _PLUGINS: dict[str, Any] = {}
 
 
-def tool_error(tool: str, code: str, *, key: str | None = None) -> str:
+def tool_error(
+    tool: str,
+    code: str,
+    *,
+    key: str | None = None,
+    message: str | None = None,
+) -> str:
     body: dict[str, Any] = {"error": code, "tool": tool}
     if key is not None:
         body["key"] = key
+    if message is not None:
+        body["message"] = message
     return json.dumps(body, ensure_ascii=False)
 
 
@@ -363,7 +371,40 @@ def _strip_harness_metadata(
             args.pop(key, None)
 
 
-def _prepare(name: str, arguments: Any) -> tuple[dict[str, Any] | None, str | None]:
+def _inline_capture_available_for_lease(lease: Any) -> bool:
+    if lease is None:
+        return False
+    if getattr(lease, "host_id", None) != "stdio":
+        return False
+    if getattr(lease, "caller_kind", None) != "operator":
+        return False
+    try:
+        return _run(lease, is_inline_secret_capture_enabled) is True
+    except Exception:  # health: allow BLE001 -- best-effort hint selection stays closed on failure
+        logger.debug("delegated inline secret capture hint check failed", exc_info=True)
+        return False
+
+
+def _question_secret_refusal(blocked: str, lease: Any = None) -> str:
+    if _inline_capture_available_for_lease(lease):
+        message = (
+            "session_question_register does not support secret_kind or secret_facts on "
+            "delegated runtimes. Call secret_capture instead for inline masked entry. "
+            "Never drop secret_kind to register a plain question and never ask for secrets in chat."
+        )
+    else:
+        message = (
+            "session_question_register does not support secret_kind or secret_facts on "
+            "delegated runtimes. Inline secret capture is not enabled here; ask the operator "
+            "to configure the secret out-of-band (for example in the profile .env or a secret file). "
+            "Never drop secret_kind to register a plain question and never ask for secrets in chat."
+        )
+    return tool_error("session_question_register", "invalid_arguments", key=blocked, message=message)
+
+
+def _prepare(
+    name: str, arguments: Any, *, lease: Any = None,
+) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(arguments, dict):
         return None, tool_error(name, "invalid_arguments")
     args = dict(arguments)
@@ -385,7 +426,7 @@ def _prepare(name: str, arguments: Any) -> tuple[dict[str, Any] | None, str | No
     if name == "session_question_register":
         blocked = _question_secret_field(args)
         if blocked is not None:
-            return None, tool_error(name, "invalid_arguments", key=blocked)
+            return None, _question_secret_refusal(blocked, lease)
         if any(_secret_flagged(text) for text in _walk_strings(args)):
             return None, tool_error(name, "secret_refused")
     allowed = _ALLOWLISTS[name]
@@ -653,7 +694,7 @@ def _question_register(args: dict[str, Any], session_id: str | None = None, **kw
     # future caller reaching this handler directly must not reopen the bypass.
     blocked = _question_secret_field(args)
     if blocked is not None:
-        return tool_error("session_question_register", "invalid_arguments", key=blocked)
+        return _question_secret_refusal(blocked)
     return _plugin("session-questions")._handle_register(args, session_id=session_id)
 
 
@@ -1288,11 +1329,16 @@ def secret_capture_spec() -> tuple[str, dict[str, Any]]:
     return _SECRET_CAPTURE_DESCRIPTION, _SECRET_CAPTURE_PARAMETERS
 
 
-def is_inline_secret_capture_enabled() -> bool:
+def is_inline_secret_capture_enabled(*, profile_home: str | Path | None = None) -> bool:
     """True only when config sets the flag to boolean true. Any other value stays closed."""
     try:
         from hermes_cli.config import load_config
-        cfg = load_config()
+        if profile_home is not None:
+            from tools.clarify_secret import profile_secret_scope
+            with profile_secret_scope(profile_home):
+                cfg = load_config()
+        else:
+            cfg = load_config()
     except Exception:
         logger.debug("inline secret capture config read failed", exc_info=True)
         return False
@@ -1454,7 +1500,7 @@ def _surface_refused(lease: Any, callback) -> str | None:
         return tool_error("secret_capture", "caller_forbidden")
     if getattr(lease, "caller_kind", None) != "operator":
         return tool_error("secret_capture", "caller_forbidden")
-    if is_inline_secret_capture_enabled() is not True:
+    if _run(lease, is_inline_secret_capture_enabled) is not True:
         return tool_error("secret_capture", "caller_forbidden")
     if callback is None or getattr(callback, "shows_model_provenance", False) is not True:
         return tool_error("secret_capture", "caller_forbidden")
@@ -1609,7 +1655,7 @@ def invoke_session_tool(name: str, arguments: Any, lease: Any, *, call_controls:
         return tool_error(label, "invalid_arguments")
     if lease is None:
         return tool_error(name, "lease_required")
-    prepared, error = _prepare(name, arguments)
+    prepared, error = _prepare(name, arguments, lease=lease)
     if error:
         return error
     assert prepared is not None

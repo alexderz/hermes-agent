@@ -1376,3 +1376,136 @@ def test_watchdog_publishes_cancel_event_for_inflight_body(bridge, monkeypatch):
         assert finished.is_set()
     finally:
         raw.close()
+
+
+def test_secondary_profile_hello_and_lease_validation_use_profile_config(bridge, tmp_path):
+    """UDS _hello reads inline_secret_capture from the child's profile config, and calls validate its lease."""
+    from agent.runtime_scope import bind_profile_scope
+
+    default_home = Path(os.environ["HERMES_HOME"])
+    secondary_home = tmp_path / "profiles" / "secondary"
+    secondary_home.mkdir(parents=True)
+    (default_home / "config.yaml").write_text(
+        "delegated_mcp:\n  inline_secret_capture: false\n", encoding="utf-8",
+    )
+    (secondary_home / "config.yaml").write_text(
+        "delegated_mcp:\n  inline_secret_capture: true\n", encoding="utf-8",
+    )
+
+    assert bridge.acquire_listener() is True
+    live_socket = bridge.bridge_path()
+
+    sec_agent = _Agent("sec-session")
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        assert bridge.acquire_listener() is True
+        assert bridge.bridge_path() == live_socket
+        sec_secret = bridge.register_child(sec_agent)
+        sec_lease = _arm(sec_agent, "turn-sec")
+
+    default_agent = _Agent("def-session")
+    def_secret = bridge.register_child(default_agent)
+    def_lease = _arm(default_agent, "turn-def")
+
+    sec_raw = _Raw(bridge, sec_secret)
+    def_raw = _Raw(bridge, def_secret)
+    try:
+        assert sec_raw.hello["inline_secret_capture"] is True
+        assert def_raw.hello["inline_secret_capture"] is False
+
+        # Secondary-profile tool call validates against secondary profile's home key.
+        sec_res = sec_raw.call("todo_list", {"merge": False}, lease=sec_lease.token, timeout=2)
+        assert sec_res is not None
+        assert sec_res["type"] == "tool_result"
+        assert sec_res["ok"] is True
+
+        # Cross-profile lease presented on the secondary connection is still rejected.
+        cross = sec_raw.call("todo_list", {"merge": False}, lease=def_lease.token, timeout=2)
+        assert cross is not None
+        assert cross["type"] == "error"
+        assert cross["code"] == "lease_revoked"
+    finally:
+        sec_raw.close()
+        def_raw.close()
+
+    # Reverse config: launch true, secondary false, before lease is attached on hello.
+    (default_home / "config.yaml").write_text(
+        "delegated_mcp:\n  inline_secret_capture: true\n", encoding="utf-8",
+    )
+    (secondary_home / "config.yaml").write_text(
+        "delegated_mcp:\n  inline_secret_capture: false\n", encoding="utf-8",
+    )
+    sec_agent_no_lease = _Agent("sec-session-off")
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        off_secret = bridge.register_child(sec_agent_no_lease)
+    off_raw = _Raw(bridge, off_secret)
+    try:
+        assert off_raw.hello["inline_secret_capture"] is False
+    finally:
+        off_raw.close()
+
+
+def test_first_acquire_listener_from_secondary_profile_binds_under_process_home(bridge, tmp_path):
+    """Even if a secondary profile calls acquire_listener first, the shared socket lives under process home."""
+    from agent.runtime_scope import bind_profile_scope
+
+    default_home = Path(os.environ["HERMES_HOME"])
+    secondary_home = tmp_path / "profiles" / "secondary"
+    secondary_home.mkdir(parents=True)
+
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        assert bridge.acquire_listener() is True
+        bound = bridge.bridge_path()
+
+    assert bound.parent == default_home / "run" / "delegated-mcp"
+    assert not (secondary_home / "run").exists()
+
+
+def test_match_bootstrap_child_returns_agent_and_profile_home_atomically(bridge, tmp_path):
+    """_match_bootstrap_child pairs agent and profile_home under one lock; _match_bootstrap keeps its return."""
+    from agent.runtime_scope import bind_profile_scope
+
+    secondary_home = tmp_path / "profiles" / "secondary"
+    secondary_home.mkdir(parents=True)
+    agent = _Agent("atomic-session")
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        secret = bridge.register_child(agent)
+
+    matched_agent, matched_home = bridge._match_bootstrap_child(secret)
+    assert matched_agent is agent
+    assert matched_home == str(secondary_home)
+    assert bridge._match_bootstrap(secret) is agent
+
+    bridge.unregister_child(agent)
+    assert bridge._match_bootstrap_child(secret) == (None, None)
+
+
+def test_expected_home_key_failure_fails_closed(bridge, tmp_path, monkeypatch):
+    """If resolving the connection's profile home key fails, tool calls fail closed as lease_revoked."""
+    import hermes_constants
+    from agent.runtime_scope import bind_profile_scope
+
+    secondary_home = tmp_path / "profiles" / "secondary"
+    secondary_home.mkdir(parents=True)
+    assert bridge.acquire_listener() is True
+
+    agent = _Agent("fail-closed-session")
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        secret = bridge.register_child(agent)
+        lease = _arm(agent, "turn-fc")
+
+    raw = _Raw(bridge, secret)
+    real_home_key = hermes_constants.hermes_home_key
+
+    def _broken_home_key(home=None):
+        if home is not None and str(home) == str(secondary_home):
+            raise OSError("unresolvable profile home")
+        return real_home_key(home)
+
+    monkeypatch.setattr(hermes_constants, "hermes_home_key", _broken_home_key)
+    try:
+        frame = raw.call("todo_list", {"merge": False}, lease=lease.token, timeout=2)
+        assert frame is not None
+        assert frame["type"] == "error"
+        assert frame["code"] == "lease_revoked"
+    finally:
+        raw.close()

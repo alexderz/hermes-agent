@@ -173,3 +173,198 @@ def test_in_turn_file_save_records_the_plan_facts_for_the_bound_session(tmp_path
     assert seam.confirm_native_receipt(
         profile_home=tmp_path, session_id="session-file", question_id="q-other-file",
         secret_kind="secret_file", secret_facts={"path": str(target)}) is None
+
+
+def test_capture_env_secret_routes_to_target_secondary_profile(tmp_path, monkeypatch):
+    """Out-of-turn capture with an explicit profile_home writes that profile's .env, not launch home."""
+    from agent.runtime_scope import bind_profile_scope
+    from terminal_backends.env_passthrough import (
+        clear_env_passthrough,
+        is_env_passthrough,
+        record_delegated_env_capture,
+    )
+
+    default_home = tmp_path / "default"
+    secondary_home = tmp_path / "profiles" / "secondary"
+    default_home.mkdir(parents=True)
+    secondary_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+    monkeypatch.delenv("SECONDARY_ENV_KEY", raising=False)
+    clear_env_passthrough()
+
+    # Delegated isolation in launch home must not block secondary profile's passthrough check.
+    record_delegated_env_capture("SECONDARY_ENV_KEY")
+
+    receipt = clarify_secret.capture_env_secret(
+        "SECONDARY_ENV_KEY",
+        SENTINEL,
+        session_id="s-secondary",
+        question_id="q-secondary",
+        profile_home=secondary_home,
+    )
+
+    assert receipt == {
+        "kind": "secret_env",
+        "name": "SECONDARY_ENV_KEY",
+        "stored_as": "SECONDARY_ENV_KEY",
+    }
+    assert SENTINEL not in json.dumps(receipt)
+    assert not (default_home / ".env").exists()
+    assert "SECONDARY_ENV_KEY" not in os.environ
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        assert load_env()["SECONDARY_ENV_KEY"] == SENTINEL
+        assert is_env_passthrough("SECONDARY_ENV_KEY")
+    assert seam.confirm_native_receipt(
+        profile_home=secondary_home, session_id="s-secondary", question_id="q-secondary",
+        secret_kind="secret_env", secret_facts={"name": "SECONDARY_ENV_KEY"})
+    assert seam.confirm_native_receipt(
+        profile_home=default_home, session_id="s-secondary", question_id="q-secondary",
+        secret_kind="secret_env", secret_facts={"name": "SECONDARY_ENV_KEY"}) is None
+
+
+def test_env_secret_receipt_delegated_records_isolation_under_profile_home(tmp_path, monkeypatch):
+    """Delegated receipt isolation marker lands under profile_home, never the ambient launch home."""
+    from terminal_backends.env_passthrough import (
+        drop_delegated_env_capture_cache,
+        is_delegated_env_isolated,
+    )
+
+    default_home = tmp_path / "default"
+    secondary_home = tmp_path / "profiles" / "secondary"
+    default_home.mkdir(parents=True)
+    secondary_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+    drop_delegated_env_capture_cache()
+
+    clarify_secret.env_secret_receipt(
+        "ISO_SECONDARY_KEY",
+        {"success": True, "skipped": False},
+        session_id="s-iso",
+        profile_home=secondary_home,
+        delegated=True,
+    )
+
+    assert not (default_home / "delegated_captured_env.json").exists()
+    assert (secondary_home / "delegated_captured_env.json").exists()
+    assert is_delegated_env_isolated("ISO_SECONDARY_KEY", profile_home=secondary_home)
+    assert not is_delegated_env_isolated("ISO_SECONDARY_KEY", profile_home=default_home)
+
+
+def test_profile_secret_scope_pinned_launch_home_mirrored_env_does_not_leak(tmp_path, monkeypatch):
+    """When launch home is pinned and HERMES_HOME mirrors a secondary home, bind_profile_scope still runs."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_constants import pin_process_hermes_home
+
+    default_home = tmp_path / "default"
+    secondary_home = tmp_path / "profiles" / "secondary"
+    default_home.mkdir(parents=True)
+    secondary_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(secondary_home))
+    monkeypatch.delenv("MIRRORED_SEC_KEY", raising=False)
+    pin_process_hermes_home(default_home)
+    try:
+        clarify_secret.capture_env_secret(
+            "MIRRORED_SEC_KEY",
+            SENTINEL,
+            session_id="s-mirror",
+            question_id="q-mirror",
+            profile_home=secondary_home,
+        )
+    finally:
+        pin_process_hermes_home(None)
+
+    assert not (default_home / ".env").exists()
+    assert "MIRRORED_SEC_KEY" not in os.environ
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        assert load_env()["MIRRORED_SEC_KEY"] == SENTINEL
+
+
+def test_profile_secret_scope_rebinds_when_secret_scope_belongs_to_another_profile(tmp_path, monkeypatch):
+    """A mismatched current_secret_scope (profile A) must not receive profile B's captured secret."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_scope import BoundSecrets, push_state
+
+    default_home = tmp_path / "default"
+    profile_a = tmp_path / "profiles" / "alpha"
+    profile_b = tmp_path / "profiles" / "beta"
+    default_home.mkdir(parents=True)
+    profile_a.mkdir(parents=True)
+    profile_b.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+    monkeypatch.delenv("SPLIT_BETA_KEY", raising=False)
+
+    scope_a = {"ALPHA_ONLY": "keep"}
+    with push_state(home=str(profile_b), secrets=BoundSecrets(scope_a, str(profile_a))):
+        clarify_secret.capture_env_secret(
+            "SPLIT_BETA_KEY",
+            SENTINEL,
+            session_id="s-split",
+            question_id="q-split",
+            profile_home=profile_b,
+        )
+
+    assert "SPLIT_BETA_KEY" not in scope_a
+    assert "SPLIT_BETA_KEY" not in os.environ
+    assert not (profile_a / ".env").exists()
+    with bind_profile_scope(profile_b, hydrate_secrets=False):
+        assert load_env()["SPLIT_BETA_KEY"] == SENTINEL
+
+
+def test_profile_secret_scope_binds_under_multiplex_without_secret_scope(tmp_path, monkeypatch):
+    """Under multiplex_active with no secret scope, profile_secret_scope binds instead of raising UnscopedSecretError."""
+    from agent.secret_scope import (
+        current_secret_scope,
+        get_secret,
+        reset_multiplex_context,
+        set_multiplex_context,
+    )
+
+    default_home = tmp_path / "default"
+    default_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+    monkeypatch.delenv("MUX_UNSCOPED_KEY", raising=False)
+
+    token = set_multiplex_context(True)
+    try:
+        assert current_secret_scope() is None
+        with clarify_secret.profile_secret_scope(default_home):
+            assert current_secret_scope() is not None
+            assert get_secret("MUX_UNSCOPED_KEY") is None
+        clarify_secret.capture_env_secret(
+            "MUX_UNSCOPED_KEY",
+            SENTINEL,
+            session_id="s-mux",
+            question_id="q-mux",
+            profile_home=default_home,
+        )
+    finally:
+        reset_multiplex_context(token)
+
+    assert load_env()["MUX_UNSCOPED_KEY"] == SENTINEL
+
+
+def test_profile_secret_scope_preserves_live_same_turn_secret_scope(tmp_path, monkeypatch):
+    """When the turn's live secret scope already owns profile_home, in-place updates remain visible."""
+    from agent.runtime_scope import bind_profile_scope
+    from agent.secret_scope import current_secret_scope
+
+    default_home = tmp_path / "default"
+    secondary_home = tmp_path / "profiles" / "secondary"
+    default_home.mkdir(parents=True)
+    secondary_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+    monkeypatch.delenv("SAME_TURN_SEC_KEY", raising=False)
+
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        live_scope = current_secret_scope()
+        assert isinstance(live_scope, dict)
+        clarify_secret.capture_env_secret(
+            "SAME_TURN_SEC_KEY",
+            SENTINEL,
+            session_id="s-turn",
+            question_id="q-turn",
+            profile_home=secondary_home,
+        )
+        assert live_scope.get("SAME_TURN_SEC_KEY") == SENTINEL
+        assert "SAME_TURN_SEC_KEY" not in os.environ
+        assert load_env()["SAME_TURN_SEC_KEY"] == SENTINEL

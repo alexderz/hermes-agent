@@ -269,3 +269,40 @@ def test_capture_is_allowed_while_the_owner_drains_and_starts_no_turn():
     assert ws_method_refused_while_draining(SimpleNamespace(_draining=True), "session.mutate") is True
     assert "secret.capture" in CANONICAL_METHODS
     assert hasattr(AuthorityConnection, "capture_secret")
+
+
+@pytest.mark.asyncio
+async def test_out_of_turn_env_capture_writes_to_secondary_profile_env(tmp_path, monkeypatch):
+    """Out-of-turn secret.capture for a secondary profile saves into that profile's .env only."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli.config import load_env
+
+    default_home = tmp_path / "default"
+    secondary_home = tmp_path / "profiles" / "secondary"
+    default_home.mkdir(parents=True)
+    secondary_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+    monkeypatch.delenv("SECONDARY_CAPTURE_KEY", raising=False)
+
+    def confirmer(profile_home, session_id, question_id):
+        return _facts("SECONDARY_CAPTURE_KEY")
+
+    release = seam.register_capture_confirmer("test-secondary-env", confirmer, profile_home=secondary_home)
+    try:
+        result = await _call(secondary_home, "s-secondary", "q-secondary")
+    finally:
+        release()
+
+    assert result["kind"] == "secret_env"
+    assert result["stored_as"] == "SECONDARY_CAPTURE_KEY"
+    assert SENTINEL not in json.dumps(result)
+    assert not (default_home / ".env").exists()
+    assert "SECONDARY_CAPTURE_KEY" not in os.environ
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        assert load_env()["SECONDARY_CAPTURE_KEY"] == SENTINEL
+    assert seam.confirm_native_receipt(
+        profile_home=secondary_home, session_id="s-secondary", question_id="q-secondary",
+        secret_kind="secret_env", secret_facts={"name": "SECONDARY_CAPTURE_KEY"})
+    assert seam.confirm_native_receipt(
+        profile_home=default_home, session_id="s-secondary", question_id="q-secondary",
+        secret_kind="secret_env", secret_facts={"name": "SECONDARY_CAPTURE_KEY"}) is None

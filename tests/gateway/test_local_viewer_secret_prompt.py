@@ -193,3 +193,41 @@ def test_messaging_turn_keeps_the_unsupported_hint(monkeypatch, platform):
     with secret_prompt_scope(turn, SimpleNamespace()):
         out = _capture_required_environment_variables('hab-skill', [{'name': 'HAB_KEY', 'prompt': 'p'}])
     assert out['gateway_setup_hint'] and peer.frames == []
+
+
+def test_secret_prompt_scope_uses_authority_profile_id_without_ambient_override(tmp_path, monkeypatch):
+    """A secondary authority without an ambient home override still writes only to authority.profile_id."""
+    import os
+    from agent.runtime_scope import bind_profile_scope
+    from gateway.session_secret_prompt import secret_prompt_scope
+    from hermes_cli.config import load_env
+    from hermes_constants import get_hermes_home_override
+    from tools.skills_tool_setup import resolve_secret_capture_callback
+
+    default_home = tmp_path / "default"
+    secondary_home = tmp_path / "profiles" / "secondary"
+    default_home.mkdir(parents=True)
+    secondary_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+    monkeypatch.delenv("STANDALONE_SEC_KEY", raising=False)
+    assert get_hermes_home_override() is None
+
+    turn, peer = _turn(Platform.LOCAL)
+    authority = turn._approval_owner[0]
+    authority.profile_id = str(secondary_home)
+
+    sentinel = "authority-" + "sec-value-81a9"
+    out = {}
+    with secret_prompt_scope(turn, SimpleNamespace()):
+        cb = resolve_secret_capture_callback()
+        assert cb is not None
+        worker = threading.Thread(target=lambda: out.update(cb("STANDALONE_SEC_KEY", "Enter key")))
+        worker.start()
+        _answer_when_asked(peer, sentinel)
+        worker.join(5)
+
+    assert out.get("success") is True and out.get("skipped") is False
+    assert not (default_home / ".env").exists()
+    assert "STANDALONE_SEC_KEY" not in os.environ
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        assert load_env()["STANDALONE_SEC_KEY"] == sentinel

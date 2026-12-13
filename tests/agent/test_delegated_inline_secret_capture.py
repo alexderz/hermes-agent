@@ -1920,11 +1920,10 @@ def test_delegated_question_register_rejects_secret_kind(isolated, monkeypatch):
         },
         lease,
     ))
-    assert body == {
-        "error": "invalid_arguments",
-        "tool": "session_question_register",
-        "key": "questions[0].secret_kind",
-    }
+    assert body["error"] == "invalid_arguments" and body["tool"] == "session_question_register"
+    assert body["key"] == "questions[0].secret_kind"
+    assert "secret_capture" in body["message"] and "plain question" in body["message"]
+    assert "in chat" in body["message"]
 
 
 def test_delegated_question_register_rejects_secret_facts(isolated, monkeypatch):
@@ -1947,11 +1946,9 @@ def test_delegated_question_register_rejects_secret_facts(isolated, monkeypatch)
         },
         lease,
     ))
-    assert body == {
-        "error": "invalid_arguments",
-        "tool": "session_question_register",
-        "key": "questions[0].secret_facts",
-    }
+    assert body["error"] == "invalid_arguments" and body["tool"] == "session_question_register"
+    assert body["key"] == "questions[0].secret_facts"
+    assert "secret_capture" in body["message"] and "plain question" in body["message"]
 
 
 def test_question_register_handler_defensively_rejects_secret_fields(monkeypatch):
@@ -1962,11 +1959,9 @@ def test_question_register_handler_defensively_rejects_secret_fields(monkeypatch
     body = _body(tools._question_register({
         "questions": [{"question": "Deploy token?", "secret_kind": "secret_env"}],
     }))
-    assert body == {
-        "error": "invalid_arguments",
-        "tool": "session_question_register",
-        "key": "questions[0].secret_kind",
-    }
+    assert body["error"] == "invalid_arguments" and body["tool"] == "session_question_register"
+    assert body["key"] == "questions[0].secret_kind"
+    assert "plain question" in body["message"]
 
 
 def test_delegated_question_register_allows_non_secret_question(isolated, monkeypatch):
