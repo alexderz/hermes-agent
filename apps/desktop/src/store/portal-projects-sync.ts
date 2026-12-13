@@ -16,11 +16,7 @@ import {
   nextDeltaFenceTick,
   recordDeltaRefreshCommit
 } from '@/store/delta-refresh-watermarks'
-import {
-  activeGatewayConnectionId,
-  gatewayRouteState,
-  requestGatewayForAgent
-} from '@/store/gateway'
+import { activeGatewayConnectionId, gatewayRouteState, requestGatewayForAgent } from '@/store/gateway'
 import { notifyError } from '@/store/notifications'
 import { scopedPinnedIdsForConnection } from '@/store/pinned-session-hints'
 import { setPortalProjectTrees } from '@/store/portal-project-trees'
@@ -245,9 +241,7 @@ export function sessionRowMatchesPortalOwner(
   const ownerConn = owner.connectionId ?? null
 
   return (
-    rowConn === ownerConn ||
-    (ownerConn === 'local' && rowConn === null) ||
-    (ownerConn === null && rowConn === 'local')
+    rowConn === ownerConn || (ownerConn === 'local' && rowConn === null) || (ownerConn === null && rowConn === 'local')
   )
 }
 
@@ -359,6 +353,20 @@ export function keepLandedPortalMemberships(rows: SessionInfo[], readEpoch: numb
 /** Keep this owner's hydrated copies of the chat on the confirmed membership: a menu reading a chat
  *  older than the `$sessions` window would otherwise find its source list's old row. Returns the
  *  first patched copy. */
+function patchCachedSessionProjectList(
+  rows: SessionInfo[] | null | undefined,
+  sessionId: string,
+  projectId: string | null
+): { match?: SessionInfo; rows: SessionInfo[] | null | undefined } {
+  if (!rows?.some(row => sessionMatchesStoredId(row, sessionId))) {
+    return { rows }
+  }
+
+  const updated = rows.map(row => (sessionMatchesStoredId(row, sessionId) ? { ...row, project_id: projectId } : row))
+
+  return { match: updated.find(row => sessionMatchesStoredId(row, sessionId)), rows: updated }
+}
+
 function patchHydratedSessionProjectId(
   owner: AgentSidebarOwner,
   sessionId: string,
@@ -370,16 +378,26 @@ function patchHydratedSessionProjectId(
   let patched: SessionInfo | undefined
 
   for (const [key, entry] of Object.entries(current)) {
-    if (!key.startsWith(prefix) || !entry.sessions?.some(row => sessionMatchesStoredId(row, sessionId))) {
+    if (!key.startsWith(prefix)) {
       continue
     }
 
-    const sessions = entry.sessions.map(row =>
-      sessionMatchesStoredId(row, sessionId) ? { ...row, project_id: projectId } : row
-    )
+    const sessions = patchCachedSessionProjectList(entry.sessions, sessionId, projectId)
+    const preview = patchCachedSessionProjectList(entry.previewSessions, sessionId, projectId)
+    const shelf = patchCachedSessionProjectList(entry.shelfSessions, sessionId, projectId)
+    const entryMatch = sessions.match ?? preview.match ?? shelf.match
 
-    patched ??= sessions.find(row => sessionMatchesStoredId(row, sessionId))
-    next[key] = { ...entry, sessions }
+    if (!entryMatch) {
+      continue
+    }
+
+    patched ??= entryMatch
+    next[key] = {
+      ...entry,
+      ...(preview.match ? { previewSessions: preview.rows ?? undefined } : {}),
+      ...(shelf.match ? { shelfSessions: shelf.rows ?? undefined } : {}),
+      sessions: sessions.rows ?? null
+    }
   }
 
   if (patched) {
@@ -683,13 +701,15 @@ async function moveWorkspaceSession(owner: AgentSidebarOwner, sessionId: string,
   )
 
   $sessions.set(
-    $sessions.get().map(row =>
-      sessionMatchesStoredId(row, sessionId) &&
-      (row.connection_id ?? null) === (owner.connectionId ?? null) &&
-      (row.profile || 'default').toLowerCase() === (owner.profile || 'default').toLowerCase()
-        ? { ...row, cwd }
-        : row
-    )
+    $sessions
+      .get()
+      .map(row =>
+        sessionMatchesStoredId(row, sessionId) &&
+        (row.connection_id ?? null) === (owner.connectionId ?? null) &&
+        (row.profile || 'default').toLowerCase() === (owner.profile || 'default').toLowerCase()
+          ? { ...row, cwd }
+          : row
+      )
   )
   refreshActiveProjectStores(owner)
 }
@@ -1614,7 +1634,8 @@ function applyDetachedLookupResult(params: {
   if (result.status === 'fulfilled' && result.value?.id) {
     const hasBackendProjectId = Object.hasOwn(result.value, 'project_id')
     const [row] = keepLandedPortalMemberships([detachedOwnerRow(result.value, owner)], fetchMembershipEpoch)
-    const removed = row.archived || row.hidden || tombstoneRowIds(row).some(id => sessionRemovalIntersected(tombstones, id))
+    const removed =
+      row.archived || row.hidden || tombstoneRowIds(row).some(id => sessionRemovalIntersected(tombstones, id))
 
     if (removed) {
       forgetIds.push(detachedId)

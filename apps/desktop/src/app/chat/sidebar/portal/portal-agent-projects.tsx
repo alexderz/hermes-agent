@@ -1,11 +1,12 @@
 import { useStore } from '@nanostores/react'
-import { type DragEvent, type ReactNode, useEffect, useRef, useState } from 'react'
+import { type DragEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 
 import { requestComposerFocus } from '@/app/chat/composer/focus'
 import { $contextMenu } from '@/app/context-menu/store'
 import { ActionsContextMenu, ActionsMenu, type MenuKit } from '@/components/ui/actions-menu'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
+import { PortalStatusGlyph } from '@/components/ui/portal-status-glyph'
 import { Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
@@ -27,6 +28,7 @@ import {
   reorderProjectList,
   sortPortalProjects
 } from '@/store/portal-agent-order'
+import type { PortalProjectActivity } from '@/store/portal-project-activity'
 import { $portalProjectTrees } from '@/store/portal-project-trees'
 import {
   $pendingPortalProjectForNewChat,
@@ -66,11 +68,12 @@ import { $selectedStoredSessionId } from '@/store/session'
 
 import type { NewSessionSplitHandler } from '../../new-session-drag'
 import { ProjectAppearancePicker } from '../projects/project-appearance'
+import { formatSidebarAgeSeconds, freshestSessionSeconds, type SidebarRowAge, useMinuteClock } from '../sidebar-row-age'
 import { newChatOpensNewTab, newSessionSplitTarget, startSimplifiedAgentSession } from '../simplified-new-session-model'
 import type { SimplifiedAgent } from '../use-simplified-agents'
 
 import { formatCollapsedRollupSpoken, PortalCollapsedRollup } from './portal-collapsed-rollup'
-import { useCollapsedLiveSummary } from './portal-live-mark'
+import { useProjectLiveSummary } from './portal-live-mark'
 import { buildProjectWorktreeTags, type PortalWorktreeTags } from './portal-project-worktree-tags'
 import { usePortalProjectsCopy } from './portal-projects-copy'
 
@@ -88,6 +91,7 @@ const DROP_TARGET = [
 const DRAGGING = 'opacity-60'
 
 interface ProjectRowProps {
+  activity?: PortalProjectActivity
   agent: SimplifiedAgent
   allAgentSessionIds: readonly string[]
   count: number
@@ -97,6 +101,7 @@ interface ProjectRowProps {
   loading: boolean
   /** Sorted filed session ids for local-only projects so an open project fetches newly filed older chats. */
   localFiledKey?: string
+  now: number
   owner: AgentSidebarOwner
   project: PortalProject
   searching: boolean
@@ -227,11 +232,7 @@ function PortalProjectMenuItems({
         </>
       )}
       <kit.Separator />
-      <kit.Item
-        className="text-destructive focus:text-destructive"
-        onSelect={onRequestDelete}
-        variant="destructive"
-      >
+      <kit.Item className="text-destructive focus:text-destructive" onSelect={onRequestDelete} variant="destructive">
         <Trash2 aria-hidden className="size-3.5" />
         {copy.deleteProject}
       </kit.Item>
@@ -267,9 +268,10 @@ function PortalProjectMenu(props: PortalProjectMenuProps) {
 
 interface ProjectRowHeaderProps {
   checkTruncation: (node: HTMLSpanElement | null) => void
-  collapsedLive: ReturnType<typeof useCollapsedLiveSummary>
   count: number
   draft: string
+  freshestAge: SidebarRowAge | null
+  live: ReturnType<typeof useProjectLiveSummary>
   onCancelRename: () => void
   onCommitRename: () => void
   onDraftChange: (value: string) => void
@@ -282,12 +284,66 @@ interface ProjectRowHeaderProps {
   truncated: boolean
 }
 
+/** Trailing activity slot: collapsed live rollup, expanded compact live glyph, or freshest session age. */
+function ProjectRowActivitySlot({
+  freshestAge,
+  live,
+  open,
+  projectId
+}: {
+  freshestAge: SidebarRowAge | null
+  live: ReturnType<typeof useProjectLiveSummary>
+  open: boolean
+  projectId: string
+}) {
+  if (!open && live.collapsedSummary.dominant) {
+    return (
+      <PortalCollapsedRollup
+        align="end"
+        className="portal-collapsed-rollup--project"
+        slotKey={`project:${projectId}`}
+        summary={live.collapsedSummary}
+      />
+    )
+  }
+
+  if (open && live.liveSummary.dominant) {
+    return (
+      <span
+        aria-hidden="true"
+        className="portal-project-live"
+        data-slot="portal-project-live"
+        data-state={live.liveSummary.dominant}
+      >
+        <PortalStatusGlyph state={live.liveSummary.dominant} />
+      </span>
+    )
+  }
+
+  if (!freshestAge) {
+    return null
+  }
+
+  return (
+    <time
+      aria-label={`${freshestAge.age}, ${freshestAge.absolute}`}
+      className="portal-project-time"
+      data-slot="portal-project-time"
+      dateTime={freshestAge.iso}
+      title={freshestAge.absolute}
+    >
+      {freshestAge.age}
+    </time>
+  )
+}
+
 /** The project's name row: an inline rename field or the disclosure button. */
 function ProjectRowHeader({
   checkTruncation,
-  collapsedLive,
   count,
   draft,
+  freshestAge,
+  live,
   onCancelRename,
   onCommitRename,
   onDraftChange,
@@ -303,7 +359,8 @@ function ProjectRowHeader({
   const cancelMenuFocusRestoreRef = useRef<(() => void) | null>(null)
   const iconName = project.icon || 'folder'
   const iconStyle = project.color ? { color: project.color } : undefined
-  const rollupSpoken = formatCollapsedRollupSpoken(collapsedLive.summary, t.sidebar.row)
+  const rollupSpoken = formatCollapsedRollupSpoken(live.collapsedSummary, t.sidebar.row)
+  const rowAriaLabel = rollupSpoken ? `${project.name}, ${rollupSpoken}` : undefined
   const labelSpan = (
     <span className="portal-project-name" onMouseEnter={event => checkTruncation(event.currentTarget)}>
       {project.name}
@@ -386,10 +443,10 @@ function ProjectRowHeader({
   return (
     <button
       aria-expanded={open}
-      aria-label={rollupSpoken ? `${project.name}, ${rollupSpoken}` : undefined}
+      aria-label={rowAriaLabel}
       className="portal-project-row"
       data-slot="portal-project-row"
-      data-working={collapsedLive.workingAttr}
+      data-working={live.workingAttr}
       onClick={onToggle}
       onFocus={event => checkTruncation(event.currentTarget.querySelector('.portal-project-name'))}
       type="button"
@@ -402,12 +459,7 @@ function ProjectRowHeader({
       ) : (
         labelSpan
       )}
-      <PortalCollapsedRollup
-        align="end"
-        className="portal-collapsed-rollup--project"
-        slotKey={`project:${project.id}`}
-        summary={collapsedLive.summary}
-      />
+      <ProjectRowActivitySlot freshestAge={freshestAge} live={live} open={open} projectId={project.id} />
       <span className="portal-project-count">{count}</span>
       <ChevronRight aria-hidden className="portal-project-chevron" />
     </button>
@@ -513,6 +565,7 @@ function ProjectChats({
 }
 
 function PortalProjectRow({
+  activity,
   agent,
   allAgentSessionIds,
   count,
@@ -523,6 +576,7 @@ function PortalProjectRow({
   loading,
   loadingMore = false,
   localFiledKey = '',
+  now,
   open,
   owner,
   project,
@@ -547,7 +601,14 @@ function PortalProjectRow({
   const p = t.sidebar.projects
   const copy = usePortalProjectsCopy()
   const hasDraftHere = useStoreSelector($pendingPortalProjectForNewChat, pending => pending?.projectId === project.id)
-  const collapsedLive = useCollapsedLiveSummary(open, sessions)
+  const liveSessionTargets = useMemo(
+    () => (activity ? activity.liveSessionIds.map(id => ({ id })) : sessions.filter(session => !session.provisional)),
+    [activity, sessions]
+  )
+  const live = useProjectLiveSummary(open, liveSessionTargets)
+  const freshestAt = activity !== undefined ? activity.freshestAt : freshestSessionSeconds(sessions)
+  const freshestAge =
+    !live.liveSummary.dominant && freshestAt !== null ? formatSidebarAgeSeconds(freshestAt, now, t) : null
   const [truncated, setTruncated] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [draft, setDraft] = useState(project.name)
@@ -708,9 +769,10 @@ function PortalProjectRow({
         >
           <ProjectRowHeader
             checkTruncation={checkTruncation}
-            collapsedLive={collapsedLive}
             count={count}
             draft={draft}
+            freshestAge={freshestAge}
+            live={live}
             onCancelRename={cancelRename}
             onCommitRename={commitRename}
             onDraftChange={setDraft}
@@ -745,7 +807,6 @@ function PortalProjectRow({
         </div>
       </ActionsContextMenu>
 
-
       <ProjectChats
         hasDraftHere={hasDraftHere}
         hasMore={hasMore}
@@ -774,6 +835,7 @@ export interface PortalAgentProjectsProps {
   onNewSessionSplit?: NewSessionSplitHandler
   owner: AgentSidebarOwner
   projects: readonly PortalProject[]
+  projectActivity?: ReadonlyMap<string, PortalProjectActivity>
   projectCounts?: ReadonlyMap<string, number>
   projectFailed?: ReadonlyMap<string, boolean>
   projectHasMore?: ReadonlyMap<string, boolean>
@@ -793,6 +855,7 @@ export function PortalAgentProjects({
   onLoadOlderProject,
   onNewSessionSplit,
   owner,
+  projectActivity,
   projectCounts,
   projectFailed,
   projectHasMore,
@@ -820,6 +883,7 @@ export function PortalAgentProjects({
   const [dropTarget, setDropTarget] = useState<null | string>(null)
   const ownerKey = agentSidebarKey(owner)
   const ordered = sortPortalProjects(activePortalProjects(projects), projectOrder[ownerKey])
+  const now = useMinuteClock(ordered.length > 0)
   const keys = ordered.map(project => project.id)
   const reorderable = keys.length > 1
   const entry = agentPortalProjectsFor(allProjects, owner)
@@ -963,6 +1027,7 @@ export function PortalAgentProjects({
 
         return (
           <PortalProjectRow
+            activity={projectActivity?.get(project.id)}
             agent={agent}
             allAgentSessionIds={allAgentSessionIds}
             count={count}
@@ -978,6 +1043,7 @@ export function PortalAgentProjects({
             localFiledKey={localFiledKey}
             moveDownDisabled={order.moveDownDisabled}
             moveUpDisabled={order.moveUpDisabled}
+            now={now}
             onDragEnd={reorderable ? order.onDragEnd : undefined}
             onDragLeave={reorderable ? order.onDragLeave : undefined}
             onDragOver={reorderable ? order.onDragOver : undefined}

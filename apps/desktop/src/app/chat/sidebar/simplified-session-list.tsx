@@ -9,7 +9,6 @@ import {
   type MouseEvent,
   type PointerEvent,
   useCallback,
-  useEffect,
   useMemo,
   useRef,
   useState
@@ -20,7 +19,6 @@ import { sessionDotLabel, SessionRowLeadSlot } from '@/app/chat/session-status-d
 import { PlatformSourceGlyph } from '@/app/messaging/platform-icon'
 import { openSession, type OpenSessionNavigate } from '@/app/open-session'
 import { useStableNavigate } from '@/app/stable-navigate'
-import { formatMessageTimestamp } from '@/components/assistant-ui/thread/timestamp'
 import { queryVisible } from '@/components/pane-shell/pane-visibility'
 import { ActionsContextMenu, ActionsMenu, type MenuKit, renderActionItem } from '@/components/ui/actions-menu'
 import { Button } from '@/components/ui/button'
@@ -46,7 +44,6 @@ import { CornerDownRight, MoreHorizontal } from '@/lib/icons'
 import { type ProjectSessionPriority, useProjectSessionPriority } from '@/lib/project-session-order'
 import { SESSION_ROW_AREAS } from '@/lib/session-row-slots'
 import { messagingSessionSource, sessionSourceLabel } from '@/lib/session-source'
-import { coarseElapsed } from '@/lib/time'
 import { useStoreSelector, useStoresSelector } from '@/lib/use-session-slice'
 import { $chatVisualIdentity } from '@/store/chat-visual-identity'
 import { recordIaAction } from '@/store/ia-metrics'
@@ -109,6 +106,7 @@ import { type OutsideDrop, ReorderableList, shellOwnsPress, useSortableBindings 
 import { SessionActionsMenu, SessionContextMenu } from './session-actions-menu'
 import { resolveSessionRowClick } from './session-row-gesture'
 import { SessionRowSlot } from './session-row-slots'
+import { formatRowAge, useMinuteClock } from './sidebar-row-age'
 import { sessionRowKey } from './simplified-session-identity'
 import { WINDOW_ROWS_AT, WindowedRows } from './windowed-rows'
 
@@ -505,15 +503,6 @@ function BranchArrow({ branchParent }: { branchParent?: SessionInfo | null }) {
       <CornerDownRight aria-hidden="true" height={11} width={10} />
     </span>
   )
-}
-
-function formatRowAge(row: SessionInfo, now: number, t: Translations): { absolute: string; age: string; iso: string } {
-  const timestamp = new Date((row.last_active || row.started_at) * 1000)
-  const { unit, value } = coarseElapsed(now - timestamp.getTime())
-  const units = { day: t.sidebar.row.ageDay, hour: t.sidebar.row.ageHour, minute: t.sidebar.row.ageMin }
-  const age = unit === 'second' ? t.sidebar.row.ageNow : `${value}${units[unit]}`
-
-  return { absolute: formatMessageTimestamp(timestamp, t.assistant.thread), age, iso: timestamp.toISOString() }
 }
 
 interface SessionRowTrailingMetaProps {
@@ -1161,23 +1150,6 @@ function useFocusedOwner(activeSessionId: string | null) {
     row.id === activeSessionId &&
     (row.profile || 'default') === profile &&
     (row.connection_id || scopeConnection) === connection
-}
-
-/** Live age labels refresh each minute while the list shows them. */
-function useMinuteClock(enabled: boolean) {
-  const [now, setNow] = useState(Date.now)
-
-  useEffect(() => {
-    if (!enabled) {
-      return
-    }
-
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000)
-
-    return () => window.clearInterval(timer)
-  }, [enabled])
-
-  return now
 }
 
 /** A flat v2 list: owner-qualified keys, live status marks and the desktop's row menu. */

@@ -28,6 +28,7 @@ import {
 import { $activeConnectionId } from '@/store/connections'
 import { setPinnedSessionOrder } from '@/store/layout'
 import { $portalDensity } from '@/store/portal-density'
+import type { PortalProjectActivity } from '@/store/portal-project-activity'
 import {
   $pendingPortalProjectForNewChat,
   $portalAgentProjects,
@@ -797,9 +798,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
               const backendSupportsProjectId = ownerSupportsProjectMembership(owner, sessions, backendSupport)
               const resolvedMap = resolvedProjectsByAgent.get(agentKey(agent))
               const backendOwnerMap = backendOwnersByAgent.get(agentKey(agent))
-              const allAgentSessionsById = new Map(
-                sessions.filter(row => !row.provisional).map(row => [row.id, row])
-              )
+              const allAgentSessionsById = new Map(sessions.filter(row => !row.provisional).map(row => [row.id, row]))
               const { draftsByProject, loadedByProject, looseSessions } = showArchived
                 ? {
                     draftsByProject: new Map<string, typeof ordered>(),
@@ -817,6 +816,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                   })
 
               const sessionsByProject = new Map<string, typeof ordered>()
+              const projectActivity = new Map<string, PortalProjectActivity>()
               const projectCounts = new Map<string, number>()
               const projectHasMore = new Map<string, boolean>()
               const projectHydrated = new Map<string, boolean>()
@@ -857,6 +857,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                     ...(draftsByProject.get(project.id) ?? []),
                     ...sortedProjectSessions
                   ])
+                  projectActivity.set(project.id, view.activity)
                   projectCounts.set(project.id, view.count)
                   projectHasMore.set(project.id, view.hasMore)
                   projectHydrated.set(project.id, view.hydrated)
@@ -881,6 +882,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                       gatewayOpen={gatewayState === 'open'}
                       onNewSessionSplit={props.onNewSessionSplit}
                       owner={owner}
+                      projectActivity={projectActivity}
                       projectCounts={projectCounts}
                       projectFailed={projectFailed}
                       projectHasMore={projectHasMore}

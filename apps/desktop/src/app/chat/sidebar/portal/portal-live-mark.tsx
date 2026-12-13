@@ -49,6 +49,28 @@ export function useCollapsedLiveSummary(
   return { summary, workingAttr: summary.dominant ? 'true' : undefined }
 }
 
+/** Project row live summary: tracks active work both collapsed (full rollup) and expanded (compact glyph). */
+export function useProjectLiveSummary(
+  open: boolean,
+  sessions: readonly { id: string }[]
+): {
+  collapsedSummary: CollapsedLiveSummary
+  liveSummary: CollapsedLiveSummary
+  workingAttr: 'true' | undefined
+} {
+  const encoded = useStoreSelector($sessionDotStateById, states =>
+    encodeSummary(summarizeLiveDotStates(sessions, states))
+  )
+
+  const liveSummary = useMemo(() => decodeSummary(encoded), [encoded])
+  const collapsedSummary = open ? EMPTY_SUMMARY : liveSummary
+
+  return {
+    collapsedSummary,
+    liveSummary,
+    workingAttr: collapsedSummary.dominant ? 'true' : undefined
+  }
+}
 
 interface PortalRowMarkProps {
   state: SessionDotState

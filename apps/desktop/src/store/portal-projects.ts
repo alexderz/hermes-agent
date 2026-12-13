@@ -4,6 +4,11 @@ import type { SessionInfo } from '@/hermes'
 import { Codecs, persistentAtom } from '@/lib/persisted'
 import { agentSidebarKey, type AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
+import {
+  computePortalProjectActivity,
+  mergeNonPagedPortalTreeEntry,
+  type PortalProjectActivity
+} from '@/store/portal-project-activity'
 import { matchActiveFolderPortalProject } from '@/store/portal-project-folder-match'
 import {
   countUnfetchedLocalProjectIds,
@@ -407,10 +412,7 @@ export function legacyPortalProjectImportCandidates(
 
 /** Remove settled legacy `localStorage` `sessionProject` entries for one owner without touching
  *  other local-only projects or unsettled entries. */
-export function clearLegacyPortalSessionProjectEntries(
-  owner: AgentSidebarOwner,
-  sessionIds: Iterable<string>
-): void {
+export function clearLegacyPortalSessionProjectEntries(owner: AgentSidebarOwner, sessionIds: Iterable<string>): void {
   const drop = new Set(sessionIds)
 
   if (drop.size === 0) {
@@ -453,6 +455,8 @@ export interface PortalProjectBackendSessions {
   paged?: boolean
   /** Pinned or currently running sessions belonging to this project that fell outside page 1. */
   shelfSessions?: SessionInfo[]
+  /** Freshest preview rows returned by non-paged `projects.tree` before full project hydration. */
+  previewSessions?: SessionInfo[]
   /** Tombstone generation snapshot when older pages were cached, so removals stay pruned even after
    *  `applyProjectTreePayload` clears `$removedSessionIds`. */
   tailRemovalSnapshot?: SessionTombstoneGenerationSnapshot
@@ -577,9 +581,7 @@ export function isPortalSyncCurrent(owner: AgentSidebarOwner, snapshot: PortalSy
     return false
   }
 
-  const currentConnectionEpoch = snapshot.connectionId
-    ? (connectionSyncEpochs.get(snapshot.connectionId) ?? 0)
-    : 0
+  const currentConnectionEpoch = snapshot.connectionId ? (connectionSyncEpochs.get(snapshot.connectionId) ?? 0) : 0
 
   return currentConnectionEpoch === snapshot.connectionEpoch
 }
@@ -693,10 +695,6 @@ export function backendProjectOwnerMapForAgent(
   }
 
   return out
-}
-
-function sameStringList(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((item, index) => item === b[index])
 }
 
 function tagOwnedSession(session: SessionInfo, owner: AgentSidebarOwner): SessionInfo {
@@ -896,29 +894,24 @@ export function applyBackendProjectTreeCounts(
       continue
     }
 
-    if (prev) {
-      const idsChanged = !sameStringList(prev.sessionIds, sessionIds)
-      const countChanged = prev.sessionCount !== sessionCount
+    const merged = mergeNonPagedPortalTreeEntry({
+      nodePreviewSessions: node.previewSessions,
+      prev,
+      removalSnapshot,
+      removedNow: $removedSessionIds.get(),
+      sessionCount,
+      sessionIds,
+      tag: row => tagOwnedSession(row, owner)
+    })
 
-      if (!idsChanged && !countChanged) {
-        next[key] = prev
-      } else {
-        changed = true
-        next[key] = { ...prev, sessionCount, sessionIds }
+    next[key] = merged.entry
 
-        if (prev.sessions !== null && (idsChanged || countChanged)) {
-          changedHydratedIds.push(node.id)
-        }
-      }
-    } else {
+    if (merged.changed) {
       changed = true
-      next[key] = {
-        failed: false,
-        loading: false,
-        sessionCount,
-        sessionIds,
-        sessions: null
-      }
+    }
+
+    if (merged.hydratedChanged) {
+      changedHydratedIds.push(node.id)
     }
   }
 
@@ -1127,6 +1120,7 @@ export function dropPortalProjectSessions(owner: AgentSidebarOwner, projectId: s
 }
 
 export interface MergedPortalProjectView {
+  activity: PortalProjectActivity
   sessions: SessionInfo[]
   count: number
   loading: boolean
@@ -1232,7 +1226,7 @@ function buildHydratedPortalProjectView(params: {
   loadedProjectSessions: readonly SessionInfo[]
   mergedById: Map<string, SessionInfo>
   projectId: string
-}): MergedPortalProjectView {
+}): Omit<MergedPortalProjectView, 'activity'> {
   const {
     allAgentSessionsById,
     backendEntry,
@@ -1325,11 +1319,50 @@ export function mergePortalProjectView(params: {
     removedIds,
     searching
   } = params
+  const optimisticFor = (id: string): string | null | undefined =>
+    owner && optimisticMap ? optimisticMap[portalOptimisticKey(owner, id)] : undefined
+  const excludedFromProject = (
+    id: string,
+    row?: Pick<SessionInfo, 'archived' | 'connection_id' | 'cwd' | 'git_repo_root' | 'id' | 'profile' | 'project_id'>
+  ) =>
+    isSessionExcludedFromProject({
+      agentProjects,
+      backendOwnerMap,
+      backendSupportsProjectId,
+      id,
+      live: findLiveSessionByIdentity(allAgentSessionsById, id),
+      optimistic: optimisticFor(id),
+      projectId: project.id,
+      row
+    })
+  const withActivity = (view: Omit<MergedPortalProjectView, 'activity'>): MergedPortalProjectView => ({
+    ...view,
+    activity: computePortalProjectActivity({
+      allAgentSessionsById,
+      archivedIds,
+      backendEntry,
+      excludedFromProject,
+      filtering,
+      filterSession,
+      optimisticFor,
+      project,
+      removedIds,
+      resolveProjectForSession: row =>
+        resolvePortalProjectForSession(agentProjects, row, backendOwnerMap, {
+          backendSupportsProjectId,
+          optimistic: optimisticFor(row.id)
+        }),
+      searching,
+      sessionProject: agentProjects.sessionProject,
+      viewSessions: view.sessions
+    })
+  })
+
   // An unsaved draft is never a project member: it has no session row and
   // settles no project count, so it must not inflate this view's totals.
   const projectSessions = loadedProjectSessions.filter(row => !row.provisional)
   if (searching || (project.backend && !backendEntry)) {
-    return {
+    return withActivity({
       count: projectSessions.length,
       failed: false,
       hasMore: false,
@@ -1337,11 +1370,8 @@ export function mergePortalProjectView(params: {
       loading: false,
       loadingMore: false,
       sessions: [...projectSessions]
-    }
+    })
   }
-
-  const optimisticFor = (id: string): string | null | undefined =>
-    owner && optimisticMap ? optimisticMap[portalOptimisticKey(owner, id)] : undefined
 
   const excludedByState = (
     id: string,
@@ -1351,23 +1381,13 @@ export function mergePortalProjectView(params: {
       return true
     }
 
-    const optimistic = optimisticFor(id)
     const live = findLiveSessionByIdentity(allAgentSessionsById, id)
 
     if (live && (removedIds.has(live.id) || archivedIds.has(live.id) || live.archived || isPinned(live.id, live))) {
       return true
     }
 
-    return isSessionExcludedFromProject({
-      agentProjects,
-      backendOwnerMap,
-      backendSupportsProjectId,
-      id,
-      live,
-      optimistic,
-      projectId: project.id,
-      row
-    })
+    return excludedFromProject(id, row)
   }
 
   const mergedById = seedMergedLiveRows({
@@ -1394,7 +1414,7 @@ export function mergePortalProjectView(params: {
     })
 
     if (project.backend || filtering) {
-      return view
+      return withActivity(view)
     }
 
     const unfetched = countUnfetchedLocalProjectIds({
@@ -1405,7 +1425,7 @@ export function mergePortalProjectView(params: {
       shownIdentities: collectRowIdentityIds(view.sessions)
     })
 
-    return unfetched > 0 ? { ...view, count: view.count + unfetched } : view
+    return withActivity(unfetched > 0 ? { ...view, count: view.count + unfetched } : view)
   }
 
   const loading = backendEntry?.loading ?? false
@@ -1419,7 +1439,7 @@ export function mergePortalProjectView(params: {
   if (filtering) {
     const sessions = projectSessions.filter(row => mergedById.has(row.id))
 
-    return { ...baseFlags, count: sessions.length, hydrated: false, sessions }
+    return withActivity({ ...baseFlags, count: sessions.length, hydrated: false, sessions })
   }
 
   const candidateIds = project.backend
@@ -1434,12 +1454,12 @@ export function mergePortalProjectView(params: {
   const overflow =
     project.backend && backendEntry ? Math.max(0, backendEntry.sessionCount - backendEntry.sessionIds.length) : 0
 
-  return {
+  return withActivity({
     ...baseFlags,
     count: counted + overflow,
     hydrated: !project.backend && !loading && counted === mergedById.size,
     sessions: [...mergedById.values()]
-  }
+  })
 }
 
 function findActivePortalProject(entry: AgentPortalProjects, id: string): PortalProject | undefined {

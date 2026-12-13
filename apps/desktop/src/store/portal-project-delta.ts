@@ -25,9 +25,7 @@ function recencyOf(row: SessionInfo): number {
 }
 
 function isPortalEntryTruncated(entry: PortalProjectBackendSessions): boolean {
-  return Boolean(
-    entry.hasMore === true || entry.hasMore === null || entry.sessionIds.length < entry.sessionCount
-  )
+  return Boolean(entry.hasMore === true || entry.hasMore === null || entry.sessionIds.length < entry.sessionCount)
 }
 
 function resolveStalePortalProjectIds(
@@ -103,6 +101,20 @@ function patchPortalEntry(
       })
     : entry.shelfSessions
 
+  let previewChanged = false
+  const previewSessions = entry.previewSessions?.length
+    ? entry.previewSessions.map(row => {
+        if (row.id !== updated.id && row._lineage_root_id !== updated.id) {
+          return row
+        }
+
+        previewChanged = true
+        matched = true
+
+        return mergePatchedRow(row, updated)
+      })
+    : entry.previewSessions
+
   if (!matched) {
     return { changed: false, matched: false, nextEntry: entry }
   }
@@ -111,10 +123,11 @@ function patchPortalEntry(
     explicitMatch && !entry.sessionIds.includes(updated.id) ? [...entry.sessionIds, updated.id] : entry.sessionIds
 
   return {
-    changed: sessions !== entry.sessions || shelfChanged || sessionIds !== entry.sessionIds,
+    changed: sessions !== entry.sessions || shelfChanged || previewChanged || sessionIds !== entry.sessionIds,
     matched: true,
     nextEntry: {
       ...entry,
+      ...(previewChanged ? { previewSessions } : {}),
       ...(shelfChanged ? { shelfSessions } : {}),
       sessionIds,
       sessions
@@ -407,7 +420,7 @@ export function patchPortalProjectSessionRow(
 
     const explicitMatch = explicitProjectId === projectId
 
-    if (entry.sessions !== null || entry.shelfSessions?.length) {
+    if (entry.sessions !== null || entry.previewSessions?.length || entry.shelfSessions?.length) {
       const patched = patchPortalEntry(entry, updated, explicitMatch)
 
       if (patched.matched) {
@@ -485,11 +498,13 @@ export function removePortalProjectSessionRow(
       return false
     }
     const sessions = entry.sessions ? entry.sessions.filter(keepRow) : entry.sessions
+    const previewSessions = entry.previewSessions ? entry.previewSessions.filter(keepRow) : entry.previewSessions
     const shelfSessions = entry.shelfSessions ? entry.shelfSessions.filter(keepRow) : entry.shelfSessions
     const sessionIds = entry.sessionIds.filter(id => !evictedMemberIds.has(id))
     const idRemoved = sessionIds.length !== entry.sessionIds.length
     const changed =
       (entry.sessions !== null && sessions?.length !== entry.sessions.length) ||
+      (entry.previewSessions !== undefined && previewSessions?.length !== entry.previewSessions.length) ||
       (entry.shelfSessions !== undefined && shelfSessions?.length !== entry.shelfSessions.length) ||
       idRemoved
 
@@ -502,6 +517,7 @@ export function removePortalProjectSessionRow(
       removed = true
       next[key] = {
         ...entry,
+        ...(entry.previewSessions !== undefined ? { previewSessions } : {}),
         ...(entry.shelfSessions !== undefined ? { shelfSessions } : {}),
         sessionCount: Math.max(0, entry.sessionCount - removedCount),
         sessionIds,

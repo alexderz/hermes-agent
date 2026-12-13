@@ -94,7 +94,11 @@ describe('collapsed sidebar containers roll up live work (HADESK-284)', () => {
 
     $sessions.set([running, waiting])
     publishSessionState('rt-proj-running', { ...createClientSessionState('proj-running'), busy: true })
-    publishSessionState('rt-proj-waiting', { ...createClientSessionState('proj-waiting'), busy: true, needsInput: true })
+    publishSessionState('rt-proj-waiting', {
+      ...createClientSessionState('proj-waiting'),
+      busy: true,
+      needsInput: true
+    })
 
     const project = {
       createdAt: 1,
@@ -149,6 +153,10 @@ describe('collapsed sidebar containers roll up live work (HADESK-284)', () => {
     expect(expandedBtn.dataset.working).toBeUndefined()
     expect(expandedBtn.querySelector('.arc-border.arc-row')).toBeNull()
     expect(expandedBtn.querySelector('[data-slot="collapsed-live-rollup"]')).toBeNull()
+    expect(expandedBtn.querySelector('[data-slot="portal-project-time"]')).toBeNull()
+    const expandedLive = expandedBtn.querySelector<HTMLElement>('[data-slot="portal-project-live"]')
+    expect(expandedLive).not.toBeNull()
+    expect(expandedLive?.dataset.state).toBe('needs-input')
     expect(expandedBtn.getAttribute('aria-label')).toBeNull()
   })
 
@@ -169,7 +177,11 @@ describe('collapsed sidebar containers roll up live work (HADESK-284)', () => {
 
     $sessions.set([running, waiting])
     publishSessionState('rt-agent-running', { ...createClientSessionState('agent-running'), busy: true })
-    publishSessionState('rt-agent-waiting', { ...createClientSessionState('agent-waiting'), busy: true, needsInput: true })
+    publishSessionState('rt-agent-waiting', {
+      ...createClientSessionState('agent-waiting'),
+      busy: true,
+      needsInput: true
+    })
 
     const mountGroups = (expanded: boolean, sessions: (typeof running)[]) =>
       render(

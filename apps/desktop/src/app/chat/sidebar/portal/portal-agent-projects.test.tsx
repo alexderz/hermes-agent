@@ -17,6 +17,7 @@ import { $confirmRequest } from '@/store/confirm'
 import type * as GatewayStore from '@/store/gateway'
 import { previewInterfaceMode } from '@/store/interface-mode'
 import { $portalProjectOrderByAgent } from '@/store/portal-agent-order'
+import type { PortalProjectActivity } from '@/store/portal-project-activity'
 import { $portalProjectTrees, setPortalProjectTrees } from '@/store/portal-project-trees'
 import {
   $portalAgentProjects,
@@ -93,6 +94,7 @@ function renderProjectList(opts: {
   const entry = agentPortalProjectsFor($portalAgentProjects.get(), owner)
   const cache = $portalProjectSessions.get()
   const sessionsByProject = new Map<string, SessionInfo[]>()
+  const projectActivity = new Map<string, PortalProjectActivity>()
   const projectCounts = new Map<string, number>()
   const projectHydrated = new Map<string, boolean>()
   const projectLoading = new Map<string, boolean>()
@@ -112,6 +114,7 @@ function renderProjectList(opts: {
       searching: false
     })
     sessionsByProject.set(project.id, view.sessions)
+    projectActivity.set(project.id, view.activity)
     projectCounts.set(project.id, view.count)
     projectHydrated.set(project.id, view.hydrated)
     projectLoading.set(project.id, view.loading)
@@ -120,6 +123,7 @@ function renderProjectList(opts: {
 
   for (const [projectId, sessions] of opts.sessionsByProject ?? []) {
     sessionsByProject.set(projectId, sessions)
+    projectActivity.delete(projectId)
     projectCounts.set(projectId, sessions.length)
   }
 
@@ -131,6 +135,7 @@ function renderProjectList(opts: {
         gatewayOpen={opts.gatewayOpen ?? true}
         onNewSessionSplit={opts.onNewSessionSplit}
         owner={owner}
+        projectActivity={projectActivity}
         projectCounts={projectCounts}
         projectFailed={projectFailed}
         projectHydrated={projectHydrated}
