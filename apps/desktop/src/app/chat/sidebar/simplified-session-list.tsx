@@ -2,6 +2,7 @@ import { PointerSensor, useSensor, useSensors } from '@dnd-kit/core'
 import { arrayMove } from '@dnd-kit/sortable'
 import { useStore } from '@nanostores/react'
 import {
+  type CSSProperties,
   Fragment,
   type HTMLAttributes,
   type KeyboardEvent,
@@ -9,6 +10,7 @@ import {
   type PointerEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState
 } from 'react'
@@ -34,18 +36,35 @@ import {
 import type { SessionInfo } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
 import { sessionTitle } from '@/lib/chat-runtime'
+import {
+  type ChatVisualIdentityMode,
+  type ChatVisualIdentityStrength,
+  resolveSessionRowVisualIdentity
+} from '@/lib/chat-visual-identity'
 import { displayPath } from '@/lib/display-path'
 import { CornerDownRight, MoreHorizontal } from '@/lib/icons'
+import { type ProjectSessionPriority, useProjectSessionPriority } from '@/lib/project-session-order'
 import { SESSION_ROW_AREAS } from '@/lib/session-row-slots'
 import { messagingSessionSource, sessionSourceLabel } from '@/lib/session-source'
 import { coarseElapsed } from '@/lib/time'
 import { useStoreSelector, useStoresSelector } from '@/lib/use-session-slice'
+import { $chatVisualIdentity } from '@/store/chat-visual-identity'
 import { recordIaAction } from '@/store/ia-metrics'
 import { $interfaceMode, type InterfaceMode } from '@/store/interface-mode'
 import { $activeGatewayProfile, defaultAgentDisplayName } from '@/store/profile'
-import { $projectOwnerBySessionId, $projects } from '@/store/projects'
-import { $activeSessionId, $freshDraftReady, $messages, knownSessionOwner, ownerLookupSessionRows, sessionPinId } from '@/store/session'
-import { $sessionColorById, $sessionColorOverrides, sessionColorFor } from '@/store/session-color'
+import {
+  $activeSessionId,
+  $freshDraftReady,
+  $messages,
+  knownSessionOwner,
+  ownerLookupSessionRows,
+  sessionPinId
+} from '@/store/session'
+import {
+  SESSION_COLOR_SUBSCRIPTION_STORES,
+  type SessionColorResolution,
+  sessionColorResolutionFor
+} from '@/store/session-color'
 import { $sessionDotStateById, hasLiveTurn, type SessionDotState } from '@/store/session-dot-state'
 import { $focusedSessionIsTile, $focusedTreePaneId } from '@/store/session-focus'
 import { canOpenSessionOwner } from '@/store/session-owner-open'
@@ -53,6 +72,7 @@ import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $sessionTiles, runtimeSessionOwner } from '@/store/session-states'
 import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
 import { recordMessagingSourceTooltipShown } from '@/store/sidebar-messaging'
+import { useTheme } from '@/themes/context'
 
 import { PIN_DROP_SELECTOR, startSessionDrag, UNPIN_DROP_SELECTOR } from '../session-drag'
 
@@ -358,30 +378,89 @@ function beginRowGesture(input: {
   input.reorderHandle?.onPointerDown?.(input.event)
 }
 
-/** Live status marks the row. Every row keeps the mark's slot, empty when settled (HADESK-443),
- *  so the titles of a list share one inset. */
-function SessionRowMark({ row, state }: { row: SessionInfo; state: SessionDotState }) {
-  const { t } = useI18n()
-  // A settled row leads with the session's resolved color — the user's override
-  // or the inherited project color, the same resolution classic's
-  // `SessionStatusDot` makes — so picking a color is visible here too (HADESK-73).
-  // Subscribed to every store the resolver reads, and re-resolved on each
-  // notification: a color set from the row menu (or a project color landing
-  // later) repaints the mark in place. Reading it through `sessionColorFor` from
-  // a subscription that only watched the map would go stale for a row the map
-  // misses. With no color the settled mark stays empty, keeping the shared row inset.
-  const color = useStoresSelector(
-    [$sessionColorById, $projects, $projectOwnerBySessionId, $sessionColorOverrides],
-    () => sessionColorFor(row)
+function encodeColorResolution(resolution: SessionColorResolution | undefined): string {
+  return resolution ? `${resolution.source}\0${resolution.color}` : ''
+}
+
+function decodeColorResolution(encoded: string): SessionColorResolution | undefined {
+  if (!encoded) {
+    return undefined
+  }
+
+  const sep = encoded.indexOf('\0')
+
+  if (sep < 0) {
+    return undefined
+  }
+
+  return {
+    color: encoded.slice(sep + 1),
+    source: encoded.slice(0, sep) as SessionColorResolution['source']
+  }
+}
+
+function useRowColorResolution(row: SessionInfo): SessionColorResolution | undefined {
+  const encoded = useStoresSelector(SESSION_COLOR_SUBSCRIPTION_STORES, () =>
+    encodeColorResolution(sessionColorResolutionFor(row))
   )
 
-  const fallback = <PortalRowMark color={color} slot="session-status" state={state} />
+  return useMemo(() => decodeColorResolution(encoded), [encoded])
+}
+
+function useRowVisualIdentity({
+  identityMode,
+  identityStrength,
+  projectSessionPriority,
+  row
+}: {
+  identityMode: 'dark' | 'light'
+  identityStrength: ChatVisualIdentityStrength
+  projectSessionPriority?: ProjectSessionPriority | null
+  row: SessionInfo
+}): {
+  markColor: null | string
+  rowIdentityStrength: ChatVisualIdentityStrength | undefined
+  rowIdentityStyle: CSSProperties | undefined
+} {
+  const colorResolution = useRowColorResolution(row)
+  const isCanonicalProjectSession =
+    colorResolution?.source === 'override' || Boolean(projectSessionPriority && projectSessionPriority(row) > 0)
+  const rowIdentity = useMemo(
+    () =>
+      resolveSessionRowVisualIdentity({
+        isCanonicalProjectSession,
+        mode: identityMode,
+        projectColor: colorResolution?.color ?? null,
+        session: row,
+        sessionId: row.id,
+        strength: identityStrength
+      }),
+    [colorResolution?.color, identityMode, identityStrength, isCanonicalProjectSession, row]
+  )
+  // For inherited colored-project rows, sync the mode-adapted/shade-shifted hex to the lead mark;
+  // explicit per-session overrides keep their exact user-picked CSS swatch string.
+  const markColor =
+    colorResolution?.source === 'project' && rowIdentity ? rowIdentity.hex : (colorResolution?.color ?? null)
+
+  return {
+    markColor,
+    rowIdentityStrength: rowIdentity?.strength,
+    rowIdentityStyle: rowIdentity ? (rowIdentity.cssVars as CSSProperties) : undefined
+  }
+}
+
+/** Live status marks the row. Every row keeps the mark's slot, empty when settled (HADESK-443),
+ *  so the titles of a list share one inset. */
+function SessionRowMark({ color, row, state }: { color: null | string; row: SessionInfo; state: SessionDotState }) {
+  const { t } = useI18n()
+  const resolved = color ?? undefined
+  const fallback = <PortalRowMark color={resolved} slot="session-status" state={state} />
 
   return (
     <SessionRowLeadSlot
       dotState={state}
       fallback={fallback}
-      projectColor={color ?? null}
+      projectColor={color}
       sessionId={sessionPinId(row)}
       statusLabel={sessionDotLabel(state, t.sidebar.row)}
     />
@@ -547,6 +626,10 @@ interface SessionRowProps extends Omit<
   branchDepth?: number
   /** True when this parent row was pulled in solely as context for a search-matched branch. */
   searchContextParent?: boolean
+  /** Resolved list-level visual identity settings shared across every row in this list. */
+  identityMode: ChatVisualIdentityMode
+  identityStrength: ChatVisualIdentityStrength
+  projectSessionPriority?: ProjectSessionPriority
 }
 
 const MOVE_STEP: Record<string, -1 | 1> = { ArrowUp: -1, ArrowDown: 1 }
@@ -651,6 +734,9 @@ function StoredSessionRow({
   branchParent,
   branchDepth,
   searchContextParent,
+  identityMode,
+  identityStrength,
+  projectSessionPriority,
   ...props
 }: SessionRowProps) {
   const { t } = useI18n()
@@ -676,6 +762,12 @@ function StoredSessionRow({
   const branchTag = props.branchTags?.get(row.id)
   const [branchTipOpen, setBranchTipOpen] = useState(false)
   const rowAccessibleName = sessionRowAccessibleName(row, title, branchParent, branchTag, stateLabel, t, branchCopy)
+  const { markColor, rowIdentityStrength, rowIdentityStyle } = useRowVisualIdentity({
+    identityMode,
+    identityStrength,
+    projectSessionPriority,
+    row
+  })
 
   // The row element can be replaced while this row stays mounted (a twin drops its context-menu
   // wrapper), so the release follows the element, not the component.
@@ -740,6 +832,7 @@ function StoredSessionRow({
     <div
       aria-current={selected ? 'page' : undefined}
       className="portal-session-row"
+      data-session-row-identity={rowIdentityStrength}
       data-working={liveTurn ? 'true' : undefined}
       onClick={event =>
         activateSessionRow({
@@ -807,8 +900,9 @@ function StoredSessionRow({
         })
       }
       ref={attachRow}
+      style={rowIdentityStyle}
     >
-      <SessionRowMark row={row} state={dotState} />
+      <SessionRowMark color={markColor} row={row} state={dotState} />
       {/* Wrappers with no box: a row no plugin decorates (or one it declines) keeps its geometry. */}
       <span className="contents" data-slot="session-row-leading">
         <SessionRowSlot area={SESSION_ROW_AREAS.leading} sessionId={sessionPinId(row)} />
@@ -961,7 +1055,7 @@ function ProvisionalSessionRow({
           data-provisional="true"
           onClick={() => onResumeSession(row.id, row)}
         >
-          <SessionRowMark row={row} state="idle" />
+          <SessionRowMark color={null} row={row} state="idle" />
           <span className="contents" data-slot="session-row-leading">
             <SessionRowSlot area={SESSION_ROW_AREAS.leading} sessionId={sessionPinId(row)} />
           </span>
@@ -1115,6 +1209,9 @@ export function SimplifiedSessionList({
     return row.id === NEW_SESSION_DRAFT_ID ? mainDraftSelected : row.id === activeSessionId
   }
   const dots = useStore($sessionDotStateById)
+  const identityStrength = useStore($chatVisualIdentity)
+  const { renderedMode: identityMode } = useTheme()
+  const projectSessionPriority = useProjectSessionPriority()
   const now = useMinuteClock(true)
   const surface: ListSurface = props.searching ? 'search' : props.showAgent ? 'pinned' : 'agent'
   const isPinned = (row: SessionInfo) => props.pinnedIds.has(sessionRowKey(row))
@@ -1141,10 +1238,7 @@ export function SimplifiedSessionList({
   const partitionClusters = (clusters: PortalBranchCluster[]) =>
     props.showAgent
       ? [clusters]
-      : [
-          clusters.filter(cluster => isPinned(cluster.parent)),
-          clusters.filter(cluster => !isPinned(cluster.parent))
-        ]
+      : [clusters.filter(cluster => isPinned(cluster.parent)), clusters.filter(cluster => !isPinned(cluster.parent))]
 
   const orderedClusters = partitionClusters(allClusters).flat()
 
@@ -1172,7 +1266,10 @@ export function SimplifiedSessionList({
   }
 
   const keep = (row: SessionInfo) =>
-    row.provisional || isRowSelected(row) || hasLiveTurn(dots[row.id] ?? 'idle') || visited.keys.includes(sessionRowKey(row))
+    row.provisional ||
+    isRowSelected(row) ||
+    hasLiveTurn(dots[row.id] ?? 'idle') ||
+    visited.keys.includes(sessionRowKey(row))
 
   const fold = resolveSessionFold(
     orderedClusters,
@@ -1265,6 +1362,8 @@ export function SimplifiedSessionList({
       const parentRow = (
         <Row
           {...props}
+          identityMode={identityMode}
+          identityStrength={identityStrength}
           key={parentKey}
           now={now}
           onMove={
@@ -1272,6 +1371,7 @@ export function SimplifiedSessionList({
               ? step => move(sortableKeys, moveIndex, step, document.activeElement as HTMLElement)
               : undefined
           }
+          projectSessionPriority={projectSessionPriority}
           row={cluster.parent}
           searchContextParent={cluster.searchContextParent}
           selected={isRowSelected(cluster.parent)}
@@ -1300,8 +1400,11 @@ export function SimplifiedSessionList({
                 {...props}
                 branchDepth={cluster.nesting.get(branch.id)?.depth}
                 branchParent={cluster.nesting.get(branch.id)?.parent ?? cluster.parent}
+                identityMode={identityMode}
+                identityStrength={identityStrength}
                 key={sessionRowKey(branch)}
                 now={now}
+                projectSessionPriority={projectSessionPriority}
                 row={branch}
                 selected={isSelected(branch)}
                 surface={surface}
@@ -1357,7 +1460,10 @@ export function SimplifiedSessionList({
   })
 
   return (
-    <div className="portal-session-list">
+    <div
+      className="portal-session-list"
+      data-session-list-identity={identityStrength !== 'off' ? identityStrength : undefined}
+    >
       {lists}
       {fold.foldable && cap && (
         <SessionFoldBar cap={cap} fold={fold} onCollapse={() => setVisited({ held: opened, keys: [] })} />

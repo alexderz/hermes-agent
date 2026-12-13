@@ -1998,6 +1998,7 @@ button.portal-section-title:hover {
   .portal-sidebar :is(.portal-session-row, [data-slot='agent-heading']) {
     transition:
       background-color var(--portal-motion-fast) var(--portal-ease),
+      border-color var(--portal-motion-fast) var(--portal-ease),
       box-shadow var(--portal-motion-fast) var(--portal-ease),
       color var(--portal-motion-fast) var(--portal-ease),
       outline-color var(--portal-motion-fast) var(--portal-ease);
@@ -3150,4 +3151,75 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
 :root[data-renderer-animations-paused] .portal-session-row::before,
 :root[data-renderer-animations-paused] .portal-session-row::after {
   transition: none;
+}
+
+/* ── Session list visual identity (Option C: soft-tinted framed rows) ─────────────────────────
+   Portal-only (never Classic or HUD). When Chat visual identity is active (strength !== 'off'),
+   each stored session row wears a 1px rounded colored border and soft jewel-tone fill synced
+   1-to-1 with the open chat (including colored-project shade shifts), separated by a 4px gap.
+   When strength is 'off', these attributes are absent and stock Portal geometry applies untouched. */
+
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-session-list[data-session-list-identity],
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-agent-sessions
+  .portal-session-list[data-session-list-identity] {
+  gap: var(--portal-sidebar-chat-fill-gap);
+}
+
+/* Keep the parent-to-branch 4px gap without double-gapping after the cluster when the list carries 4px gap. */
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-session-list[data-session-list-identity]
+  .portal-branch-list {
+  margin-bottom: 0;
+}
+
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-session-row[data-session-row-identity] {
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-border-pct), transparent);
+  background: color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-fill-pct), transparent);
+}
+
+/* Framed rows own their hover/selected fill directly; silence the stock neutral ::before/::after veils. */
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-session-row[data-session-row-identity]::before,
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-session-row[data-session-row-identity]::after {
+  opacity: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-session-item:is(:hover, [data-state='open'], :has(.portal-row-action[data-state='open']))
+  > .portal-session-row[data-session-row-identity]:not([aria-current='page']),
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-session-row[data-session-row-identity]:not([aria-current='page']):hover {
+  background: color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-hover-fill-pct), transparent);
+  border-color: color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-hover-border-pct), transparent);
+}
+
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-session-row[data-session-row-identity][aria-current='page'] {
+  background: color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-active-fill-pct), transparent);
+  border-color: color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-active-border-pct), transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-active-border-pct), transparent);
+}
+
+:root[data-shell='portal']
+  .portal-sidebar:not([data-hud-shell] *)
+  .portal-session-item[data-dragging]
+  > .portal-session-row[data-session-row-identity] {
+  border-color: color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-active-border-pct), transparent);
+  box-shadow: inset 0 0 0 var(--portal-sidebar-row-hover-rule-width) var(--portal-sidebar-row-hover-rule);
 }

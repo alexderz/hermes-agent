@@ -377,6 +377,96 @@ export const CHAT_VISUAL_IDENTITY_PRESETS: Record<
   }
 }
 
+export interface SessionRowVisualIdentityPresetTokens {
+  readonly fill: number
+  readonly border: number
+  readonly hoverFill: number
+  readonly hoverBorder: number
+  readonly activeFill: number
+  readonly activeBorder: number
+}
+
+/** Gentle Option C framed-row calibration relative to open-chat strength:
+ *  default `bold` renders the subtle framed-row calibration while keeping open chats bold;
+ *  `subtle` steps one notch lighter and `vivid` steps up to bold row contrast. */
+export const CHAT_VISUAL_IDENTITY_SIDEBAR_PRESETS: Record<
+  ActiveChatVisualIdentityStrength,
+  Record<ChatVisualIdentityMode, SessionRowVisualIdentityPresetTokens>
+> = {
+  subtle: {
+    dark: {
+      fill: 0.04,
+      border: 0.18,
+      hoverFill: 0.08,
+      hoverBorder: 0.34,
+      activeFill: 0.12,
+      activeBorder: 0.52
+    },
+    light: {
+      fill: 0.035,
+      border: 0.16,
+      hoverFill: 0.07,
+      hoverBorder: 0.3,
+      activeFill: 0.09,
+      activeBorder: 0.48
+    }
+  },
+  bold: {
+    dark: {
+      fill: 0.06,
+      border: 0.26,
+      hoverFill: 0.11,
+      hoverBorder: 0.44,
+      activeFill: 0.16,
+      activeBorder: 0.68
+    },
+    light: {
+      fill: 0.05,
+      border: 0.24,
+      hoverFill: 0.09,
+      hoverBorder: 0.4,
+      activeFill: 0.12,
+      activeBorder: 0.62
+    }
+  },
+  vivid: {
+    dark: {
+      fill: 0.11,
+      border: 0.44,
+      hoverFill: 0.17,
+      hoverBorder: 0.64,
+      activeFill: 0.24,
+      activeBorder: 0.92
+    },
+    light: {
+      fill: 0.085,
+      border: 0.38,
+      hoverFill: 0.13,
+      hoverBorder: 0.56,
+      activeFill: 0.18,
+      activeBorder: 0.86
+    }
+  }
+}
+
+export interface ProjectShadeOffset {
+  readonly deltaH: number
+  readonly deltaL: number
+}
+
+/** Curated non-zero in-family hue/lightness offsets for sibling chats inside a colored project.
+ *  Canonical/top-priority project sessions remain on the pure adapted project hue (0, 0). */
+export const CHAT_VISUAL_IDENTITY_PROJECT_SHADES: readonly ProjectShadeOffset[] = [
+  { deltaH: -18, deltaL: 4 },
+  { deltaH: 18, deltaL: 3 },
+  { deltaH: -26, deltaL: -2 },
+  { deltaH: 26, deltaL: -3 },
+  { deltaH: -11, deltaL: -4 },
+  { deltaH: 11, deltaL: 5 },
+  { deltaH: -22, deltaL: 2 },
+  { deltaH: 22, deltaL: 1 }
+] as const
+
 /** Deterministic FNV-1a 32-bit hash (unsigned). */
 export function fnv1a32(input: string): number {
   let hash = 0x811c9dc5
@@ -578,6 +668,27 @@ function adaptColorForMode(rgb: RgbColor, mode: ChatVisualIdentityMode): RgbColo
   return rgb
 }
 
+/** Apply a deterministic in-family HSL shade shift for sibling chats inside a colored project. */
+function applyProjectShade(rgb: RgbColor, mode: ChatVisualIdentityMode, durableId: string): RgbColor {
+  const adapted = adaptColorForMode(rgb, mode)
+  const { h, s, l } = rgbToHsl(adapted)
+  const offset =
+    CHAT_VISUAL_IDENTITY_PROJECT_SHADES[fnv1a32(`${durableId}:shade`) % CHAT_VISUAL_IDENTITY_PROJECT_SHADES.length]!
+
+  if (s < 8) {
+    const shiftedL =
+      mode === 'light' ? Math.max(26, Math.min(44, l + offset.deltaL)) : Math.max(48, Math.min(68, l + offset.deltaL))
+
+    return hslToRgb(h, s, shiftedL)
+  }
+
+  const targetS = mode === 'light' ? Math.max(58, Math.min(90, s)) : Math.max(58, Math.min(92, s))
+  const targetL =
+    mode === 'light' ? Math.max(30, Math.min(44, l + offset.deltaL)) : Math.max(50, Math.min(66, l + offset.deltaL))
+
+  return hslToRgb(h + offset.deltaH, targetS, targetL)
+}
+
 /** Compute WCAG-safe foreground ink (`#080814` vs `#ffffff`) for a filled jewel-tone CTA. */
 export function getContrastInk(hex: string): '#080814' | '#ffffff' {
   const rgb = parseCssColorToRgb(hex)
@@ -658,8 +769,24 @@ export interface ResolveChatVisualIdentityOptions {
   readonly sessionId: string
   readonly session?: null | SessionInfo
   readonly projectColor?: null | string
+  /** Keep the canonical/top-priority project session (or explicit override) on the pure project hue. */
+  readonly isCanonicalProjectSession?: boolean
   readonly mode: ChatVisualIdentityMode
   readonly strength: ChatVisualIdentityStrength
+}
+
+export interface ResolvedSessionRowVisualIdentity {
+  readonly durableId: string
+  readonly strength: ActiveChatVisualIdentityStrength
+  readonly mode: ChatVisualIdentityMode
+  readonly colorSource: 'project' | 'hash'
+  readonly colorIndex: number
+  readonly colorName: string
+  readonly hex: string
+  readonly rgb: string
+  readonly shaded: boolean
+  readonly preset: SessionRowVisualIdentityPresetTokens
+  readonly cssVars: Readonly<Record<string, string>>
 }
 
 export interface ResolvedChatVisualIdentity {
@@ -671,6 +798,7 @@ export interface ResolvedChatVisualIdentity {
   readonly colorName: string
   readonly hex: string
   readonly rgb: string
+  readonly shaded: boolean
   readonly sendInk: '#080814' | '#ffffff'
   readonly motifIndex: number
   readonly motif: ChatVisualIdentityMotif
@@ -680,6 +808,113 @@ export interface ResolvedChatVisualIdentity {
 }
 
 const pct = (value: number): string => `${Number((value * 100).toFixed(2))}%`
+
+/** Derive CSS custom properties for Portal sidebar framed session rows. */
+export function sessionRowVisualIdentityCssVars(
+  hex: string,
+  preset: SessionRowVisualIdentityPresetTokens
+): Readonly<Record<string, string>> {
+  return {
+    '--cvi-row-hex': hex,
+    '--cvi-row-fill-pct': pct(preset.fill),
+    '--cvi-row-border-pct': pct(preset.border),
+    '--cvi-row-hover-fill-pct': pct(preset.hoverFill),
+    '--cvi-row-hover-border-pct': pct(preset.hoverBorder),
+    '--cvi-row-active-fill-pct': pct(preset.activeFill),
+    '--cvi-row-active-border-pct': pct(preset.activeBorder)
+  }
+}
+
+interface ResolvedSessionColorCore {
+  readonly colorIndex: number
+  readonly colorName: string
+  readonly colorSource: 'project' | 'hash'
+  readonly hex: string
+  readonly rgb: string
+  readonly shaded: boolean
+}
+
+function resolveSessionIdentityColor({
+  durableId,
+  isCanonicalProjectSession = false,
+  mode,
+  projectColor
+}: {
+  readonly durableId: string
+  readonly isCanonicalProjectSession?: boolean
+  readonly mode: ChatVisualIdentityMode
+  readonly projectColor?: null | string
+}): ResolvedSessionColorCore {
+  const colorIndex = fnv1a32(durableId) % CHAT_VISUAL_IDENTITY_COLORS.length
+  const fallbackColor = CHAT_VISUAL_IDENTITY_COLORS[colorIndex]!
+  const parsedProjectRgb = projectColor ? parseCssColorToRgb(projectColor) : null
+  const colorSource: 'project' | 'hash' = parsedProjectRgb ? 'project' : 'hash'
+
+  let hex: string
+  let rgbObj: RgbColor
+  let shaded = false
+
+  if (parsedProjectRgb) {
+    if (isCanonicalProjectSession) {
+      rgbObj = adaptColorForMode(parsedProjectRgb, mode)
+    } else {
+      rgbObj = applyProjectShade(parsedProjectRgb, mode, durableId)
+      shaded = true
+    }
+
+    hex = rgbToHex(rgbObj)
+  } else {
+    hex = mode === 'light' ? fallbackColor.light : fallbackColor.dark
+    rgbObj = parseCssColorToRgb(hex)!
+  }
+
+  return {
+    colorIndex,
+    colorName: colorSource === 'project' ? 'Project' : fallbackColor.name,
+    colorSource,
+    hex,
+    rgb: `${rgbObj.r}, ${rgbObj.g}, ${rgbObj.b}`,
+    shaded
+  }
+}
+
+/** Lightweight sidebar-row resolver sharing the exact color & shade-shift logic with
+ *  `resolveChatVisualIdentity`, while skipping SVG wallpaper tile generation. */
+export function resolveSessionRowVisualIdentity({
+  isCanonicalProjectSession = false,
+  mode,
+  projectColor,
+  session,
+  sessionId,
+  strength
+}: ResolveChatVisualIdentityOptions): ResolvedSessionRowVisualIdentity | null {
+  if (strength === 'off') {
+    return null
+  }
+
+  const durableId = (session ? sessionPinId(session) : sessionId).trim()
+
+  if (!durableId) {
+    return null
+  }
+
+  const color = resolveSessionIdentityColor({
+    durableId,
+    isCanonicalProjectSession,
+    mode,
+    projectColor
+  })
+  const preset = CHAT_VISUAL_IDENTITY_SIDEBAR_PRESETS[strength][mode]
+
+  return {
+    durableId,
+    strength,
+    mode,
+    ...color,
+    preset,
+    cssVars: sessionRowVisualIdentityCssVars(color.hex, preset)
+  }
+}
 
 /** Derive CSS custom properties for `[data-chat-surface]` and its zone header. */
 export function chatVisualIdentityCssVars(
@@ -727,6 +962,7 @@ export function chatVisualIdentityCssVars(
 }
 
 export function resolveChatVisualIdentity({
+  isCanonicalProjectSession = false,
   mode,
   projectColor,
   session,
@@ -743,39 +979,23 @@ export function resolveChatVisualIdentity({
     return null
   }
 
-  const colorIndex = fnv1a32(durableId) % CHAT_VISUAL_IDENTITY_COLORS.length
   const motifIndex = fnv1a32(`${durableId}:motif`) % CHAT_VISUAL_IDENTITY_MOTIFS.length
-  const fallbackColor = CHAT_VISUAL_IDENTITY_COLORS[colorIndex]!
   const motif = CHAT_VISUAL_IDENTITY_MOTIFS[motifIndex]!
-
-  const parsedProjectRgb = projectColor ? parseCssColorToRgb(projectColor) : null
-  const colorSource: 'project' | 'hash' = parsedProjectRgb ? 'project' : 'hash'
-
-  let hex: string
-  let rgbObj: RgbColor
-
-  if (parsedProjectRgb) {
-    rgbObj = adaptColorForMode(parsedProjectRgb, mode)
-    hex = rgbToHex(rgbObj)
-  } else {
-    hex = mode === 'light' ? fallbackColor.light : fallbackColor.dark
-    rgbObj = parseCssColorToRgb(hex)!
-  }
-
-  const rgb = `${rgbObj.r}, ${rgbObj.g}, ${rgbObj.b}`
-  const sendInk = getContrastInk(hex)
-  const tileUrl = buildChatIdentityTileUrl(motif, hex)
+  const color = resolveSessionIdentityColor({
+    durableId,
+    isCanonicalProjectSession,
+    mode,
+    projectColor
+  })
+  const sendInk = getContrastInk(color.hex)
+  const tileUrl = buildChatIdentityTileUrl(motif, color.hex)
   const preset = CHAT_VISUAL_IDENTITY_PRESETS[strength][mode]
 
   const base = {
     durableId,
     strength,
     mode,
-    colorSource,
-    colorIndex,
-    colorName: colorSource === 'project' ? 'Project' : fallbackColor.name,
-    hex,
-    rgb,
+    ...color,
     sendInk,
     motifIndex,
     motif,

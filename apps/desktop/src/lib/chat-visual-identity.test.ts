@@ -5,11 +5,14 @@ import {
   CHAT_VISUAL_IDENTITY_COLORS,
   CHAT_VISUAL_IDENTITY_MOTIFS,
   CHAT_VISUAL_IDENTITY_PRESETS,
+  CHAT_VISUAL_IDENTITY_PROJECT_SHADES,
+  CHAT_VISUAL_IDENTITY_SIDEBAR_PRESETS,
   clearChatIdentityTileCache,
   fnv1a32,
   getContrastInk,
   parseCssColorToRgb,
-  resolveChatVisualIdentity
+  resolveChatVisualIdentity,
+  resolveSessionRowVisualIdentity
 } from '@/lib/chat-visual-identity'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -184,5 +187,211 @@ describe('chat-visual-identity core resolver', () => {
     expect(getContrastInk('#2dd4bf')).toBe('#080814')
     expect(getContrastInk('#4338ca')).toBe('#ffffff')
     expect(getContrastInk('#9f1239')).toBe('#ffffff')
+  })
+
+  it('keeps canonical project sessions on the pure adapted project hue and applies deterministic in-family shade shifts to siblings', () => {
+    const projectHex = '#3b82f6'
+
+    const toHsl = (hex: string) => {
+      const { b, g, r } = parseCssColorToRgb(hex)!
+      const rn = r / 255
+      const gn = g / 255
+      const bn = b / 255
+      const max = Math.max(rn, gn, bn)
+      const min = Math.min(rn, gn, bn)
+      const d = max - min
+      const l = (max + min) / 2
+
+      if (d === 0) {
+        return { h: 0, l: l * 100, s: 0 }
+      }
+
+      const s = d / (1 - Math.abs(2 * l - 1))
+      let h = max === rn ? ((gn - bn) / d) % 6 : max === gn ? (bn - rn) / d + 2 : (rn - gn) / d + 4
+      h *= 60
+
+      if (h < 0) {
+        h += 360
+      }
+
+      return { h, l: l * 100, s: s * 100 }
+    }
+
+    const circularHueDiff = (a: number, b: number) => {
+      const diff = Math.abs(a - b) % 360
+
+      return diff > 180 ? 360 - diff : diff
+    }
+
+    expect(CHAT_VISUAL_IDENTITY_PROJECT_SHADES.length).toBeGreaterThanOrEqual(6)
+
+    for (const mode of ['dark', 'light'] as const) {
+      const canonical = resolveChatVisualIdentity({
+        isCanonicalProjectSession: true,
+        mode,
+        projectColor: projectHex,
+        sessionId: 'sess_owner_anchor',
+        strength: 'bold'
+      })!
+      const canonicalHsl = toHsl(canonical.hex)
+
+      expect(canonical.colorSource).toBe('project')
+      expect(canonical.shaded).toBe(false)
+
+      const siblingHexes = new Set<string>()
+
+      for (let i = 0; i < 12; i += 1) {
+        const sibling = resolveChatVisualIdentity({
+          isCanonicalProjectSession: false,
+          mode,
+          projectColor: projectHex,
+          sessionId: `sess_worker_${i}`,
+          strength: 'bold'
+        })!
+        const siblingHsl = toHsl(sibling.hex)
+
+        expect(sibling.colorSource).toBe('project')
+        expect(sibling.shaded).toBe(true)
+        expect(sibling.hex).not.toBe(canonical.hex)
+        // Stays clearly within the project's hue family and safe dark/light legibility bands.
+        expect(circularHueDiff(siblingHsl.h, canonicalHsl.h)).toBeLessThanOrEqual(29)
+
+        if (mode === 'dark') {
+          expect(siblingHsl.l).toBeGreaterThanOrEqual(49)
+          expect(siblingHsl.l).toBeLessThanOrEqual(67)
+          expect(siblingHsl.s).toBeGreaterThanOrEqual(57)
+        } else {
+          expect(siblingHsl.l).toBeGreaterThanOrEqual(29)
+          expect(siblingHsl.l).toBeLessThanOrEqual(45)
+          expect(siblingHsl.s).toBeGreaterThanOrEqual(57)
+        }
+
+        siblingHexes.add(sibling.hex)
+      }
+
+      expect(siblingHexes.size).toBeGreaterThanOrEqual(4)
+    }
+
+    // Lineage rotation preserves the exact shade shift.
+    const rootSibling = resolveChatVisualIdentity({
+      mode: 'dark',
+      projectColor: projectHex,
+      session: { id: 'sess_root_worker' } as SessionInfo,
+      sessionId: 'sess_root_worker',
+      strength: 'bold'
+    })!
+    const rotatedSibling = resolveChatVisualIdentity({
+      mode: 'dark',
+      projectColor: projectHex,
+      session: { _lineage_root_id: 'sess_root_worker', id: 'sess_tip_worker' } as SessionInfo,
+      sessionId: 'sess_tip_worker',
+      strength: 'bold'
+    })!
+
+    expect(rotatedSibling.hex).toBe(rootSibling.hex)
+    expect(rotatedSibling.shaded).toBe(true)
+
+    // Loose/uncolored sessions ignore isCanonicalProjectSession and stay on the 16-color hash.
+    const looseA = resolveChatVisualIdentity({
+      isCanonicalProjectSession: true,
+      mode: 'dark',
+      projectColor: null,
+      sessionId: 'sess_loose_1',
+      strength: 'bold'
+    })!
+    const looseB = resolveChatVisualIdentity({
+      isCanonicalProjectSession: false,
+      mode: 'dark',
+      projectColor: null,
+      sessionId: 'sess_loose_1',
+      strength: 'bold'
+    })!
+
+    expect(looseA.colorSource).toBe('hash')
+    expect(looseA.shaded).toBe(false)
+    expect(looseA.hex).toBe(looseB.hex)
+  })
+
+  it('handles near-neutral grayscale project colors cleanly without introducing unwanted chroma', () => {
+    const shifted = resolveChatVisualIdentity({
+      mode: 'dark',
+      projectColor: '#808080',
+      sessionId: 'sess_grey_sibling',
+      strength: 'bold'
+    })!
+    const rgb = parseCssColorToRgb(shifted.hex)!
+
+    expect(shifted.colorSource).toBe('project')
+    expect(shifted.shaded).toBe(true)
+    expect(Math.max(rgb.r, rgb.g, rgb.b) - Math.min(rgb.r, rgb.g, rgb.b)).toBeLessThanOrEqual(2)
+  })
+
+  it('resolves lightweight sidebar row visual identity with 1-to-1 hex parity, exact subtle-calibrated Option C ladder, and zero tile overhead', () => {
+    expect(resolveSessionRowVisualIdentity({ mode: 'dark', sessionId: 'sess_1', strength: 'off' })).toBeNull()
+    expect(resolveSessionRowVisualIdentity({ mode: 'dark', sessionId: '   ', strength: 'bold' })).toBeNull()
+
+    const cases = [
+      { isCanonicalProjectSession: true, projectColor: '#3b82f6', sessionId: 'sess_proj_owner' },
+      { isCanonicalProjectSession: false, projectColor: '#3b82f6', sessionId: 'sess_proj_worker_a' },
+      { isCanonicalProjectSession: false, projectColor: '#f97316', sessionId: 'sess_proj_worker_b' },
+      { isCanonicalProjectSession: false, projectColor: null, sessionId: 'sess_loose_chat' }
+    ] as const
+
+    for (const strength of ['subtle', 'bold', 'vivid'] as const) {
+      for (const mode of ['dark', 'light'] as const) {
+        const expectedPreset = CHAT_VISUAL_IDENTITY_SIDEBAR_PRESETS[strength][mode]
+
+        for (const testCase of cases) {
+          const row = resolveSessionRowVisualIdentity({ ...testCase, mode, strength })!
+          const chat = resolveChatVisualIdentity({ ...testCase, mode, strength })!
+
+          // Exact 1-to-1 hex & RGB parity between sidebar row and open chat.
+          expect(row.hex).toBe(chat.hex)
+          expect(row.rgb).toBe(chat.rgb)
+          expect(row.colorSource).toBe(chat.colorSource)
+          expect(row.shaded).toBe(chat.shaded)
+
+          // Lightweight payload: no wallpaper tile or motif payload built.
+          expect('tileUrl' in row).toBe(false)
+          expect('motif' in row).toBe(false)
+
+          // Exact Option C CSS custom property calibration.
+          expect(row.preset).toEqual(expectedPreset)
+          expect(row.cssVars['--cvi-row-hex']).toBe(row.hex)
+          expect(row.cssVars['--cvi-row-fill-pct']).toBe(`${Number((expectedPreset.fill * 100).toFixed(2))}%`)
+          expect(row.cssVars['--cvi-row-border-pct']).toBe(`${Number((expectedPreset.border * 100).toFixed(2))}%`)
+          expect(row.cssVars['--cvi-row-hover-fill-pct']).toBe(
+            `${Number((expectedPreset.hoverFill * 100).toFixed(2))}%`
+          )
+          expect(row.cssVars['--cvi-row-hover-border-pct']).toBe(
+            `${Number((expectedPreset.hoverBorder * 100).toFixed(2))}%`
+          )
+          expect(row.cssVars['--cvi-row-active-fill-pct']).toBe(
+            `${Number((expectedPreset.activeFill * 100).toFixed(2))}%`
+          )
+          expect(row.cssVars['--cvi-row-active-border-pct']).toBe(
+            `${Number((expectedPreset.activeBorder * 100).toFixed(2))}%`
+          )
+        }
+      }
+    }
+
+    // Verify approved Option C calibration values explicitly (default bold = preview Subtle).
+    expect(CHAT_VISUAL_IDENTITY_SIDEBAR_PRESETS.bold.dark).toEqual({
+      activeBorder: 0.68,
+      activeFill: 0.16,
+      border: 0.26,
+      fill: 0.06,
+      hoverBorder: 0.44,
+      hoverFill: 0.11
+    })
+    expect(CHAT_VISUAL_IDENTITY_SIDEBAR_PRESETS.bold.light).toEqual({
+      activeBorder: 0.62,
+      activeFill: 0.12,
+      border: 0.24,
+      fill: 0.05,
+      hoverBorder: 0.4,
+      hoverFill: 0.09
+    })
   })
 })

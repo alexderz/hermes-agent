@@ -6,9 +6,17 @@ import {
   resolveChatVisualIdentity,
   type ResolvedChatVisualIdentity
 } from '@/lib/chat-visual-identity'
+import { useProjectSessionPriority } from '@/lib/project-session-order'
+import { useStoresSelector } from '@/lib/use-session-slice'
 import { $chatVisualIdentity } from '@/store/chat-visual-identity'
-import { $sessions, sessionMatchesStoredId } from '@/store/session'
-import { $sessionColorById, sessionColorFor } from '@/store/session-color'
+import {
+  $sessionColorById,
+  $sessionColorOverrides,
+  findKnownSessionById,
+  KNOWN_SESSION_STORES,
+  SESSION_COLOR_SUBSCRIPTION_STORES,
+  sessionColorResolutionFor
+} from '@/store/session-color'
 import { useTheme } from '@/themes/context'
 
 export function ChatIdentityMotifSvg({
@@ -89,8 +97,31 @@ export function ChatVisualIdentityLayers({ identity }: { identity: ResolvedChatV
 /** Resolve the live visual identity for a chat session id (or null when off / blank draft). */
 export function useChatVisualIdentity(sessionId: null | string | undefined): ResolvedChatVisualIdentity | null {
   const strength = useStore($chatVisualIdentity)
-  const sessions = useStore($sessions)
-  const colorById = useStore($sessionColorById)
+  const session = useStoresSelector(KNOWN_SESSION_STORES, () => (sessionId ? findKnownSessionById(sessionId) : null))
+  const encodedColor = useStoresSelector(SESSION_COLOR_SUBSCRIPTION_STORES, () => {
+    if (!sessionId) {
+      return ''
+    }
+
+    const currentSession = findKnownSessionById(sessionId)
+
+    if (currentSession) {
+      const resolution = sessionColorResolutionFor(currentSession)
+
+      return resolution ? `${resolution.source}\0${resolution.color}` : ''
+    }
+
+    const overrideColor = $sessionColorOverrides.get()[sessionId]?.trim()
+
+    if (overrideColor) {
+      return `override\0${overrideColor}`
+    }
+
+    const fallbackColor = $sessionColorById.get()[sessionId]?.trim()
+
+    return fallbackColor ? `project\0${fallbackColor}` : ''
+  })
+  const projectSessionPriority = useProjectSessionPriority()
   const { renderedMode } = useTheme()
 
   return useMemo(() => {
@@ -98,17 +129,21 @@ export function useChatVisualIdentity(sessionId: null | string | undefined): Res
       return null
     }
 
-    const session = sessions.find(row => sessionMatchesStoredId(row, sessionId)) ?? null
-    const projectColor = session ? (sessionColorFor(session) ?? null) : (colorById[sessionId] ?? null)
+    const sep = encodedColor.indexOf('\0')
+    const colorSource = sep >= 0 ? encodedColor.slice(0, sep) : ''
+    const projectColor = sep >= 0 ? encodedColor.slice(sep + 1) : null
+    const isCanonicalProjectSession =
+      colorSource === 'override' || Boolean(session && projectSessionPriority && projectSessionPriority(session) > 0)
 
     return resolveChatVisualIdentity({
+      isCanonicalProjectSession,
       mode: renderedMode,
       projectColor,
       session,
       sessionId,
       strength
     })
-  }, [colorById, renderedMode, sessionId, sessions, strength])
+  }, [encodedColor, projectSessionPriority, renderedMode, session, sessionId, strength])
 }
 
 /** Mirror the active visible chat's `--cvi-*` vars & attribute onto its enclosing `[data-tree-group]`
