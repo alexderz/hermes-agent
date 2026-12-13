@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
-import { createApi, projectSafeReceipt } from './api'
+import { createApi, projectSafeReceipt, type RequestFn } from './api'
 
 describe('projectSafeReceipt', () => {
   it('keeps only the env receipt keys the route accepts', () => {
@@ -31,11 +31,7 @@ describe('projectSafeReceipt', () => {
   })
 
   it('keeps byte_count only when the native result returned it', () => {
-    const receipt = projectSafeReceipt(
-      'secret_file',
-      { path: '/tmp/value' },
-      { byte_count: 7, kind: 'secret_file' }
-    )
+    const receipt = projectSafeReceipt('secret_file', { path: '/tmp/value' }, { byte_count: 7, kind: 'secret_file' })
 
     expect(receipt).toEqual({ byte_count: 7, kind: 'secret_file', path: '/tmp/value' })
     expect(receipt).not.toHaveProperty('bytes')
@@ -83,7 +79,9 @@ describe('createApi refusal envelopes', () => {
     // Main logs `[hermes:api POST /api/plugins/x] Error: 409: {...}` on a failed
     // forward, and that tagged text is what a refusal reaches the pane as.
     const api = createApi(async () => {
-      throw new Error('[hermes:api POST /api/plugins/session-questions/questions/list] Error: 409: {"error":"conflict","ok":false}')
+      throw new Error(
+        '[hermes:api POST /api/plugins/session-questions/questions/list] Error: 409: {"error":"conflict","ok":false}'
+      )
     })
 
     const result = await api.list('session')
@@ -98,5 +96,50 @@ describe('createApi refusal envelopes', () => {
     })
 
     await expect(api.list('session')).rejects.toThrow('timed out after 100: ms')
+  })
+})
+
+describe('createApi secret.capture profile routing', () => {
+  const rest = vi.fn()
+  const mockRequest = () =>
+    vi.fn(async (_method: string, _params: Record<string, unknown>) => ({
+      kind: 'secret_env',
+      name: 'API_KEY',
+      stored_as: 'API_KEY'
+    }))
+
+  it('omits profile only when no profile getter is given or it returns blank/null/undefined', async () => {
+    const request = mockRequest()
+    const rpc = request as unknown as RequestFn
+
+    await createApi(rest, rpc).captureSecret('s1', 'q1', 'val-1')
+    await createApi(rest, rpc, () => '   ').captureSecret('s1', 'q2', 'val-2')
+    await createApi(rest, rpc, () => null).captureSecret('s1', 'q3', 'val-3')
+    await createApi(rest, rpc, () => undefined).captureSecret('s1', 'q4', 'val-4')
+
+    expect(request.mock.calls).toEqual([
+      ['secret.capture', { question_id: 'q1', session_id: 's1', value: 'val-1' }],
+      ['secret.capture', { question_id: 'q2', session_id: 's1', value: 'val-2' }],
+      ['secret.capture', { question_id: 'q3', session_id: 's1', value: 'val-3' }],
+      ['secret.capture', { question_id: 'q4', session_id: 's1', value: 'val-4' }]
+    ])
+  })
+
+  it('passes the trimmed active profile including default and tracks live profile switches', async () => {
+    let active: null | string = '  secondary  '
+    const request = mockRequest()
+    const api = createApi(rest, request as unknown as RequestFn, () => active)
+
+    await api.captureSecret('s-unattached', 'q-sec', 'val-sec')
+    active = 'work'
+    await api.captureSecret('s-work', 'q-work', 'val-work')
+    active = '  default  '
+    await api.captureSecret('s-def', 'q-def', 'val-def')
+
+    expect(request.mock.calls).toEqual([
+      ['secret.capture', { profile: 'secondary', question_id: 'q-sec', session_id: 's-unattached', value: 'val-sec' }],
+      ['secret.capture', { profile: 'work', question_id: 'q-work', session_id: 's-work', value: 'val-work' }],
+      ['secret.capture', { profile: 'default', question_id: 'q-def', session_id: 's-def', value: 'val-def' }]
+    ])
   })
 })

@@ -22,6 +22,7 @@ import {
   $notice,
   $press,
   $sessions,
+  captureSecret,
   disposeQuestionsStore,
   openQuestion,
   resetQuestionsState
@@ -130,6 +131,8 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
   const focusedStoredSessionId = atom<null | string>(null)
   const gateway = atom('open')
   const paneVisible = atom(false)
+  const profile = atom('default')
+  const request = vi.fn()
   const revealPane = vi.fn()
   const togglePane = vi.fn()
   const undismissPane = vi.fn()
@@ -141,7 +144,8 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
     navigate,
     openSession,
     paneVisibility: () => paneVisible,
-    request: vi.fn(),
+    profile,
+    request,
     revealPane,
     togglePane,
     undismissPane
@@ -163,7 +167,9 @@ function setup(rows: QuestionRow[], extra: Record<string, QuestionRow[]> = {}, i
     openSession,
     paneRegistrations: () => paneRegistrations,
     paneVisible,
+    profile,
     registrations,
+    request,
     rest,
     revealPane,
     setOpenCounts: (next: Record<string, number>) => {
@@ -606,7 +612,9 @@ describe('register', () => {
 
   it('closes an open question detail on a real stored-session switch', async () => {
     resetQuestionsState()
-    const env = setup([question({ id: 'q1' })], { 'runtime-other': [question({ id: 'q-other', session_id: 'runtime-other' })] })
+    const env = setup([question({ id: 'q1' })], {
+      'runtime-other': [question({ id: 'q-other', session_id: 'runtime-other' })]
+    })
 
     act(() => {
       env.focusedStoredSessionId.set('stored-s')
@@ -916,7 +924,10 @@ describe('register', () => {
 
   it('keeps a same-turn openPane for a named session when the chat is left', async () => {
     resetQuestionsState()
-    const env = setup([question({ id: 'q1' }), question({ id: 'q2', question: 'Second question?', session_id: 'other-session' })])
+    const env = setup([
+      question({ id: 'q1' }),
+      question({ id: 'q2', question: 'Second question?', session_id: 'other-session' })
+    ])
 
     act(() => {
       env.focusedStoredSessionId.set('stored-s')
@@ -934,5 +945,63 @@ describe('register', () => {
 
     expect($detailId.get()).toBe('q2')
     expect($focusedSession.get()).toBe('other-session')
+  })
+
+  it('routes secret.capture with the active non-default profile even for an unattached session', async () => {
+    resetQuestionsState()
+    const secretRow = question({
+      id: 'q-sec',
+      question: 'Enter deploy token',
+      secret_facts: { name: 'DEPLOY_TOKEN' },
+      secret_kind: 'secret_env',
+      session_id: 's-unattached'
+    })
+    const env = setup([], { 's-unattached': [secretRow] })
+
+    env.rest.mockImplementation(async (path: string, options?: { body?: unknown }) => {
+      if (path === '/questions/q-sec/secret-receipt') {
+        const receipt = ((options?.body ?? {}) as { receipt?: Record<string, unknown> }).receipt ?? null
+
+        return { ok: true, question: { ...secretRow, safe_receipt: receipt } }
+      }
+
+      if (path === '/questions/open-counts') {
+        return { counts: { 's-unattached': 1 }, ok: true }
+      }
+
+      return { in_flight: null, ok: true, questions: [secretRow], session_id: 's-unattached' }
+    })
+    env.request.mockResolvedValue({ kind: 'secret_env', name: 'DEPLOY_TOKEN', stored_as: 'DEPLOY_TOKEN' })
+
+    // Secondary profile active with no focused/attached session (mirrors /questions AllQuestionsPage).
+    act(() => env.profile.set('secondary'))
+    const sentinel = 'route-' + 'secret-9a4b'
+    const first = await captureSecret(secretRow, sentinel)
+
+    expect(first).toEqual({ status: 'staged' })
+    expect(env.request).toHaveBeenCalledWith('secret.capture', {
+      profile: 'secondary',
+      question_id: 'q-sec',
+      session_id: 's-unattached',
+      value: sentinel
+    })
+    // Confirm the REST stageReceipt body never carries the raw secret value.
+    const receiptCall = env.rest.mock.calls.find(([path]) => path === '/questions/q-sec/secret-receipt')
+
+    expect(receiptCall).toBeDefined()
+    expect(JSON.stringify(receiptCall?.[1])).not.toContain(sentinel)
+
+    // Returning to default passes profile: 'default' explicitly so non-default or shared-remote sockets do not misroute it.
+    env.request.mockClear()
+    act(() => env.profile.set('default'))
+    const second = await captureSecret(secretRow, sentinel)
+
+    expect(second).toEqual({ status: 'staged' })
+    expect(env.request).toHaveBeenCalledWith('secret.capture', {
+      profile: 'default',
+      question_id: 'q-sec',
+      session_id: 's-unattached',
+      value: sentinel
+    })
   })
 })

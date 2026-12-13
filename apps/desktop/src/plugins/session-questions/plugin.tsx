@@ -281,7 +281,7 @@ function titlebarSignature(data: TitlebarTool): string {
 }
 
 export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost): QuestionsController {
-  bindQuestionsApi(createApi(ctx.rest, adapter.request))
+  bindQuestionsApi(createApi(ctx.rest, adapter.request, adapter.profile ? () => adapter.profile?.get() : undefined))
 
   let disposed = false
   let explicitSessionDetailSeq = 0
@@ -297,9 +297,7 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
     const focused = $focusedSession.get()
     const state = focused ? $sessions.get()[focused] : undefined
 
-    return Boolean(
-      (state ? openCount(state) > 0 || batchStillOutstanding(state.inFlight) : false) || $detailId.get()
-    )
+    return Boolean((state ? openCount(state) > 0 || batchStillOutstanding(state.inFlight) : false) || $detailId.get())
   }
 
   const syncTitlebar = () => {
@@ -503,10 +501,7 @@ export function registerQuestions(ctx: QuestionsContext, adapter: QuestionsHost)
       area: TOOL_CARD_RENDERER_AREA,
       data: {
         render: (props: ToolCardRendererProps) => (
-          <RegisterChip
-            {...props}
-            onOpen={(questionId, targetSession) => openPane(questionId, targetSession)}
-          />
+          <RegisterChip {...props} onOpen={(questionId, targetSession) => openPane(questionId, targetSession)} />
         ),
         tools: ['session_question_register']
       },

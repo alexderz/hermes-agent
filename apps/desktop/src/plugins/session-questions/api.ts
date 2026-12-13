@@ -10,6 +10,7 @@ import type { PluginRestOptions } from '@hermes/plugin-sdk'
 
 export type RestFn = <T>(path: string, options?: PluginRestOptions) => Promise<T>
 export type RequestFn = <T>(method: string, params: Record<string, unknown>) => Promise<T>
+export type ProfileGetter = () => null | string | undefined
 
 export interface QuestionRow {
   choice_explanations: string[]
@@ -148,15 +149,8 @@ export interface QuestionsApi {
   openCounts?: () => Promise<ApiResult<OpenCountsPayload>>
   saveDraft: (questionId: string, draft: null | string) => Promise<ApiResult<QuestionPayload>>
   secretFacts: (questionId: string) => Promise<ApiResult<SecretFactsPayload>>
-  stageReceipt: (
-    questionId: string,
-    receipt: Record<string, unknown>
-  ) => Promise<ApiResult<QuestionPayload>>
-  submit: (
-    pressId: string,
-    questionIds: string[],
-    answers: Record<string, string>
-  ) => Promise<ApiResult<SubmitPayload>>
+  stageReceipt: (questionId: string, receipt: Record<string, unknown>) => Promise<ApiResult<QuestionPayload>>
+  submit: (pressId: string, questionIds: string[], answers: Record<string, string>) => Promise<ApiResult<SubmitPayload>>
   withdraw: (questionId: string) => Promise<ApiResult<WithdrawPayload>>
 }
 
@@ -275,7 +269,13 @@ export function projectSafeReceipt(
   return {}
 }
 
-export function createApi(rest: RestFn, request?: RequestFn): QuestionsApi {
+function explicitProfile(getProfile?: ProfileGetter): string | undefined {
+  const profile = (getProfile?.() ?? '').trim()
+
+  return profile || undefined
+}
+
+export function createApi(rest: RestFn, request?: RequestFn, getProfile?: ProfileGetter): QuestionsApi {
   return {
     canCaptureSecret: () => typeof request === 'function',
     captureSecret: async (sessionId, questionId, value) => {
@@ -284,16 +284,18 @@ export function createApi(rest: RestFn, request?: RequestFn): QuestionsApi {
         throw Object.assign(new Error('secret.capture is not available'), { code: -32601 })
       }
 
+      const profile = explicitProfile(getProfile)
+
       return request<SecretCaptureResult>('secret.capture', {
-        session_id: sessionId,
         question_id: questionId,
-        value
+        session_id: sessionId,
+        value,
+        ...(profile ? { profile } : {})
       })
     },
     get: questionId =>
       call<QuestionPayload>(rest, `/questions/${encode(questionId)}/get`, { method: 'POST', body: {} }),
-    list: sessionId =>
-      call<ListPayload>(rest, '/questions/list', { method: 'POST', body: { session_id: sessionId } }),
+    list: sessionId => call<ListPayload>(rest, '/questions/list', { method: 'POST', body: { session_id: sessionId } }),
     listAll: () => call<ListAllPayload>(rest, '/questions/list-all', { method: 'POST', body: {} }),
     openCounts: () => call<OpenCountsPayload>(rest, '/questions/open-counts', { method: 'POST', body: {} }),
     saveDraft: (questionId, draft) =>

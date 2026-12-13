@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { expect, test } from 'vitest'
 
+import { createApi } from '@/plugins/session-questions/api'
+
 import { type GatewayDialTarget, HermesGateway } from './client'
 
 // R5: the primary socket serves every multiplexed profile and the authority selects one PER
@@ -15,22 +17,44 @@ test('a sibling profile route survives canonical request translation', async () 
   server.on('connection', (socket: any) => {
     socket.on('message', (bytes: Buffer) => {
       const frame = JSON.parse(bytes.toString())
-      if (frame.method === 'client.capabilities') { socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { server_requests: [] } })); return }
+      if (frame.method === 'client.capabilities') {
+        socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { server_requests: [] } }))
+        return
+      }
       sent.push(frame)
 
-      const snapshot = { session_id: 's', stored_session_id: 's', revision: 2, execution_generation: 5, messages: [],
-        prompts: [{ kind: 'approval', prompt_id: 'p1', execution_generation: 5, command: 'rm -rf build', choices: ['once', 'deny'] }] }
+      const snapshot = {
+        session_id: 's',
+        stored_session_id: 's',
+        revision: 2,
+        execution_generation: 5,
+        messages: [],
+        prompts: [
+          {
+            kind: 'approval',
+            prompt_id: 'p1',
+            execution_generation: 5,
+            command: 'rm -rf build',
+            choices: ['once', 'deny']
+          }
+        ]
+      }
 
-      const result = frame.method === 'session.resume' ? snapshot
-        : frame.method === 'session.mutate' ? { session_id: 's', revision: 3, operation: frame.params.operation, title: 'Renamed', message_count: 1 }
-          : { status: 'resolved' }
+      const result =
+        frame.method === 'session.resume'
+          ? snapshot
+          : frame.method === 'session.mutate'
+            ? { session_id: 's', revision: 3, operation: frame.params.operation, title: 'Renamed', message_count: 1 }
+            : { status: 'resolved' }
 
       socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result }))
     })
   })
   const client = new HermesGateway()
   const delivered: any[] = []
-  client.onRequest(request => { delivered.push(request) })
+  client.onRequest(request => {
+    delivered.push(request)
+  })
 
   try {
     const address = server.address() as { port: number }
@@ -51,7 +75,9 @@ test('a sibling profile route survives canonical request translation', async () 
   } finally {
     client.close()
 
-    for (const socket of server.clients) { socket.terminate() }
+    for (const socket of server.clients) {
+      socket.terminate()
+    }
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
 })
@@ -68,8 +94,19 @@ test('a shared remote socket names its dialed profile on unpinned session reques
   server.on('connection', (socket: any) => {
     socket.on('message', (bytes: Buffer) => {
       const frame = JSON.parse(bytes.toString())
-      if (frame.method !== 'client.capabilities') { sent.push(frame) }
-      socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: frame.method === 'session.resume' ? { session_id: frame.params.session_id, messages: [] } : { server_requests: [] } }))
+      if (frame.method !== 'client.capabilities') {
+        sent.push(frame)
+      }
+      socket.send(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result:
+            frame.method === 'session.resume'
+              ? { session_id: frame.params.session_id, messages: [] }
+              : { server_requests: [] }
+        })
+      )
     })
   })
   const target: GatewayDialTarget = { connectionId: 'c', mode: 'remote', profile: 'work', sharedRemote: true }
@@ -86,12 +123,65 @@ test('a shared remote socket names its dialed profile on unpinned session reques
     await client.request('session.resume', { session_id: 'a' })
 
     expect(sent.map(frame => [frame.params.session_id, frame.params.profile])).toEqual([
-      ['a', 'work'], ['b', 'default'], ['b', undefined], ['a', 'work']
+      ['a', 'work'],
+      ['b', 'default'],
+      ['b', undefined],
+      ['a', 'work']
     ])
   } finally {
     client.close()
 
-    for (const socket of server.clients) { socket.terminate() }
+    for (const socket of server.clients) {
+      socket.terminate()
+    }
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('secret.capture preserves explicit default profile on a sharedRemote secondary socket', async () => {
+  const wsPackage = 'ws'
+  const { WebSocketServer } = await import(wsPackage)
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await new Promise<void>(resolve => server.once('listening', resolve))
+  const sent: any[] = []
+  server.on('connection', (socket: any) => {
+    socket.on('message', (bytes: Buffer) => {
+      const frame = JSON.parse(bytes.toString())
+      if (frame.method !== 'client.capabilities') {
+        sent.push(frame)
+      }
+      const result =
+        frame.method === 'secret.capture'
+          ? { kind: 'secret_env', name: 'DEPLOY_TOKEN', stored_as: 'DEPLOY_TOKEN' }
+          : { server_requests: [] }
+      socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result }))
+    })
+  })
+  const target: GatewayDialTarget = { connectionId: 'c', mode: 'remote', profile: 'secondary', sharedRemote: true }
+  const client = new HermesGateway({ dialTarget: () => target })
+  const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/api/ws?native_dial=fixture&ticket=one-use`
+
+  try {
+    await client.connect(url)
+    const api = createApi(
+      async () => ({}) as never,
+      (method, params) => client.request(method, params),
+      () => 'default'
+    )
+    await api.captureSecret('s-unattached', 'q-default', 'val-default')
+
+    expect(sent.map(frame => [frame.method, frame.params])).toEqual([
+      [
+        'secret.capture',
+        { profile: 'default', question_id: 'q-default', session_id: 's-unattached', value: 'val-default' }
+      ]
+    ])
+  } finally {
+    client.close()
+
+    for (const socket of server.clients) {
+      socket.terminate()
+    }
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
 })

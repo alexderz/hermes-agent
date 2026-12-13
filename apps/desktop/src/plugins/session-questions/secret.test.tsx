@@ -290,4 +290,21 @@ describe('protected entry', () => {
     expect($canCapture.get()).toBe(true)
     expect(screen.queryByDisplayValue(MULTILINE)).toBeNull()
   })
+
+  it('maps a profile_mismatch refusal to the fixed refused message rather than cancelled', async () => {
+    captureSecret = vi.fn(async () => {
+      throw echoedError({ reason: 'profile_mismatch' })
+    })
+    bindQuestionsApi({ ...api, captureSecret })
+    mount(secretQuestion())
+    render(<QuestionDetail />)
+
+    await submitEcho()
+
+    const alert = await screen.findByRole('alert')
+
+    expect(alert.textContent).toBe('The protected value was not saved.')
+    expectNoEcho(alert)
+    expect((screen.getByLabelText('Value') as HTMLInputElement).value).toBe('')
+  })
 })

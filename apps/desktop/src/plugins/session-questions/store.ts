@@ -296,9 +296,7 @@ export function rowFor(questionId: string): QuestionRow | null {
 }
 
 export function bareChoice(choice: string): string {
-  return choice.endsWith(RECOMMENDED_LABEL)
-    ? choice.slice(0, -RECOMMENDED_LABEL.length).trim()
-    : choice
+  return choice.endsWith(RECOMMENDED_LABEL) ? choice.slice(0, -RECOMMENDED_LABEL.length).trim() : choice
 }
 
 function parseMulti(draft: string): null | string[] {
@@ -323,9 +321,7 @@ export function readStage(row: QuestionRow, draft: string): Stage {
   const bareDraft = bareChoice(draft)
 
   if (!row.multi_select) {
-    return bare.includes(bareDraft)
-      ? { other: '', selected: [bareDraft] }
-      : { other: draft, selected: [] }
+    return bare.includes(bareDraft) ? { other: '', selected: [bareDraft] } : { other: draft, selected: [] }
   }
 
   const values = parseMulti(draft)
@@ -516,10 +512,7 @@ function clearQuestionTransient(): void {
   $press.set(null)
 }
 
-export function setFocusedSession(
-  sessionId: null | string,
-  options?: { preserveDetail?: boolean }
-): Promise<void> {
+export function setFocusedSession(sessionId: null | string, options?: { preserveDetail?: boolean }): Promise<void> {
   if ($focusedSession.get() === sessionId) {
     // A repeat call still drops Include marks and an open detail unless the
     // caller is preserving them (same-chat rebind, same-turn reopen).
@@ -908,7 +901,10 @@ export function stageDraft(questionId: string, value: string): void {
   }
 
   clearDraftTimer(questionId)
-  draftTimers.set(questionId, setTimeout(() => void saveDraftNow(questionId), 250))
+  draftTimers.set(
+    questionId,
+    setTimeout(() => void saveDraftNow(questionId), 250)
+  )
 }
 
 export function flushDraft(questionId: string): void {
@@ -1051,9 +1047,7 @@ async function submitIds(ids: readonly string[]): Promise<boolean> {
   const press = $press.get()
   const blocked = new Set(press?.state === 'unknown' ? press.questionIds : [])
 
-  const rows = (state?.rows ?? []).filter(
-    row => ids.includes(row.id) && row.state === 'open' && !blocked.has(row.id)
-  )
+  const rows = (state?.rows ?? []).filter(row => ids.includes(row.id) && row.state === 'open' && !blocked.has(row.id))
 
   const questionIds: string[] = []
   const answers: Record<string, string> = {}
@@ -1219,10 +1213,7 @@ export async function withdrawQuestion(questionId: string): Promise<void> {
   }
 }
 
-export async function stageReceipt(
-  questionId: string,
-  receipt: Record<string, unknown>
-): Promise<boolean> {
+export async function stageReceipt(questionId: string, receipt: Record<string, unknown>): Promise<boolean> {
   if (!api) {
     return false
   }
@@ -1252,7 +1243,7 @@ export async function stageReceipt(
 const JSON_RPC_METHOD_NOT_FOUND = -32601
 
 /** Closed `error.data.reason` codes. Any other string, including echoed secret text, is ignored. */
-const REFUSED_REASONS = new Set(['invalid_params', 'permission_denied', 'secret_capture_refused'])
+const REFUSED_REASONS = new Set(['invalid_params', 'permission_denied', 'profile_mismatch', 'secret_capture_refused'])
 const UNAVAILABLE_REASONS = new Set(['authority_unavailable', 'storage_unavailable'])
 
 function captureCode(error: unknown): number | undefined {
