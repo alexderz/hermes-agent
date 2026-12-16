@@ -272,7 +272,7 @@ function matchingSpec(element: Element, selector: string): Spec | null {
 function installSheet(css: string): CSSStyleSheet {
   const style = document.createElement('style')
 
-  style.textContent = css
+  style.textContent = css.replace(/\/\*[\s\S]*?\*\//g, '')
   document.head.appendChild(style)
 
   return style.sheet!
@@ -362,7 +362,9 @@ describe('compact portal sidebar readability', () => {
 describe('compact sidebar cascade', () => {
   const shell = installSheet(readDesktop('src/app/redesign/portal-shell.css'))
   const sidebar = installSheet(readDesktop('src/app/chat/sidebar/portal/portal-sidebar.css'))
-  const tokens = installSheet(readDesktop('src/app/redesign/tokens/space.css') + readDesktop('src/app/redesign/tokens/sidebar.css'))
+  const tokens = installSheet(
+    readDesktop('src/app/redesign/tokens/space.css') + readDesktop('src/app/redesign/tokens/sidebar.css')
+  )
 
   function fixture(): {
     aside: HTMLElement
@@ -426,7 +428,7 @@ describe('compact sidebar cascade', () => {
     expect(specOf('.portal-agent-sessions .portal-branch-list .portal-session-aside .portal-session-meta')).toEqual([
       0, 4, 0
     ])
-    expect(specOf(".portal-session-aside .portal-session-meta")).toEqual([0, 2, 0])
+    expect(specOf('.portal-session-aside .portal-session-meta')).toEqual([0, 2, 0])
   })
 
   it('hides the brand and search on the compact rail and centres the header', () => {

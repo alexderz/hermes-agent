@@ -582,6 +582,28 @@ button.portal-section-title:hover {
   color: var(--ui-text-primary);
 }
 
+/* Pinned's details eye: out of sight until the caption is hovered or keyboard-focused, and always
+   in view while it hides the rows' agent and machine. Without a fine hovering pointer (touch) it
+   always shows, the same split the agent rows' actions use. */
+@media (hover: hover) and (pointer: fine) {
+  .portal-sidebar [data-slot='pinned-section']:not([data-details-hidden]) .portal-pinned-details-toggle {
+    opacity: 0;
+  }
+
+  .portal-sidebar
+    [data-slot='pinned-section']:not([data-details-hidden])
+    .portal-section-header:is(:hover, :has(:focus-visible))
+    .portal-pinned-details-toggle {
+    opacity: 1;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .portal-sidebar .portal-pinned-details-toggle {
+    transition: opacity var(--portal-motion-fast) var(--portal-ease);
+  }
+}
+
 /* An action that waits (a machine that cannot take an agent yet) stays in place, stepped back. */
 .portal-sidebar .portal-section-action[aria-disabled='true'] {
   background: none;
@@ -845,6 +867,10 @@ button.portal-section-title:hover {
 
 .portal-session-row[aria-current='page']::after {
   opacity: 1;
+  /* HADESK-861 "After B": the open chat's Solid Slate pill carries its own top highlight, inner rim
+     and short drop (the token holds the whole list). Light and a custom skin keep the crisp single
+     inset rule (HADESK-834). A dragged row keeps its wider hover rule from the rule below. */
+  box-shadow: var(--portal-sidebar-row-selected-shadow);
 }
 
 /* A row lifted to be reordered rides over its neighbours wearing the hover rule. */
@@ -1015,6 +1041,13 @@ button.portal-section-title:hover {
   line-height: var(--portal-sidebar-label-line);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.portal-session-row[data-archived='true'] .portal-session-title {
+  /* An archived chat a search found steps back behind the active matches above it (HADESK-792):
+     full ink quieted to the readable floor, never a pale ink faded again (DESIGN.md LB-08). */
+  color: var(--ui-text-primary);
+  opacity: var(--portal-text-quiet-opacity);
 }
 
 .portal-session-meta-sep,
@@ -1508,12 +1541,15 @@ button.portal-section-title:hover {
   --portal-agent-card-rule: var(--portal-sidebar-agent-rule);
   --portal-agent-card-hover: transparent;
   /* The card's own layers, named so the CRT texture (below) can dodge into an identical ground
-     inside its own paint rather than into a compositor backdrop it does not own. The fill is
-     see-through, so the sidebar's opaque colour stays the dodge's floor: a dodge over a see-through
-     backdrop leaves the raw texture showing (grey metal in light). */
+     inside its own paint rather than into a compositor backdrop it does not own. The fill is now an
+     IMAGE layer (a gradient in Portal dark, HADESK-861), so it joins the ground unwrapped: wrapping
+     it in `linear-gradient(var(--portal-agent-card-fill), …)` would nest a gradient inside a
+     gradient and invalidate the whole declaration. The hover wash stays wrapped because it is a
+     plain colour, and the sidebar's opaque colour stays the dodge's floor: a dodge over a
+     see-through backdrop leaves the raw texture showing (grey metal in light). */
   --portal-agent-card-ground:
-    linear-gradient(var(--portal-agent-card-hover), var(--portal-agent-card-hover)),
-    linear-gradient(var(--portal-agent-card-fill), var(--portal-agent-card-fill)), var(--portal-sidebar-background);
+    linear-gradient(var(--portal-agent-card-hover), var(--portal-agent-card-hover)), var(--portal-agent-card-fill),
+    var(--portal-sidebar-background);
 
   position: relative;
   display: flex;
@@ -1555,6 +1591,14 @@ button.portal-section-title:hover {
 .portal-sidebar [data-slot='agent-heading'][data-active-agent] {
   --portal-agent-card-fill: var(--portal-sidebar-agent-fill-open);
   --portal-agent-card-rule: var(--portal-sidebar-agent-rule-open);
+}
+
+/* HADESK-861 "After B": an agent whose own Bot Chat is the focused tab wears the deeper solid Bot
+   Mode cobalt, so the card reads differently from the open-chat Brand Tint above. Driven directly
+   from SimplifiedBotChatRow's aria-current="page" rather than duplicating store subscriptions. */
+.portal-sidebar [data-slot='agent-heading'][data-active-agent]:has(> .portal-agent-chat[aria-current='page']) {
+  --portal-agent-card-fill: var(--portal-sidebar-agent-fill-bot);
+  --portal-agent-card-rule: var(--portal-sidebar-agent-rule-bot);
 }
 
 .portal-sidebar [data-slot='agent-heading']:hover {
@@ -1666,7 +1710,10 @@ button.portal-section-title:hover {
 .portal-sidebar
   [data-slot='agent-heading']:is(:hover, :has(:focus-visible), :has(.portal-agent-menu-trigger[data-state='open']))
   :is(.portal-agent-new, .portal-agent-menu-trigger),
-.portal-sidebar .portal-agent-collapse {
+.portal-sidebar .portal-agent-collapse,
+/* A new chat still being created stays shown, so the pointer leaving the card cannot hide the
+   only sign the click landed. */
+.portal-sidebar .portal-agent-new[data-creating] {
   opacity: 1;
 }
 
@@ -1944,6 +1991,25 @@ button.portal-section-title:hover {
 .portal-session-more.portal-session-less {
   flex: none;
   padding-inline: 0.5rem;
+}
+
+/* HADESK-837: in a paged expansion Show more, Load more and Show less share one row. Show more
+   tightens its lead inset and takes the room the secondary actions leave; the row wraps a whole
+   action to a second line when the narrowest sidebar cannot hold all three, never clipping one. */
+.portal-session-more-row[data-paged='true'] {
+  flex-wrap: wrap;
+  gap: 0.125rem;
+}
+
+.portal-session-more-row[data-paged='true'] > .portal-session-more:first-child {
+  flex: 1 0 auto;
+  padding-inline: 0.5rem 0.25rem;
+}
+
+.portal-session-more-row[data-paged='true'] > .portal-session-load,
+.portal-session-more-row[data-paged='true'] > .portal-session-less {
+  flex: none;
+  padding-inline: 0.125rem;
 }
 
 .portal-session-more-row > .portal-session-less:only-child {
@@ -3032,6 +3098,7 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
 }
 
 .portal-device-detail-label {
+  flex: none;
   color: var(--portal-text-secondary);
   font-size: var(--portal-type-compact-size);
   font-weight: var(--portal-sidebar-row-weight);
@@ -3056,7 +3123,14 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
   color: var(--portal-status-pending);
 }
 
+/* Long hostnames have no spaces, so the value never shrank: it pushed past the
+   card edge and wrapped right-aligned at the hyphen. Let it shrink inside the
+   row and wrap anywhere, left-aligned, so the whole address stays readable. */
 .portal-device-address {
+  display: block;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: start;
   padding: 0.125rem 0.375rem;
   border: 1px solid var(--portal-stroke-hairline);
   border-radius: var(--portal-radius-control);

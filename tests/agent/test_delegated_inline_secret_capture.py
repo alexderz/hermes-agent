@@ -115,7 +115,7 @@ def _env_args(name="WEATHER_TOKEN"):
 def test_session_tool_names_stay_closed():
     assert "secret_capture" not in SESSION_TOOL_NAMES
     assert OPT_IN_STDIO_SESSION_TOOLS == ("secret_capture",)
-    assert len(SESSION_TOOL_NAMES) == 14
+    assert len(SESSION_TOOL_NAMES) == 15
 
 
 def test_config_gate_is_strict_bool(monkeypatch):

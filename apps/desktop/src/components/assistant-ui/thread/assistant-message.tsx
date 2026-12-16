@@ -9,6 +9,7 @@ import {
   useMessageRuntime,
   useThreadRuntime
 } from '@assistant-ui/react'
+import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { type FC, type ReactNode, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useInRouterContext, useNavigate } from 'react-router'
@@ -78,6 +79,7 @@ import { openExternalLink } from '@/lib/external-link'
 import { triggerHaptic } from '@/lib/haptics'
 import {
   AudioLines,
+  CheckCircle2,
   GitForkIcon,
   Loader2Icon,
   MoreHorizontal,
@@ -93,6 +95,7 @@ import { useEnterAnimation } from '@/lib/use-enter-animation'
 import { cn } from '@/lib/utils'
 import { playSpeechText, stopVoicePlayback } from '@/lib/voice-playback'
 import { $billingBlock, requestBillingSettings, runBillingRecovery } from '@/store/billing-block'
+import { $connectionsRegistry, registryConnectionKind } from '@/store/connection-registry-state'
 import { DESKTOP_BUTTON_ACTIONS, recordAction } from '@/store/desktop-metrics'
 import { openFreeTierSignIn } from '@/store/free-tier-sign-in'
 import { notifyError } from '@/store/notifications'
@@ -393,6 +396,7 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
             <MessagePrimitive.Error>
               <ErrorCard onDismiss={onDismissError ? () => onDismissError(messageId) : undefined} />
             </MessagePrimitive.Error>
+            <ResolvedErrorNote />
           </div>
           <MessageTimelineTimestamp className="px-(--message-text-indent) pt-0.5" suppressIfDuplicatePart />
           {/* Sealed interims skip the footer so a tool-heavy turn doesn't grow a
@@ -718,7 +722,7 @@ const SwitchProviderAction: FC<{ className: string; label: string }> = ({ classN
     triggerHaptic('selection')
 
     if (!requestModelMenuToggle()) {
-      navigate(`${SETTINGS_ROUTE}?tab=config:model`)
+      void navigate(`${SETTINGS_ROUTE}?tab=config:model`)
     }
   }, [navigate])
 
@@ -999,12 +1003,49 @@ function useOwnerProfile(): string | null | undefined {
   return useComposerScope().profile || gatewayProfile
 }
 
+/** Whether `ownerConnectionId`'s gateway runs on another machine. The chat's own
+ *  connection decides (a Bot or a unified Sessions row can differ from the
+ *  window's), falling back to the window's mode when the roster hasn't named it. */
+function ownerRunsRemotely(
+  ownerConnectionId: null | string | undefined,
+  ambientMode: 'local' | 'remote' | undefined
+): boolean {
+  const id = String(ownerConnectionId ?? '').trim()
+  const kind = id ? registryConnectionKind(id) : undefined
+
+  if (kind) {
+    return kind !== 'local'
+  }
+
+  // A tagged source other than `local` is not this computer even before its
+  // roster row resolves; an untagged row rides the window's primary backend.
+  return id ? id !== LOCAL_CONNECTION_ID : ambientMode === 'remote'
+}
+
+/** Remote-ness of the chat this card belongs to, live: a roster that arrives
+ *  after the card mounts still gates the local-only actions. */
+function useOwnerRemote(): boolean {
+  const { connectionId } = useComposerScope()
+  const ambientMode = useStore($connection)?.mode
+
+  useStore($connectionsRegistry)
+
+  return ownerRunsRemotely(connectionId, ambientMode)
+}
+
 // Open a folder under the profile's Hermes home in the OS file manager (via its logs root).
+// A chat owned by another machine's gateway has no such folder on this disk, and opening a
+// same-named local one would point the user at the wrong disk.
 async function openProfileDir(
   profile: string | null | undefined,
   resolve: (logsRoot: string) => string,
-  failedMessage: string
+  failedMessage: string,
+  remote: boolean
 ): Promise<void> {
+  if (remote) {
+    return
+  }
+
   try {
     const root = await window.hermesDesktop?.logsRoot?.(normalizeProfileKey(profile))
 
@@ -1031,6 +1072,32 @@ const ErrorCard: FC<{ onDismiss?: () => void }> = ({ onDismiss }) => {
     <FreePlanLimitCard surface={surface} />
   ) : (
     <TurnErrorCard onDismiss={onDismiss} surface={surface} />
+  )
+}
+
+// A failure a later reply in this chat already got past (lib/chat-messages/error-cards.ts):
+// kept as one muted history line with the card's own title, never the live card's
+// alert role, Retry or dismiss.
+const ResolvedErrorNote: FC = () => {
+  const { t } = useI18n()
+  const resolved = useAuiState(
+    s => s.message.metadata?.custom?.resolvedError as { error: string; surface?: ErrorSurface } | undefined
+  )
+
+  if (!resolved) {
+    return null
+  }
+
+  const { title } = errorCardText(t.assistant.thread, resolveAuthErrorSurface(resolved.surface, resolved.error))
+
+  return (
+    <div
+      className="flex items-center gap-1.5 px-(--message-text-indent) py-1 text-xs text-muted-foreground"
+      data-slot="aui_error-resolved"
+    >
+      <CheckCircle2 aria-hidden className="size-3.5 shrink-0" />
+      <span>{t.assistant.thread.errorResolvedNote(title)}</span>
+    </div>
   )
 }
 
@@ -1125,7 +1192,9 @@ const ErrorDetailsBlock: FC<{ errorText: string; hidden: boolean; id: string; su
         {window.hermesDesktop?.logsRoot && (
           <button
             className="aui-error-details-link"
-            onClick={() => void openProfileDir(ownerProfile, root => root, copy.errorOpenLogsFailed)}
+            // These are THIS desktop's log files, always on this machine even
+            // when the chat itself runs on a remote gateway.
+            onClick={() => void openProfileDir(ownerProfile, root => root, copy.errorOpenLogsFailed, false)}
             type="button"
           >
             {remoteConnection ? copy.errorOpenDesktopLogs : copy.errorOpenLogs}
@@ -1145,7 +1214,13 @@ const ErrorDetailsBlock: FC<{ errorText: string; hidden: boolean; id: string; su
 
 const ErrorCardActionRow: FC<{ surface?: ErrorSurface }> = ({ surface }) => {
   const inRouter = useInRouterContext()
-  const { primary, secondary } = errorCardActions(surface)
+  const remote = useOwnerRemote()
+  const actions = errorCardActions(surface)
+  // A remote disk has no folder on this machine to open: Retry is the action
+  // left once the user frees space there, so it takes the primary slot.
+  const folderActionHidden = remote && actions.primary === 'open_hermes_folder'
+  const primary = folderActionHidden ? (actions.secondary ?? 'retry') : actions.primary
+  const secondary = folderActionHidden ? undefined : actions.secondary
 
   return (
     <div className="aui-error-card-actions">
@@ -1162,6 +1237,8 @@ interface ErrorActionContext {
   link: boolean
   ownerConnectionId?: null | string
   ownerProfile: string | null | undefined
+  /** The chat's gateway is another machine: no local folder actions. */
+  remote: boolean
   surface?: ErrorSurface
   target: ComposerTarget
 }
@@ -1287,19 +1364,21 @@ const ERROR_ACTION_RENDERERS: Record<ErrorActionId, (ctx: ErrorActionContext) =>
   start_new_session: ({ className, copy, link }) =>
     textButton(className, requestFreshSession, link ? copy.errorStartNewChatLink : copy.errorStartNewSession),
   edit_message: ({ className, copy }) => <EditPreviousMessageAction className={className} label={copy.editMessage} />,
-  open_hermes_folder: ({ className, copy, ownerProfile }) =>
-    window.hermesDesktop?.logsRoot
-      ? textButton(
+  open_hermes_folder: ({ className, copy, ownerProfile, remote }) =>
+    // The owner's Hermes home lives on the gateway's disk, not this one.
+    remote || !window.hermesDesktop?.logsRoot
+      ? null
+      : textButton(
           className,
           () =>
             void openProfileDir(
               ownerProfile,
               root => root.replace(/[\\/]+logs[\\/]*$/, ''),
-              copy.errorOpenHermesFolderFailed
+              copy.errorOpenHermesFolderFailed,
+              remote
             ),
           copy.errorOpenHermesFolder
-        )
-      : null,
+        ),
   continue: ({ className, copy, target }) =>
     textButton(className, () => continueCutOffReply(target), copy.errorContinue),
   open_provider_settings: ({ className, copy, surface }) => {
@@ -1336,6 +1415,7 @@ const ErrorActionControl: FC<{
   const { t } = useI18n()
   const { connectionId: ownerConnectionId, target } = useComposerScope()
   const ownerProfile = useOwnerProfile()
+  const remote = useOwnerRemote()
   const link = variant === 'link'
 
   return ERROR_ACTION_RENDERERS[action]({
@@ -1347,6 +1427,7 @@ const ErrorActionControl: FC<{
     link,
     ownerConnectionId,
     ownerProfile,
+    remote,
     surface,
     target
   })

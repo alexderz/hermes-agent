@@ -59,6 +59,16 @@ describe('usePromptActions background processes: interrupt vs rewind', () => {
       request: async (method: string, params?: Record<string, unknown>) => {
         gatewayCalls.push({ method, params })
 
+        if (method === 'process.kill') {
+          return {
+            completion_reason: 'killed',
+            output: '',
+            session_id: params?.process_id,
+            status: 'killed',
+            termination_source: 'process.kill'
+          } as never
+        }
+
         return {} as never
       }
     } as never)
@@ -163,6 +173,8 @@ describe('usePromptActions background processes: interrupt vs rewind', () => {
       expect.anything()
     )
     expect(killed()).toBe(true)
+    await Promise.resolve()
+    await Promise.resolve()
     expect($backgroundStatusBySession.get()[RUNTIME_SESSION_ID] ?? []).toEqual([])
   })
 
@@ -173,6 +185,8 @@ describe('usePromptActions background processes: interrupt vs rewind', () => {
     await handle.restoreToMessage('u1')
 
     expect(killed()).toBe(true)
+    await Promise.resolve()
+    await Promise.resolve()
     expect($backgroundStatusBySession.get()[RUNTIME_SESSION_ID] ?? []).toEqual([])
   })
 })

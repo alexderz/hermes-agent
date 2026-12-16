@@ -180,6 +180,8 @@ class ToolEntry:
     # Platforms a plugin tool's toolset defaults on for (empty: every platform). On the entry so the
     # restore path brings it back with the handler it was registered with.
     default_platforms: frozenset = frozenset()
+    # Short hint carried into tool_search listings.
+    search_hint: str = ""
     # False keeps the schema in the model-visible array when tool_search deferral is active.
     # PluginContext honors False only for bundled plugins.
     deferrable: bool = True
@@ -786,7 +788,7 @@ class ToolRegistry:
         scope: Optional[str] = None, execution_timeout: float | None = None,
         compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
         deadline_floor: Callable | None = None, default_platforms: Iterable[str] = (),
-        deferrable: bool = True):
+        deferrable: bool = True, search_hint: str = ""):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -853,7 +855,8 @@ class ToolRegistry:
                 max_result_size_chars=max_result_size_chars, execution_timeout=execution_timeout,
                 dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
-                deadline_floor=deadline_floor, default_platforms=frozenset(map(str, default_platforms)),
+                search_hint=search_hint, deadline_floor=deadline_floor,
+                default_platforms=frozenset(map(str, default_platforms)),
                 deferrable=deferrable is not False)
             self._generation += 1
 

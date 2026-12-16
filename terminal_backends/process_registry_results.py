@@ -11,7 +11,7 @@ import re
 import time
 from hermes_dir_acl import make_user_dir
 
-from hermes_constants import get_hermes_home
+from hermes_constants import assert_named_profile_home_live, get_hermes_home
 from persistence import STORE_FAILURES
 from utils import atomic_json_write
 from utils.text import strip_ansi
@@ -96,7 +96,11 @@ def frozen_result_record(session) -> dict:
 
 
 def write_frozen_result(session_id: str, record: dict, *, strict: bool = False):
-    """Write an already-copied receipt. Does not take the session lock."""
+    """Write an already-copied receipt. Does not take the session lock.
+
+    Callers that must serialize a receipt against another finisher hold the
+    session's ``_receipt_lock`` around the snapshot and this write.
+    """
     from agent.redact import redact_sensitive_text, redact_terminal_output
 
     body = dict(record)
@@ -121,19 +125,22 @@ def save_completed_result(session, *, strict: bool = False):
 
     A service receipt goes through the shared adopt path. This snapshot releases
     the session lock before that path takes the profile file lock, and it does
-    not replace an outcome another writer already committed.
+    not replace an outcome another writer already committed. The session's
+    receipt lock serializes the snapshot and write against a late arm or another
+    finisher on the same process.
     """
     if session.sandbox_key:
         return False if strict else None
-    with session._lock:
-        record = frozen_result_record(session)
-    if getattr(session, "service_unit", ""):
-        from tools.process_registry_service import commit_service_receipt
-        adopted = commit_service_receipt(session, record)
-        if adopted is None:
-            return False if strict else None
-        return True if strict else None
-    return write_frozen_result(session.id, record, strict=strict)
+    with session._receipt_lock:
+        with session._lock:
+            record = frozen_result_record(session)
+        if getattr(session, "service_unit", ""):
+            from tools.process_registry_service import commit_service_receipt
+            adopted = commit_service_receipt(session, record)
+            if adopted is None:
+                return False if strict else None
+            return True if strict else None
+        return write_frozen_result(session.id, record, strict=strict)
 
 
 def _owns_result(owner: str, parent: str | None) -> bool:

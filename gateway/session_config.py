@@ -228,13 +228,10 @@ async def model_options(connection, ref, params):
         raise AuthorityRefusal('invalid_params')
     policy = _authorize(connection, ref, params)
     agent = connection.authority.agent(ref) if ref.session_id else None
-    provider = getattr(agent, 'provider', None) or (policy.provider if policy else None)
-    model = getattr(agent, 'model', None) or (policy.model if policy else None)
-    base_url = getattr(agent, 'base_url', None) or (policy.base_url if policy else None)
 
     def discover():
         from gateway.run import _profile_runtime_scope
-        from hermes_cli.inventory import load_picker_context, build_model_options_payload
+        from hermes_cli.inventory import build_model_options_payload, session_picker_context
         with _profile_runtime_scope(Path(connection.authority.profile_id)):
             try:
                 from hermes_cli.plugins import discover_plugins
@@ -242,12 +239,6 @@ async def model_options(connection, ref, params):
                 discover_plugins()  # idempotent; a standalone provider plugin registers its profile here
             except Exception:
                 pass
-            ctx = load_picker_context()
-            selected = provider
-            if selected == 'custom':
-                from hermes_cli.runtime_provider import canonical_custom_identity
-                selected = canonical_custom_identity(base_url=base_url, config_provider=ctx.current_provider, model=model,
-                                                     requested=getattr(agent, 'requested_provider', None)) or selected
-            return build_model_options_payload(ctx.with_overrides(current_provider=selected,
-                current_model=model, current_base_url=base_url), **{k: params[k] for k in flags & params.keys()})
+            ctx = session_picker_context(agent, policy=policy, session_requested=bool(ref.session_id))
+            return build_model_options_payload(ctx, **{k: params[k] for k in flags & params.keys()})
     return await asyncio.to_thread(discover)

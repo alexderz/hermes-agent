@@ -51,6 +51,7 @@ import {
   statusStackChromeSections,
   useStatusRows
 } from './sections'
+import { SessionControlSections } from './session-control'
 import { useSessionValue } from './session-control-utils'
 import { backgroundStatusPhrase, lastBackgroundOutputLine, StatusItemRow } from './status-row'
 import { SeededSubagentSection } from './subagent-section'
@@ -307,8 +308,8 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   )
 
   // Hydrate always (delegate cards and session dots read the same store after
-  // a reload); keep POLLING only while something on screen reads the answer.
-  useSubagentSnapshot(sessionId, tasks.pollSubagents)
+  // a reload); keep POLLING only while live subagents exist for this session.
+  useSubagentSnapshot(sessionId, tasks.pollSubagents, storedSessionId)
 
   useBackgroundProcessSync(sessionId, hasOpenBackground, storedSessionId)
 
@@ -343,16 +344,31 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
 
   const liveTodo = groups.some(group => group.type === 'todo')
 
+  const drawableControlEntry = drawableControl(controlEntry)
   const sections = [
     ...statusStackChromeSections({
       billing: Boolean(billing && sessionId && billing.sessionId === sessionId),
-      control: drawableControl(controlEntry),
+      control: undefined,
       freeTierNotice,
       onSubmit,
       sessionId,
       sharedMetricsOffer
     })
   ]
+
+  if (sessionId && drawableControlEntry) {
+    sections.push({
+      key: 'session-control',
+      node: (
+        <SessionControlSections
+          entry={drawableControlEntry}
+          onSubmit={onSubmit}
+          sessionBusy={busy}
+          sessionId={sessionId}
+        />
+      )
+    })
+  }
 
   for (const group of groups) {
     if (group.type === 'subagent') {
@@ -394,8 +410,14 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
           }
           defaultCollapsed={tasks.groupCollapsed(group.type)}
           icon={<Codicon className="text-muted-foreground/70" name={GROUP_ICON[group.type]} size="0.8rem" />}
-          label={showAttentionHeader ? backgroundGroupLabel(group.items, t.statusStack) : groupLabel(group, t.statusStack)}
-          preview={showAttentionHeader && group.items[0] ? <BackgroundPreview item={group.items[0]} s={t.statusStack} /> : undefined}
+          label={
+            showAttentionHeader ? backgroundGroupLabel(group.items, t.statusStack) : groupLabel(group, t.statusStack)
+          }
+          preview={
+            showAttentionHeader && group.items[0] ? (
+              <BackgroundPreview item={group.items[0]} s={t.statusStack} />
+            ) : undefined
+          }
         >
           {group.items.map(item => (
             <StatusItemRow
@@ -520,7 +542,13 @@ function StatusTray({ outputs, scrolledUp, sections, sessionId }: StatusTrayProp
  * visible top border (which sits at a higher z) is the single shared seam, so
  * the two read as one fused capsule.
  */
-function StatusTrayCard({ scrolledUp, sections }: { scrolledUp: boolean; sections: { key: string; node: ReactNode }[] }) {
+function StatusTrayCard({
+  scrolledUp,
+  sections
+}: {
+  scrolledUp: boolean
+  sections: { key: string; node: ReactNode }[]
+}) {
   return (
     <div
       className={cn(

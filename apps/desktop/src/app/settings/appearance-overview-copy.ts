@@ -16,6 +16,8 @@ interface AppearanceOverviewCopy {
   chatVisualIdentityOptions: Record<ChatVisualIdentityStrength, string>
   artwork: string
   artworkDescription: string
+  artworkDisabledNote: string
+  switchToPortal: string
   advancedDescription: string
 }
 
@@ -34,6 +36,8 @@ const COPY: Record<BundledLocale, AppearanceOverviewCopy> = {
     chatVisualIdentityOptions: { off: 'Off', subtle: 'Subtle', bold: 'Bold', vivid: 'Vivid' },
     artwork: 'Background artwork',
     artworkDescription: 'Paints an artwork behind the app. Off leaves the plain background and its grain.',
+    artworkDisabledNote: 'Background artwork is only available on the default Portal theme.',
+    switchToPortal: 'Switch to Portal',
     advancedDescription: 'Themes, scale, fonts, chat details and window layout'
   },
   zh: {
@@ -50,6 +54,8 @@ const COPY: Record<BundledLocale, AppearanceOverviewCopy> = {
     chatVisualIdentityOptions: { off: '关闭', subtle: '柔和', bold: '鲜明', vivid: '浓郁' },
     artwork: '背景图案',
     artworkDescription: '在应用背景中显示图案。关闭后只保留纯色背景和颗粒质感。',
+    artworkDisabledNote: '背景图案仅在默认的 Portal 主题中可用。',
+    switchToPortal: '切换到 Portal',
     advancedDescription: '主题、缩放、字体、对话细节和窗口布局'
   },
   'zh-hant': {
@@ -66,6 +72,8 @@ const COPY: Record<BundledLocale, AppearanceOverviewCopy> = {
     chatVisualIdentityOptions: { off: '關閉', subtle: '柔和', bold: '鮮明', vivid: '濃郁' },
     artwork: '背景圖案',
     artworkDescription: '在應用程式背景中顯示圖案。關閉後只保留純色背景和顆粒質感。',
+    artworkDisabledNote: '背景圖案僅在預設的 Portal 主題中可用。',
+    switchToPortal: '切換到 Portal',
     advancedDescription: '主題、縮放、字型、對話細節和視窗版面配置'
   },
   ja: {
@@ -82,6 +90,8 @@ const COPY: Record<BundledLocale, AppearanceOverviewCopy> = {
     chatVisualIdentityOptions: { off: 'オフ', subtle: '控えめ', bold: 'はっきり', vivid: '鮮やか' },
     artwork: '背景アートワーク',
     artworkDescription: 'アプリの背景にアートワークを表示します。オフにすると、無地の背景と粒状感だけになります。',
+    artworkDisabledNote: '背景アートワークは既定の Portal テーマでのみ利用できます。',
+    switchToPortal: 'Portal に切り替える',
     advancedDescription: 'テーマ、拡大率、フォント、チャットの詳細、ウィンドウの配置'
   },
   ar: {
@@ -98,6 +108,8 @@ const COPY: Record<BundledLocale, AppearanceOverviewCopy> = {
     chatVisualIdentityOptions: { off: 'إيقاف', subtle: 'هادئ', bold: 'واضح', vivid: 'زاهٍ' },
     artwork: 'صورة الخلفية',
     artworkDescription: 'تعرض صورة فنية خلف التطبيق. عند الإيقاف تبقى الخلفية السادة وحبيباتها فقط.',
+    artworkDisabledNote: 'صورة الخلفية متاحة فقط في سمة Portal الافتراضية.',
+    switchToPortal: 'التبديل إلى Portal',
     advancedDescription: 'السمات والتكبير والخطوط وتفاصيل المحادثة وتخطيط النافذة'
   },
   ru: {
@@ -115,6 +127,8 @@ const COPY: Record<BundledLocale, AppearanceOverviewCopy> = {
     artwork: 'Фоновое изображение',
     artworkDescription:
       'Показывает изображение за интерфейсом. Если выключить, останутся ровный фон и его зернистость.',
+    artworkDisabledNote: 'Фоновое изображение доступно только в стандартной теме Portal.',
+    switchToPortal: 'Переключиться на Portal',
     advancedDescription: 'Темы, масштаб, шрифты, детали чата и расположение окон'
   },
   fr: {
@@ -132,6 +146,8 @@ const COPY: Record<BundledLocale, AppearanceOverviewCopy> = {
     artwork: 'Illustration d’arrière-plan',
     artworkDescription:
       'Affiche une illustration derrière l’application. Désactivée, il reste le fond uni et son grain.',
+    artworkDisabledNote: 'L’illustration d’arrière-plan n’est disponible que sur le thème Portal par défaut.',
+    switchToPortal: 'Passer à Portal',
     advancedDescription: 'Thèmes, échelle, polices, détails des discussions et disposition des fenêtres'
   },
   de: {
@@ -149,6 +165,8 @@ const COPY: Record<BundledLocale, AppearanceOverviewCopy> = {
     artwork: 'Hintergrundbild',
     artworkDescription:
       'Zeigt ein Bild hinter der App. Ausgeschaltet bleiben der einfarbige Hintergrund und seine Körnung.',
+    artworkDisabledNote: 'Das Hintergrundbild ist nur im Standarddesign Portal verfügbar.',
+    switchToPortal: 'Zu Portal wechseln',
     advancedDescription: 'Themes, Skalierung, Schriften, Chatdetails und Fensterlayout'
   },
   es: {
@@ -165,6 +183,8 @@ const COPY: Record<BundledLocale, AppearanceOverviewCopy> = {
     chatVisualIdentityOptions: { off: 'Desactivado', subtle: 'Sutil', bold: 'Marcado', vivid: 'Intenso' },
     artwork: 'Imagen de fondo',
     artworkDescription: 'Muestra una imagen detrás de la app. Desactivada, queda el fondo liso con su grano.',
+    artworkDisabledNote: 'La imagen de fondo solo está disponible en el tema Portal predeterminado.',
+    switchToPortal: 'Cambiar a Portal',
     advancedDescription: 'Temas, escala, fuentes, detalles del chat y disposición de ventanas'
   }
 }

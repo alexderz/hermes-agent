@@ -11,6 +11,7 @@ import { CHAT_VISUAL_IDENTITY_STRENGTHS } from '@/lib/chat-visual-identity'
 import { triggerHaptic } from '@/lib/haptics'
 import { $chatTextScale, CHAT_TEXT_SCALE_PRESETS, setChatTextScale } from '@/store/chat-text-scale'
 import { $chatVisualIdentity, setChatVisualIdentityStrength } from '@/store/chat-visual-identity'
+import { $edgeHoverReveal, setEdgeHoverReveal } from '@/store/edge-hover-reveal'
 import { recordIaAction } from '@/store/ia-metrics'
 import { $spentTipCount, $tipsEnabled, resetTips, setTipsEnabled } from '@/store/tips'
 import { $toursEnabled, setToursEnabled } from '@/store/tours'
@@ -44,10 +45,11 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
   const { t, locale, isSavingLocale } = useI18n()
   const copy = appearanceOverviewCopy(locale)
   const pages = useSettingsPagesCopy()
-  const { defaultThemeName, themeName } = useTheme()
+  const { defaultThemeName, setTheme, themeName } = useTheme()
   const ownsArtwork = themeName === defaultThemeName
   const chatTextScale = useStore($chatTextScale)
   const chatVisualIdentity = useStore($chatVisualIdentity)
+  const edgeHoverReveal = useStore($edgeHoverReveal)
   const tipsEnabled = useStore($tipsEnabled)
   const toursEnabled = useStore($toursEnabled)
   const spentTips = useStore($spentTipCount)
@@ -99,7 +101,12 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
               <AccentRow />
               <SidebarViewRow />
             </SettingsCard>
-            {ownsArtwork && <ArtworkPicker />}
+            <ArtworkPicker
+              disabled={!ownsArtwork}
+              disabledNote={copy.artworkDisabledNote}
+              onResetTheme={() => setTheme(defaultThemeName)}
+              resetThemeLabel={copy.switchToPortal}
+            />
           </section>
 
           <SettingsGroup meta={forHost(pages.savedHere)} title={copy.reading}>
@@ -108,6 +115,13 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
                 opening Advanced or finding Window & layout. */}
               <InterfaceModeSettings includeShellToggle={false} />
               <RedesignedInterfaceToggle />
+              <ToggleRow
+                checked={edgeHoverReveal}
+                description={t.settings.appearance.edgeHoverRevealDesc}
+                id={settingElementId(ids.edgeHoverReveal)}
+                label={t.settings.appearance.edgeHoverRevealTitle}
+                onChange={setEdgeHoverReveal}
+              />
               <ListRow
                 action={
                   <SegmentedControl
@@ -172,18 +186,28 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
                 id={settingElementId(ids.chatVisualIdentity)}
                 title={copy.chatVisualIdentity}
               />
-              {ownsArtwork && (
-                <ToggleRow
-                  checked={artworkChoice !== NO_ARTWORK}
-                  description={copy.artworkDescription}
-                  id={settingElementId(ids.artwork)}
-                  label={copy.artwork}
-                  onChange={shown => {
-                    setArtworkShown(shown)
-                    recordIaAction(shown ? 'ia.theme_pick.art_default' : 'ia.theme_pick.art_none')
-                  }}
-                />
-              )}
+              <ToggleRow
+                below={
+                  !ownsArtwork && (
+                    <RowFootnoteAction onClick={() => setTheme(defaultThemeName)}>
+                      {copy.switchToPortal}
+                    </RowFootnoteAction>
+                  )
+                }
+                checked={ownsArtwork && artworkChoice !== NO_ARTWORK}
+                description={ownsArtwork ? copy.artworkDescription : copy.artworkDisabledNote}
+                disabled={!ownsArtwork}
+                id={settingElementId(ids.artwork)}
+                label={copy.artwork}
+                onChange={shown => {
+                  if (!ownsArtwork) {
+                    return
+                  }
+
+                  setArtworkShown(shown)
+                  recordIaAction(shown ? 'ia.theme_pick.art_default' : 'ia.theme_pick.art_none')
+                }}
+              />
             </SettingsCard>
           </SettingsGroup>
 

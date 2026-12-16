@@ -10,9 +10,11 @@ import { extractImageRefs } from '@/lib/embedded-images'
 import { parseErrorSurface } from '@/lib/error-surface'
 import { dedupeGeneratedImageEchoesInParts } from '@/lib/generated-images'
 import { splitFencedCode } from '@/lib/markdown-preprocess'
+import { liftMediaHints } from '@/lib/media-attachments'
 import { isTodoToolName } from '@/lib/todos'
 import type { MessageReaction, SessionMessage } from '@/types/hermes'
 
+import { startsHiddenTurn } from './hidden-turn'
 import {
   assistantTextPart,
   chatMessageText,
@@ -23,11 +25,12 @@ import {
   textPart
 } from './parts'
 import { parsePluginCard } from './plugin-card'
+import { storedRendererId, storedRowId } from './stored-ids'
+import { textFromUnknown } from './text-coerce'
 import {
   applyStoredToolResult,
   applyStoredToolResultToParts,
   storedToolMessagePart,
-  textFromUnknown,
   toolPartFromStoredCall,
   withUniqueToolCallIds
 } from './tool-parts'
@@ -153,10 +156,11 @@ function persistedMediaRefs(text: string) {
 /** A stored user prompt's text minus the refs its bubble shows in the attachment row below it:
  *  the leading `@file:` block, voice notes and other `MEDIA:` files, then `@image:` refs. */
 function userTurnAttachmentRefs(text: string) {
-  const images = persistedImageRefs(text)
+  const clips = liftMediaHints(text, formatRefValue)
+  const images = persistedImageRefs(clips.text)
   const media = persistedMediaRefs(images.cleanedText)
   const files = splitLeadingAttachmentRefs(media?.cleanedText ?? images.cleanedText)
-  const refs = [...files.refs, ...(media?.refs ?? []), ...images.refs]
+  const refs = [...files.refs, ...(media?.refs ?? []), ...images.refs, ...clips.refs]
 
   return { refs: refs.length ? refs : undefined, text: files.text }
 }
@@ -440,7 +444,7 @@ function appendFailedTurnCard(result: ChatMessage[], message: SessionMessage, in
   // card followed by a contradictory generic "send it again" notice.
   const replacesNotice = failure.errorSurface?.code === 'free_plan_limit'
   result.push({
-    id: `${message.timestamp || Date.now()}-${index}-failed-turn-error`,
+    id: storedRendererId(message, 'error') ?? `${message.timestamp || Date.now()}-${index}-failed-turn-error`,
     role: 'assistant',
     parts: [],
     pending: false,
@@ -648,6 +652,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   const result: ChatMessage[] = []
   let pendingToolParts: ChatMessagePart[] = []
   let pendingToolTimestamp: number | undefined
+  let pendingToolId: string | undefined
   // Backend rows the pending batch stands for. The fold merges a turn's tool
   // rows into one message, and the store's older-page offset is counted in
   // backend rows, so the folded message has to report how many it covers
@@ -686,9 +691,18 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     })
   }
 
+  // A tool-only bubble keeps its first row's identity when the answer joins it.
+  const queueTools = (message: SessionMessage, parts: ChatMessagePart[]) => {
+    pendingToolId ??= storedRendererId(message, 'assistant')
+    pendingToolTimestamp ??= message.timestamp
+    pendingToolParts.push(...parts)
+    pendingToolRows += 1
+  }
+
   const clearPendingTools = () => {
     pendingToolParts = []
     pendingToolTimestamp = undefined
+    pendingToolId = undefined
     pendingToolRows = 0
   }
 
@@ -710,6 +724,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   // prompt), it was not stopped for the reader: the mark comes off. A visible user or system
   // row (the user writing next, the "resumed interrupted turn" notice) keeps it.
   let stoppedBubble: ChatMessage | null = null
+  let hiddenTurn = false
 
   /** `bubble` takes output that continues the reply, so a stopped bubble before it did not end there. */
   const wentOn = (bubble: ChatMessage) => {
@@ -717,7 +732,12 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       delete stoppedBubble.interrupted
     }
 
+    if (hiddenTurn) {
+      bubble.afterHiddenPrompt = true
+    }
+
     stoppedBubble = bubble.interrupted ? bubble : null
+    hiddenTurn = false
   }
 
   /** A row drawn on its own: assistant output goes on with the reply, anything else stands between. */
@@ -726,6 +746,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       wentOn(bubble)
     } else {
       stoppedBubble = null
+      hiddenTurn = false
     }
   }
 
@@ -780,7 +801,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     if (!appendPartsToActiveAssistant(pendingToolParts, pendingToolTimestamp)) {
       result.push({
-        id: `${pendingToolTimestamp || Date.now()}-${index}-tools`,
+        id: pendingToolId ?? `${pendingToolTimestamp || Date.now()}-${index}-tools`,
         role: 'assistant',
         parts: pendingToolParts,
         durableComplete: false,
@@ -811,7 +832,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     }
   }
 
-  // `index` stays the stored row position (it keys tool-part and message ids), so skipped merges shift nothing.
+  // Keep the original index for tool parts and legacy rows with no durable identity.
   const painted = messages.flatMap((message, index) => (isPainted(message) ? [{ index, message }] : []))
 
   painted.forEach(({ message, index }) => {
@@ -823,9 +844,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     if (message.role === 'tool') {
       if (isTodoToolName(message.tool_name) && !pairedTodoResult(message)) {
-        pendingToolParts = [...pendingToolParts, storedToolMessagePart(message, index)]
-        pendingToolTimestamp ??= message.timestamp
-        pendingToolRows += 1
+        queueTools(message, [storedToolMessagePart(message, index)])
 
         return
       }
@@ -843,9 +862,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         return
       }
 
-      pendingToolParts = [...pendingToolParts, storedToolMessagePart(message, index)]
-      pendingToolTimestamp ??= message.timestamp
-      pendingToolRows += 1
+      queueTools(message, [storedToolMessagePart(message, index)])
 
       return
     }
@@ -876,7 +893,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const extractedAttachmentRefs = userRefs?.refs
 
     const parts: ChatMessagePart[] = []
-    const rowId = message.row_id ?? (typeof message.id === 'number' ? message.id : undefined)
+    const rowId = storedRowId(message)
     const sourceHasTools = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
     const durableComplete = sourceHasTools ? false : rowId !== undefined ? true : undefined
 
@@ -888,7 +905,10 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const rawReasoning =
       message.reasoning || message.reasoning_content || reasoningTextFromDetails(message.reasoning_details)
 
-    const reasoning = message.display_reasoning !== undefined ? message.display_reasoning : rawReasoning
+    // The gateway passes stored reasoning through as it was written, so it is made text here.
+    const reasoning = textFromUnknown(
+      message.display_reasoning !== undefined ? message.display_reasoning : rawReasoning
+    )
 
     if (reasoning && message.role === 'assistant') {
       parts.push(reasoningPart(reasoning, message.timestamp))
@@ -930,6 +950,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       } else {
         flushPendingTools(index)
         activeAssistantIndex = null
+        hiddenTurn = startsHiddenTurn(rawDisplayContent, content, stoppedBubble, hiddenTurn)
         emptyRow(message)
       }
 
@@ -940,14 +961,13 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       message.role === 'assistant' && parts.length > 0 && parts.every(part => part.type === 'tool-call')
 
     if (isToolOnlyAssistant) {
-      pendingToolParts = [...pendingToolParts, ...parts]
-      pendingToolTimestamp ??= message.timestamp
-      pendingToolRows += 1
+      queueTools(message, parts)
 
       return
     }
 
     let pendingAbsorbedRows = 0
+    let foldedId: string | undefined
 
     // A machine notice stored as an assistant row (the failed-turn boundary) is
     // Hermes speaking: it must not join the tool-call reply it follows.
@@ -956,6 +976,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         if (!appendPartsToActiveAssistant(pendingToolParts, message.timestamp ?? pendingToolTimestamp)) {
           parts.unshift(...pendingToolParts)
           pendingAbsorbedRows = pendingToolRows
+          foldedId = pendingToolId
         }
 
         clearPendingTools()
@@ -995,11 +1016,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     const contentRefused = contentRefusedField(message)
 
-    // Gateway resume names the durable row id `row_id`; the REST transcript
-    // prefetch ships the same messages.id as a numeric `id`. Either one lets
-    // reactions address this exact row later.
     result.push({
-      id: `${message.timestamp || Date.now()}-${index}-${displayRole}`,
+      id:
+        foldedId ?? storedRendererId(message, displayRole) ?? `${message.timestamp || Date.now()}-${index}-${displayRole}`,
       role: displayRole,
       parts,
       ...(message.role === 'assistant' && durableComplete !== undefined ? { durableComplete } : {}),

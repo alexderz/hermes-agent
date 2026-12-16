@@ -27,6 +27,7 @@ const SHARED_KEYS: ReadonlySet<string> = new Set([
   'hermes.desktop.backdrop.v1',
   'hermes.desktop.chat-text-scale.v1',
   'hermes.desktop.chatVisualIdentity',
+  'hermes.desktop.edgeHoverReveal.v1',
   'hermes.desktop.interfaceMode.v1',
   'hermes.desktop.portalAccent.v1',
   'hermes.desktop.portalArtwork.v1',
@@ -88,6 +89,7 @@ const SHARED_KEYS: ReadonlySet<string> = new Set([
   // Sound and media.
   'hermes.desktop.autoSpeakReplies',
   'hermes.desktop.completionSoundVariantId',
+  'hermes.desktop.completionSoundVolume',
   'hermes.desktop.hapticsMuted',
   'hermes.desktop.videoPlaybackSpeed',
   // Model picker.

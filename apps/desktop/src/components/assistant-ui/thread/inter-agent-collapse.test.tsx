@@ -106,7 +106,7 @@ function Harness({ messages }: { messages: ThreadMessage[] }) {
 const DELIVERY = 'Message from 🤖 Hermes (@hermes): please check the build'
 
 /** This bot's own `message_agent` dispatch to a teammate (a Bot Chat turn). */
-function dispatch(id: string, target: string): ThreadMessage {
+function dispatch(id: string, target: string, result?: unknown): ThreadMessage {
   return {
     id,
     role: 'assistant',
@@ -116,7 +116,8 @@ function dispatch(id: string, target: string): ThreadMessage {
         toolCallId: `${id}-call`,
         toolName: 'message_agent',
         args: { target, message: 'send me the list' },
-        argsText: JSON.stringify({ target, message: 'send me the list' })
+        argsText: JSON.stringify({ target, message: 'send me the list' }),
+        ...(result === undefined ? {} : { result })
       }
     ],
     status: { type: 'complete', reason: 'stop' },
@@ -184,6 +185,44 @@ describe('inter-agent collapse gate', () => {
     expect(await screen.findByText('build is green')).toBeTruthy()
     expect(screen.queryByText(/Replied to/)).toBeNull()
     expect(screen.queryByText('show reply')).toBeNull()
+  })
+
+  it('collapses the reply to a teammate whose earlier message_agent from this bot was refused (HADESK-819)', async () => {
+    // The same-turn reply guard refused this bot's message_agent to @bob: nothing was queued, so
+    // bob's next message is unsolicited and the reply to it folds like any other.
+    render(
+      <Harness
+        messages={[
+          user('u1', frame('reply requested')),
+          assistantContent('a1', [
+            ...(dispatch('a0', 'bob', {
+              error: '@bob messaged you this turn and your final response already goes back to them.',
+              reason: 'unknown'
+            }).content as ThreadMessage['content']),
+            { type: 'text', text: `[REPLY ${MESSAGE_ID}]The build is green.[/REPLY]` }
+          ]),
+          user('u2', frame('reply requested')),
+          assistant('a2', `[REPLY ${MESSAGE_ID}]Noted, deploy at five.[/REPLY]`, false)
+        ]}
+      />
+    )
+
+    await screen.findAllByText('Replied')
+    expect(screen.getAllByText('Replied')).toHaveLength(2)
+  })
+
+  it('collapses a settled reply to an inter-agent delivery', async () => {
+    render(
+      <Harness
+        messages={[
+          user('u1', frame('reply requested')),
+          assistant('a1', `[REPLY ${MESSAGE_ID}]The build is green. Full detail.[/REPLY]`, false)
+        ]}
+      />
+    )
+
+    expect(await screen.findByText('Replied')).toBeTruthy()
+    expect(screen.getByText('The build is green.')).toBeTruthy()
   })
 
   it('does NOT collapse while that reply is still streaming', async () => {

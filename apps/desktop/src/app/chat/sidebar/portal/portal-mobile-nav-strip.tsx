@@ -7,6 +7,7 @@ import { useDiscoveryCopy } from '@/app/discovery/discovery-copy'
 import { NotificationTrayPanel, openNotificationTray } from '@/app/discovery/notification-tray'
 import { notificationTray } from '@/app/discovery/tray-items'
 import { usePortalTouchDrawer } from '@/app/redesign/portal-touch-drawer'
+import { openMachinesSettings } from '@/app/redesign/portal-update-row'
 import {
   appViewForPath,
   ARTIFACTS_ROUTE,
@@ -198,7 +199,13 @@ function MobileMoreMenu({
   }
 
   const core = [
-    { icon: 'robot', label: t.profiles.title, route: PROFILES_ROUTE, area: 'profiles', metric: 'ia.rail.profiles' as const },
+    {
+      icon: 'robot',
+      label: t.profiles.title,
+      route: PROFILES_ROUTE,
+      area: 'profiles',
+      metric: 'ia.rail.profiles' as const
+    },
     {
       icon: 'symbol-misc',
       label: connectionsLabel,
@@ -206,9 +213,28 @@ function MobileMoreMenu({
       area: 'connections',
       metric: 'ia.rail.capabilities' as const
     },
-    { icon: 'plug', label: 'Hermes Market', route: CAPABILITIES_ROUTE, area: 'capabilities', metric: 'ia.rail.capabilities' as const },
-    { icon: 'files', label: t.simplifiedAgents.library, route: ARTIFACTS_ROUTE, area: 'artifacts', metric: 'ia.rail.artifacts' as const },
-    { icon: 'clock', label: t.cron.title, route: CRON_ROUTE, area: 'cron', metric: 'ia.rail.cron' as const, alert: routinesAlert }
+    {
+      icon: 'plug',
+      label: 'Hermes Market',
+      route: CAPABILITIES_ROUTE,
+      area: 'capabilities',
+      metric: 'ia.rail.capabilities' as const
+    },
+    {
+      icon: 'files',
+      label: t.simplifiedAgents.library,
+      route: ARTIFACTS_ROUTE,
+      area: 'artifacts',
+      metric: 'ia.rail.artifacts' as const
+    },
+    {
+      icon: 'clock',
+      label: t.cron.title,
+      route: CRON_ROUTE,
+      area: 'cron',
+      metric: 'ia.rail.cron' as const,
+      alert: routinesAlert
+    }
   ]
 
   return (
@@ -265,12 +291,26 @@ function MobileMoreMenu({
               {signal ? (
                 <DropdownMenuItem
                   data-slot="portal-mobile-nav-update"
-                  onSelect={() => openUpdateOverlayFor(signal.target)}
+                  onSelect={() => {
+                    if (signal.target === 'machines') {
+                      closeOpenSheet()
+                      openMachinesSettings()
+                    } else {
+                      openUpdateOverlayFor(signal.target)
+                    }
+                  }}
                 >
-                  <Codicon aria-hidden name={signal.phase === 'installing' ? 'sync' : signal.phase === 'ready' ? 'debug-restart' : 'cloud-download'} />
-                  <span>
-                    {updateLabel(signal, t.updates.restartToUpdate, t.updates.stages, copy.updateItem.title)}
-                  </span>
+                  <Codicon
+                    aria-hidden
+                    name={
+                      signal.phase === 'installing'
+                        ? 'sync'
+                        : signal.phase === 'ready'
+                          ? 'debug-restart'
+                          : 'cloud-download'
+                    }
+                  />
+                  <span>{updateLabel(signal, t.updates.restartToUpdate, t.updates.stages, copy.updateItem.title)}</span>
                 </DropdownMenuItem>
               ) : null}
             </DropdownMenuContent>

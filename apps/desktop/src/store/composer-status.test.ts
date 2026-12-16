@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   $backgroundStatusBySession,
+  $statusItemsBySession,
   dismissBackgroundProcess,
   isSessionGoneForBackgroundPolling,
   reconcileBackgroundProcesses,
@@ -849,5 +850,60 @@ describe('refreshBackgroundProcesses dead-session guard hardenings', () => {
 
     // Nothing polls a gone session, so a painted row would never clear.
     expect(items()).toEqual([])
+  })
+})
+
+describe('F6: $statusItemsBySession ignores non-visible background output_tail churn while surfacing visible last-line changes', () => {
+  afterEach(() => {
+    $backgroundStatusBySession.set({})
+    resetSessionBackground(SID)
+  })
+
+  it('does not notify $statusItemsBySession when earlier output_tail lines churn without changing the rendered last line', () => {
+    reconcileBackgroundProcesses(SID, [
+      { command: 'pnpm dev', output_tail: 'prev 1\nsteady line\n', session_id: 'bg-dev', status: 'running' }
+    ])
+    const before = $statusItemsBySession.get()[SID]
+    const notifications = vi.fn()
+    const off = $statusItemsBySession.listen(notifications)
+
+    try {
+      for (let i = 2; i <= 6; i += 1) {
+        reconcileBackgroundProcesses(SID, [
+          { command: 'pnpm dev', output_tail: `prev ${i}\nsteady   line\n\n`, session_id: 'bg-dev', status: 'running' }
+        ])
+      }
+
+      expect(notifications).toHaveBeenCalledTimes(0)
+      expect($statusItemsBySession.get()[SID]).toBe(before)
+      // Background store still keeps the latest raw output for terminal/exit consumers.
+      expect($backgroundStatusBySession.get()[SID]?.[0]?.output).toBe('prev 6\nsteady   line\n\n')
+    } finally {
+      off()
+    }
+  })
+
+  it('notifies $statusItemsBySession when the visible last output line changes', () => {
+    reconcileBackgroundProcesses(SID, [
+      { command: 'pnpm dev', output_tail: 'ready on 3000\n', session_id: 'bg-dev', status: 'waiting' }
+    ])
+    const notifications = vi.fn()
+    const off = $statusItemsBySession.listen(notifications)
+
+    try {
+      reconcileBackgroundProcesses(SID, [
+        {
+          command: 'pnpm dev',
+          output_tail: 'ready on 3000\nrecompiled 2 modules\n',
+          session_id: 'bg-dev',
+          status: 'waiting'
+        }
+      ])
+
+      expect(notifications).toHaveBeenCalledTimes(1)
+      expect($statusItemsBySession.get()[SID]?.[0]?.output).toBe('ready on 3000\nrecompiled 2 modules\n')
+    } finally {
+      off()
+    }
   })
 })

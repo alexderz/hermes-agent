@@ -14,12 +14,14 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from agent.image_eviction_policy import images_all_within_many_image_limit, latched_retire_count, outbound_image_retire_count, outbound_retired_image_ids
+from agent.audio_eviction_policy import AUDIO_PART_TYPES, audio_part_context_tokens, strip_stale_audio_and_video
 from agent.compression_marker import (
     ELISION_MARKER_MAX_LEN,
     _elision_marker,
     elide,
     elide_middle,
 )
+from agent.anchors import _LEAN_ANCHOR_HEADING, build_anchor_index
 from agent.auxiliary_client import (
     CODEX_STREAM_STALL_MARKER,
     AuxiliaryExplicitCancellation,
@@ -34,7 +36,7 @@ from agent.context_compressor_durable import DurableStateMixin
 from agent.context_compressor_prellm import PreLlmSkipMixin
 from agent.context_compressor_window import CompactionWindowMixin, summary_view
 from agent.context_compressor_prune import (
-    ProactivePruneMixin, delegate_stub, stub_arguments, terminal_stub, tool_output_text,
+    ProactivePruneMixin, delegate_stub, fallback_tool_action, stub_arguments, terminal_stub, tool_output_text,
 )
 from agent.context_compressor_summary import SummaryDispatchMixin
 from agent.context_compressor_sampling import SummaryInputSamplingMixin
@@ -967,7 +969,7 @@ Spend up to ~{_LEAN_SESSION_LOG_BUDGET_TOKENS} tokens here — this section is t
 
 # Anchor ledger: mechanically harvested exact identifiers, no LLM, so needle facts
 # (SHAs, ids, error strings) cannot be paraphrased away; also a session_search map.
-_LEAN_ANCHOR_HEADING = "## Anchor Index (mechanically extracted, exact)"
+# The Anchor Index heading and section builder live in agent.anchors.
 _LEAN_MECHANICAL_HEADINGS = frozenset({
     _LEAN_ANCHOR_HEADING,
     _LEAN_USER_MESSAGES_HEADING,
@@ -1037,11 +1039,6 @@ _ANCHOR_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("handles", re.compile(r"@[A-Za-z0-9-]{3,30}\b"), 40),
     ("urls", re.compile(r"https?://[^\s)\"']{10,110}"), 30),
 ]
-_ANCHOR_NOISE = frozenset({
-    "@teknium", "@teknium1",  # session owner, in every transcript
-})
-
-
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 
@@ -1138,23 +1135,7 @@ def _build_anchor_index(turns: list[dict[str, Any]]) -> str:
     """Regex-harvest exact identifiers from the compacted region (LLM-free); per-category caps, most-frequent first."""
     contents = (_typed_user_text(m["content"]) if m.get("role") == "user" and isinstance(m.get("content"), str) else m.get("content") for m in turns)
     text = "\n".join(c for c in contents if isinstance(c, str) and c)
-    if not text:
-        return ""
-    entries: dict[str, list[str]] = {}
-    for label, pattern, cap in _ANCHOR_PATTERNS:
-        counts: dict[str, int] = {}
-        last_seen: dict[str, int] = {}
-        for n, m in enumerate(pattern.finditer(text)):
-            val = m.group(0).strip().rstrip(".,;:")
-            if val.lower() in _ANCHOR_NOISE:
-                continue
-            counts[val] = counts.get(val, 0) + 1
-            last_seen[val] = n
-        if not counts:
-            continue
-        ranked = sorted(counts, key=lambda v: (-counts[v], -last_seen[v]))[:cap]
-        entries[label] = [f"{v}(x{counts[v]})" if counts[v] > 1 else v for v in ranked]
-    return _render_anchor_section(entries)
+    return build_anchor_index(text)
 
 
 # ── cumulative mechanical sections ───────────────────────────────────────────
@@ -2230,8 +2211,7 @@ def _bullets(items: list[str], limit: int = 8) -> str:
 
 
 def _content_length_for_budget(raw_content: Any) -> int:
-    """Effective char-length of message content for budgeting: text by length plus the learned
-    per-image price (``agent.image_token_cost``, same figure the trigger estimator uses) per image."""
+    """Budget char-length: text by length, the learned per-image price per image, audio by duration."""
     if isinstance(raw_content, str):
         return len(raw_content)
     if not isinstance(raw_content, list):
@@ -2241,7 +2221,8 @@ def _content_length_for_budget(raw_content: Any) -> int:
     image_chars = current_image_token_cost() * _CHARS_PER_TOKEN
     # Any text-bearing part counts its text; image_url payload size is irrelevant.
     return sum(
-        (image_chars if _is_image_part(p) else len(p.get("text", "") or "")) if isinstance(p, dict) else len(str(p))
+        (image_chars if _is_image_part(p) else audio_part_context_tokens(p) * _CHARS_PER_TOKEN if p.get("type") in AUDIO_PART_TYPES
+         else len(p.get("text", "") or "")) if isinstance(p, dict) else len(str(p))
         for p in raw_content
     )
 
@@ -2582,9 +2563,8 @@ def _strip_historical_media(messages: list[dict[str, Any]], spared: range = rang
     def _is_stale(index: int, message: dict[str, Any]) -> bool:
         if index in spared:
             return False
-        # Rule 1: everything before the newest image-bearing user message. Rule 1b: the opening
-        # attachment ages out once a newer tool image exists (the text placeholder keeps the user row
-        # non-empty for the zero-user-turn guard). Rule 2: superseded tool-result image, even in the tail.
+        # Rule 1: everything before the newest image-bearing user message. Rule 1b: the opening attachment ages out
+        # once a newer tool image exists (the placeholder keeps the user row non-empty). Rule 2: superseded tool image.
         return (
             (0 < anchor and index < anchor)
             # When the ONLY image-bearing user message is the very first one (``anchor == 0``) and newer
@@ -4391,7 +4371,7 @@ class ContextCompressor(
                     assistant_actions.append(text)
             elif role == "tool":
                 tool_name, tool_args = call_id_to_tool.get(str(msg.get("tool_call_id") or ""), ("unknown", ""))
-                tool_actions.append(_summarize_tool_result(tool_name, tool_args, text or ""))
+                tool_actions.append(fallback_tool_action(tool_name, tool_args, msg, text))
                 if re.search(r"\b(error|failed|exception|traceback|timeout|timed out|fatal)\b", text, re.IGNORECASE):
                     blockers.append(text[:500])
         return {
@@ -6203,13 +6183,11 @@ Write only the summary body. Do not include any preamble or prefix."""
         spare_pending_images: bool, pruned_count: int = 0,
     ) -> list[dict[str, Any]]:
         """Post-assembly cleanup: orphan pairs, media, savings, markers, replay prune, mem trim."""
-        # Single-prompt cron shape: the only live instruction sits in the protected head, BEFORE the
-        # handoff, and SUMMARY_PREFIX reads that as "nothing to do" — restate it past the boundary
-        # (#100818). Sanitize FIRST: the trailing-in-flight exemption (#79278) walks back from the list
-        # end, and a replay user row there would strip a genuinely pending assistant(tool_calls).
+        # Sanitize before replay: a trailing user row would strip pending tool calls (#79278).
         compressed = self._sanitize_tool_pairs(compressed)
         spared = _pending_tool_round(compressed) if spare_pending_images else range(0)
-        compressed = self._reappend_inflight_user_task(compressed, self._find_inflight_user_task(messages))
+        inflight = self._task_for_restatement(messages, self._find_inflight_user_task(messages))
+        compressed = self._reappend_inflight_user_task(compressed, inflight)
         self.compression_count += 1
         # Replace historical image payloads with placeholders; multi-MB base64 blobs otherwise
         # exceed body limits.
@@ -6217,7 +6195,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         # short text placeholder. Without this, tail messages keep their original multi-MB base-64 image
         # payloads forever, which can push every subsequent API request past the provider's body-size limit
         # and wedge the session. Port of Kilo-Org/kilocode#9434.
-        compressed = _strip_historical_media(compressed, spared=spared)
+        compressed = _strip_historical_media(strip_stale_audio_and_video(compressed, spared=spared), spared=spared)
 
         # Like-for-like savings: current_tokens includes system prompt/tool schemas, new_estimate is
         # messages-only; comparing them fakes ~96% savings and kills the anti-thrashing guard.

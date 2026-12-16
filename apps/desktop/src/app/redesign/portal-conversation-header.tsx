@@ -1,4 +1,5 @@
 import { useStore } from '@nanostores/react'
+import { useCallback } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
 import { ChatIdentityMedallion, useChatVisualIdentity } from '@/app/chat/chat-visual-identity'
@@ -33,7 +34,11 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
-import { SIMPLE_CHAT_CHIP_HOST_SLOT, simpleChatChipHostId } from '@/lib/simple-chat-chip-host'
+import {
+  publishSimpleChatChipHost,
+  SIMPLE_CHAT_CHIP_HOST_SLOT,
+  simpleChatChipHostId
+} from '@/lib/simple-chat-chip-host'
 import { cn } from '@/lib/utils'
 import { recordAction } from '@/store/desktop-metrics'
 import { canUseHud, toggleHud } from '@/store/hud'
@@ -87,7 +92,8 @@ function shouldShowCompactWorkspacePageNav(opts: {
  *  - Simple (Default) mode chat column: NO top chat bar — only the floating 32px right-sidebar toggle;
  *    a stacked column keeps its tab strip so every chat is reachable.
  *  - Simple (Default) mode side panel: NO tab row when Overview is alone; tab row appears once a second tab opens.
- *  - Engineer (Advanced) mode chat column: 48px chat bar with tabs (no `+` button), +N overflow, side-panel toggle, and View menu.
+ *  - Engineer (Advanced) mode chat column: 48px chat bar with tabs, a `+` that opens another chat tab,
+ *    +N overflow, side-panel toggle, and View menu.
  *  - Engineer (Advanced) mode side panel: tab row with pinned Overview leftmost + `+` ("Open in this panel"). */
 export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
   const portal = usePortalShell()
@@ -210,7 +216,6 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
       conversationBar: true,
       conversationHeader: <PortalConversationHeader paneId={options.active} />,
       headerLeading: <PortalConversationLeading paneId={options.active} touchDrawer={touchDrawer} />,
-      hideNewTab: true,
       stripless: true,
       stripTrailing:
         overflowCount > 0 ? (
@@ -344,6 +349,12 @@ function PortalSimpleFloatingToggle({ groupId, paneId }: { groupId: string; pane
   const navigate = useNavigate()
   const rightTools = useVisiblePortalRightTools()
   const page = useStore($workspaceIsPage)
+  const hostId = simpleChatChipHostId(groupId)
+  // Stable, so React attaches it once per mount: the chip docks here for as long as the band is up.
+  const publishHost = useCallback(
+    (host: HTMLDivElement | null) => (host ? publishSimpleChatChipHost(hostId, host) : undefined),
+    [hostId]
+  )
 
   if (isOverlayView(appViewForPath(pathname)) || (paneId === 'workspace' && page)) {
     return null
@@ -354,7 +365,8 @@ function PortalSimpleFloatingToggle({ groupId, paneId }: { groupId: string; pane
       <div
         className="portal-simple-chip-host [-webkit-app-region:no-drag]"
         data-slot={SIMPLE_CHAT_CHIP_HOST_SLOT}
-        id={simpleChatChipHostId(groupId)}
+        id={hostId}
+        ref={publishHost}
       />
       <PortalChatsToggle variant="simple" />
       <PortalChatIdentityMedallion paneId={paneId} />

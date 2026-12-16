@@ -39,6 +39,13 @@ export {
   type KanbanCardBadgeTone,
   type KanbanCardBoard
 } from '@/contrib/kanban-card-badges'
+export {
+  CHAT_OVERLAY_AREA,
+  type ChatOverlay,
+  type ChatOverlayActivity,
+  type ChatTextEffect,
+  useChatOverlay
+} from '@/lib/chat-overlay'
 /** Draw your package's OWN tool calls as a transcript card, before the generic
  *  tool row and outside run summaries (ownership is checked against the
  *  backend's tool registry). */
