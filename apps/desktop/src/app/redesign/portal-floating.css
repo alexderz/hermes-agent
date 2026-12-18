@@ -387,11 +387,7 @@
    footer out and is left alone. */
 :root[data-shell='portal']
   [data-slot='dialog-content']
-  > div:not([class~='p-0']):has(
-    > [data-slot='dialog-footer']:last-child,
-    > :last-child > [data-slot='dialog-footer']:last-child,
-    > :last-child > :last-child > [data-slot='dialog-footer']:last-child
-  ) {
+  > div:not([class~='p-0'])[data-dialog-footer-last] {
   padding-bottom: 0;
 }
 
@@ -488,11 +484,11 @@
    w-72 model menu whenever effort, window-plan, reset, or pricing tags render. Widen the model
    catalog menu (and widen further when pricing is visible); the available-width cap above still
    keeps narrow viewports inside the window. */
-:root[data-shell='portal'] [data-slot='dropdown-menu-content']:has([data-slot='model-catalog-menu']) {
+:root[data-shell='portal'] [data-slot='dropdown-menu-content'][data-model-catalog-menu] {
   width: 21rem;
 }
 
-:root[data-shell='portal'] [data-slot='dropdown-menu-content']:has([data-slot='model-price']) {
+:root[data-shell='portal'] [data-slot='dropdown-menu-content'][data-model-price] {
   width: 24rem;
 }
 
@@ -501,7 +497,7 @@
 :root[data-shell='portal']
   :is(
     [data-slot='dropdown-menu-content'][data-model-picker-surface='true'],
-    [data-slot='dropdown-menu-content']:has([data-slot='model-picker-filter-bar']),
+    [data-slot='dropdown-menu-content'][data-model-picker-filters],
     [data-slot='dropdown-menu-sub-content'][data-model-picker-surface='true']
   ) {
   --popover-surface: var(--portal-surface-floating);
@@ -514,7 +510,7 @@
 
 /* The Portal picker's search row (equal 40px Search + Filter + All providers) runs at 26rem on
    desktop and shrinks cleanly inside 16px viewport gutters on narrow screens / enlarged scale. */
-:root[data-shell='portal'] [data-slot='dropdown-menu-content']:has([data-slot='model-picker-filter-bar']) {
+:root[data-shell='portal'] [data-slot='dropdown-menu-content'][data-model-picker-filters] {
   box-sizing: border-box;
   container: model-picker / inline-size;
   width: min(26rem, calc(100vw / var(--browser-ui-scale, 1) - 2rem));
@@ -526,7 +522,7 @@
 }
 
 :root[data-shell='portal']
-  [data-slot='dropdown-menu-content']:has([data-slot='model-picker-filter-bar'])
+  [data-slot='dropdown-menu-content'][data-model-picker-filters]
   :is([data-slot='dropdown-menu-item'], [data-slot='dropdown-menu-sub-trigger']):not([data-model-picker-heading]) {
   min-height: calc(2.25rem - 2 * var(--portal-row-trim, 0px));
   color: var(--portal-raw-ink-90);
@@ -538,7 +534,7 @@
 
 @media (pointer: coarse) {
   :root[data-shell='portal']
-    [data-slot='dropdown-menu-content']:has([data-slot='model-picker-filter-bar'])
+    [data-slot='dropdown-menu-content'][data-model-picker-filters]
     :is([data-slot='dropdown-menu-item'], [data-slot='dropdown-menu-sub-trigger']):not([data-model-picker-heading]) {
     min-height: var(--portal-touch-target);
   }
@@ -591,11 +587,11 @@
      when the form is short. */
   :root[data-shell='portal']
     [data-slot='dialog-content']
-    > div:not([class~='p-0']):has(> [data-slot='dialog-footer'], > :last-child > [data-slot='dialog-footer']),
+    > div:not([class~='p-0'])[data-dialog-footer-frame],
   :root[data-shell='portal']
     [data-slot='dialog-content']
     > div:not([class~='p-0'])
-    > :last-child:has(> [data-slot='dialog-footer']) {
+    > [data-dialog-footer-host] {
     display: flex;
     flex: 1 1 auto;
     flex-direction: column;

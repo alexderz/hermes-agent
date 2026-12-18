@@ -239,7 +239,7 @@ function DropdownMenuSearch({
 
   return (
     <div
-      className="px-2.5 py-1.5 has-[>input:focus]:shadow-[inset_0_-1px_0_var(--color-ring)]"
+      className="px-2.5 py-1.5 focus-within:shadow-[inset_0_-1px_0_var(--color-ring)]"
       data-slot="dropdown-menu-search"
     >
       <input
@@ -349,12 +349,14 @@ function hasRunningTransformTransition(element: HTMLElement): boolean {
     return false
   }
 
-  return element.getAnimations().some(
-    animation =>
-      animation.playState === 'running' &&
-      'transitionProperty' in animation &&
-      (animation as CSSTransition).transitionProperty === 'transform'
-  )
+  return element
+    .getAnimations()
+    .some(
+      animation =>
+        animation.playState === 'running' &&
+        'transitionProperty' in animation &&
+        (animation as CSSTransition).transitionProperty === 'transform'
+    )
 }
 
 function useViewportHorizontalClamp(
@@ -583,13 +585,21 @@ function DropdownMenuContent({
             ref={attachRef}
             sideOffset={sideOffset}
             sticky={sticky}
-            style={drill.drilled ? { maxWidth: 'calc(100vw / var(--browser-ui-scale, 1) - 1rem)', width: 'max-content', ...style } : style}
+            style={
+              drill.drilled
+                ? { maxWidth: 'calc(100vw / var(--browser-ui-scale, 1) - 1rem)', width: 'max-content', ...style }
+                : style
+            }
             {...props}
           >
             <DrillContext.Provider value={drill.api}>
               <MenuDrillBody
                 chrome={
-                  <MenuDrillBack Item={DropdownMenuItem} rowClassName={dropdownMenuRow} Separator={DropdownMenuSeparator} />
+                  <MenuDrillBack
+                    Item={DropdownMenuItem}
+                    rowClassName={dropdownMenuRow}
+                    Separator={DropdownMenuSeparator}
+                  />
                 }
                 enabled={drillEnabled}
               >
@@ -766,21 +776,24 @@ function DropdownMenuSub({
     onOpenChangeRef.current = onOpenChange
   })
 
-  const setOpen = React.useCallback((next: boolean) => {
-    setOpenState(current => {
-      if (current === next && openProp === undefined) {
-        return current
+  const setOpen = React.useCallback(
+    (next: boolean) => {
+      setOpenState(current => {
+        if (current === next && openProp === undefined) {
+          return current
+        }
+
+        return next
+      })
+
+      if ((openProp ?? openState) === next) {
+        return
       }
 
-      return next
-    })
-
-    if ((openProp ?? openState) === next) {
-      return
-    }
-
-    onOpenChangeRef.current?.(next)
-  }, [openProp, openState])
+      onOpenChangeRef.current?.(next)
+    },
+    [openProp, openState]
+  )
 
   useDrillSubSync(id, drills, open, setOpen)
 

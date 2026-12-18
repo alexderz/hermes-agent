@@ -24,6 +24,7 @@ import { PORTAL_TIP_DELAY } from './tip'
 interface PortalAttachMenuProps {
   advanced: boolean
   disabled: boolean
+  onOpenChange?: (open: boolean) => void
   onInsertText: (text: string) => void
   onOpenUrlDialog: () => void
   onPickFiles?: () => void
@@ -41,6 +42,7 @@ export function PortalAttachMenu({
   advanced,
   disabled,
   onInsertText,
+  onOpenChange,
   onOpenUrlDialog,
   onPickFiles,
   onPickFilesOrPhotos,
@@ -58,6 +60,8 @@ export function PortalAttachMenu({
   return (
     <DropdownMenu
       onOpenChange={open => {
+        onOpenChange?.(open)
+
         if (open) {
           recordAction(DESKTOP_BUTTON_ACTIONS.composerAttach, 'click')
         }

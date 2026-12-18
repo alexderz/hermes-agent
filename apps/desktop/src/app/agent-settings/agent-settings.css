@@ -17,7 +17,7 @@
    body (waiting for another agent to be activated) keeps the stage's own padding and card column. */
 :root[data-shell='portal']
   [data-page-surface]
-  .management-panel.agent-management.page-stage:has(> .agent-page-scroll) {
+  .management-panel.agent-management.page-stage[data-has-agent-scroll] {
   /* The scroller reserves its scrollbar on both edges (scrollbar-gutter below): the stage gives that
      width back out of the paddings it hands over, as a stage that scrolls itself does, so the
      column lands on the same text edge as every other page (HADESK-379). */
@@ -471,7 +471,7 @@
    the scroller's overflow box (matches .agent-management > .agent-page-scroll above). */
 :root[data-shell='portal']
   [data-page-surface]
-  .management-panel.agent-directory.page-stage:has(> .agent-directory-scroll) {
+  .management-panel.agent-directory.page-stage[data-has-agent-directory-scroll] {
   /* Its scroller reserves both scrollbar gutters too: give them back as the agent page does. */
   --page-stage-scrollbar: var(--portal-page-scrollbar-gutter);
 
@@ -979,7 +979,7 @@
   background: var(--portal-surface-row-hover);
 }
 
-.agent-choice-option:has(> input:focus-visible) {
+.agent-choice-option[data-focus-visible='input'] {
   outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
   outline-offset: calc(-1 * var(--portal-focus-ring-width));
 }

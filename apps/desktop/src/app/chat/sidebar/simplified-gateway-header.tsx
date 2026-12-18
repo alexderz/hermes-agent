@@ -27,6 +27,10 @@ const TONE: Record<MachineState, 'online' | 'pending' | 'offline'> = {
   error: 'offline'
 }
 
+export function gatewayTone(state: MachineState): 'online' | 'pending' | 'offline' {
+  return TONE[state]
+}
+
 interface SimplifiedGatewayHeaderProps {
   /** The machine, and where New agent stands for it. */
   machine: NewAgentOffer

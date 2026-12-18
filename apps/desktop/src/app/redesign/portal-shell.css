@@ -77,7 +77,7 @@
     margin-block-end: var(--portal-workspace-inset-bottom);
   }
 
-  :root[data-shell='portal'] [data-slot='layout-cover']:has(+ [data-slot='developer-rail']) {
+  :root[data-shell='portal'] [data-slot='layout-cover'][data-has-developer-rail] {
     margin-inline-end: 0;
   }
 
@@ -757,7 +757,7 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 
 /* A destination that needs the user (Routines with a failed routine, Figma 1081:29422): the error
    ink's dot at the glyph's top end, ringed by the rail so it reads on the brand selection too. */
-:root[data-shell='portal'] [data-slot='global-nav'] .portal-chrome-button:has(> [data-slot='rail-alert']) {
+:root[data-shell='portal'] [data-slot='global-nav'] .portal-chrome-button[data-has-rail-alert] {
   position: relative;
 }
 

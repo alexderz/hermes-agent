@@ -20,15 +20,15 @@
   border-top: 1px solid var(--portal-stroke-divider);
 }
 
-.portal-safety-mode:hover:not(:has(:checked)) {
+.portal-safety-mode:hover:not([data-checked]) {
   background: var(--portal-surface-row-hover);
 }
 
-.portal-safety-mode:has(:checked) {
+.portal-safety-mode[data-checked] {
   background: var(--portal-surface-brand-selected);
 }
 
-.portal-safety-mode:has(:focus-visible) {
+.portal-safety-mode[data-focus-visible] {
   outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
   outline-offset: var(--portal-focus-ring-inset);
 }
@@ -43,7 +43,7 @@
   color: var(--ui-text-secondary);
 }
 
-.portal-safety-mode:has(:checked) .portal-safety-icon {
+.portal-safety-mode[data-checked] .portal-safety-icon {
   background: var(--portal-surface-brand-selected);
   box-shadow: inset 0 0 0 0.5px var(--portal-text-brand);
   color: var(--ui-text-primary);

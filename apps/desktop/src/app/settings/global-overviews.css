@@ -548,7 +548,7 @@
 
 :root[data-shell='portal']
   .global-settings-overview
-  > .global-settings-section:has(> [data-slot='portal-section-head']:only-child) {
+  > .global-settings-section[data-head-only] {
   margin-bottom: calc(0.75rem - var(--settings-section-gap));
 }
 

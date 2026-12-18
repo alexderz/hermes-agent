@@ -38,6 +38,7 @@ afterEach(() => {
   resetThreadScroll('runtime-a')
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
 describe('messages below the viewport', () => {
@@ -307,5 +308,115 @@ describe('messages below the viewport', () => {
     flush()
     expect($threadMessagesBelowBySession.get()['runtime-a']).toBe(2)
     expect(frame).toBeUndefined()
+  })
+
+  it('throttles count updates while scrolling and flushes the exact count on settle', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    const groupCount = 60
+    const viewport = window.document.createElement('div')
+    const content = window.document.createElement('div')
+    viewport.append(content)
+    let scrollTop = 2400
+    vi.spyOn(viewport, 'getBoundingClientRect').mockImplementation(() => rect(0, 600))
+
+    for (let index = 0; index < groupCount; index++) {
+      const group = window.document.createElement('div')
+      group.dataset.slot = 'aui_message-group'
+      content.append(group)
+      vi.spyOn(group, 'getBoundingClientRect').mockImplementation(() =>
+        rect(index * 50 - scrollTop, index * 50 + 50 - scrollTop)
+      )
+
+      const message = window.document.createElement('div')
+      message.dataset.slot = 'aui_user-message-root'
+      group.append(message)
+      vi.spyOn(message, 'getBoundingClientRect').mockImplementation(() =>
+        rect(index * 50 - scrollTop, index * 50 + 50 - scrollTop)
+      )
+    }
+
+    let frame: FrameRequestCallback | undefined
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      frame = callback
+
+      return 1
+    })
+    vi.stubGlobal('cancelAnimationFrame', () => {
+      frame = undefined
+    })
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      }
+    )
+    vi.stubGlobal(
+      'MutationObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      }
+    )
+
+    const flush = () => {
+      const callback = frame
+      frame = undefined
+      callback?.(0)
+    }
+
+    const published: number[] = []
+    const stop = $threadMessagesBelowBySession.listen(() => {
+      const next = $threadMessagesBelowBySession.get()['runtime-a'] ?? 0
+
+      if (published.at(-1) !== next) {
+        published.push(next)
+      }
+    })
+
+    renderHook(() =>
+      useMessagesBelow({
+        scrollRef: { current: viewport },
+        contentRef: { current: content },
+        isAtBottom: false,
+        paneVisible: true,
+        rows: null,
+        sessionKey: 'stored-a',
+        sessionId: 'runtime-a'
+      })
+    )
+    act(() => flush())
+    expect($threadMessagesBelowBySession.get()['runtime-a'] ?? 0).toBe(0)
+
+    // Crossing 0 -> >0 publishes immediately, without waiting for the cadence.
+    scrollTop = 1000
+    act(() => {
+      viewport.dispatchEvent(new Event('scroll'))
+      flush()
+    })
+    expect(published.at(-1)).toBeGreaterThan(0)
+
+    published.length = 0
+    for (let step = 0; step < 120; step++) {
+      scrollTop -= 10
+      act(() => {
+        vi.advanceTimersByTime(16)
+        viewport.dispatchEvent(new Event('scroll'))
+        flush()
+      })
+    }
+
+    // One update per ~180ms cadence instead of one per scroll frame.
+    expect(published.length).toBeGreaterThan(0)
+    expect(published.length).toBeLessThanOrEqual(14)
+
+    act(() => {
+      vi.advanceTimersByTime(200)
+    })
+
+    const expected = countMessagesBelow(viewport, content).count
+    expect($threadMessagesBelowBySession.get()['runtime-a'] ?? 0).toBe(expected)
+    stop()
   })
 })

@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
 import { TabDropdown } from '@/components/ui/tab-dropdown'
 import { useI18n } from '@/i18n'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import type { IconComponent } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import { usePortalShell } from '@/store/shell-variant'
@@ -64,7 +65,7 @@ export function OverlaySplitLayout({ children, className }: OverlaySplitLayoutPr
       className={cn(
         // Full-width single column when no OverlayNav is mounted (HADESK-265 Settings);
         // two columns on wide viewports when Classic/CommandCenter mounts [data-tour="overlay-nav"].
-        'grid h-full min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)] min-[47.5rem]:has-[>[data-tour="overlay-nav"]]:grid-cols-[var(--portal-panel-width,13rem)_minmax(0,1fr)] overflow-hidden bg-transparent max-[47.5rem]:has-[>[data-slot="overlay-nav-bar"]]:grid-rows-[auto_minmax(0,1fr)]',
+        'grid h-full min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)] data-[has-overlay-nav]:min-[47.5rem]:grid-cols-[var(--portal-panel-width,13rem)_minmax(0,1fr)] data-[has-overlay-nav-bar]:max-[47.5rem]:grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-transparent',
         className
       )}
       data-slot="overlay-split"
@@ -75,6 +76,12 @@ export function OverlaySplitLayout({ children, className }: OverlaySplitLayoutPr
 }
 
 export function OverlaySidebar({ children, className, docked }: OverlaySidebarProps) {
+  const markNav = useAncestorFlags({
+    active: true,
+    flag: 'data-has-overlay-nav',
+    selector: "[data-slot='overlay-split']"
+  })
+
   return (
     <aside
       className={cn(
@@ -91,6 +98,7 @@ export function OverlaySidebar({ children, className, docked }: OverlaySidebarPr
       // overlay is open. See lib/tour.
       data-page-panel={docked ? '' : undefined}
       data-tour="overlay-nav"
+      ref={markNav}
     >
       {children}
     </aside>
@@ -219,6 +227,11 @@ interface OverlayNavProps {
 }
 
 export function OverlayNav({ footer, groups, related, title, titleAction }: OverlayNavProps) {
+  const markNavBar = useAncestorFlags({
+    active: true,
+    flag: 'data-has-overlay-nav-bar',
+    selector: "[data-slot='overlay-split']"
+  })
   const { t } = useI18n()
   const navId = useId()
   const [disclosures, setDisclosures] = useState<Record<string, boolean>>({})
@@ -371,6 +384,7 @@ export function OverlayNav({ footer, groups, related, title, titleAction }: Over
           BAR_HIDDEN
         )}
         data-slot="overlay-nav-bar"
+        ref={markNavBar}
       >
         <div className="pointer-events-auto min-w-0 [-webkit-app-region:no-drag]">
           <TabDropdown

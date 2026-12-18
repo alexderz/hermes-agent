@@ -1,6 +1,6 @@
 import { compactNumber } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import type * as React from 'react'
 
 import { PrTag } from '@/app/chat/pr-tag'
@@ -127,6 +127,17 @@ function formatAge(seconds: number, r: Translations['sidebar']['row']): string {
   return unit === 'second' ? r.ageNow : `${value}${r[AGE_KEY[unit]]}`
 }
 
+function rowTimeDetails(
+  session: SessionInfo,
+  r: Translations['sidebar']['row'],
+  copy: Translations['assistant']['thread']
+) {
+  const timestamp = session.last_active || session.started_at
+  const timestampDate = new Date(timestamp * 1000)
+
+  return { absoluteAge: formatMessageTimestamp(timestampDate, copy), age: formatAge(timestamp, r), timestampDate }
+}
+
 function SidebarSessionRowImpl({
   session,
   branchStem,
@@ -154,16 +165,14 @@ function SidebarSessionRowImpl({
   const { cancelPrewarm, notePointerMove, startPrewarm } = useProfilePrewarm(session.profile)
   const title = sessionTitle(session)
   const density = useStore($sessionListDensity)
+  const [actionsOpen, setActionsOpen] = useState(false)
 
   const details = sessionRowDetails(session, {
     messageCount: t.sidebar.messageCount,
     toolCallCount: t.sidebar.toolCallCount
   })
 
-  const timestamp = session.last_active || session.started_at
-  const age = formatAge(timestamp, r)
-  const timestampDate = new Date(timestamp * 1000)
-  const absoluteAge = formatMessageTimestamp(timestampDate, t.assistant.thread)
+  const { absoluteAge, age, timestampDate } = rowTimeDetails(session, r, t.assistant.thread)
   // Opt-in row metadata from the sidebar's filter menu. Read from the store
   // rather than threaded as props: the subscription re-renders past the memo
   // below, and a toggle should repaint every row at once anyway.
@@ -330,6 +339,7 @@ function SidebarSessionRowImpl({
         onArchive={onArchive}
         onBranch={onBranch}
         onDelete={onDelete}
+        onOpenChange={setActionsOpen}
         onPin={onPin}
         onToggleUnread={onToggleUnread}
         ownerRoute={sessionOwnerRouteFromRow(session)}
@@ -392,6 +402,7 @@ function SidebarSessionRowImpl({
           dragging && 'z-10 cursor-grabbing bg-(--ui-sidebar-surface-background)',
           className
         )}
+        data-actions-open={actionsOpen ? '' : undefined}
         data-glass-opaque={dragging ? '' : undefined}
         data-working={liveTurn ? 'true' : undefined}
         // The row runs BOTH drags off one press, and each declines outside its
@@ -462,7 +473,8 @@ function SidebarSessionRowImpl({
           {...middleClickHandlers(() => {
             triggerHaptic('selection')
             openSession(session.id, () => undefined, 'tab', {
-              workspaceMode: 'sessions', ownerRoute: sessionOwnerRouteFromRow(session)
+              workspaceMode: 'sessions',
+              ownerRoute: sessionOwnerRouteFromRow(session)
             })
           })}
           onClick={event => {
@@ -496,11 +508,13 @@ function SidebarSessionRowImpl({
               onPin()
             } else if (action === 'newTab') {
               openSession(session.id, () => undefined, 'tab', {
-                workspaceMode: 'sessions', ownerRoute: sessionOwnerRouteFromRow(session)
+                workspaceMode: 'sessions',
+                ownerRoute: sessionOwnerRouteFromRow(session)
               })
             } else {
               openSession(session.id, () => undefined, 'window', {
-                workspaceMode: 'sessions', ownerRoute: sessionOwnerRouteFromRow(session)
+                workspaceMode: 'sessions',
+                ownerRoute: sessionOwnerRouteFromRow(session)
               })
             }
           }}

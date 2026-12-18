@@ -50,11 +50,13 @@ const PILL = cn(
 export function ModelPill({
   compact = false,
   disabled,
-  model
+  model,
+  onOpenChange
 }: {
   compact?: boolean
   disabled: boolean
   model: ChatBarState['model']
+  onOpenChange?: (open: boolean) => void
 }) {
   const copy = useI18n().t.shell.statusbar
   const portal = usePortalShell()
@@ -77,8 +79,9 @@ export function ModelPill({
   useEffect(() => {
     if (disabled) {
       setOpen(false)
+      onOpenChange?.(false)
     }
-  }, [disabled])
+  }, [disabled, onOpenChange])
   const restoreSelection = useRef<(() => void) | null>(null)
   const scope = useComposerScope()
   const hasLiveMenu = Boolean(model.modelMenuContent)
@@ -184,7 +187,12 @@ export function ModelPill({
 
   if (!model.modelMenuContent) {
     return (
-      <Tip delayDuration={HOVERABLE_TIP_DELAY_MS} hoverable label={pinnedOverride ? `${copy.openModelPicker} — ${copy.modelPinned}` : copy.openModelPicker} side="top">
+      <Tip
+        delayDuration={HOVERABLE_TIP_DELAY_MS}
+        hoverable
+        label={pinnedOverride ? `${copy.openModelPicker} — ${copy.modelPinned}` : copy.openModelPicker}
+        side="top"
+      >
         <Button
           aria-label={copy.openModelPicker}
           className={pillClass}
@@ -207,6 +215,7 @@ export function ModelPill({
   // committed a model also swallows whatever you type next.
   const setMenuOpen = (next: boolean) => {
     setOpen(next)
+    onOpenChange?.(next)
 
     if (!next) {
       releaseTypingFocus()

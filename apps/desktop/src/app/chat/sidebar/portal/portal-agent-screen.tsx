@@ -42,7 +42,9 @@ const screenOpens = () => typeof host.openWorkspace === 'function'
 export async function openAgentScreen(connectionId: null | string, profile: string): Promise<boolean> {
   try {
     const machine = connectionId ?? 'local'
-    const served = (await host.profileRoutes()).find(route => route.connectionId === machine && route.profile === profile)
+    const served = (await host.profileRoutes()).find(
+      route => route.connectionId === machine && route.profile === profile
+    )
     const bot = screenBotOwnFirst({ connectionId, profile }, $lastRoster.get())
 
     openBotScreen(served ? { ...bot, targetProfile: served.targetProfile || served.profile } : bot, null)
@@ -87,16 +89,24 @@ const MARK: Partial<Record<PortalTone, 'needs-input' | 'working'>> = {
 /** An agent's live Screen as a row under its card while the screen is running: who holds it, and a
  *  click opens it. No row otherwise; the agent's menu opens a Screen that is stopped or not
  *  installed. */
-export function AgentScreenRow({ agent }: { agent: SimplifiedAgent }) {
+export function AgentScreenRow({ agent, hasListAfter = false }: { agent: SimplifiedAgent; hasListAfter?: boolean }) {
   const screen = useAgentScreen(agent.connectionId, agent.profile)
   const mark = MARK[screen.tone]
 
   // The row and its preview card are one component that exists only while the screen runs, so a
   // card left open when the screen stops is gone with it, not waiting for the next run.
-  return mark ? <LiveScreenRow mark={mark} screen={screen} /> : null
+  return mark ? <LiveScreenRow hasListAfter={hasListAfter} mark={mark} screen={screen} /> : null
 }
 
-function LiveScreenRow({ mark, screen }: { mark: 'needs-input' | 'working'; screen: AgentScreen }) {
+function LiveScreenRow({
+  hasListAfter,
+  mark,
+  screen
+}: {
+  hasListAfter: boolean
+  mark: 'needs-input' | 'working'
+  screen: AgentScreen
+}) {
   const b = useBots()
   const { bot, says, holder, open } = screen
   const preview = useRestingHover()
@@ -104,13 +114,13 @@ function LiveScreenRow({ mark, screen }: { mark: 'needs-input' | 'working'; scre
   const card = useRef<HTMLDivElement>(null)
 
   return (
-    <div className="portal-agent-sessions portal-agent-screen">
+    <div className="portal-agent-sessions portal-agent-screen" data-has-list-after={hasListAfter ? '' : undefined}>
       <div className="portal-session-item">
         {/* The row opens the Screen; resting on it, or reaching it by keyboard, shows the screen
             itself beside it. The picture is mounted, and asked for, only while that card is up. */}
         <Popover onOpenChange={next => !next && preview.close()} open={preview.open !== null}>
           <PopoverAnchor asChild>
-            <div className="portal-session-row" ref={row} {...preview.hoverHandlers}>
+            <div className="portal-session-row" data-has-live-mark="" ref={row} {...preview.hoverHandlers}>
               <span aria-hidden className="portal-row-mark" data-state={mark}>
                 <span>
                   <span />

@@ -12,19 +12,29 @@ export function useReaderHold(
 ) {
   const [reading, setReading] = useState(false)
   const history = useRef(historical)
+  const readingRef = useRef(false)
   history.current = historical
-  const hold = useMemo(
-    () => ({
+  const hold = useMemo(() => {
+    const handle = {
       active: false,
       set(value: boolean) {
-        if (this.active !== value) {
-          this.active = value
-          setReading(value)
+        if (handle.active === value) {
+          return
         }
+
+        handle.active = value
+
+        if (readingRef.current === value) {
+          return
+        }
+
+        readingRef.current = value
+        setReading(value)
       }
-    }),
-    []
-  )
+    }
+
+    return handle
+  }, [])
   const targetScrollTop = useCallback<GetTargetScrollTop>(
     (target, context) => {
       if (history.current || hold.active) {

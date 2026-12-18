@@ -258,6 +258,22 @@ export function PortalTypeLabel({
     return () => window.clearTimeout(timer)
   }, [active?.startedAt, remaining, transitioning])
 
+  useLayoutEffect(() => {
+    if (!transitioning) {
+      return
+    }
+
+    const holder = slotRef.current?.closest<HTMLElement>('.portal-session-meta, .portal-collapsed-rollup--project')
+
+    if (!holder) {
+      return
+    }
+
+    holder.setAttribute('data-type-transitioning', '')
+
+    return () => holder.removeAttribute('data-type-transitioning')
+  }, [active?.startedAt, transitioning])
+
   if (!transitioning) {
     return (
       <span aria-hidden="true" className={cn('portal-type-slot', className)} data-align={align}>

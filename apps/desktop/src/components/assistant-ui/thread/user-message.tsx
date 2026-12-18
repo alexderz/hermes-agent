@@ -623,6 +623,11 @@ function useUserBubbleClamp(readOnly: boolean, touch: boolean) {
   return { bodyClamped: pinned && bodyClamped, clampActive, clampInnerRef, expanded, setExpanded }
 }
 
+/** Attribute marking a bubble that has a prompt-pin control beside it. */
+function promptPinAttr(pinnable: boolean, touch: boolean): '' | undefined {
+  return pinnable && !touch ? '' : undefined
+}
+
 export const UserMessage: FC<{
   onCancel?: () => Promise<void> | void
   onRequestRestoreConfirm?: (messageId: string, target: RestoreMessageTarget) => void
@@ -673,6 +678,7 @@ export const UserMessage: FC<{
   const { bodyClamped, clampActive, clampInnerRef, expanded, setExpanded } = useUserBubbleClamp(readOnly, touch)
   useClampLineDirection(clampInnerRef)
   const pinnable = usePromptPinOffered()
+  const hasPromptPin = promptPinAttr(pinnable, touch)
 
   // Injected background-process notification, not a human prompt — render the
   // compact system-style notice (after all hooks above have run).
@@ -728,7 +734,7 @@ export const UserMessage: FC<{
       {/* Match the edit composer's collapsed line box (min-h-[1.25rem]) so
           clicking to edit can't grow the bubble by a sub-pixel and reflow the
           turn 1px. */}
-      <div className="min-h-[1.25rem]" ref={clampInnerRef}>
+      <div className="min-h-[1.25rem]" data-user-text-wrap="" ref={clampInnerRef}>
         <UserMessageText className="wrap-anywhere" text={messageText} />
       </div>
     </div>
@@ -811,6 +817,7 @@ export const UserMessage: FC<{
                   <button
                     aria-expanded={bodyClamped ? expanded : undefined}
                     className={cn(bubbleClassName, !bodyClamped && 'cursor-default')}
+                    data-has-prompt-pin={hasPromptPin}
                     onClick={() => {
                       // Drag-select ends on mouseup→click; don't collapse the
                       // clamp just because the highlight finished.
@@ -834,6 +841,7 @@ export const UserMessage: FC<{
                     <button
                       aria-label={copy.editMessage}
                       className={bubbleClassName}
+                      data-has-prompt-pin={hasPromptPin}
                       onClick={event => {
                         if (hasTextSelection()) {
                           event.preventDefault()

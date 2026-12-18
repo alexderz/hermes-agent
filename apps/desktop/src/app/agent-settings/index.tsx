@@ -11,6 +11,7 @@ import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
 import { OverflowTip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
+import { useAncestorFlags, useNodeRef } from '@/lib/ancestor-flags'
 import { offerCloudSignInRefusal } from '@/lib/browser-transport'
 import { isBrowserHostedDesktop } from '@/lib/platform'
 import { openRosterBot } from '@/plugins/hermes-bots/roster-actions'
@@ -40,12 +41,7 @@ import type { AgentSettingsLabels } from './labels'
 import { agentMachine, rememberViewedAgent } from './landing'
 import { AgentOverview } from './overview'
 import { type AgentOverviewCopy, useAgentOverviewCopy } from './overview-copy'
-import {
-  AskBeforeActingSheet,
-  ConversationStyleSheet,
-  ModelSheet,
-  NameColorSheet
-} from './overview-sheets'
+import { AskBeforeActingSheet, ConversationStyleSheet, ModelSheet, NameColorSheet } from './overview-sheets'
 import type { EditorCopy } from './settings-copy'
 import { useAgentSettingsEditorCopy } from './settings-copy'
 import { AgentSettingsEditor, useAgentSettingsLabels } from './settings-editor'
@@ -192,6 +188,12 @@ function AgentSettingsContent({
   const pluginTitle = useAgentPluginTitle(owner, requestedPlugin)
   const pageKey = agentPageKey(route, requestedPlugin)
   const pageScroll = useRef<HTMLDivElement | null>(null)
+  const markAgentScroll = useAncestorFlags({
+    active: true,
+    flag: 'data-has-agent-scroll',
+    selector: '.agent-management.page-stage'
+  })
+  const attachPageScroll = useNodeRef(pageScroll, markAgentScroll)
 
   // A subpage is a fresh page: entering Skills/Chats/Instructions from a deep Overview position
   // must start with the breadcrumb and H1 on screen, not at the previous page's scrollTop.
@@ -309,7 +311,7 @@ function AgentSettingsContent({
 
   return (
     <Panel contentClassName="agent-management page-stage" hideClose onClose={props.onClose}>
-      <div className="agent-page-scroll" data-slot="page-scroll" ref={pageScroll}>
+      <div className="agent-page-scroll" data-slot="page-scroll" ref={attachPageScroll}>
         {route.kind === 'overview' ? (
           <>
             <AgentOverview onClose={props.onClose} onOpenChat={openChat} owner={owner} profile={profile} />

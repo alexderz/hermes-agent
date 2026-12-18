@@ -1,6 +1,6 @@
 import './page-section.css'
 
-import type { ComponentProps, ReactNode } from 'react'
+import { Children, type ComponentProps, type ReactNode } from 'react'
 
 import { cn } from '@/lib/utils'
 
@@ -68,7 +68,12 @@ export function PageSection({
   ...props
 }: PageSectionProps) {
   return (
-    <section className={cn('portal-section', className)} data-slot="portal-section" {...props}>
+    <section
+      className={cn('portal-section', className)}
+      data-head-only={title !== undefined && Children.toArray(children).length === 0 ? '' : undefined}
+      data-slot="portal-section"
+      {...props}
+    >
       {title !== undefined && (
         <PageSectionHeader
           action={action}

@@ -21,6 +21,7 @@ import { openWorktreeDialog, registerRepoStatusCwd, repoStatusForCwd, repoWorktr
 import { notifyError } from '@/store/notifications'
 import { $pullRequestsByBranch, branchPrKey, refreshPullRequests } from '@/store/pull-requests'
 
+import { useComposerPresenceFlag } from './drawer'
 import { SessionBranchesChip } from './session-branches'
 
 // Tiny uppercase section header, matching the composer "+" menu's labels.
@@ -113,6 +114,7 @@ export const CodingStatusRow = memo(function CodingStatusRow({
   repoPath,
   sessionId
 }: CodingStatusRowProps) {
+  const presenceRef = useComposerPresenceFlag('data-has-coding-bar')
   const { t } = useI18n()
   const s = t.statusStack.coding
   const p = t.sidebar.projects
@@ -270,6 +272,7 @@ export const CodingStatusRow = memo(function CodingStatusRow({
               <Codicon className="text-(--ui-green)" name="git-branch" size="0.8rem" />
             </button>
           }
+          ref={presenceRef}
         >
           <div className="flex min-w-0 flex-1 items-center gap-1">
             <CodingRowIdentity branchLabel={branchLabel} onOpen={onOpen} pr={pr} repoPath={resolvedRepoPath} />

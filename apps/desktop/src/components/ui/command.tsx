@@ -46,7 +46,7 @@ function CommandInput({ className, right, ...props }: CommandInputProps) {
     // Same row as DropdownMenuSearch + its hairline: no icon, no box.
     return (
       <div
-        className="mb-1 flex items-center gap-2 border-b border-(--ui-stroke-tertiary) px-2 py-1.5 has-[>input:focus]:border-ring"
+        className="mb-1 flex items-center gap-2 border-b border-(--ui-stroke-tertiary) px-2 py-1.5 focus-within:border-ring"
         data-slot="command-input-wrapper"
       >
         <CommandPrimitive.Input
@@ -65,7 +65,7 @@ function CommandInput({ className, right, ...props }: CommandInputProps) {
 
   return (
     <div
-      className="flex h-11 items-center gap-2 border-b border-border px-3 has-[>input:focus]:border-ring"
+      className="flex h-11 items-center gap-2 border-b border-border px-3 focus-within:border-ring"
       data-slot="command-input-wrapper"
     >
       <SearchIcon className="size-4 shrink-0 text-muted-foreground" />

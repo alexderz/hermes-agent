@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { type ReactNode, useId } from 'react'
+import { type ReactNode, useCallback, useId } from 'react'
 
 import { AgentOrb } from '@/components/ui/agent-orb'
 import { Codicon } from '@/components/ui/codicon'
@@ -119,6 +119,25 @@ export function SimplifiedBotChatRow({
     )
   })
 
+  const attachRow = useCallback(
+    (node: HTMLButtonElement | null) => {
+      const heading = node?.closest<HTMLElement>('[data-slot="agent-heading"]')
+
+      if (!heading) {
+        return
+      }
+
+      if (selected) {
+        heading.setAttribute('data-chat-current', '')
+      } else {
+        heading.removeAttribute('data-chat-current')
+      }
+
+      return () => heading.removeAttribute('data-chat-current')
+    },
+    [selected]
+  )
+
   return (
     <Tip label={appearance === 'hidden' ? `${agent.label} · ${agent.gateway}` : undefined}>
       <RowButton
@@ -140,6 +159,7 @@ export function SimplifiedBotChatRow({
             startSimplifiedAgentSession(agent)
           }
         }}
+        ref={attachRow}
       >
         {appearance !== 'hidden' &&
           (loading ? (

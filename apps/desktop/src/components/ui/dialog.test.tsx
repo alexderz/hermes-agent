@@ -1,14 +1,22 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { useState } from 'react'
+import { createRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { installImeEscapeGuard } from '@/lib/ime'
 
-import { Dialog, DialogContent, DialogTitle } from './dialog'
+import { Dialog, DialogContent, DialogFooter, DialogTitle } from './dialog'
 
 afterEach(cleanup)
 
-function PageDialog({ banner, preventReturn = false, autoFocus = false }: { banner?: string; preventReturn?: boolean; autoFocus?: boolean }) {
+function PageDialog({
+  banner,
+  preventReturn = false,
+  autoFocus = false
+}: {
+  banner?: string
+  preventReturn?: boolean
+  autoFocus?: boolean
+}) {
   const [open, setOpen] = useState(false)
   return (
     <div data-page-surface>
@@ -49,6 +57,39 @@ it('respects a dialog caller that owns close focus', async () => {
   fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
   await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(document.activeElement).not.toBe(opener)
+})
+
+describe('DialogFooter ref cleanup', () => {
+  it('invokes a React 19 callback ref cleanup on unmount', () => {
+    const cleanupRef = vi.fn()
+    const view = render(<DialogFooter ref={node => (node ? cleanupRef : undefined)} />)
+
+    view.unmount()
+    expect(cleanupRef).toHaveBeenCalledTimes(1)
+  })
+
+  it('calls a callback ref with null when it returns no cleanup', () => {
+    const calls: (HTMLDivElement | null)[] = []
+    const view = render(
+      <DialogFooter
+        ref={node => {
+          calls.push(node)
+        }}
+      />
+    )
+
+    view.unmount()
+    expect(calls.at(-1)).toBeNull()
+  })
+
+  it('clears a ref object on unmount', () => {
+    const ref = createRef<HTMLDivElement>()
+    const view = render(<DialogFooter ref={ref} />)
+
+    expect(ref.current).not.toBeNull()
+    view.unmount()
+    expect(ref.current).toBeNull()
+  })
 })
 
 describe('DialogContent close button', () => {

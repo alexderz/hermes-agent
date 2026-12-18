@@ -62,6 +62,39 @@ describe('useNewerPagePin', () => {
     // Growing for a 'window' expand must clear the 1750 mounted weight so newly prepended turns paint immediately.
     expect(result.current.growBudget(600, 600)).toBe(2350)
   })
+
+  it('does not allocate or re-render when pinning the row that is already pinned', () => {
+    let renders = 0
+    const { result } = renderHook(
+      (props: PinProps) => {
+        renders += 1
+
+        return useNewerPagePin({ ...props, holding: true, sessionKey: 's' })
+      },
+      { initialProps: pinWindow(6) }
+    )
+
+    act(() => result.current.pinFirstMountedRow())
+    const afterPin = renders
+    act(() => result.current.pinFirstMountedRow())
+
+    expect(renders).toBe(afterPin)
+  })
+
+  it('clears a pin when the window stops holding so a later hold does not restore it', () => {
+    const base = pinWindow(6)
+    const { rerender, result } = renderHook(
+      ({ budgetCut, holding }: { budgetCut: number; holding: boolean }) =>
+        useNewerPagePin({ ...base, budgetCut, holding, sessionKey: 's' }),
+      { initialProps: { budgetCut: 2, holding: true } }
+    )
+
+    act(() => result.current.pinFirstMountedRow())
+    rerender({ budgetCut: 2, holding: false })
+    rerender({ budgetCut: 5, holding: true })
+
+    expect(result.current.hiddenCount).toBe(5)
+  })
 })
 
 describe('useTranscriptEdgePaging', () => {
@@ -179,5 +212,115 @@ describe('useTranscriptEdgePaging', () => {
     } finally {
       rafSpy.mockRestore()
     }
+  })
+
+  it('does not read scrollHeight or clientHeight for passive downward scrolls in a live chat', () => {
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
+
+    try {
+      const el = document.createElement('div')
+      let top = 100
+      Object.defineProperty(el, 'scrollTop', {
+        configurable: true,
+        get: () => top,
+        set: value => {
+          top = value
+        }
+      })
+      let geometryReads = 0
+      Object.defineProperty(el, 'scrollHeight', {
+        configurable: true,
+        get: () => {
+          geometryReads += 1
+
+          return 1000
+        }
+      })
+      Object.defineProperty(el, 'clientHeight', {
+        configurable: true,
+        get: () => {
+          geometryReads += 1
+
+          return 500
+        }
+      })
+      const scrollRef = { current: el }
+
+      renderHook(() =>
+        useTranscriptEdgePaging({
+          cancelRestoreRef: { current: null },
+          expandNewerWindow: vi.fn(),
+          hiddenCount: 0,
+          isAtBottom: false,
+          isHistorical: false,
+          loadSettledRef: { current: true },
+          newerAvailable: false,
+          olderAvailable: true,
+          onNewerRequested: vi.fn(),
+          paneVisible: true,
+          requestToLatest: vi.fn(),
+          restoreFromBottomRef: { current: null },
+          scrollRef,
+          sessionKey: 's',
+          showEarlier: vi.fn(),
+          stopScroll: vi.fn()
+        })
+      )
+
+      // First scroll seeds the baseline; the next downward scroll is a plain
+      // passive tick that has no newer page to read geometry for.
+      el.dispatchEvent(new Event('scroll'))
+      geometryReads = 0
+      top = 200
+      act(() => {
+        el.dispatchEvent(new Event('scroll'))
+      })
+
+      expect(geometryReads).toBe(0)
+    } finally {
+      rafSpy.mockRestore()
+    }
+  })
+
+  it('still resumes follow on a deliberate downward wheel at the live end', () => {
+    const el = document.createElement('div')
+    let top = 500
+    Object.defineProperty(el, 'scrollTop', {
+      configurable: true,
+      get: () => top,
+      set: value => {
+        top = value
+      }
+    })
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => 1000 })
+    Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => 500 })
+    const requestToLatest = vi.fn()
+
+    renderHook(() =>
+      useTranscriptEdgePaging({
+        cancelRestoreRef: { current: null },
+        expandNewerWindow: vi.fn(),
+        hiddenCount: 0,
+        isAtBottom: false,
+        isHistorical: false,
+        loadSettledRef: { current: true },
+        newerAvailable: false,
+        olderAvailable: true,
+        onNewerRequested: vi.fn(),
+        paneVisible: true,
+        requestToLatest,
+        restoreFromBottomRef: { current: null },
+        scrollRef: { current: el },
+        sessionKey: 's',
+        showEarlier: vi.fn(),
+        stopScroll: vi.fn()
+      })
+    )
+
+    act(() => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: 12 }))
+    })
+
+    expect(requestToLatest).toHaveBeenCalledTimes(1)
   })
 })

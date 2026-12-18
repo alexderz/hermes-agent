@@ -5,6 +5,7 @@ import { atom } from 'nanostores'
 import {
   type ComponentProps,
   type CSSProperties,
+  isValidElement,
   type KeyboardEvent,
   type ReactNode,
   useCallback,
@@ -60,18 +61,76 @@ export function PageHeader({
   description,
   eyebrow,
   leading,
+  ref,
   tabs,
   title,
   ...props
 }: PageHeaderProps) {
   const heading = <h1>{title}</h1>
+  const hasBreadcrumb = Boolean(breadcrumb)
+  const attachHeader = useCallback(
+    (node: HTMLElement | null) => {
+      let cleanup: (() => void) | undefined
+
+      if (node && hasBreadcrumb) {
+        const overlayMain = node.parentElement
+        const isOverlayHeading =
+          overlayMain?.getAttribute('data-slot') === 'overlay-main' && overlayMain.firstElementChild === node
+        const stage = node.closest<HTMLElement>('.routines-stage')
+        const isRoutineDetail = node.parentElement?.classList.contains('routines-detail') && stage !== null
+
+        if (isOverlayHeading) {
+          overlayMain.setAttribute('data-has-breadcrumb-header', '')
+        }
+
+        if (isRoutineDetail) {
+          stage.setAttribute('data-has-detail-breadcrumb', '')
+        }
+
+        cleanup = () => {
+          overlayMain?.removeAttribute('data-has-breadcrumb-header')
+          stage?.removeAttribute('data-has-detail-breadcrumb')
+        }
+      }
+
+      let refCleanup: (() => void) | undefined
+
+      if (typeof ref === 'function') {
+        const result = ref(node)
+
+        if (typeof result === 'function') {
+          refCleanup = result
+        }
+      } else if (ref && typeof ref === 'object') {
+        ref.current = node
+      }
+
+      if (!node) {
+        return
+      }
+
+      return () => {
+        cleanup?.()
+
+        if (refCleanup) {
+          refCleanup()
+        } else if (typeof ref === 'function') {
+          ref(null)
+        } else if (ref && typeof ref === 'object' && ref.current === node) {
+          ref.current = null
+        }
+      }
+    },
+    [hasBreadcrumb, ref]
+  )
 
   return (
     <header
       className={cn('portal-page-header', className)}
-      data-breadcrumb={breadcrumb ? '' : undefined}
+      data-breadcrumb={hasBreadcrumb ? '' : undefined}
       data-tabs={tabs ? '' : undefined}
       {...props}
+      ref={attachHeader}
     >
       <div className="portal-page-header-block">
         {breadcrumb}
@@ -137,6 +196,7 @@ export function PageStickyBar({
   ...props
 }: PageStickyBarProps) {
   const { t } = useI18n()
+  const segmentedTabs = isValidElement(tabs) && (tabs.props as { variant?: string }).variant === 'segmented'
   const navOpen = useStore($openSheet) === 'nav'
   const touchDrawer = usePortalTouchDrawer()
   const workspaceHosted = useContext(WorkspacePageHeaderHostContext)
@@ -162,6 +222,7 @@ export function PageStickyBar({
       className={cn('portal-page-sticky-bar', className)}
       data-pinned={showTitle ? '' : undefined}
       data-secondary={secondary !== undefined ? '' : undefined}
+      data-segmented-tabs={segmentedTabs ? '' : undefined}
       data-slot="page-sticky-bar"
       data-title-visible={showTitle ? '' : undefined}
       {...props}
@@ -190,10 +251,7 @@ export function PageStickyBar({
         {children ? <div className="portal-page-sticky-controls">{children}</div> : null}
       </div>
       {secondary !== undefined && (
-        <div
-          className="portal-page-sticky-row portal-page-sticky-row-secondary"
-          data-slot="page-sticky-row-secondary"
-        >
+        <div className="portal-page-sticky-row portal-page-sticky-row-secondary" data-slot="page-sticky-row-secondary">
           {secondary}
         </div>
       )}
@@ -327,7 +385,10 @@ function partitionVisibleTabs(
   }
 
   const budget = Math.max(0, availableWidth - MORE_RESERVE_PX)
-  const selectedIndex = Math.max(0, tabs.findIndex(tab => tab.id === selectedId))
+  const selectedIndex = Math.max(
+    0,
+    tabs.findIndex(tab => tab.id === selectedId)
+  )
   const chosen = new Set<number>([selectedIndex])
   let used = widths[selectedIndex] ?? 0
 
@@ -424,6 +485,22 @@ export function PageTabs({ label, onChange, tabs, value, variant = 'underline' }
   const tabsSignature = tabs.map(tab => `${tab.id}\0${tab.label}\0${tab.meta ?? ''}`).join('\n')
 
   useLayoutEffect(() => {
+    if (variant !== 'segmented') {
+      return
+    }
+
+    const bar = containerRef.current?.closest<HTMLElement>('.portal-page-sticky-bar')
+
+    if (!bar) {
+      return
+    }
+
+    bar.setAttribute('data-segmented-tabs', '')
+
+    return () => bar.removeAttribute('data-segmented-tabs')
+  }, [variant])
+
+  useLayoutEffect(() => {
     measure()
   }, [measure, tabsSignature, value, visible.length])
 
@@ -457,7 +534,9 @@ export function PageTabs({ label, onChange, tabs, value, variant = 'underline' }
     const nextTab = tabs[next]
     onChange(nextTab.id)
     const focusNext = () =>
-      listRef.current?.querySelector<HTMLButtonElement>(`[role="tab"][data-tab-id="${CSS.escape(nextTab.id)}"]`)?.focus()
+      listRef.current
+        ?.querySelector<HTMLButtonElement>(`[role="tab"][data-tab-id="${CSS.escape(nextTab.id)}"]`)
+        ?.focus()
 
     if (visible.some(tab => tab.id === nextTab.id)) {
       focusNext()
@@ -468,10 +547,18 @@ export function PageTabs({ label, onChange, tabs, value, variant = 'underline' }
 
   return (
     <div className="portal-page-tabs" data-tour="page-tabs" data-variant={variant} ref={containerRef}>
-      <div aria-label={label} className="portal-page-tabs-list" onKeyDown={onKeyDown} ref={listRef} role="tablist">
+      <div
+        aria-label={label}
+        className="portal-page-tabs-list"
+        data-indicator={variant === 'underline' && indicator ? '' : undefined}
+        onKeyDown={onKeyDown}
+        ref={listRef}
+        role="tablist"
+      >
         {visible.map(tab => {
           const selected = tab.id === value
-          const countLabel = typeof tab.meta === 'number' || typeof tab.meta === 'string' ? `${tab.label}, ${tab.meta}` : undefined
+          const countLabel =
+            typeof tab.meta === 'number' || typeof tab.meta === 'string' ? `${tab.label}, ${tab.meta}` : undefined
 
           return (
             <button
@@ -504,7 +591,12 @@ export function PageTabs({ label, onChange, tabs, value, variant = 'underline' }
             aria-hidden
             className="portal-page-tabs-indicator"
             data-slot="page-tabs-indicator"
-            style={{ '--tab-indicator-left': `${indicator.left}px`, '--tab-indicator-width': `${indicator.width}px` } as CSSProperties}
+            style={
+              {
+                '--tab-indicator-left': `${indicator.left}px`,
+                '--tab-indicator-width': `${indicator.width}px`
+              } as CSSProperties
+            }
           />
         )}
       </div>
@@ -532,7 +624,9 @@ export function PageTabs({ label, onChange, tabs, value, variant = 'underline' }
                 }}
               >
                 <span>{tab.label}</span>
-                {tab.meta !== undefined && <span className="ms-auto portal-page-tab-count">{tabMetaContent(tab.meta)}</span>}
+                {tab.meta !== undefined && (
+                  <span className="ms-auto portal-page-tab-count">{tabMetaContent(tab.meta)}</span>
+                )}
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>

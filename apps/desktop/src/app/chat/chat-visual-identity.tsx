@@ -166,8 +166,10 @@ export function useSyncZoneChatVisualIdentity(
     }
 
     const entries = Object.entries(identity.cssVars)
+    const tree = zone.closest<HTMLElement>('[data-slot="layout-tree"]')
 
     zone.setAttribute('data-chat-identity', identity.strength)
+    tree?.setAttribute('data-has-chat-identity', '')
 
     for (const [key, value] of entries) {
       zone.style.setProperty(key, value)
@@ -175,6 +177,10 @@ export function useSyncZoneChatVisualIdentity(
 
     return () => {
       zone.removeAttribute('data-chat-identity')
+
+      if (tree && !tree.querySelector('[data-chat-identity]')) {
+        tree.removeAttribute('data-has-chat-identity')
+      }
 
       for (const [key] of entries) {
         zone.style.removeProperty(key)

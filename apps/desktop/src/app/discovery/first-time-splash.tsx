@@ -83,11 +83,26 @@ function Places({ nextRef, onNext, subtitleId, titleId }: PlacesProps) {
   const [pointerOver, setPointerOver] = useState(false)
   const [focusWithin, setFocusWithin] = useState(false)
   const activeRowRef = useRef<HTMLButtonElement | null>(null)
-
-  // The active row's button, for the spotlight's anchor.
+  const placesRef = useRef<HTMLUListElement | null>(null)
   const bindActiveRow = useCallback((node: HTMLButtonElement | null) => {
     activeRowRef.current = node
   }, [])
+
+  useEffect(() => {
+    const welcome = placesRef.current?.closest<HTMLElement>('.discovery-welcome')
+
+    if (!welcome) {
+      return
+    }
+
+    if (pointerOver || focusWithin) {
+      welcome.setAttribute('data-places-active', '')
+    } else {
+      welcome.removeAttribute('data-places-active')
+    }
+
+    return () => welcome.removeAttribute('data-places-active')
+  }, [focusWithin, pointerOver])
 
   return (
     <>
@@ -124,6 +139,7 @@ function Places({ nextRef, onNext, subtitleId, titleId }: PlacesProps) {
             clearFirstTimeSplashPlace()
           }
         }}
+        ref={placesRef}
       >
         {FIRST_TIME_PLACES.map(row => {
           const active = row === place

@@ -3,6 +3,7 @@ import { atom, computed } from 'nanostores'
 import { type ComponentProps, type KeyboardEvent, type ReactNode, useEffect } from 'react'
 
 import { RowButton } from '@/components/ui/row-button'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { cn } from '@/lib/utils'
 import { $sidebarOpen, toggleSidebarOpen } from '@/store/layout'
 
@@ -54,7 +55,7 @@ export const $pageHasSidebar = computed($pagePanels, count => count > 0)
  *  panel folds from its rail destination, never from a button of its own. */
 export function PageSidebarHead({ action, caption, title }: { action?: ReactNode; caption?: string; title: string }) {
   return (
-    <div className="page-sidebar-head">
+    <div className="page-sidebar-head" data-has-titles={caption ? '' : undefined}>
       {caption ? (
         <div className="page-sidebar-titles">
           <h2 className="page-nav-title">{title}</h2>
@@ -101,13 +102,18 @@ interface PageSidebarPanelProps {
  *  stage's leading edge. It folds away with the chat sidebar; the stage keeps the selected item. */
 export function PageSidebarPanel({ action, caption, children, headAction, title }: PageSidebarPanelProps) {
   const open = usePageSidebarOpen()
+  const markPanel = useAncestorFlags(
+    { active: true, flag: 'data-has-page-sidebar', selector: '.page-stage' },
+    { active: true, flag: 'data-has-page-sidebar', selector: '.library-page' },
+    { active: true, flag: 'data-has-page-sidebar', selector: '.ds-page' }
+  )
 
   if (!open) {
     return null
   }
 
   return (
-    <aside aria-label={title} className="page-sidebar-panel" data-page-panel="">
+    <aside aria-label={title} className="page-sidebar-panel" data-page-panel="" ref={markPanel}>
       <PageSidebarHead action={headAction} caption={caption} title={title} />
       {action}
       <div className="page-sidebar-scroll">{children}</div>

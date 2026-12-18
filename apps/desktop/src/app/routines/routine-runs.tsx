@@ -206,7 +206,7 @@ function RunRow({ job, onOpenSession, run }: RunRowProps) {
 
   return (
     <>
-      <tr className="routines-runs-row">
+      <tr className="routines-runs-row" data-has-reason={showError && reason ? '' : undefined}>
         <td>{when}</td>
         <td className="routines-runs-muted">{seconds === null ? '—' : formatDuration(seconds, locale)}</td>
         <td>

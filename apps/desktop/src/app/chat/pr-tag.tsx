@@ -59,6 +59,8 @@ export function PrTag({
           openPullRequest(pr)
         }}
         onPointerDown={event => event.stopPropagation()}
+        onPointerEnter={event => event.currentTarget.closest('.row-hover')?.setAttribute('data-pr-link-hover', '')}
+        onPointerLeave={event => event.currentTarget.closest('.row-hover')?.removeAttribute('data-pr-link-hover')}
         type="button"
       >
         {showIcon && <Codicon name={style.icon} size="0.75rem" />}

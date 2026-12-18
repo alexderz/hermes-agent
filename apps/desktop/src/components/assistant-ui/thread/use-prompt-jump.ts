@@ -61,6 +61,10 @@ export interface PromptJumpHumanRef {
   rowId?: number
 }
 
+const EMPTY_JUMP_MESSAGES: readonly JumpMessage[] = []
+const selectJumpMessages = (state: { thread: { messages: unknown } }) => state.thread.messages
+const selectNoJumpMessages = () => EMPTY_JUMP_MESSAGES
+
 export type PromptJumpLandingResolution =
   | { status: 'ready'; messageId: string }
   | { status: 'waiting' }
@@ -268,12 +272,22 @@ export function usePromptJump({
   sessionKey,
   topPillMode
 }: UsePromptJumpArgs) {
-  const messages = useAuiState(state => state.thread.messages) as unknown as JumpMessage[]
+  const messages = useAuiState(topPillMode ? selectJumpMessages : selectNoJumpMessages) as unknown as JumpMessage[]
   const { expandWindow, olderAvailable } = useTranscriptWindow()
   const view = useSessionView()
   const messagesRef = useRef(messages)
   const expandWindowRef = useRef(expandWindow)
-  const propsRef = useRef({ armLanding, clearLanding, hud, olderAvailable, paneVisible, requestLanding, revealHidden, sessionId, topPillMode })
+  const propsRef = useRef({
+    armLanding,
+    clearLanding,
+    hud,
+    olderAvailable,
+    paneVisible,
+    requestLanding,
+    revealHidden,
+    sessionId,
+    topPillMode
+  })
   const onHoldChangeRef = useRef(onHoldChange)
   const storedIdRef = useRef<string | null>(null)
   const phaseRef = useRef<'idle' | 'loading'>('idle')
@@ -295,12 +309,14 @@ export function usePromptJump({
   expandWindowRef.current = expandWindow
   storedIdRef.current = storedId
 
-  if (humansRef) {
-    humansRef.current = promptJumpHumans(messages)
-  }
+  if (topPillMode) {
+    if (humansRef) {
+      humansRef.current = promptJumpHumans(messages)
+    }
 
-  if (messageFingerprintRef) {
-    messageFingerprintRef.current = messageFingerprint(messages)
+    if (messageFingerprintRef) {
+      messageFingerprintRef.current = messageFingerprint(messages)
+    }
   }
 
   onHoldChangeRef.current = onHoldChange
@@ -366,7 +382,13 @@ export function usePromptJump({
     const publisher = propsRef.current
     const viewport = scrollRef.current
 
-    if (!viewport || !publisher.paneVisible || !publisher.topPillMode || publisher.hud || viewport.closest('[data-hud-shell]')) {
+    if (
+      !viewport ||
+      !publisher.paneVisible ||
+      !publisher.topPillMode ||
+      publisher.hud ||
+      viewport.closest('[data-hud-shell]')
+    ) {
       phaseRef.current = publisher.topPillMode ? phaseRef.current : 'idle'
       publish(null)
 
@@ -414,10 +436,7 @@ export function usePromptJump({
 
     // The first prompt's real band includes Show earlier. A land under that
     // button sits below the short line and must not look like "still below".
-    if (
-      showEarlier &&
-      (atOrAbove.length === 0 || (atOrAbove.length === 1 && atOrAbove[0].id === firstMounted.id))
-    ) {
+    if (showEarlier && (atOrAbove.length === 0 || (atOrAbove.length === 1 && atOrAbove[0].id === firstMounted.id))) {
       const longLanding = measurePromptJumpLanding(shell, viewport, true)
       const longLine = viewportTop + longLanding.landingOffset
       const firstOuter = readPromptOuterTop(viewport, firstMounted.id) ?? 0
@@ -536,7 +555,9 @@ export function usePromptJump({
     const first = viewport.querySelector('[data-message-id]')
 
     const includeEarlier =
-      showEarlierMounted(viewport) && first instanceof HTMLElement && first.getAttribute('data-message-id') === messageId
+      showEarlierMounted(viewport) &&
+      first instanceof HTMLElement &&
+      first.getAttribute('data-message-id') === messageId
 
     const landing = measurePromptJumpLanding(shell, viewport, includeEarlier)
 
@@ -613,7 +634,9 @@ export function usePromptJump({
     const first = viewport.querySelector('[data-message-id]')
 
     const includeEarlier =
-      showEarlierMounted(viewport) && first instanceof HTMLElement && first.getAttribute('data-message-id') === messageId
+      showEarlierMounted(viewport) &&
+      first instanceof HTMLElement &&
+      first.getAttribute('data-message-id') === messageId
 
     const landing = measurePromptJumpLanding(shell, viewport, includeEarlier)
 
@@ -680,7 +703,14 @@ export function usePromptJump({
     const viewport = scrollRef.current
     const entry = entryRef.current
 
-    if (!viewport || !entry?.visible || !publisher.paneVisible || !publisher.topPillMode || publisher.hud || heldRef.current) {
+    if (
+      !viewport ||
+      !entry?.visible ||
+      !publisher.paneVisible ||
+      !publisher.topPillMode ||
+      publisher.hud ||
+      heldRef.current
+    ) {
       return
     }
 
@@ -712,7 +742,9 @@ export function usePromptJump({
       const first = viewport.querySelector('[data-message-id]')
 
       const includeEarlier =
-        showEarlierMounted(viewport) && first instanceof HTMLElement && first.getAttribute('data-message-id') === targetId
+        showEarlierMounted(viewport) &&
+        first instanceof HTMLElement &&
+        first.getAttribute('data-message-id') === targetId
 
       const landing = measurePromptJumpLanding(shell, viewport, includeEarlier)
       const viewportTop = viewport.getBoundingClientRect().top
@@ -720,7 +752,10 @@ export function usePromptJump({
 
       if (!topClamped) {
         const max = Math.max(0, viewport.scrollHeight - viewport.clientHeight)
-        const destination = Math.min(max, Math.max(0, viewport.scrollTop + (outer - viewportTop - landing.landingOffset)))
+        const destination = Math.min(
+          max,
+          Math.max(0, viewport.scrollTop + (outer - viewportTop - landing.landingOffset))
+        )
         animateTo(viewport, destination)
 
         return
@@ -833,9 +868,15 @@ export function usePromptJump({
 
   // Prompt ids, not assistant text: a streaming flush keeps this key stable, so the
   // layout read does not run on every token. A history commit changes ids and still settles.
-  const promptStructureKey = `${hud ? 1 : 0}|${olderAvailable ? 1 : 0}|${paneVisible ? 1 : 0}|${sessionId ?? ''}|${topPillMode ? 1 : 0}|${messageFingerprint(messages)}`
+  const promptStructureKey = topPillMode
+    ? `${hud ? 1 : 0}|${olderAvailable ? 1 : 0}|${paneVisible ? 1 : 0}|${sessionId ?? ''}|1|${messageFingerprint(messages)}`
+    : 'disabled'
 
   useLayoutEffect(() => {
+    if (!topPillMode) {
+      return
+    }
+
     if (phaseRef.current === 'loading') {
       const intent = armedIntentRef.current
 
@@ -866,12 +907,18 @@ export function usePromptJump({
   }, [promptStructureKey])
 
   useEffect(() => {
-    settleIfLanded()
+    if (topPillMode) {
+      settleIfLanded()
+    }
   })
 
   // measureFrameRef is a coalesced animation-frame id, not an atom mirror.
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- DOM scroll listener, not an atom mirror
   useEffect(() => {
+    if (!topPillMode) {
+      return
+    }
+
     const viewport = scrollRef.current
 
     if (!viewport) {
@@ -930,20 +977,28 @@ export function usePromptJump({
       viewport.removeEventListener('touchstart', onUserGesture)
       viewport.removeEventListener('touchmove', onUserGesture)
     }
-  }, [scrollRef])
+  }, [scrollRef, topPillMode])
 
   const activateRef = useRef(activate)
   activateRef.current = activate
 
-  useEffect(() => onPromptJumpRequest(() => activateRef.current(), sessionId), [sessionId])
+  useEffect(() => {
+    if (!topPillMode) {
+      return
+    }
 
-  useEffect(
-    () =>
-      onThreadPageScrollRequest(() => {
-        abortRef.current(true)
-      }, sessionKey),
-    [sessionKey]
-  )
+    return onPromptJumpRequest(() => activateRef.current(), sessionId)
+  }, [sessionId, topPillMode])
+
+  useEffect(() => {
+    if (!topPillMode) {
+      return
+    }
+
+    return onThreadPageScrollRequest(() => {
+      abortRef.current(true)
+    }, sessionKey)
+  }, [sessionKey, topPillMode])
 
   useEffect(() => {
     if (!topPillMode || !paneVisible || hud) {
@@ -954,6 +1009,15 @@ export function usePromptJump({
   // DOM hold flags, not an atom mirror. The observer writes heldRef when the attribute changes.
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- attribute observer, not an atom mirror
   useEffect(() => {
+    if (!topPillMode) {
+      if (heldRef.current) {
+        heldRef.current = false
+        onHoldChangeRef.current?.(false)
+      }
+
+      return
+    }
+
     const viewport = scrollRef.current
 
     if (!viewport) {
@@ -962,9 +1026,7 @@ export function usePromptJump({
 
     const sync = () => {
       const held =
-        viewport.hasAttribute('data-keyboard-pin') ||
-        viewport.hasAttribute('data-editing') ||
-        selectionInside(viewport)
+        viewport.hasAttribute('data-keyboard-pin') || viewport.hasAttribute('data-editing') || selectionInside(viewport)
 
       if (heldRef.current === held) {
         return
@@ -987,7 +1049,7 @@ export function usePromptJump({
       observer.disconnect()
       document.removeEventListener('selectionchange', sync)
     }
-  }, [scrollRef])
+  }, [scrollRef, topPillMode])
 
   useEffect(
     () => () => {

@@ -15,7 +15,7 @@
 
 @media (min-width: 1024px) {
   /* Wide (breakpoints.ts): below it the panel is the band menu's sheet, not a column. */
-  .library-page:has(> .page-sidebar-panel) {
+  .library-page[data-has-page-sidebar] {
     padding-inline-start: var(--portal-panel-width);
   }
 }

@@ -33,7 +33,7 @@ export function LandingGreeting({ target }: LandingProps) {
 
   if (checkIn && moment !== 'first') {
     return (
-      <div className="discovery-landing-greeting">
+      <div className="discovery-landing-greeting" data-check-in="">
         <CheckIn target={target} />
       </div>
     )

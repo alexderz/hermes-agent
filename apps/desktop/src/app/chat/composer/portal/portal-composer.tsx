@@ -170,6 +170,11 @@ export function PortalComposer(props: PortalComposerProps) {
   const grown = usePortalComposerExpanded(editorRef, attachments.length)
   const agent = useAgentName(effectiveProfile, effectiveConnectionId)
   const [touched, setTouched] = useState(false)
+  const [attachOpen, setAttachOpen] = useState(false)
+  const [modelMenuOpen, setModelMenuOpen] = useState(false)
+  const [reasoningMenuOpen, setReasoningMenuOpen] = useState(false)
+  const [voiceMenuOpen, setVoiceMenuOpen] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const dictating = dictation.status !== 'idle'
   const { announce, region } = props
 
@@ -200,7 +205,13 @@ export function PortalComposer(props: PortalComposerProps) {
   })
 
   const queued = queuedPrompts[0]
-  const view = composerView({ attachments: attachments.length, composing, dictating, hasTypedChar, queued: Boolean(queued) })
+  const view = composerView({
+    attachments: attachments.length,
+    composing,
+    dictating,
+    hasTypedChar,
+    queued: Boolean(queued)
+  })
   const placeholder = useCyclingPlaceholder({
     agent,
     scopeKey,
@@ -232,12 +243,16 @@ export function PortalComposer(props: PortalComposerProps) {
     )
   }
 
+  const anyMenuOpen = attachOpen || modelMenuOpen || reasoningMenuOpen || voiceMenuOpen || moreMenuOpen
+  const modelMenuOpenForRow = modelMenuOpen || reasoningMenuOpen
+
   return (
     <div
       className="portal-composer-body"
       data-dictating={dictating ? '' : undefined}
       data-empty={empty ? '' : undefined}
       data-expanded={grown || dictating ? '' : undefined}
+      data-menu-open={anyMenuOpen ? '' : undefined}
       data-slot="portal-composer-body"
     >
       {view.showQueued && !queuedOverlapsDrawer && (
@@ -246,22 +261,21 @@ export function PortalComposer(props: PortalComposerProps) {
           <span className="truncate">{queued.displayText || queued.text}</span>
         </div>
       )}
-      {view.showAttachments && (
-        <AttachmentList attachments={attachments} onRemove={onRemoveAttachment} portal />
-      )}
+      {view.showAttachments && <AttachmentList attachments={attachments} onRemove={onRemoveAttachment} portal />}
       <div className="portal-composer-add flex items-center" data-slot="composer-leading-actions">
-          <PortalAttachMenu
-            advanced={advanced}
-            disabled={disabled}
-            onInsertText={onInsertText}
-            onOpenUrlDialog={onOpenUrlDialog}
-            onPickFiles={onPickFiles}
-            onPickFilesOrPhotos={onPickFilesOrPhotos}
-            onPickFolders={onPickFolders}
-            onPickImages={onPickImages}
-          />
-          <ContribSlot area={COMPOSER_AREAS.leading} />
-        </div>
+        <PortalAttachMenu
+          advanced={advanced}
+          disabled={disabled}
+          onInsertText={onInsertText}
+          onOpenChange={setAttachOpen}
+          onOpenUrlDialog={onOpenUrlDialog}
+          onPickFiles={onPickFiles}
+          onPickFilesOrPhotos={onPickFilesOrPhotos}
+          onPickFolders={onPickFolders}
+          onPickImages={onPickImages}
+        />
+        <ContribSlot area={COMPOSER_AREAS.leading} />
+      </div>
       <div
         className={cn('portal-composer-field')}
         onInputCapture={() => setTouched(true)}
@@ -274,62 +288,73 @@ export function PortalComposer(props: PortalComposerProps) {
       {/* Dictation on: the words stream in under the draft as they are spoken, and stay until the
           transcript takes their place in it (dictation off). Every control stays where it was. */}
       <DictationFeedback dictation={dictation} />
-        <div className="portal-composer-tools" data-slot="composer-tools">
-          {!hideModelPill && (
-            <div className="portal-composer-model" data-slot="portal-composer-model-slot">
-              <ModelPill disabled={disabled} model={model} />
-              <ReasoningPill disabled={disabled} model={model} />
-            </div>
-          )}
-          {/* Mic · `…` · primary move as one unit: when the lane wraps, the model pill keeps a line
+      <div className="portal-composer-tools" data-slot="composer-tools">
+        {!hideModelPill && (
+          <div
+            className="portal-composer-model"
+            data-menu-open={modelMenuOpenForRow ? '' : undefined}
+            data-slot="portal-composer-model-slot"
+          >
+            <ModelPill disabled={disabled} model={model} onOpenChange={setModelMenuOpen} />
+            <ReasoningPill disabled={disabled} model={model} onOpenChange={setReasoningMenuOpen} />
+          </div>
+        )}
+        {/* Mic · `…` · primary move as one unit: when the lane wraps, the model pill keeps a line
               of its own instead of stranding Send under it. */}
-          <div className="portal-composer-actions">
-            <div className="portal-composer-voice" data-slot="portal-composer-voice">
-              <PortalMicButton
-                disabled={disabled}
-                levelStore={dictation.activity.levelStore}
-                onDictate={() => {
-                  setTouched(true)
-                  onDictate()
-                }}
-                status={dictation.status}
-              />
-              <PortalVoiceOptionsMenu
-                autoSpeak={autoSpeak}
-                disabled={disabled}
-                onToggleAutoSpeak={onToggleAutoSpeak}
-                profile={profile}
-              />
-            </div>
-            <div className="portal-composer-more-slot">
-              <PortalMoreMenu
-                autoSpeak={autoSpeak}
-                disabled={disabled}
-                model={model}
-                onToggleAutoSpeak={onToggleAutoSpeak}
-                profile={profile}
-              />
-            </div>
-            <div className="portal-composer-trail flex items-center" data-slot="composer-trailing-actions">
-              <ContribSlot area={COMPOSER_AREAS.actions} />
-              <PortalPrimaryActions
-                busy={busy}
-                canSteer={canSteer}
-                canSubmit={canSubmit}
-                cardWaiting={cardWaiting}
-                disabled={disabled}
-                hasComposerPayload={hasComposerPayload}
-                onQueue={onQueue}
-                onStartConversation={() => {
-                  setTouched(true)
-                  onStartConversation()
-                }}
-                onSteer={onSteer}
-                onStop={onStop}
-              />
-            </div>
+        <div className="portal-composer-actions">
+          <div
+            className="portal-composer-voice"
+            data-menu-open={voiceMenuOpen ? '' : undefined}
+            data-slot="portal-composer-voice"
+            data-voice-toggle=""
+          >
+            <PortalMicButton
+              disabled={disabled}
+              levelStore={dictation.activity.levelStore}
+              onDictate={() => {
+                setTouched(true)
+                onDictate()
+              }}
+              status={dictation.status}
+            />
+            <PortalVoiceOptionsMenu
+              autoSpeak={autoSpeak}
+              disabled={disabled}
+              onOpenChange={setVoiceMenuOpen}
+              onToggleAutoSpeak={onToggleAutoSpeak}
+              profile={profile}
+            />
+          </div>
+          <div className="portal-composer-more-slot">
+            <PortalMoreMenu
+              autoSpeak={autoSpeak}
+              disabled={disabled}
+              model={model}
+              onOpenChange={setMoreMenuOpen}
+              onToggleAutoSpeak={onToggleAutoSpeak}
+              profile={profile}
+            />
+          </div>
+          <div className="portal-composer-trail flex items-center" data-slot="composer-trailing-actions">
+            <ContribSlot area={COMPOSER_AREAS.actions} />
+            <PortalPrimaryActions
+              busy={busy}
+              canSteer={canSteer}
+              canSubmit={canSubmit}
+              cardWaiting={cardWaiting}
+              disabled={disabled}
+              hasComposerPayload={hasComposerPayload}
+              onQueue={onQueue}
+              onStartConversation={() => {
+                setTouched(true)
+                onStartConversation()
+              }}
+              onSteer={onSteer}
+              onStop={onStop}
+            />
           </div>
         </div>
+      </div>
       <ContribSlot area={COMPOSER_AREAS.bottom} />
       {region}
     </div>

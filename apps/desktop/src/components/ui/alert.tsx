@@ -23,15 +23,39 @@ const alertVariants = cva(
   }
 )
 
-function Alert({ className, variant, ...props }: React.ComponentProps<'div'> & VariantProps<typeof alertVariants>) {
+function Alert({
+  children,
+  className,
+  variant,
+  ...props
+}: React.ComponentProps<'div'> & VariantProps<typeof alertVariants>) {
+  const ref = React.useRef<HTMLDivElement>(null)
+
+  React.useLayoutEffect(() => {
+    const node = ref.current
+
+    if (!node) {
+      return
+    }
+
+    if (node.querySelector(':scope > svg')) {
+      node.setAttribute('data-has-icon', '')
+    } else {
+      node.removeAttribute('data-has-icon')
+    }
+  }, [children])
+
   return (
     <div
       className={cn(alertVariants({ variant }), className)}
       data-slot="alert"
       data-variant={variant ?? 'default'}
+      ref={ref}
       role="alert"
       {...props}
-    />
+    >
+      {children}
+    </div>
   )
 }
 

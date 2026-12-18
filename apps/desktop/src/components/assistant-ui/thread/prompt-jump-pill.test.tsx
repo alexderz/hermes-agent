@@ -28,9 +28,7 @@ function renderPill(patch: Partial<PromptJumpEntry> = {}, props: Partial<Paramet
   $promptJumpBySession.set({ 'session-1': entry(patch) })
 
   return render(
-    <div
-      style={{ ['--sticky-human-top' as string]: '0.23rem' }}
-    >
+    <div style={{ ['--sticky-human-top' as string]: '0.23rem' }}>
       <PromptJumpPill hud={false} paneVisible sessionId="session-1" topPillMode {...props} />
     </div>
   )
@@ -70,9 +68,7 @@ describe('PromptJumpPill', () => {
     expect(button?.hasAttribute('disabled')).toBe(false)
 
     $hideThreadTimeline.set(true)
-    view.rerender(
-      <PromptJumpPill hud={false} paneVisible sessionId="session-1" topPillMode />
-    )
+    view.rerender(<PromptJumpPill hud={false} paneVisible sessionId="session-1" topPillMode />)
     expect(view.container.querySelector('[data-edge="top"]')?.getAttribute('data-rail')).toBe('off')
   })
 
@@ -162,20 +158,25 @@ describe('PromptJumpPill', () => {
     expect(wide).toContain('max-width: 28rem')
 
     const motion = css.slice(css.indexOf('@media (prefers-reduced-motion: no-preference)'))
-    const motionBlock = motion.slice(0, motion.indexOf('@media', 10) === -1 ? motion.length : motion.indexOf('@media', 10))
+    const motionBlock = motion.slice(
+      0,
+      motion.indexOf('@media', 10) === -1 ? motion.length : motion.indexOf('@media', 10)
+    )
     expect(motion).toContain('@keyframes thread-jump-in-top')
     expect(motion).toContain('@keyframes thread-jump-out-top')
-    expect(css.indexOf('@keyframes thread-jump-in-top')).toBeGreaterThan(css.indexOf('prefers-reduced-motion: no-preference'))
+    expect(css.indexOf('@keyframes thread-jump-in-top')).toBeGreaterThan(
+      css.indexOf('prefers-reduced-motion: no-preference')
+    )
     expect(motionBlock).toContain('translateX(-50%) translateY(-0.3rem)')
     expect(motionBlock).toContain('translateX(-50%) translateY(0)')
     expect(css).not.toContain('thread-jump-button-top')
   })
 
   it('clears a floating portal chip and hugs the top when that overlay is gone', () => {
-    expect(css).toContain("[data-chat-surface]:has([data-prompt-jump])")
-    expect(css).toContain("--sticky-human-top: 0.5rem")
+    expect(css).toContain('[data-chat-surface][data-prompt-jump-active]')
+    expect(css).toContain('--sticky-human-top: 0.5rem')
     expect(css).toContain(":not([data-virtual-keyboard='open'])")
-    expect(css).toContain(".chat-agent-chip-anchor[data-placement='floating']")
+    expect(css).toContain('[data-chat-surface][data-prompt-jump-active][data-floating-agent-chip]')
     expect(css).toContain('calc(var(--portal-space-compact) + 2rem + 0.375rem)')
   })
 

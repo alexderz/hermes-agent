@@ -12,6 +12,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Tip, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useI18n } from '@/i18n'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { PanelLeftIcon } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 
@@ -110,7 +111,7 @@ function SidebarProvider({
     <SidebarContext.Provider value={contextValue}>
       <TooltipProvider delayDuration={0}>
         <div
-          className={cn('group/sidebar-wrapper flex min-h-svh w-full has-data-[variant=inset]:bg-sidebar', className)}
+          className={cn('group/sidebar-wrapper flex min-h-svh w-full data-[has-inset]:bg-sidebar', className)}
           data-slot="sidebar-wrapper"
           style={
             {
@@ -142,6 +143,11 @@ function Sidebar({
 }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
   const { t } = useI18n()
+  const markInset = useAncestorFlags({
+    active: variant === 'inset',
+    flag: 'data-has-inset',
+    selector: "[data-slot='sidebar-wrapper']"
+  })
 
   if (collapsible === 'none') {
     return (
@@ -188,6 +194,7 @@ function Sidebar({
       data-slot="sidebar"
       data-state={state}
       data-variant={variant}
+      ref={markInset}
     >
       {/* This is what handles the sidebar gap on desktop */}
       <div
@@ -516,6 +523,11 @@ function SidebarMenuAction({
   showOnHover?: boolean
 }) {
   const Comp = asChild ? Slot.Root : 'button'
+  const markMenuItem = useAncestorFlags({
+    active: true,
+    flag: 'data-has-menu-action',
+    selector: "[data-sidebar='menu-item']"
+  })
 
   return (
     <Comp
@@ -534,6 +546,7 @@ function SidebarMenuAction({
       data-sidebar="menu-action"
       data-slot="sidebar-menu-action"
       {...props}
+      ref={markMenuItem}
     />
   )
 }

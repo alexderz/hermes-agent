@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useState } from 'react'
 
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { Loader2 } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 
@@ -75,10 +76,16 @@ export function Favicon({
     }
   }, [url])
 
+  const markLogoImage = useAncestorFlags({
+    active: true,
+    flag: 'data-has-img',
+    selector: '.conn-logo-mark'
+  })
+
   return (
     <span className={cn('inline-grid size-full place-items-center', className)} title={title}>
       {icon ? (
-        <img alt="" aria-hidden className="size-full object-contain" src={icon} />
+        <img alt="" aria-hidden className="size-full object-contain" ref={markLogoImage} src={icon} />
       ) : pending ? (
         <Loader2 aria-hidden className="h-1/2 w-1/2 animate-spin opacity-60" />
       ) : (

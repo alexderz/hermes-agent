@@ -1,3 +1,7 @@
+import { useLayoutEffect, useRef, useState } from 'react'
+
+import { useAncestorFlags } from '@/lib/ancestor-flags'
+
 import type { DesignSystemCopy } from './design-system-copy'
 import { GALLERY, GALLERY_GROUPS, type GalleryEntry, type GalleryGroup, NOT_SHOWN } from './registry'
 import type { GalleryExample } from './registry/types'
@@ -7,12 +11,32 @@ export const componentGroupId = (group: GalleryGroup) => `ds-components-${group}
 export const NOT_SHOWN_ID = 'ds-components-not-shown'
 
 /** Mounts an example as a component of its own, so its hooks are its own. */
+const FULL_SURFACE_EXAMPLE =
+  '.portal-page-header, .global-settings-section, [data-slot="alert"], .ds-masonry, [data-slot="reel"]'
+
 function Example({ example }: { example: GalleryExample }) {
   const Specimen = example.render
+  const stageRef = useRef<HTMLDivElement>(null)
+  const [fullSurface, setFullSurface] = useState(false)
+  const markFullExample = useAncestorFlags({
+    active: fullSurface,
+    flag: 'data-has-full-example',
+    selector: '.ds-examples'
+  })
+
+  useLayoutEffect(() => {
+    const stage = stageRef.current
+
+    if (!stage) {
+      return
+    }
+
+    setFullSurface(Array.from(stage.children).some(child => child.matches(FULL_SURFACE_EXAMPLE)))
+  }, [])
 
   return (
-    <figure className="ds-example">
-      <div className="ds-example-stage">
+    <figure className="ds-example" ref={markFullExample}>
+      <div className="ds-example-stage" ref={stageRef}>
         <Specimen />
       </div>
       <figcaption>{example.label}</figcaption>

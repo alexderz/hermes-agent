@@ -10,6 +10,7 @@ import {
   type MouseEvent,
   type PointerEvent,
   useCallback,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState
@@ -34,6 +35,7 @@ import {
 } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { sessionTitle } from '@/lib/chat-runtime'
 import {
   type ChatVisualIdentityMode,
@@ -207,6 +209,12 @@ function SessionFoldBar({
   // An expanded list whose older chats are still behind the fold pages and steps together:
   // Load more must not wait for Show more to reveal every loaded chat first (HADESK-837).
   const paged = fold.isExpanded && fold.hiddenCount > 0 && cap.loadMore
+  const showsLoadMore = Boolean(cap.loadMore) && (fold.hiddenCount === 0 || fold.isExpanded)
+  const markFold = useAncestorFlags({
+    active: showsLoadMore,
+    flag: 'data-has-load-more',
+    selector: '.portal-agent-sessions'
+  })
 
   return (
     <div
@@ -214,6 +222,7 @@ function SessionFoldBar({
       data-expanded={fold.isExpanded ? 'true' : undefined}
       data-paged={paged ? 'true' : undefined}
       data-slot="portal-session-more-row"
+      ref={markFold}
     >
       {fold.hiddenCount > 0 ? (
         <RowButton
@@ -569,14 +578,34 @@ interface SessionRowTrailingMetaProps {
 
 function SessionSourceBadge({ source }: { source: string }) {
   const platformLabel = sessionSourceLabel(source) ?? source
+  const glyphRef = useRef<HTMLSpanElement | null>(null)
   const wasOpenRef = useRef(false)
+  const [hovered, setHovered] = useState(false)
+  const [tipOpen, setTipOpen] = useState(false)
   const handleOpenChange = useCallback((open: boolean) => {
     if (open && !wasOpenRef.current) {
       recordMessagingSourceTooltipShown()
     }
 
     wasOpenRef.current = open
+    setTipOpen(open)
   }, [])
+
+  useLayoutEffect(() => {
+    const item = glyphRef.current?.closest<HTMLElement>('.portal-session-item')
+
+    if (!item) {
+      return
+    }
+
+    if (hovered || tipOpen) {
+      item.setAttribute('data-source-badge-active', '')
+    } else {
+      item.removeAttribute('data-source-badge-active')
+    }
+
+    return () => item.removeAttribute('data-source-badge-active')
+  }, [hovered, tipOpen])
 
   return (
     <Tip label={platformLabel} onOpenChange={handleOpenChange} placement="row" side="top">
@@ -585,8 +614,11 @@ function SessionSourceBadge({ source }: { source: string }) {
         className="portal-session-source-badge"
         data-messaging-source={source}
         data-slot="session-source-badge"
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
         platformId={source}
         platformName={platformLabel}
+        ref={glyphRef}
         role="img"
         tabIndex={0}
       />
@@ -678,6 +710,10 @@ const MOVE_STEP: Record<string, -1 | 1> = { ArrowUp: -1, ArrowDown: 1 }
 /** Deeper branches stop indenting here so their titles stay readable (portal-sidebar.css). */
 const MAX_BRANCH_INDENT_DEPTH = 4
 
+const ROW_MARK_STATES = new Set(['unread', 'working', 'stalled', 'delegating', 'background', 'needs-input'])
+
+const presenceAttr = (value: boolean): '' | undefined => (value ? '' : undefined)
+
 const branchDepthAttr = (depth?: number) => (depth ? Math.min(depth, MAX_BRANCH_INDENT_DEPTH) : undefined)
 
 /** Room a chat's … menu needs beside its button: English's ~224px menu, longer locales' labels,
@@ -706,16 +742,19 @@ function besidePlacement(trigger: HTMLElement): [room: number, placement: RowMen
  *  mounts. */
 function useRowMenuPlacement() {
   const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const [open, setOpen] = useState(false)
   const [placement, setPlacement] = useState<RowMenuPlacement>(ROW_MENU_BESIDE_LTR)
 
   const onOpenChange = (next: boolean) => {
+    setOpen(next)
+
     if (next && triggerRef.current) {
       const [room, beside] = besidePlacement(triggerRef.current)
       setPlacement(room >= ROW_MENU_ROOM_PX ? beside : ROW_MENU_BELOW)
     }
   }
 
-  return { onOpenChange, placement, triggerRef }
+  return { onOpenChange, open, placement, triggerRef }
 }
 
 /** A row of a list the user can arrange: dragged by the row itself, or moved with Alt+Up/Down. */
@@ -878,6 +917,8 @@ function StoredSessionRow({
       aria-current={selected ? 'page' : undefined}
       className="portal-session-row"
       data-archived={archived.attr}
+      data-has-live-mark={presenceAttr(ROW_MARK_STATES.has(dotState))}
+      data-session-main=""
       data-session-row-identity={rowIdentityStrength}
       data-working={liveTurn ? 'true' : undefined}
       onClick={event =>
@@ -1025,6 +1066,7 @@ function StoredSessionRow({
       data-branch-depth={branchDepthAttr(branchDepth)}
       data-branch-row={branchParent ? 'true' : undefined}
       data-dragging={sortable?.dragging || undefined}
+      data-menu-open={presenceAttr(menu.open)}
       data-search-context-parent={searchContextParent ? 'true' : undefined}
       data-session-key={sessionRowKey(row)}
       ref={sortable?.ref}
@@ -1096,7 +1138,12 @@ function ProvisionalSessionRow({
 
   return (
     <ActionsContextMenu ariaLabel={t.sidebar.row.sessionActions} items={items}>
-      <div className="portal-session-item" data-actions="" data-session-key={sessionRowKey(row)}>
+      <div
+        className="portal-session-item"
+        data-actions=""
+        data-menu-open={presenceAttr(menu.open)}
+        data-session-key={sessionRowKey(row)}
+      >
         <div
           aria-current={selected ? 'page' : undefined}
           className="portal-session-row"
@@ -1516,10 +1563,16 @@ export function SimplifiedSessionList({
     )
   })
 
+  const markList = useAncestorFlags(
+    { active: shown.length > 0, flag: 'data-has-sessions', selector: '.portal-agent-sessions' },
+    { active: shown.length > 0, flag: 'data-group-has-sessions', selector: '[data-slot="agent-group"]' }
+  )
+
   return (
     <div
       className="portal-session-list"
       data-session-list-identity={identityStrength !== 'off' ? identityStrength : undefined}
+      ref={markList}
     >
       {lists}
       {fold.foldable && cap && (

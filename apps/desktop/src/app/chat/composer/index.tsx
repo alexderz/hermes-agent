@@ -2,12 +2,14 @@ import { ComposerPrimitive } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
 import {
   type ClipboardEvent,
+  type FocusEvent,
   type FormEvent,
   type KeyboardEvent,
   useCallback,
   useEffect,
   useMemo,
-  useRef
+  useRef,
+  useState
 } from 'react'
 
 import { clipboardMediaDrops } from '@/app/chat/hooks/use-composer-actions'
@@ -132,8 +134,6 @@ import {
   selectionLinkLabel
 } from './url-refs'
 import { VoiceActivity, VoicePlaybackActivity } from './voice-activity'
-
-
 
 /** The Portal/Classic surface split (body, input a11y label, classic-only dictation banner), kept
  *  out of ChatBar's own branch count. `portal` is the simplified composer, not the HUD. */
@@ -415,6 +415,43 @@ function activePausedReply(replyPaused: boolean, sessionLoading: boolean): boole
   return replyPaused && !sessionLoading
 }
 
+function portalComposerAttrs(input: {
+  dictating: boolean
+  edge: boolean
+  popoutAllowed: boolean
+  portal: boolean
+  statusCollapsed: boolean
+  surfaceFocused: boolean
+  voiceActive: boolean
+}) {
+  const portalDictating = input.portal && input.dictating ? '' : undefined
+  const portalVoiceActive = input.portal && input.voiceActive ? '' : undefined
+
+  return {
+    dock: {
+      'data-dictating': portalDictating,
+      'data-portal-composer-dock': input.portal ? '' : undefined,
+      'data-status-collapsed': input.statusCollapsed ? '' : undefined,
+      'data-surface-focused': input.portal && input.surfaceFocused ? '' : undefined,
+      'data-voice-active': portalVoiceActive
+    },
+    root: {
+      'data-dictating': portalDictating,
+      'data-has-drag-region': input.popoutAllowed ? '' : undefined,
+      'data-voice-active': portalVoiceActive
+    },
+    surface: {
+      'data-portal-composer-edge': input.portal && !input.edge ? '' : undefined
+    }
+  }
+}
+
+function composerSurfaceBlur(event: FocusEvent<HTMLDivElement>, setFocused: (focused: boolean) => void): void {
+  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+    setFocused(false)
+  }
+}
+
 // health: allow CC -- HADESK-378: the classic and portal composer bodies are extracted into own modules; the remaining count is the one redesign switch
 // health: allow FUNC_LINES -- HADESK-378: bodies extracted; what stays is the shared state engine plus the two-body branch
 export function ChatBar({
@@ -517,6 +554,7 @@ export function ChatBar({
   // clearance measures this, while the pop-out drag still tracks the composer.
   const composerDockRef = useRef<HTMLDivElement | null>(null)
   const composerSurfaceRef = useRef<HTMLDivElement | null>(null)
+  const [composerSurfaceFocused, setComposerSurfaceFocused] = useState(false)
 
   // Pop-out engine: docked↔floating state, dock/float/toggle, drag gestures, and
   // the on-screen re-clamp. Secondary windows can't pop out.
@@ -1490,7 +1528,11 @@ export function ChatBar({
     <ComposerControls
       autoSpeak={autoSpeak}
       busy={busy}
-      {...pausedReplyControls(activePausedReply(replyPaused, sessionLoading), busyAction, canSteer ? () => steerDraft('steer') : undefined)}
+      {...pausedReplyControls(
+        activePausedReply(replyPaused, sessionLoading),
+        busyAction,
+        canSteer ? () => steerDraft('steer') : undefined
+      )}
       canSubmit={canSubmit}
       cardWaiting={cardWaiting}
       compactModelPill={poppedOut || compactPill}
@@ -1525,6 +1567,15 @@ export function ChatBar({
   const surfaceMode = composerSurfaceMode(redesigned, hudMode, {
     classic: t.composer.message,
     hermes: t.composer.messageHermes
+  })
+  const composerAttrs = portalComposerAttrs({
+    dictating: voiceStatus !== 'idle',
+    edge: guidedChat,
+    popoutAllowed,
+    portal: surfaceMode.portal,
+    statusCollapsed: statusDrawerCollapsed,
+    surfaceFocused: composerSurfaceFocused,
+    voiceActive: voiceConversationActive
   })
   const inputWidthClass = composerInputWidthClassFor(redesigned, stacked)
   const blurCompositionHandlers = useEditorBlurComposition({
@@ -1610,6 +1661,7 @@ export function ChatBar({
           data-redesigned-composer={redesigned ? '' : undefined}
           data-slot="composer-dock"
           data-thread-scrolled-up={scrolledUp ? '' : undefined}
+          {...composerAttrs.dock}
           // Measured for the thread's bottom clearance: the dock is the box
           // that contains the strips, the status stack, AND the composer, so
           // one measurement covers everything the thread must clear.
@@ -1679,6 +1731,7 @@ export function ChatBar({
             data-thread-scrolled-up={scrolledUp ? '' : undefined}
             data-tip-region=""
             data-tour={composerTourMarker}
+            {...composerAttrs.root}
             onDragEnter={handleDragEnter}
             onDragLeave={handleDragLeave}
             onDragOver={handleDragOver}
@@ -1765,7 +1818,10 @@ export function ChatBar({
                   dragActive && COMPOSER_DROP_ACTIVE_CLASS
                 )}
                 data-slot="composer-surface"
+                onBlur={event => composerSurfaceBlur(event, setComposerSurfaceFocused)}
+                onFocus={() => setComposerSurfaceFocused(true)}
                 ref={composerSurfaceRef}
+                {...composerAttrs.surface}
               >
                 <ComposerSurfaceBacking guidedChat={guidedChat} />
                 <ComposerCodingStatus
@@ -1859,7 +1915,10 @@ export function ChatBar({
                       draftRef={draftRef}
                       guidedChat={guidedChat}
                       input={input}
-                      inputRowClass={cn('composer-input-row grid w-full', controlRowGridClass(singleColumn, redesigned || stacked))}
+                      inputRowClass={cn(
+                        'composer-input-row grid w-full',
+                        controlRowGridClass(singleColumn, redesigned || stacked)
+                      )}
                       model={state.model}
                       onChangeCwd={onChangeCwd}
                       onRemoveAttachment={onRemoveAttachment}

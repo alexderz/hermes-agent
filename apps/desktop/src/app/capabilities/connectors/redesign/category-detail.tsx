@@ -1,6 +1,7 @@
 import './connections.css'
 
 import { Button } from '@/components/ui/button'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 
 import { PageBreadcrumb } from '../../../redesign/page-breadcrumb'
 import { PageCard, PageSection } from '../../../redesign/page-section'
@@ -44,18 +45,20 @@ export function ConnectionsCategoryDetail({
   onPrefetch
 }: ConnectionsCategoryDetailProps) {
   const copy = useConnectionsCopy()
+  const markConnPage = useAncestorFlags({
+    active: true,
+    flag: 'data-has-conn-page',
+    selector: '.capabilities-page'
+  })
   const scopedFilter: ConnectionsFilterState = { ...filter, categories: [] }
   const categoryCards = cards.filter(card => categoryOfCard(card) === category)
   const groups = groupCardsBySubgroup(cards, category, scopedFilter)
 
   return (
-    <div className="conn-page" data-conn-mode={mode} data-owns-header="true">
+    <div className="conn-page" data-conn-mode={mode} data-owns-header="true" ref={markConnPage}>
       <div className="conn-page-head">
         <PageBreadcrumb
-          items={[
-            { label: copy.page.title, onClick: onBack },
-            { label: copy.categories[category].name }
-          ]}
+          items={[{ label: copy.page.title, onClick: onBack }, { label: copy.categories[category].name }]}
           label={copy.page.title}
         />
         <header className="conn-header">

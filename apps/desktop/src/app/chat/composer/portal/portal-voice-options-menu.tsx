@@ -32,6 +32,7 @@ import { PORTAL_TIP_DELAY } from './tip'
 interface PortalVoiceOptionsMenuProps {
   autoSpeak: boolean
   disabled: boolean
+  onOpenChange?: (open: boolean) => void
   onToggleAutoSpeak: () => void
   profile?: null | string
 }
@@ -41,7 +42,13 @@ interface PortalVoiceOptionsMenuProps {
  * Voice settings. The engine picker and its missing-key banner live THERE now, not in this tray —
  * a quick toggle should not become a configuration surface.
  */
-export function PortalVoiceOptionsMenu({ autoSpeak, disabled, onToggleAutoSpeak, profile }: PortalVoiceOptionsMenuProps) {
+export function PortalVoiceOptionsMenu({
+  autoSpeak,
+  disabled,
+  onOpenChange,
+  onToggleAutoSpeak,
+  profile
+}: PortalVoiceOptionsMenuProps) {
   const { t } = useI18n()
   const c = t.composer
   const navigate = useNavigate()
@@ -61,6 +68,8 @@ export function PortalVoiceOptionsMenu({ autoSpeak, disabled, onToggleAutoSpeak,
   return (
     <DropdownMenu
       onOpenChange={open => {
+        onOpenChange?.(open)
+
         if (open) {
           recordAction(DESKTOP_BUTTON_ACTIONS.composerVoiceOptions, 'click')
         }
@@ -150,7 +159,10 @@ export function PortalVoiceOptionsMenu({ autoSpeak, disabled, onToggleAutoSpeak,
           className={dropdownMenuRow}
           onSelect={() => {
             void navigate(
-              agentSettingsFullHref({ connectionId, profile: (profile || activeProfile || 'default').trim() || 'default' }, 'voice')
+              agentSettingsFullHref(
+                { connectionId, profile: (profile || activeProfile || 'default').trim() || 'default' },
+                'voice'
+              )
             )
           }}
         >

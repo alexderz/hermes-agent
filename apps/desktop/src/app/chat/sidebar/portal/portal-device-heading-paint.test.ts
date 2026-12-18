@@ -54,8 +54,8 @@ function layers(value: string): string[] {
   return out
 }
 
-const STATES = ":is(:hover, :has(:focus-visible), :has(.portal-machine-status[data-state='open']))"
-const PRESSED = ':has(> :is(.portal-machine-row, .portal-machine-status):active)'
+const STATES = ':is(:hover, [data-focus-visible], [data-menu-open])'
+const PRESSED = ':active'
 
 const OPEN = ".portal-sidebar [data-slot='gateway-group'][data-open='true'] > [data-slot='gateway-heading']"
 const FOLDED_HOVER = `.portal-sidebar [data-slot='gateway-heading']${STATES}`

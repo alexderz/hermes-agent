@@ -42,7 +42,9 @@ import { RootTooltipProvider } from './components/ui/tooltip'
 import { ProfileI18nProvider as I18nProvider } from './i18n/profile-provider'
 import { installClipboardShim } from './lib/clipboard'
 import { listenForCloudSignIn } from './lib/cloud-signin'
+import { installFocusVisibleAncestors } from './lib/focus-visible-ancestors'
 import { installImeEscapeGuard } from './lib/ime'
+import { installPaneRevealHover } from './lib/pane-reveal-hover'
 import { installPortalBootAttributes } from './lib/portal-boot'
 import { queryClient } from './lib/query-client'
 import { installRendererAnimationPauseState } from './lib/renderer-loop-pause'
@@ -59,6 +61,11 @@ import { isAuxiliaryWindow } from './store/windows'
 import { ThemeProvider } from './themes/context'
 
 installClipboardShim()
+// Mirror `:focus-visible` onto ancestors as a static attribute so focus styling
+// never needs a descendant `:has()` relation.
+installFocusVisibleAncestors()
+// Mirror hovered pane-reveal suppression regions onto the pane shell.
+installPaneRevealHover()
 // Desktop and the Webapp: a Cloud machine's refused Nous login, met by a request the user made,
 // shows the one sign-in prompt.
 listenForCloudSignIn(refused => void redialAfterNousSignIn(refused))

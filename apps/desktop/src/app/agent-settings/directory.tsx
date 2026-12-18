@@ -12,6 +12,7 @@ import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/component
 import { ErrorState } from '@/components/ui/error-state'
 import { SearchField } from '@/components/ui/search-field'
 import { useI18n } from '@/i18n'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { ChevronDown } from '@/lib/icons'
 import { $lastRoster } from '@/plugins/hermes-bots/data'
 import { useBots } from '@/plugins/hermes-bots/i18n'
@@ -378,6 +379,11 @@ export function AgentDirectory({ onClose }: { onClose: () => void }) {
   const [query, setQuery] = useState('')
   const { agents, isDefault, failed, retry } = useAgentRoster()
   const sectionsOf = useAgentSections()
+  const markDirectoryScroll = useAncestorFlags({
+    active: true,
+    flag: 'data-has-agent-directory-scroll',
+    selector: '.agent-directory.page-stage'
+  })
 
   const headerActions = (
     <div className="flex flex-wrap items-center gap-3">
@@ -418,7 +424,7 @@ export function AgentDirectory({ onClose }: { onClose: () => void }) {
 
   return (
     <Panel contentClassName="agent-directory page-stage" hideClose onClose={onClose}>
-      <div className="agent-directory-scroll" data-scrolls="">
+      <div className="agent-directory-scroll" data-scrolls="" ref={markDirectoryScroll}>
         <PageHeader
           actions={headerActions}
           className="agent-directory-header"

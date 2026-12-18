@@ -38,13 +38,21 @@ interface PortalMoreMenuProps {
   autoSpeak: boolean
   disabled: boolean
   model: ChatBarState['model']
+  onOpenChange?: (open: boolean) => void
   onToggleAutoSpeak: () => void
   profile?: null | string
 }
 
 /** The narrow width's `…`: the effort pill and the voice options fold here, so the model name and
  *  its picker keep their room in the lane. */
-export function PortalMoreMenu({ autoSpeak, disabled, model, onToggleAutoSpeak, profile }: PortalMoreMenuProps) {
+export function PortalMoreMenu({
+  autoSpeak,
+  disabled,
+  model,
+  onOpenChange,
+  onToggleAutoSpeak,
+  profile
+}: PortalMoreMenuProps) {
   const { t } = useI18n()
   const c = t.composer
   const navigate = useNavigate()
@@ -73,6 +81,8 @@ export function PortalMoreMenu({ autoSpeak, disabled, model, onToggleAutoSpeak, 
   return (
     <DropdownMenu
       onOpenChange={open => {
+        onOpenChange?.(open)
+
         if (!open) {
           setEffortView(false)
         }

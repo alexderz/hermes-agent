@@ -1,6 +1,15 @@
 import './global-overviews.css'
 
-import { type ComponentProps, type ReactNode, type Ref, useLayoutEffect, useRef, useState } from 'react'
+import {
+  Children,
+  type ComponentProps,
+  type ReactNode,
+  type Ref,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState
+} from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -52,8 +61,15 @@ export function SettingsGroup({ action, children, description, id, meta, title }
   if (title === undefined) {
     const hasHead = Boolean(description || meta !== undefined || action)
 
+    const hasOnlyHead = hasHead && Children.toArray(children).length === 0
+
     return (
-      <section className="global-settings-section" data-slot="portal-section" id={id}>
+      <section
+        className="global-settings-section"
+        data-head-only={hasOnlyHead ? '' : undefined}
+        data-slot="portal-section"
+        id={id}
+      >
         {hasHead && (
           <div
             className="global-settings-section-head-headless flex flex-wrap items-center justify-between gap-3"
@@ -93,9 +109,21 @@ export function SettingsGroup({ action, children, description, id, meta, title }
  *  so the page renders only the line; classic pages never had one. */
 export function SettingsPageDescription({ children, className }: { children: ReactNode; className?: string }) {
   const redesign = usePortalShell()
+  const markHeading = useCallback((node: HTMLParagraphElement | null) => {
+    const content = node?.closest('[data-slot="settings-content"]')
+    const heading = content?.previousElementSibling
+
+    if (!(heading instanceof HTMLElement) || heading.getAttribute('data-slot') !== 'page-heading') {
+      return
+    }
+
+    heading.setAttribute('data-has-page-description', '')
+
+    return () => heading.removeAttribute('data-has-page-description')
+  }, [])
 
   return redesign ? (
-    <p className={className} data-slot="page-description">
+    <p className={className} data-slot="page-description" ref={markHeading}>
       {children}
     </p>
   ) : null

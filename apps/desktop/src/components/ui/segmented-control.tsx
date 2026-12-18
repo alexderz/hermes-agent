@@ -42,6 +42,7 @@ export function SegmentedControl<T extends string>({
         disabled && 'opacity-50',
         className
       )}
+      data-has-disabled={disabled ? '' : undefined}
       data-slot="segmented-control"
     >
       {options.map(({ id, label, icon: Icon }) => {

@@ -1,15 +1,32 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useRef } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import type { HermesGateway } from '@/hermes'
+import type * as RedactionModule from '@/lib/browser-client-log-redaction'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { noteGatewaySocketState } from '@/store/gateway-socket-states'
-import { $messages } from '@/store/session'
+import { $messages, $sessions } from '@/store/session'
+import { $sessionTiles } from '@/store/session-states'
 
 import { HistoryGhost, useHistorySuggestion } from './history-ghost'
 import { rememberPrompt, resetPromptHistoryCache } from './prompt-history'
 import { RICH_INPUT_SLOT } from './rich-editor'
+
+const credentialScan = vi.hoisted(() => ({ texts: [] as string[] }))
+
+vi.mock('@/lib/browser-client-log-redaction', async importOriginal => {
+  const actual = await importOriginal<typeof RedactionModule>()
+
+  return {
+    ...actual,
+    hasCredentialShape: (text: string) => {
+      credentialScan.texts.push(text)
+
+      return actual.hasCredentialShape(text)
+    }
+  }
+})
 
 function Composer({ gateway }: { gateway: HermesGateway }) {
   const editorRef = useRef<HTMLDivElement>(null)
@@ -38,6 +55,8 @@ afterEach(() => {
   cleanup()
   resetPromptHistoryCache()
   $messages.set([])
+  $sessions.set([])
+  $sessionTiles.set([])
   vi.restoreAllMocks()
 })
 
@@ -141,6 +160,134 @@ it("skips a credential in this chat's own transcript and still completes its ord
   vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
   render(<Composer gateway={gateway} />)
   await typeDraft('use ')
-  expect(screen.queryByText('sk-made-up-key-0000 for staging')).toBeNull()
+  expect(screen.queryByText('«redacted:sk-…» for staging')).toBeNull()
   expect(screen.queryByText('the staging box')).not.toBeNull()
+})
+
+it('does not rescan transcript credentials while typing with unchanged messages', async () => {
+  const { gateway } = pendingSaveGateway()
+  const user = (id: string, text: string) =>
+    ({ id, parts: [{ text, type: 'text' }], role: 'user' }) as unknown as ChatMessage
+  $messages.set([user('u1', 'deploy staging'), user('u2', 'fix the lint errors')])
+  vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
+  render(<Composer gateway={gateway} />)
+  credentialScan.texts.length = 0
+
+  const editor = await typeDraft('dep')
+  expect(screen.queryByText('loy staging')).not.toBeNull()
+  expect(credentialScan.texts).toEqual(['fix the lint errors', 'deploy staging'])
+
+  for (const text of ['depl', 'deplo', 'deploy']) {
+    editor.textContent = text
+    window.getSelection()!.collapse(editor.firstChild, text.length)
+    await nextFrame()
+    await nextFrame()
+  }
+
+  expect(credentialScan.texts).toEqual(['fix the lint errors', 'deploy staging'])
+})
+
+it('does not rescan existing user messages when streaming appends assistant messages', async () => {
+  const { gateway } = pendingSaveGateway()
+  const user = (id: string, text: string) =>
+    ({ id, parts: [{ text, type: 'text' }], role: 'user' }) as unknown as ChatMessage
+  const assistant = (id: string, text: string) =>
+    ({ id, parts: [{ text, type: 'text' }], role: 'assistant' }) as unknown as ChatMessage
+  const users = [user('u1', 'deploy staging'), user('u2', 'fix the lint errors')]
+  $messages.set(users)
+  vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
+  render(<Composer gateway={gateway} />)
+  credentialScan.texts.length = 0
+
+  const editor = await typeDraft('dep')
+  expect(screen.queryByText('loy staging')).not.toBeNull()
+  expect(credentialScan.texts).toEqual(['fix the lint errors', 'deploy staging'])
+
+  for (const [draft, streamed] of [
+    ['depl', 'wor'],
+    ['deplo', 'worki']
+  ] as const) {
+    act(() => {
+      $messages.set([...users, assistant('a1', streamed)])
+    })
+    editor.textContent = draft
+    window.getSelection()!.collapse(editor.firstChild, draft.length)
+    await nextFrame()
+    await nextFrame()
+  }
+
+  expect(credentialScan.texts).toEqual(['fix the lint errors', 'deploy staging'])
+})
+
+it('does not re-render a history-suggestion host when session stores update', () => {
+  const { gateway } = pendingSaveGateway()
+  let renders = 0
+
+  function Host() {
+    renders += 1
+    useHistorySuggestion({ gateway, profile: 'default', sessionId: 'session-1' })
+
+    return null
+  }
+
+  render(<Host />)
+  const before = renders
+
+  act(() => {
+    $sessions.set([{ id: 'session-1' } as never])
+  })
+  act(() => {
+    $sessionTiles.set([{ runtimeId: 'runtime-1', storedSessionId: 'session-1' } as never])
+  })
+
+  expect(renders).toBe(before)
+})
+
+it('reuses mirrored computed styles across ghost suffix updates', async () => {
+  const { gateway } = pendingSaveGateway()
+  const user = (id: string, text: string) =>
+    ({ id, parts: [{ text, type: 'text' }], role: 'user' }) as unknown as ChatMessage
+  $messages.set([user('u1', 'deploy staging')])
+  vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
+  render(<Composer gateway={gateway} />)
+  const editor = screen.getByRole('textbox')
+  const computed = vi.spyOn(window, 'getComputedStyle')
+  editor.focus()
+  editor.textContent = 'de'
+  window.getSelection()!.collapse(editor.firstChild, 2)
+  await nextFrame()
+  await nextFrame()
+  expect(screen.queryByText('ploy staging')).not.toBeNull()
+  const editorReads = () => computed.mock.calls.filter(([node]) => node === editor).length
+  expect(editorReads()).toBe(1)
+
+  for (const [text, suffix] of [
+    ['dep', 'loy staging'],
+    ['depl', 'oy staging']
+  ] as const) {
+    editor.textContent = text
+    window.getSelection()!.collapse(editor.firstChild, text.length)
+    await nextFrame()
+    await nextFrame()
+    expect(screen.queryByText(suffix)).not.toBeNull()
+    expect(editorReads()).toBe(1)
+  }
+})
+
+it.each([
+  { draft: 'dep', full: 'deploy staging', key: 'ArrowRight' },
+  { draft: 'fix t', full: 'fix the lint errors', key: 'End' }
+])('still accepts the ghost with $key', async ({ draft, full, key }) => {
+  const { gateway } = pendingSaveGateway()
+  const user = (id: string, text: string) =>
+    ({ id, parts: [{ text, type: 'text' }], role: 'user' }) as unknown as ChatMessage
+  $messages.set([user('u1', 'deploy staging'), user('u2', 'fix the lint errors')])
+  vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
+  render(<Composer gateway={gateway} />)
+  const editor = await typeDraft(draft)
+  expect(screen.queryByText(full.slice(draft.length))).not.toBeNull()
+
+  fireEvent.keyDown(editor, { key })
+
+  expect(editor.textContent).toBe(full)
 })

@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import type { ReadableAtom } from 'nanostores'
-import type { MutableRefObject } from 'react'
+import { type MutableRefObject, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
@@ -235,9 +235,7 @@ function ComposerPrimaryAction({
 }: ComposerPrimaryActionProps) {
   const { t } = useI18n()
   const showStop = busy && !hasComposerPayload
-  const touchSend = useTouchSendTap(() =>
-    recordAction(showStop ? 'composer.cancel' : 'composer.send', 'click')
-  )
+  const touchSend = useTouchSendTap(() => recordAction(showStop ? 'composer.cancel' : 'composer.send', 'click'))
 
   if (!redesigned && !busy && !hasComposerPayload) {
     return <StartVoiceButton disabled={disabled} label={t.composer.startVoice} onStart={onStartConversation} />
@@ -314,6 +312,8 @@ export function ComposerModelRow({
   sessionId
 }: ComposerModelRowProps) {
   const signUpRequired = useStore($signUpRequired)
+  const [modelOpen, setModelOpen] = useState(false)
+  const [reasoningOpen, setReasoningOpen] = useState(false)
 
   if (!redesigned) {
     return null
@@ -351,7 +351,11 @@ export function ComposerModelRow({
   }
 
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-1" data-slot="composer-model-row">
+    <div
+      className="flex min-w-0 flex-wrap items-center gap-1"
+      data-menu-open={modelOpen || reasoningOpen ? '' : undefined}
+      data-slot="composer-model-row"
+    >
       {!signUpRequired && (
         <ComposerWorkspaceControls
           busy={busy}
@@ -367,8 +371,8 @@ export function ComposerModelRow({
         <ComposerSignUpLink />
       ) : (
         <>
-          <ModelPill disabled={disabled} model={model} />
-          <ReasoningPill disabled={disabled} model={model} />
+          <ModelPill disabled={disabled} model={model} onOpenChange={setModelOpen} />
+          <ReasoningPill disabled={disabled} model={model} onOpenChange={setReasoningOpen} />
         </>
       )}
     </div>

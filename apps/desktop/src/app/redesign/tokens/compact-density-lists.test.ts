@@ -240,7 +240,7 @@ const LIST_ROWS: {
     label: 'model picker menu rows',
     original: 36,
     prop: 'min-height',
-    rule: ["[data-slot='dropdown-menu-content']:has([data-slot='model-picker-filter-bar'])"]
+    rule: ["[data-slot='dropdown-menu-content'][data-model-picker-filters]"]
   },
   {
     file: 'app/redesign/portal-pages.css',
@@ -446,7 +446,10 @@ describe('Compact spacing in the rendered cascade', () => {
   }
 
   const blockPad = (el: HTMLElement, compact: boolean) =>
-    resolvePx(normalize(getComputedStyle(el).getPropertyValue('padding-block')), compact ? compactTokens : defaultTokens)
+    resolvePx(
+      normalize(getComputedStyle(el).getPropertyValue('padding-block')),
+      compact ? compactTokens : defaultTokens
+    )
 
   it('trims a generic menu row from 4px to 2px block padding', () => {
     expect(blockPad(renderMenu(false).generic, false)).toBe(4)

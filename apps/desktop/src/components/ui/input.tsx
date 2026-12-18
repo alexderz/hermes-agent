@@ -60,6 +60,7 @@ function Input({ className, containerClassName, prefix, suffix, size, type, ...p
         containerClassName
       )}
       data-field-size={size ?? 'default'}
+      data-invalid={props['aria-invalid'] === true || props['aria-invalid'] === 'true' ? '' : undefined}
       data-slot="input-group"
     >
       {prefix != null && (

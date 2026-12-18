@@ -50,7 +50,7 @@
 
 @media (min-width: 1024px) {
   /* Wide (breakpoints.ts): below it the panel is a sheet over the page, not a column beside it. */
-  :where(:root[data-shell='portal']) [data-page-surface] .page-stage:has(> .page-sidebar-panel) {
+  :where(:root[data-shell='portal']) [data-page-surface] .page-stage[data-has-page-sidebar] {
     --page-stage-nav: var(--portal-panel-width);
 
     position: relative;
@@ -64,7 +64,7 @@
      swallow its clicks and wheel. One layer above the unlayered content puts the panel back on top. */
   :where(:root[data-shell='portal'])
     [data-page-surface]
-    .page-stage:has(> .page-sidebar-panel)
+    .page-stage[data-has-page-sidebar]
     > .page-sidebar-panel {
     z-index: 1;
   }
@@ -155,7 +155,7 @@
 
 :root[data-shell='portal']
   [data-page-surface]
-  [data-slot='page-heading']:has(+ [data-slot='settings-content'] [data-slot='page-description']) {
+  [data-slot='page-heading'][data-has-page-description] {
   margin-bottom: 0.375rem;
 }
 
@@ -209,7 +209,7 @@
   gap: 0.625rem;
 }
 
-:where(:root[data-shell='portal']) .page-sidebar-head:has(> .page-sidebar-titles) {
+:where(:root[data-shell='portal']) .page-sidebar-head[data-has-titles] {
   align-items: flex-start;
 }
 

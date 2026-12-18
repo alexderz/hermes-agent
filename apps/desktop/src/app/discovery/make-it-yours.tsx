@@ -53,7 +53,7 @@ export function MakeItYours() {
           <fieldset className="discovery-theme-modes">
             <legend className="sr-only">{t.settings.appearance.colorMode}</legend>
             {MODES.map(option => (
-              <label className="discovery-theme-mode" key={option}>
+              <label className="discovery-theme-mode" data-checked={mode === option ? '' : undefined} key={option}>
                 <input
                   checked={mode === option}
                   className="sr-only"
@@ -79,7 +79,7 @@ export function MakeItYours() {
           <fieldset className="discovery-theme-modes">
             <legend className="sr-only">{spacingTitle}</legend>
             {PORTAL_DENSITIES.map(value => (
-              <label className="discovery-theme-mode" key={value}>
+              <label className="discovery-theme-mode" data-checked={density === value ? '' : undefined} key={value}>
                 <input
                   checked={density === value}
                   className="sr-only"
@@ -117,7 +117,13 @@ export function AccentSwatches({ legend }: { legend: string }) {
     <fieldset className="discovery-theme-colors">
       <legend className="sr-only">{legend}</legend>
       {PORTAL_ACCENTS.map(color => (
-        <label className="discovery-theme-color" data-accent={color} key={color} title={copy.colors[color]}>
+        <label
+          className="discovery-theme-color"
+          data-accent={color}
+          data-checked={accent === color ? '' : undefined}
+          key={color}
+          title={copy.colors[color]}
+        >
           <input
             aria-label={copy.colors[color]}
             checked={accent === color}
@@ -166,10 +172,7 @@ export function ArtworkPicker({
     activeArtwork && activeArtwork !== NO_ARTWORK && modeArtworks.includes(activeArtwork) ? activeArtwork : null
 
   // Stable order: "No background" always leads, followed by the mode's artworks without jumping on selection.
-  const orderedItems = useMemo<Array<Artwork | typeof NO_ARTWORK>>(
-    () => [NO_ARTWORK, ...modeArtworks],
-    [modeArtworks]
-  )
+  const orderedItems = useMemo<Array<Artwork | typeof NO_ARTWORK>>(() => [NO_ARTWORK, ...modeArtworks], [modeArtworks])
 
   const syncScrollEdges = useCallback(() => {
     const el = trackRef.current
@@ -238,7 +241,12 @@ export function ArtworkPicker({
             {orderedItems.map(entry => {
               if (entry === NO_ARTWORK) {
                 return (
-                  <label className="discovery-artwork" data-artwork="none" key={NO_ARTWORK}>
+                  <label
+                    className="discovery-artwork"
+                    data-artwork="none"
+                    data-checked={noArtworkSelected ? '' : undefined}
+                    key={NO_ARTWORK}
+                  >
                     <input
                       aria-label="No background"
                       checked={noArtworkSelected}
@@ -272,7 +280,12 @@ export function ArtworkPicker({
               const selected = selectedArtwork === entry
 
               return (
-                <label className="discovery-artwork" data-artwork={entry} key={entry}>
+                <label
+                  className="discovery-artwork"
+                  data-artwork={entry}
+                  data-checked={selected ? '' : undefined}
+                  key={entry}
+                >
                   <input
                     aria-label={copy.artwork.names[entry]}
                     checked={selected}

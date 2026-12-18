@@ -4,13 +4,14 @@ import { type AppendMessage, AssistantRuntimeProvider, type ThreadMessage } from
 import { useStore } from '@nanostores/react'
 import type { ReadableAtom } from 'nanostores'
 import type * as React from 'react'
-import { memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router'
 
 import type { SubmitTextOptions } from '@/app/session/hooks/use-prompt-actions/utils'
 import { sessionShouldHaveTranscript } from '@/app/session/hooks/use-session-actions/utils'
 import { Thread } from '@/components/assistant-ui/thread'
 import { BranchTipProvider } from '@/components/assistant-ui/thread/branch-tip'
+import { useTopPromptPillMode } from '@/components/assistant-ui/thread/prompt-jump-mode'
 import { TranscriptWindowProvider } from '@/components/assistant-ui/thread/transcript-window'
 import { FreePlanLimitProvider, useFreePlanLimitOwner } from '@/components/assistant-ui/thread/use-free-plan-limit'
 import { Backdrop } from '@/components/Backdrop'
@@ -51,7 +52,7 @@ import { $focusedStoredSessionId } from '@/store/session-focus'
 import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
 import { usePortalShell } from '@/store/shell-variant'
 import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcript-tail'
-import { isAuxiliaryWindow } from '@/store/windows'
+import { isAuxiliaryWindow, isSecondaryWindow } from '@/store/windows'
 
 import { ChatDiscovery } from '../discovery/chat-discovery'
 import { useIntroUnlessHeld } from '../discovery/held-exchange'
@@ -509,6 +510,62 @@ function ClassicComposerHeartField() {
 // Memoized: the tile caller (session-tile.tsx) and the contrib surface re-render
 // on idle ticks unrelated to the chat; with stable callback props (hoisted to
 // useCallback at the call sites) memo() lets the whole chat shell skip those.
+function usePromptJumpSurfaceActive(portalShell: boolean): boolean {
+  const topPromptPillMode = useTopPromptPillMode()
+
+  return portalShell && topPromptPillMode && !isSecondaryWindow()
+}
+
+function useChatLandingTreeAttribute(surfaceRef: React.RefObject<HTMLDivElement | null>, centered: boolean): void {
+  useLayoutEffect(() => {
+    const tree = surfaceRef.current?.closest<HTMLElement>('[data-tree-group]')
+
+    if (!tree) {
+      return
+    }
+
+    if (centered) {
+      tree.setAttribute('data-has-chat-landing', '')
+    } else {
+      tree.removeAttribute('data-has-chat-landing')
+    }
+
+    return () => tree.removeAttribute('data-has-chat-landing')
+  }, [centered, surfaceRef])
+}
+
+function useChatDrop(
+  cwd: Parameters<typeof useConversationFileDrop>[0]['cwd'],
+  enabled: boolean,
+  onAttachDroppedItems: ChatViewProps['onAttachDroppedItems'],
+  target: Parameters<typeof useConversationFileDrop>[0]['target']
+) {
+  return useConversationFileDrop({ cwd, enabled, onAttachDroppedItems, target })
+}
+
+function useChatVisualIdentityFor(
+  portalShell: boolean,
+  selectedSessionId: null | string | undefined,
+  routedSessionId: null | string | undefined,
+  activeSessionId: null | string | undefined
+) {
+  const sessionId = selectedSessionId || routedSessionId || activeSessionId || null
+
+  return useChatVisualIdentity(portalShell ? sessionId : null)
+}
+
+function useChatSurfaceAttributes(
+  surfaceRef: React.RefObject<HTMLDivElement | null>,
+  portalShell: boolean,
+  centered: boolean
+) {
+  const promptJumpActive = usePromptJumpSurfaceActive(portalShell)
+
+  useChatLandingTreeAttribute(surfaceRef, centered)
+
+  return { 'data-prompt-jump-active': promptJumpActive ? '' : undefined }
+}
+
 export const ChatView = memo(function ChatView(props: ChatViewProps) {
   const composerSurfaceId = useId()
 
@@ -543,7 +600,9 @@ const ChatViewContent = memo(function ChatViewContent({
   onPickFolders,
   onPickImages,
   onRemoveAttachment,
-  onSteer, onSteerHidden, onStartVoiceChat,
+  onSteer,
+  onSteerHidden,
+  onStartVoiceChat,
   onSubmit,
   onThreadMessagesChange,
   onEdit,
@@ -730,12 +789,7 @@ const ChatViewContent = memo(function ChatViewContent({
     requestModelOptionsForOwner
   })
 
-  const { dragKind, dropHandlers } = useConversationFileDrop({
-    cwd: currentCwd,
-    enabled: showChatBar,
-    onAttachDroppedItems,
-    target: composerScope.target
-  })
+  const { dragKind, dropHandlers } = useChatDrop(currentCwd, showChatBar, onAttachDroppedItems, composerScope.target)
 
   // Edges and tab strips own the drag visual. Subscribe to the derived booleans,
   // not every pointer crossing in `$dropHint`: this renders the entire tile.
@@ -744,10 +798,11 @@ const ChatViewContent = memo(function ChatViewContent({
 
   const overlayKind = dropOverlayKind(dragKind, sessionDragging, sessionEdgeHover)
 
-  const visualIdentitySessionId = selectedSessionId || routedSessionId || activeSessionId || null
-  const visualIdentity = useChatVisualIdentity(portalShell ? visualIdentitySessionId : null)
+  const visualIdentity = useChatVisualIdentityFor(portalShell, selectedSessionId, routedSessionId, activeSessionId)
 
   useSyncZoneChatVisualIdentity(surfaceRef, visualIdentity, paneVisible)
+
+  const chatSurfaceAttrs = useChatSurfaceAttributes(surfaceRef, portalShell, landing.centered)
 
   return (
     <div
@@ -762,6 +817,7 @@ const ChatViewContent = memo(function ChatViewContent({
       data-composer-surface-id={composerSurfaceId}
       data-composer-target={composerScope.target}
       data-guide-arrived={isPrimary && guideStarted ? '' : undefined}
+      {...chatSurfaceAttrs}
       data-session-anchor={sessionAnchor}
       data-setup-chat={setupChat ? '' : undefined}
       ref={surfaceRef}

@@ -152,9 +152,7 @@ export function PortalNewGroupChatAction({ variant = 'plus' }: PortalNewGroupCha
           {variant === 'chat-plus' ? <MessageSquarePlus aria-hidden /> : <Plus aria-hidden />}
         </Button>
       </Tip>
-      {creating && (
-        <CreateGroupChatDialog onClose={closeDialog} onCreated={onCreated} open roster={roster} />
-      )}
+      {creating && <CreateGroupChatDialog onClose={closeDialog} onCreated={onCreated} open roster={roster} />}
     </>
   )
 }
@@ -163,14 +161,15 @@ interface GroupChatRowActionsProps {
   label: string
   onDisband: () => void
   onOpen: () => void
+  onOpenChange?: (open: boolean) => void
 }
 
 /** The hover `…` menu both kinds of Group chat row carry: Open, then the destructive end action. */
-function GroupChatRowActions({ label, onDisband, onOpen }: GroupChatRowActionsProps) {
+function GroupChatRowActions({ label, onDisband, onOpen, onOpenChange }: GroupChatRowActionsProps) {
   const b = useBots()
 
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={onOpenChange}>
       <DropdownMenuTrigger asChild>
         <Button
           aria-label={label}
@@ -205,23 +204,20 @@ interface LegacyGroupChatRowProps {
 /** A Desktop-driven group chat: the same row, hover menu and right-click menu as a gateway room. */
 function LegacyGroupChatRow({ active, group, label, members, onDisband, onOpen }: LegacyGroupChatRowProps) {
   const b = useBots()
+  const [menuOpen, setMenuOpen] = useState(false)
 
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
-        <div className="portal-session-item" data-actions="">
-          <RowButton
-            aria-current={active ? 'page' : undefined}
-            className="portal-session-row"
-            onClick={onOpen}
-          >
+        <div className="portal-session-item" data-actions="" data-menu-open={menuOpen ? '' : undefined}>
+          <RowButton aria-current={active ? 'page' : undefined} className="portal-session-row" onClick={onOpen}>
             <Codicon className="portal-group-icon" name="organization" />
             <span className="portal-session-title">{group}</span>
             <span className="portal-session-meta" data-slot="group-chat-meta">
               {b.group.memberCount(members.length)}
             </span>
           </RowButton>
-          <GroupChatRowActions label={label} onDisband={onDisband} onOpen={onOpen} />
+          <GroupChatRowActions label={label} onDisband={onDisband} onOpen={onOpen} onOpenChange={setMenuOpen} />
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent>
@@ -288,7 +284,12 @@ export function PortalGroupChats({ matches }: { matches: GroupChatMatches }) {
   }
 
   return (
-    <section aria-label={b.roster.groupChats} className="portal-section" data-open={open} data-slot="group-chats-section">
+    <section
+      aria-label={b.roster.groupChats}
+      className="portal-section"
+      data-open={open}
+      data-slot="group-chats-section"
+    >
       <PortalSectionHeader
         action={<PortalNewGroupChatAction />}
         label={b.roster.groupChats}

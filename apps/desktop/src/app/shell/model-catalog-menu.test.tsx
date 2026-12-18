@@ -372,7 +372,9 @@ describe('persistent pooled usage (account_usage_policy display_mode: persistent
       const chip = await screen.findByText('74.6% remaining')
       fireEvent.click(chip)
       expect(await screen.findByText('25.4% used')).toBeTruthy()
-      const popover = screen.getByText('25.4% used').closest<HTMLElement>('[role="dialog"][data-model-picker-portal="true"]')!
+      const popover = screen
+        .getByText('25.4% used')
+        .closest<HTMLElement>('[role="dialog"][data-model-picker-portal="true"]')!
       expect(popover.className).toContain('pointer-events-auto')
       expect(within(popover).getByText('Share of usage by model')).toBeTruthy()
       expect(within(popover).getByText('60.0%')).toBeTruthy()
@@ -1058,6 +1060,33 @@ describe('the catalog renders per-model pricing', () => {
     renderMenu()
 
     await screen.findByText('$0.80/$4.00')
+  })
+
+  it('keeps data-model-price on the menu while a sibling price remains mounted', async () => {
+    getGlobalModelOptions.mockResolvedValue({
+      providers: [
+        {
+          models: ['anthropic/claude-sonnet-5', 'nous/hermes-4'],
+          name: 'Nous Portal',
+          slug: 'nous',
+          pricing: {
+            'anthropic/claude-sonnet-5': { input: '$1.60', output: '$8.00', cache: '$0.16', free: false },
+            'nous/hermes-4': { input: 'free', output: 'free', cache: null, free: true }
+          }
+        }
+      ]
+    })
+
+    renderMenu()
+
+    const price = await screen.findByText('$1.60/$8.00')
+    const content = price.closest('[data-slot="dropdown-menu-content"]')!
+    expect(content.hasAttribute('data-model-price')).toBe(true)
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search models' }), { target: { value: 'hermes' } })
+    await vi.waitFor(() => expect(screen.queryByText('$1.60/$8.00')).toBeNull())
+    expect(screen.getByText('free')).toBeTruthy()
+    expect(content.hasAttribute('data-model-price')).toBe(true)
   })
 
   it('renders no price span when the provider carries no pricing for the model', async () => {

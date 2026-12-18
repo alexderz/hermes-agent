@@ -10,6 +10,7 @@ import { PortalStatusGlyph } from '@/components/ui/portal-status-glyph'
 import { Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { hostHas } from '@/lib/host-capabilities'
 import { ChevronRight, MoreVertical, Pencil, Plus, Trash2 } from '@/lib/icons'
 import { isSubmitEnter } from '@/lib/ime'
@@ -134,6 +135,7 @@ interface ProjectRowProps {
 
 interface PortalProjectMenuProps {
   moveDownDisabled: boolean
+  onOpenChange?: (open: boolean) => void
   moveUpDisabled: boolean
   onAttachFolder: () => void
   onCloseAutoFocus?: (event: Event) => void
@@ -256,6 +258,7 @@ function PortalProjectMenu(props: PortalProjectMenuProps) {
       ariaLabel={copy.projectActions(props.project.name)}
       items={kit => <PortalProjectMenuItems {...props} kit={kit} />}
       onCloseAutoFocus={props.onCloseAutoFocus}
+      onOpenChange={props.onOpenChange}
       sideOffset={4}
     >
       <Button
@@ -445,11 +448,14 @@ function ProjectRowHeader({
     )
   }
 
+  const hasRollup = !open && Boolean(live.collapsedSummary.dominant)
+
   return (
     <button
       aria-expanded={open}
       aria-label={rowAriaLabel}
       className="portal-project-row"
+      data-has-rollup={hasRollup ? '' : undefined}
       data-slot="portal-project-row"
       data-working={live.workingAttr}
       onClick={onToggle}
@@ -617,6 +623,7 @@ function PortalProjectRow({
     !live.liveSummary.dominant && freshestAt !== null ? formatSidebarAgeSeconds(freshestAt, now, t) : null
   const [truncated, setTruncated] = useState(false)
   const [renaming, setRenaming] = useState(false)
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false)
   const [draft, setDraft] = useState(project.name)
   const suppressCloseFocusRef = useRef(false)
 
@@ -750,6 +757,7 @@ function PortalProjectRow({
     onCloseAutoFocus: onMenuCloseAutoFocus,
     onCopyPath: copyProjectPath,
     onMove,
+    onOpenChange: setProjectMenuOpen,
     onRequestDelete: requestDelete,
     onRequestRename: requestRename,
     onStartChat: startChatInProject,
@@ -769,6 +777,7 @@ function PortalProjectRow({
           className={cn('portal-project-item', DROP_TARGET, dragging && DRAGGING)}
           data-dragging={dragging ? 'true' : undefined}
           data-drop-hover={dropHover ? 'true' : undefined}
+          data-menu-open={projectMenuOpen ? '' : undefined}
           data-slot="portal-project-item"
           draggable={Boolean(onDragStart) && !renaming}
           onContextMenu={renaming ? undefined : event => event.stopPropagation()}
@@ -940,6 +949,18 @@ export function PortalAgentProjects({
     }
   }
 
+  const renderedProjectGroup = ordered.some(project => {
+    const chats = sessionsByProject.get(project.id) ?? []
+    const hasMore = projectHasMore?.get(project.id) ?? false
+
+    return !(searching && chats.length === 0 && !hasMore)
+  })
+
+  const markProjects = useAncestorFlags(
+    { active: renderedProjectGroup, flag: 'data-has-projects', selector: '.portal-agent-sessions' },
+    { active: renderedProjectGroup, flag: 'data-group-has-sessions', selector: '[data-slot="agent-group"]' }
+  )
+
   if (ordered.length === 0 && !showImportBanner) {
     return null
   }
@@ -1021,7 +1042,7 @@ export function PortalAgentProjects({
   }
 
   return (
-    <div className="portal-agent-projects" data-slot="portal-agent-projects">
+    <div className="portal-agent-projects" data-slot="portal-agent-projects" ref={markProjects}>
       {showImportBanner && (
         <div className="portal-project-import-banner" data-slot="portal-project-import-banner" role="region">
           <span className="portal-project-import-text">{copy.importPrompt(legacyCandidates.length)}</span>

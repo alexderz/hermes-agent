@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import type { ReactNode } from 'react'
+import { type ReactNode, useCallback } from 'react'
 import { useNavigate } from 'react-router'
 
 import { agentPageHref } from '@/app/agent-settings/landing'
@@ -82,9 +82,7 @@ export function botChatTabMenuItems(kit: MenuKit, sessionId: string): ReactNode 
       {renderActionItem(kit, {
         icon: compact ? 'eye' : 'eye-closed',
         key: 'chat-agent-chip-compact',
-        label: compact
-          ? translateNow('chatAgentChip.showAgentName')
-          : translateNow('chatAgentChip.hideAgentName'),
+        label: compact ? translateNow('chatAgentChip.showAgentName') : translateNow('chatAgentChip.hideAgentName'),
         onSelect: () => {
           $chatAgentChipCompact.set(!compact)
         }
@@ -112,6 +110,24 @@ export function BotChatTabLead({ sessionId, title }: { sessionId: string; title:
 function BotChatTabLeadButton({ identity }: { identity: ChatHeaderIdentity }) {
   const navigate = useNavigate()
   const compact = useStore($chatAgentChipCompact)
+  const attach = useCallback(
+    (node: HTMLButtonElement | null) => {
+      const tab = node?.closest<HTMLElement>('[role="tab"]')
+
+      if (!tab) {
+        return
+      }
+
+      if (compact) {
+        tab.setAttribute('data-compact-tab', '')
+      } else {
+        tab.removeAttribute('data-compact-tab')
+      }
+
+      return () => tab.removeAttribute('data-compact-tab')
+    },
+    [compact]
+  )
 
   return (
     <Tip label={identity.title}>
@@ -124,12 +140,11 @@ function BotChatTabLeadButton({ identity }: { identity: ChatHeaderIdentity }) {
           event.stopPropagation()
 
           if (identity.profile) {
-            void navigate(
-              agentPageHref({ connectionId: identity.connectionId ?? null, profile: identity.profile })
-            )
+            void navigate(agentPageHref({ connectionId: identity.connectionId ?? null, profile: identity.profile }))
           }
         }}
         onPointerDown={event => event.stopPropagation()}
+        ref={attach}
         type="button"
       >
         {identity.badge ?? <AgentOrb connectionId={identity.connectionId} profile={identity.profile} size={18} />}

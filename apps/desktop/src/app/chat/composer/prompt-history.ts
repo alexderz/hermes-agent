@@ -20,6 +20,7 @@ import { completionOwnerKey, requestCompletion } from './hooks/completion-route'
  */
 const REFRESH_MS = 60_000
 const MAX_ENTRIES = 1000
+const EMPTY_ENTRIES: readonly string[] = []
 
 interface CacheEntry {
   epoch?: number
@@ -36,7 +37,9 @@ let socketCaches = new WeakMap<object, Map<string, CacheEntry>>()
 const resolving = new Map<string, { entry: CacheEntry; opened?: Map<string, CacheEntry> }>()
 
 function ownerRoute(owner: NonNullable<SessionOwnerScope>) {
-  return typeof owner === 'string' ? gatewayRouteState(null, owner) : gatewayRouteState(owner.connectionId, owner.profile)
+  return typeof owner === 'string'
+    ? gatewayRouteState(null, owner)
+    : gatewayRouteState(owner.connectionId, owner.profile)
 }
 
 // A tile's owner can ride a different socket from the foreground composer.
@@ -157,7 +160,7 @@ export function promptHistoryEntries(
   profile: null | string | undefined,
   gateway: HermesGateway | null | undefined
 ): readonly string[] {
-  return cacheFor(gateway, owner)?.get(cacheKey(owner, profile))?.entries ?? []
+  return cacheFor(gateway, owner)?.get(cacheKey(owner, profile))?.entries ?? EMPTY_ENTRIES
 }
 
 /**
@@ -263,14 +266,27 @@ export function suggestFromHistory(draft: string, entries: readonly string[]): n
   }
 
   for (const entry of entries) {
-    const lines = entry.split('\n')
+    // Most entries hold no line starting with the draft; skip them without
+    // splitting every stored prompt into arrays.
+    if (!entry.includes(line)) {
+      continue
+    }
 
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const candidate = lines[i]!
+    let end = entry.length
 
-      if (candidate.length > line.length && candidate.startsWith(line)) {
-        return candidate.slice(line.length)
+    while (end > 0) {
+      const nl = entry.lastIndexOf('\n', end - 1)
+      const start = nl + 1
+
+      if (end - start > line.length && entry.startsWith(line, start)) {
+        return entry.slice(start + line.length, end)
       }
+
+      if (nl < 0) {
+        break
+      }
+
+      end = nl
     }
   }
 

@@ -24,7 +24,7 @@
 
 /* A routine's detail opens with its breadcrumb, which sits inside the page top band: the stage
    gives that band back so the H1 lands at the same y as the list's (HADESK-387). */
-.routines-stage:has(.routines-detail > .portal-page-header[data-breadcrumb]) {
+.routines-stage[data-has-detail-breadcrumb] {
   padding-block-start: var(--portal-page-top-breadcrumb);
 }
 
@@ -437,7 +437,7 @@
 /* The row's fill is the row itself, card-wide: the whole band lights up under the pointer or while
    it holds focus, and an open reason keeps its run's band, so the pair reads as one row. */
 .routines-runs-row:is(:hover, :focus-within) td,
-.routines-runs-row:has(+ .routines-runs-reason) td,
+.routines-runs-row[data-has-reason] td,
 .routines-runs-row + .routines-runs-reason td {
   background: var(--portal-surface-row-hover);
 }
@@ -458,7 +458,7 @@
   transition: opacity var(--portal-motion-fast) var(--portal-ease);
 }
 
-.routines-runs-row:is(:hover, :focus-within, :has(+ .routines-runs-reason)) .routines-runs-action > * {
+.routines-runs-row:is(:hover, :focus-within, [data-has-reason]) .routines-runs-action > * {
   opacity: 1;
 }
 
@@ -694,7 +694,7 @@
   background: var(--portal-surface-brand-selected);
 }
 
-.routines-tile:has(:focus-visible) {
+.routines-tile[data-focus-visible] {
   outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
   outline-offset: var(--portal-focus-ring-offset);
 }

@@ -9,6 +9,11 @@ const MESSAGE_ROOTS =
 
 const COUNTED_STRUCTURE = `${GROUP_ROOT}, ${MESSAGE_ROOTS}`
 
+/** Longest wait between "messages below" updates while the reader is scrolling. */
+const COUNT_PUBLISH_THROTTLE_MS = 180
+/** Idle scroll time after which the exact final count is published. */
+const SCROLL_SETTLE_MS = 150
+
 interface MessagesBelowOptions {
   contentRef: RefObject<HTMLElement | null>
   scrollRef: RefObject<HTMLElement | null>
@@ -188,7 +193,69 @@ export function useMessagesBelow({
 
     let frame = 0
     let retried = false
+    let published: number | null = null
+    let lastPublishAt = 0
+    let pendingCount: number | null = null
+    let throttleTimer = 0
+    let settleTimer = 0
     const reader = createMessagesBelowReader(viewport, content)
+
+    const clearThrottle = () => {
+      if (throttleTimer) {
+        window.clearTimeout(throttleTimer)
+        throttleTimer = 0
+      }
+    }
+
+    const publishNow = (count: number) => {
+      published = count
+      lastPublishAt = Date.now()
+      pendingCount = null
+      publishThreadMessagesBelow(count, { paneVisible, sessionId })
+    }
+
+    const flushPending = () => {
+      if (pendingCount === null) {
+        return
+      }
+
+      const next = pendingCount
+      pendingCount = null
+      clearThrottle()
+      publishNow(next)
+    }
+
+    const publishCount = (count: number) => {
+      if (published === count) {
+        pendingCount = null
+
+        return
+      }
+
+      const now = Date.now()
+      const crossedZero = published !== null && (published === 0) !== (count === 0)
+
+      // First paint and visibility edges stay instant; intermediate counts while
+      // wheel scrolling publish at a fixed cadence instead of every frame.
+      if (published === null || crossedZero || now - lastPublishAt >= COUNT_PUBLISH_THROTTLE_MS) {
+        clearThrottle()
+        publishNow(count)
+
+        return
+      }
+
+      pendingCount = count
+
+      if (!throttleTimer) {
+        throttleTimer = window.setTimeout(
+          () => {
+            throttleTimer = 0
+            flushPending()
+          },
+          COUNT_PUBLISH_THROTTLE_MS - (now - lastPublishAt)
+        )
+      }
+    }
 
     const measure = () => {
       frame = 0
@@ -204,7 +271,7 @@ export function useMessagesBelow({
       }
 
       retried = false
-      publishThreadMessagesBelow(count, { paneVisible, sessionId })
+      publishCount(count)
     }
 
     const schedule = () => {
@@ -213,8 +280,20 @@ export function useMessagesBelow({
       }
     }
 
+    const onScroll = () => {
+      if (settleTimer) {
+        window.clearTimeout(settleTimer)
+      }
+
+      settleTimer = window.setTimeout(() => {
+        settleTimer = 0
+        flushPending()
+      }, SCROLL_SETTLE_MS)
+      schedule()
+    }
+
     schedule()
-    viewport.addEventListener('scroll', schedule, { passive: true })
+    viewport.addEventListener('scroll', onScroll, { passive: true })
     const resize = new ResizeObserver(schedule)
     resize.observe(viewport)
     resize.observe(content)
@@ -235,7 +314,13 @@ export function useMessagesBelow({
 
     return () => {
       cancelAnimationFrame(frame)
-      viewport.removeEventListener('scroll', schedule)
+      clearThrottle()
+
+      if (settleTimer) {
+        window.clearTimeout(settleTimer)
+      }
+
+      viewport.removeEventListener('scroll', onScroll)
       resize.disconnect()
       mutations.disconnect()
     }

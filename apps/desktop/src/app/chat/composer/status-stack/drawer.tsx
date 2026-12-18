@@ -1,6 +1,6 @@
 import './drawer.css'
 
-import type { ReactNode } from 'react'
+import { type ReactNode, useCallback } from 'react'
 
 import { FreePlanLimitStrip } from '@/components/free-tier/plan-limit'
 import { Button } from '@/components/ui/button'
@@ -37,6 +37,35 @@ export function SessionStatusDrawer({ sessionId, ...drawer }: StatusDrawerConten
       <StatusDrawerContent {...drawer} />
       <FreePlanLimitStrip sessionId={sessionId} />
     </>
+  )
+}
+
+/** Flags the enclosing status drawer and composer dock while this subtree is
+ *  mounted. Lets CSS key off a static attribute instead of a `:has()` relation
+ *  anchored on the composer dock (an ancestor of the editor). */
+export function useComposerPresenceFlag(flag: 'data-has-coding-bar' | 'data-has-status-stack') {
+  return useCallback(
+    (node: HTMLElement | null) => {
+      if (!node) {
+        return
+      }
+
+      const targets = [
+        node.closest<HTMLElement>('.status-drawer'),
+        node.closest<HTMLElement>('[data-slot="composer-dock"]')
+      ].filter((element): element is HTMLElement => element !== null)
+
+      for (const target of targets) {
+        target.setAttribute(flag, '')
+      }
+
+      return () => {
+        for (const target of targets) {
+          target.removeAttribute(flag)
+        }
+      }
+    },
+    [flag]
   )
 }
 

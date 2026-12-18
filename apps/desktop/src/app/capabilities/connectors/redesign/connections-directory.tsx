@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { ConnectorLogo } from '@/components/ui/connector-logo'
 import { useI18n } from '@/i18n'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { connectorIconUrl } from '@/lib/connector-tools'
 import { cn } from '@/lib/utils'
 
@@ -221,6 +222,11 @@ export function ConnectionsDirectoryRedesign({
   onSelectCategory
 }: ConnectionsDirectoryRedesignProps) {
   const copy = useConnectionsCopy()
+  const markConnPage = useAncestorFlags({
+    active: true,
+    flag: 'data-has-conn-page',
+    selector: '.capabilities-page'
+  })
   const deferredQuery = useDeferredValue(filter.query)
   const sections = useMemo(
     () =>
@@ -237,7 +243,7 @@ export function ConnectionsDirectoryRedesign({
     )
 
   return (
-    <div className="conn-page" data-conn-mode={mode}>
+    <div className="conn-page" data-conn-mode={mode} ref={markConnPage}>
       {hideHeader ? null : (
         <header className="conn-header">
           <h1 className="conn-title">{copy.page.title}</h1>

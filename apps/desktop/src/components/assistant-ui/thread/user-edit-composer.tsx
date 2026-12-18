@@ -929,6 +929,7 @@ export const UserEditComposer: FC<UserEditComposerProps> = ({ cwd, gateway, sess
                 expanded ? 'min-h-16' : 'min-h-[1.25rem]'
               )}
               contentEditable
+              data-focus-key="ui-prompt-input-editor"
               data-placeholder={copy.editMessage}
               data-slot={RICH_INPUT_SLOT}
               dir={textDirection}

@@ -81,23 +81,27 @@ export function PortalSafetyFields({
             id="setting-field-approvals.mode"
           >
             <legend className="sr-only">{copy.title}</legend>
-            {APPROVAL_MODES.map(mode => (
-              <label className="portal-safety-mode" key={mode}>
-                <input
-                  checked={configFieldValue(config, 'approvals.mode') === mode}
-                  className="portal-safety-radio"
-                  name={groupName}
-                  onChange={() => onChange(setConfigField(config, 'approvals.mode', mode))}
-                  type="radio"
-                  value={mode}
-                />
-                <span aria-hidden className="portal-safety-icon">
-                  <Codicon name={MODE_ICONS[mode]} />
-                </span>
-                <span className="portal-safety-mode-title">{copy[mode]}</span>
-                <span className="portal-safety-mode-description">{descriptions[mode]}</span>
-              </label>
-            ))}
+            {APPROVAL_MODES.map(mode => {
+              const selected = configFieldValue(config, 'approvals.mode') === mode
+
+              return (
+                <label className="portal-safety-mode" data-checked={selected ? '' : undefined} key={mode}>
+                  <input
+                    checked={selected}
+                    className="portal-safety-radio"
+                    name={groupName}
+                    onChange={() => onChange(setConfigField(config, 'approvals.mode', mode))}
+                    type="radio"
+                    value={mode}
+                  />
+                  <span aria-hidden className="portal-safety-icon">
+                    <Codicon name={MODE_ICONS[mode]} />
+                  </span>
+                  <span className="portal-safety-mode-title">{copy[mode]}</span>
+                  <span className="portal-safety-mode-description">{descriptions[mode]}</span>
+                </label>
+              )
+            })}
           </PageCard>
         </SettingsGroup>
       )}

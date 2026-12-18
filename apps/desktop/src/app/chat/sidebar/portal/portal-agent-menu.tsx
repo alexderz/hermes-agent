@@ -65,6 +65,7 @@ function HiddenAgentExplanation() {
 interface PortalAgentMenuProps {
   agent: SimplifiedAgent
   hidden: boolean
+  onOpenChange?: (open: boolean) => void
   pending: boolean
   onNewChat?: () => void
   onOpen: () => void
@@ -197,7 +198,7 @@ export function PortalAgentMenu(props: PortalAgentMenuProps) {
   const c = useHiddenAgentCopy()
 
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={props.onOpenChange}>
       <DropdownMenuTrigger asChild>
         <Button
           aria-label={`${c.actions}: ${props.agent.label} · ${props.agent.gateway}`}

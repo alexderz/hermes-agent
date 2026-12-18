@@ -1,3 +1,4 @@
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { brandFor } from '@/lib/mcp-brands'
 import { cn } from '@/lib/utils'
 
@@ -75,6 +76,11 @@ export function ConnectorLogo({ className, connector }: { className?: string; co
   const brand = brandFor(connector.name)
   const icon = brand ? '' : (connector.iconUrl ?? '')
   const site = brand || icon ? '' : connectorLogoSource(connector)
+  const markLogoImage = useAncestorFlags({
+    active: true,
+    flag: 'data-has-img',
+    selector: '.conn-logo-mark'
+  })
 
   return (
     <AvatarChip
@@ -84,7 +90,7 @@ export function ConnectorLogo({ className, connector }: { className?: string; co
       title={connector.title}
     >
       {icon ? (
-        <img alt="" aria-hidden className="size-full object-contain" src={icon} />
+        <img alt="" aria-hidden className="size-full object-contain" ref={markLogoImage} src={icon} />
       ) : site ? (
         <Favicon fallback={monogramFor(label)} url={site} />
       ) : undefined}

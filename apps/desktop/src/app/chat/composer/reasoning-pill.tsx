@@ -31,7 +31,15 @@ const PILL = cn(
  *
  * Reads THIS surface's SessionView (primary or tile), like the model pill.
  */
-export function ReasoningPill({ disabled, model }: { disabled: boolean; model: ChatBarState['model'] }) {
+export function ReasoningPill({
+  disabled,
+  model,
+  onOpenChange
+}: {
+  disabled: boolean
+  model: ChatBarState['model']
+  onOpenChange?: (open: boolean) => void
+}) {
   const copy = useI18n().t.shell.modelOptions
   const view = useSessionView()
   const reasoningEffort = useStore(view.$reasoningEffort)
@@ -43,8 +51,9 @@ export function ReasoningPill({ disabled, model }: { disabled: boolean; model: C
   useEffect(() => {
     if (disabled) {
       setOpen(false)
+      onOpenChange?.(false)
     }
-  }, [disabled])
+  }, [disabled, onOpenChange])
 
   if (!model.reasoningMenuContent || model.supportsReasoning === false) {
     return null
@@ -70,6 +79,7 @@ export function ReasoningPill({ disabled, model }: { disabled: boolean; model: C
   // committed a level also swallows whatever you type next.
   const setMenuOpen = (next: boolean) => {
     setOpen(next)
+    onOpenChange?.(next)
 
     if (!next) {
       releaseTypingFocus()
@@ -83,6 +93,7 @@ export function ReasoningPill({ disabled, model }: { disabled: boolean; model: C
           <Button
             aria-label={title}
             className={PILL}
+            data-pending={pending ? '' : undefined}
             data-testid="reasoning-pill"
             disabled={disabled}
             type="button"

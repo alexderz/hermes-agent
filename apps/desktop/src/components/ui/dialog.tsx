@@ -313,11 +313,135 @@ function DialogHeader({ className, ...props }: React.ComponentProps<'div'>) {
   )
 }
 
-function DialogFooter({ className, ...props }: React.ComponentProps<'div'>) {
+/** Marks the dialog body frame (and its last-child wrapper) that holds a footer,
+ *  so the redesign dialog layout keys off static attributes instead of `:has()`. */
+function markDialogFooter(node: HTMLDivElement | null): (() => void) | undefined {
+  if (!node) {
+    return
+  }
+
+  const content = node.closest('[data-slot="dialog-content"]')
+
+  if (!content) {
+    return
+  }
+
+  let frame = node.parentElement
+
+  if (frame === content) {
+    return
+  }
+
+  while (frame && frame.parentElement !== content) {
+    frame = frame.parentElement
+  }
+
+  if (!frame || frame === node || frame.tagName !== 'DIV' || frame.classList.contains('p-0')) {
+    return
+  }
+
+  const body = frame as HTMLElement
+  const chain: Element[] = []
+
+  for (let element: Element | null = node; element && element !== frame; element = element.parentElement) {
+    chain.unshift(element)
+  }
+
+  const isLastChild = (element: Element) => element === element.parentElement?.lastElementChild
+  let host: HTMLElement | null = null
+
+  const clear = () => {
+    body.removeAttribute('data-dialog-footer-last')
+    body.removeAttribute('data-dialog-footer-frame')
+    host?.removeAttribute('data-dialog-footer-host')
+    host = null
+  }
+
+  const sync = () => {
+    clear()
+
+    if (chain.length <= 3 && chain.every(isLastChild)) {
+      body.setAttribute('data-dialog-footer-last', '')
+    }
+
+    if (chain.length === 1 || (chain.length === 2 && chain[0] && isLastChild(chain[0]))) {
+      body.setAttribute('data-dialog-footer-frame', '')
+    }
+
+    if (chain.length === 2 && chain[0] instanceof HTMLElement && isLastChild(chain[0])) {
+      host = chain[0]
+      host.setAttribute('data-dialog-footer-host', '')
+    }
+  }
+
+  sync()
+
+  if (typeof MutationObserver === 'undefined') {
+    return clear
+  }
+
+  const observer = new MutationObserver(sync)
+
+  observer.observe(body, { childList: true, subtree: true })
+
+  return () => {
+    observer.disconnect()
+    clear()
+  }
+}
+
+function DialogFooter({ className, ref, ...props }: React.ComponentProps<'div'>) {
+  const markCleanup = React.useRef<(() => void) | undefined>(undefined)
+  const attach = React.useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) {
+        markCleanup.current?.()
+        markCleanup.current = undefined
+
+        if (typeof ref === 'function') {
+          ref(null)
+        } else if (ref && typeof ref === 'object') {
+          ref.current = null
+        }
+
+        return
+      }
+
+      markCleanup.current?.()
+      markCleanup.current = markDialogFooter(node)
+      let cleanupRef: (() => void) | undefined
+
+      if (typeof ref === 'function') {
+        const result = ref(node)
+
+        if (typeof result === 'function') {
+          cleanupRef = result
+        }
+      } else if (ref && typeof ref === 'object') {
+        ref.current = node
+      }
+
+      return () => {
+        markCleanup.current?.()
+        markCleanup.current = undefined
+
+        if (cleanupRef) {
+          cleanupRef()
+        } else if (typeof ref === 'function') {
+          ref(null)
+        } else if (ref && typeof ref === 'object') {
+          ref.current = null
+        }
+      }
+    },
+    [ref]
+  )
+
   return (
     <div
       className={cn('flex flex-col-reverse gap-2 sm:flex-row sm:justify-end', className)}
       data-slot="dialog-footer"
+      ref={attach}
       {...props}
     />
   )

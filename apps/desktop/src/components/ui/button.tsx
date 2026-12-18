@@ -46,18 +46,18 @@ const buttonVariants = cva(
         textStrong: `font-semibold text-muted-foreground underline underline-offset-4 hover:text-foreground ${TEXT_ACTION_ICON}`
       },
       size: {
-        default: 'px-3 py-1.5 has-[>svg]:px-2.5',
-        xs: "gap-1 px-2 py-0.5 text-[0.6875rem] leading-4 has-[>svg]:px-1.5 [&_svg:not([class*='size-'])]:size-3",
-        sm: 'px-2.5 py-1 has-[>svg]:px-2',
-        lg: 'px-5 py-2 text-sm leading-5 has-[>svg]:px-4',
+        default: 'px-3 py-1.5 data-[has-icon]:px-2.5',
+        xs: "gap-1 px-2 py-0.5 text-[0.6875rem] leading-4 data-[has-icon]:px-1.5 [&_svg:not([class*='size-'])]:size-3",
+        sm: 'px-2.5 py-1 data-[has-icon]:px-2',
+        lg: 'px-5 py-2 text-sm leading-5 data-[has-icon]:px-4',
         touch: 'min-h-11 min-w-11 px-3 py-2 text-sm',
         // Flush inline text action — no box padding/height. Pair with text/link
         // variants when the button must sit inline in a heading or sentence
         // (replaces ad-hoc `h-auto px-0 py-0` overrides).
-        inline: 'h-auto gap-1 p-0 has-[>svg]:px-0',
+        inline: 'h-auto gap-1 p-0 data-[has-icon]:px-0',
         // Status-stack headers, table footers — 12px text actions beside a label.
         micro:
-          "h-auto gap-0.5 px-1 py-0 text-xs leading-4 font-normal has-[>svg]:px-0.5 [&_svg:not([class*='size-'])]:size-3",
+          "h-auto gap-0.5 px-1 py-0 text-xs leading-4 font-normal data-[has-icon]:px-0.5 [&_svg:not([class*='size-'])]:size-3",
         icon: 'size-9 rounded-[4px]',
         'icon-xs': "size-6 rounded-[4px] [&_svg:not([class*='size-'])]:size-3",
         'icon-compact': 'size-7 rounded-[4px]',
@@ -73,7 +73,7 @@ const buttonVariants = cva(
       // inline padding so the underline sits flush with the label.
       {
         variant: 'textStrong',
-        class: 'px-0 has-[>svg]:px-0'
+        class: 'px-0 data-[has-icon]:px-0'
       }
     ],
     defaultVariants: {
@@ -91,6 +91,7 @@ function Button({
   loading = false,
   children,
   disabled,
+  ref,
   ...props
 }: React.ComponentProps<'button'> &
   VariantProps<typeof buttonVariants> & {
@@ -101,6 +102,56 @@ function Button({
     loading?: boolean
   }) {
   const Comp = asChild ? Slot.Root : 'button'
+  const nodeRef = React.useRef<HTMLButtonElement | null>(null)
+  const setRef = React.useCallback(
+    (node: HTMLButtonElement | null) => {
+      nodeRef.current = node
+      let cleanupRef: (() => void) | undefined
+
+      if (typeof ref === 'function') {
+        const result = ref(node)
+
+        if (typeof result === 'function') {
+          cleanupRef = result
+        }
+      } else if (ref && typeof ref === 'object') {
+        ref.current = node
+      }
+
+      if (!node) {
+        return
+      }
+
+      return () => {
+        if (nodeRef.current === node) {
+          nodeRef.current = null
+        }
+
+        if (cleanupRef) {
+          cleanupRef()
+        } else if (typeof ref === 'function') {
+          ref(null)
+        } else if (ref && typeof ref === 'object' && ref.current === node) {
+          ref.current = null
+        }
+      }
+    },
+    [ref]
+  )
+
+  React.useLayoutEffect(() => {
+    const node = nodeRef.current
+
+    if (!node) {
+      return
+    }
+
+    if (node.querySelector(':scope > svg, :scope > .codicon')) {
+      node.setAttribute('data-has-icon', '')
+    } else {
+      node.removeAttribute('data-has-icon')
+    }
+  }, [asChild, children, loading])
 
   return (
     <Comp
@@ -111,6 +162,7 @@ function Button({
       data-variant={variant}
       disabled={disabled || loading}
       {...props}
+      ref={setRef}
     >
       {loading ? (
         <>

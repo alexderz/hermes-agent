@@ -81,13 +81,53 @@ interface PendingReveal {
 /** Smoothly reveals newly uncovered title text with a 32px soft mask edge over 650ms
  *  when the trailing status label shrinks (HADESK-284 § 2). */
 export function useTitleRevealMask() {
-  const titleRef = useRef<HTMLSpanElement | null>(null)
+  const titleElRef = useRef<HTMLSpanElement | null>(null)
+  const observerRef = useRef<ResizeObserver | null>(null)
   // The title's width as of the row's last commit. The label calls `onTransitionStart` from a layout
   // effect of the commit that already laid out its new, shorter text, so the title has widened by then;
   // the width to reveal from is this record, taken before the label changed.
   const committedWidthRef = useRef(0)
   const [pending, setPending] = useState<PendingReveal | null>(null)
   const [reveal, setReveal] = useState<RevealState | null>(null)
+
+  const titleRef = useCallback((node: HTMLSpanElement | null) => {
+    observerRef.current?.disconnect()
+    observerRef.current = null
+    titleElRef.current = node
+
+    if (!node) {
+      return
+    }
+
+    committedWidthRef.current = node.clientWidth
+
+    if (typeof ResizeObserver === 'undefined') {
+      return () => {
+        if (titleElRef.current === node) {
+          titleElRef.current = null
+        }
+      }
+    }
+
+    const observer = new ResizeObserver(() => {
+      committedWidthRef.current = node.clientWidth
+    })
+
+    observer.observe(node)
+    observerRef.current = observer
+
+    return () => {
+      observer.disconnect()
+
+      if (observerRef.current === observer) {
+        observerRef.current = null
+      }
+
+      if (titleElRef.current === node) {
+        titleElRef.current = null
+      }
+    }
+  }, [])
 
   const onTransitionStart = useCallback((revealAtMs: number) => {
     const prevWidth = committedWidthRef.current
@@ -102,7 +142,7 @@ export function useTitleRevealMask() {
       return
     }
 
-    const el = titleRef.current
+    const el = titleElRef.current
 
     if (!el) {
       return
@@ -115,11 +155,16 @@ export function useTitleRevealMask() {
     }
   }, [pending])
 
-  // Runs after the label's layout effects (children first), so a transition starting in this commit has
-  // already read the previous commit's width.
+  // Refresh the recorded width only when a reveal transition starts or ends;
+  // the title ref's ResizeObserver covers ordinary layout changes without
+  // reading clientWidth on every render of every mounted row.
   useLayoutEffect(() => {
-    committedWidthRef.current = titleRef.current?.clientWidth ?? 0
-  })
+    if (!pending && !reveal) {
+      return
+    }
+
+    committedWidthRef.current = titleElRef.current?.clientWidth ?? 0
+  }, [pending, reveal])
 
   useEffect(() => {
     if (!reveal) {

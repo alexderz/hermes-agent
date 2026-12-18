@@ -16,6 +16,7 @@ import { RowButton } from '@/components/ui/row-button'
 import { Switch } from '@/components/ui/switch'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { browserUiScale } from '@/lib/browser-zoom'
 import { cn } from '@/lib/utils'
 import {
@@ -77,6 +78,10 @@ export function MasterDetail({
   split?: 'rail' | 'wide'
 }) {
   const gridRef = useRef<HTMLDivElement>(null)
+  const markMasterDetail = useAncestorFlags(
+    { active: true, flag: 'data-has-master-detail', selector: '[data-page-surface]' },
+    { active: true, flag: 'data-has-master-detail', selector: '.page-search-body' }
+  )
   // Unconditional hook (rules of hooks) — the '' atom is inert when no id.
   const override = useStore($paneWidthOverride(resizeId ?? ''))
   const [dragging, setDragging] = useState(false)
@@ -117,7 +122,7 @@ export function MasterDetail({
   const [list, ...rest] = Children.toArray(children)
 
   return (
-    <div className="master-detail flex h-full min-h-0 flex-col">
+    <div className="master-detail flex h-full min-h-0 flex-col" ref={markMasterDetail}>
       <div
         className={cn(
           'grid min-h-0 flex-1 grid-cols-1',
@@ -263,10 +268,7 @@ export function DetailPane({
     setDragging(true)
 
     const onMove = (move: globalThis.PointerEvent) => {
-      setPaneHeightOverride(
-        id,
-        Math.min(max, Math.max(0, Math.round(startHeight + (startY - move.clientY) / scale)))
-      )
+      setPaneHeightOverride(id, Math.min(max, Math.max(0, Math.round(startHeight + (startY - move.clientY) / scale))))
     }
 
     const onUp = () => {

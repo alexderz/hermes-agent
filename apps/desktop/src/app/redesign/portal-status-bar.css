@@ -48,7 +48,7 @@
   }
 
   :root[data-shell='portal']
-    [data-slot='portal-status-bar']:is(:hover, :focus-within, :has([data-state='open']), :has([aria-expanded='true'])) {
+    [data-slot='portal-status-bar']:is(:hover, :focus-within, [data-has-open]) {
     opacity: 1;
   }
 }

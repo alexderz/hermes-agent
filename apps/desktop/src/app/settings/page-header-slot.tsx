@@ -1,4 +1,4 @@
-import { createContext, type ReactNode, useContext, useMemo, useState } from 'react'
+import { createContext, type ReactNode, useCallback, useContext, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import { usePortalShell } from '@/store/shell-variant'
@@ -29,8 +29,45 @@ export function SettingsPageHeaderActionsHost({ children }: { children: ReactNod
  *  breadcrumb row never gains it. */
 export function SettingsPageHeaderSlot() {
   const { setNode } = useContext(SettingsPageHeaderSlotContext)
+  const attached = useRef<{ actions: HTMLElement; observer: MutationObserver } | null>(null)
+  const attach = useCallback(
+    (node: HTMLSpanElement | null) => {
+      attached.current?.observer.disconnect()
 
-  return usePortalShell() ? <span className="contents" ref={setNode} /> : null
+      if (attached.current) {
+        attached.current.actions.removeAttribute('data-actions-empty')
+        attached.current = null
+      }
+
+      setNode(node)
+
+      if (!node) {
+        return
+      }
+
+      const actions = node.closest<HTMLElement>('.portal-page-header-actions')
+
+      if (!actions) {
+        return
+      }
+
+      const sync = () => {
+        if (node.childNodes.length === 0) {
+          actions.setAttribute('data-actions-empty', '')
+        } else {
+          actions.removeAttribute('data-actions-empty')
+        }
+      }
+
+      sync()
+      const observer = new MutationObserver(sync)
+      observer.observe(node, { childList: true })
+      attached.current = { actions, observer }
+    },
+    [setNode]
+  )
+
+  return usePortalShell() ? <span className="contents" ref={attach} /> : null
 }
 
 /** A page's own header actions, mounted into the frame's header slot (nothing without the frame). */

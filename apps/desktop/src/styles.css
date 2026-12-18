@@ -798,11 +798,11 @@
      opacity … }` would tax every overlay in the app — command center, cron,
      agents, model picker — with a 420ms opacity transition for the life of
      the process, to serve one slider. */
-  :root [data-overlay-surface]:has([data-translucency-peek-scope]) {
+  :root [data-overlay-surface][data-has-translucency-peek] {
     transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  :root[data-hermes-translucency-peek] [data-overlay-surface]:has([data-translucency-peek-scope]) {
+  :root[data-hermes-translucency-peek] [data-overlay-surface][data-has-translucency-peek] {
     opacity: 0.08;
     transition: opacity 160ms cubic-bezier(0.32, 0.72, 0, 1);
   }
@@ -1023,16 +1023,12 @@
                                          (side read from its [data-pane-side]
                                          pane ancestor), so the opposite sidebar
                                          stays summonable while you work a pane. */
-[data-pane-shell]:has([data-suppress-pane-reveal]:hover) [data-pane-reveal-trigger] {
+[data-pane-shell][data-suppress-reveal] [data-pane-reveal-trigger] {
   pointer-events: none;
 }
 
-[data-pane-shell]:has([data-pane-side='left'] [data-suppress-pane-reveal-side]:hover)
-  [data-pane-side='left']
-  [data-pane-reveal-trigger],
-[data-pane-shell]:has([data-pane-side='right'] [data-suppress-pane-reveal-side]:hover)
-  [data-pane-side='right']
-  [data-pane-reveal-trigger] {
+[data-pane-shell][data-suppress-reveal-side='left'] [data-pane-side='left'] [data-pane-reveal-trigger],
+[data-pane-shell][data-suppress-reveal-side='right'] [data-pane-side='right'] [data-pane-reveal-trigger] {
   pointer-events: none;
 }
 
@@ -1107,27 +1103,29 @@
 @layer utilities {
   /* Keep relational selectors on their owning row, not inside a universal
      group-has descendant match: that invalidates unrelated chat panes. */
-  :where(.sidebar-group-actions):has(:focus-visible, [data-state='open']) > .sidebar-group-totals,
-  .row-hover:is(:hover, :has([data-session-actions]:is(:focus-visible, [data-state='open']))) .session-row-tail {
+  :where(.sidebar-group-actions):is([data-focus-visible], [data-has-open]) > .sidebar-group-totals,
+  .row-hover:is(:hover, [data-focus-visible='session-actions'], [data-actions-open]) .session-row-tail {
     opacity: 0;
   }
 
-  .row-hover:has([data-pr-link]:is(:hover, :focus-visible)):not(
-      :has([data-session-actions]:is(:focus-visible, [data-state='open']))
+  .row-hover:is([data-pr-link-hover], [data-focus-visible='pr-link']):not(
+      [data-focus-visible='session-actions'],
+      [data-actions-open]
     )
     .session-row-tail {
     opacity: 1;
   }
 
-  .row-hover:has([data-pr-link]:is(:hover, :focus-visible)):not(
-      :has([data-session-actions]:is(:focus-visible, [data-state='open']))
+  .row-hover:is([data-pr-link-hover], [data-focus-visible='pr-link']):not(
+      [data-focus-visible='session-actions'],
+      [data-actions-open]
     )
     .session-row-kebab {
     pointer-events: none;
     opacity: 0;
   }
 
-  [data-sidebar='menu-item']:has(> [data-sidebar='menu-action']) > [data-sidebar='menu-button'] {
+  [data-sidebar='menu-item'][data-has-menu-action] > [data-sidebar='menu-button'] {
     padding-right: calc(var(--spacing) * 8);
   }
 
@@ -1663,9 +1661,9 @@ code {
    trailing buttons keep their own focus indicator. */
 @media (forced-colors: active) {
   .desktop-input-chrome:focus-visible,
-  .desktop-input-chrome:has(> input:focus-visible),
-  [data-slot='composer-surface']:has([data-slot='composer-rich-input']:focus-visible),
-  .ui-prompt-input__container:has(> .ui-prompt-input-editor__input:focus-visible) {
+  .desktop-input-chrome[data-focus-visible='input'],
+  [data-slot='composer-surface'][data-focus-visible='composer-rich-input'],
+  .ui-prompt-input__container[data-focus-visible='ui-prompt-input-editor'] {
     outline: 2px solid Highlight;
     outline-offset: 2px;
   }
@@ -2357,8 +2355,8 @@ body.guest-pointer-lock :is(webview, iframe) {
 
 /* The editor delegates focus chrome to its existing surface border. Restrict
    this to editor focus so a focused toolbar button does not get two indicators. */
-[data-slot='composer-surface']:has([data-slot='composer-rich-input']:focus-visible),
-.ui-prompt-input__container:has(> .ui-prompt-input-editor__input:focus-visible) {
+[data-slot='composer-surface'][data-focus-visible='composer-rich-input'],
+.ui-prompt-input__container[data-focus-visible='ui-prompt-input-editor'] {
   border-color: var(--dt-composer-ring) !important;
 }
 
@@ -2442,7 +2440,7 @@ body.guest-pointer-lock :is(webview, iframe) {
   color: inherit;
 }
 
-[data-slot='aui_assistant-message-content'] .aui-md [data-streamdown='code-block']:has(.aui-prose-fence) {
+[data-slot='aui_assistant-message-content'] .aui-md [data-streamdown='code-block'][data-has-prose-fence] {
   margin-block: 0 !important;
 }
 
@@ -2525,7 +2523,7 @@ body.guest-pointer-lock :is(webview, iframe) {
 }
 
 /* A bubble whose every part folded into its turn's "Worked for" line (turn-work-fold.tsx). */
-[data-slot='aui_assistant-message-root']:has(> [data-slot='aui_work-folded-message']) {
+[data-slot='aui_assistant-message-root'][data-work-folded] {
   display: none;
 }
 
@@ -2552,11 +2550,11 @@ body.guest-pointer-lock :is(webview, iframe) {
 /* Lift on hover or *keyboard* focus only. `:focus-within` also matches the
    focus a mouse click leaves on the disclosure toggle, which kept a row lit
    after you clicked to collapse it; `:has(:focus-visible)` excludes that. */
-[data-slot='aui_assistant-message-content'] [data-conversation-scaffold]:is(:hover, :has(:focus-visible)),
-[data-slot='aui_background-result'] [data-conversation-scaffold]:is(:hover, :has(:focus-visible)),
-[data-slot='aui_turn-work-summary'][data-conversation-scaffold]:is(:hover, :has(:focus-visible)),
-[data-slot='aui_voice-spoken-lines'][data-conversation-scaffold]:is(:hover, :has(:focus-visible)),
-[data-slot='aui_background-resume']:is(:hover, :has(:focus-visible)) {
+[data-slot='aui_assistant-message-content'] [data-conversation-scaffold]:is(:hover, [data-focus-visible]),
+[data-slot='aui_background-result'] [data-conversation-scaffold]:is(:hover, [data-focus-visible]),
+[data-slot='aui_turn-work-summary'][data-conversation-scaffold]:is(:hover, [data-focus-visible]),
+[data-slot='aui_voice-spoken-lines'][data-conversation-scaffold]:is(:hover, [data-focus-visible]),
+[data-slot='aui_background-resume']:is(:hover, [data-focus-visible]) {
   opacity: 1;
 }
 
@@ -2621,7 +2619,7 @@ body.guest-pointer-lock :is(webview, iframe) {
 
 /* Tool-only continuation bubbles have no independent line while the approval
    activity row represents them. An explicitly opened result remains in place. */
-[data-approval-activity-only]:not(:has([data-tool-open])) {
+[data-approval-activity-only]:not([data-has-tool-open]) {
   display: none;
 }
 
@@ -2691,18 +2689,8 @@ body.guest-pointer-lock :is(webview, iframe) {
    rows and then tighten once it rehydrated into one bubble. A bubble carrying
    an open diff is excluded — it keeps the full gap, same as in-flow. */
 [data-slot='aui_turn-pair']
-  > [data-slot='aui_assistant-message-root']:has(
-    > [data-slot='aui_assistant-message-content']
-      > :is([data-slot='tool-block'], [data-slot='aui_thinking-disclosure'], [data-slot='aui_turn-activity']):last-child
-  ):not(:has([data-file-edit]))
-  + [data-slot='aui_assistant-message-root']:has(
-    > [data-slot='aui_assistant-message-content']
-      > :is(
-        [data-slot='tool-block'],
-        [data-slot='aui_thinking-disclosure'],
-        [data-slot='aui_turn-activity']
-      ):first-child
-  ):not(:has([data-file-edit])) {
+  > [data-slot='aui_assistant-message-root'][data-last-scaffold]:not([data-has-file-edit])
+  + [data-slot='aui_assistant-message-root'][data-first-scaffold]:not([data-has-file-edit]) {
   margin-top: calc(var(--scaffold-block-gap) - var(--conversation-turn-gap));
 }
 
@@ -3040,12 +3028,12 @@ button[data-slot='aui_msg-reactions'] svg {
    so the clearance cannot be an inline calc on the shell: that cannot see the
    chip, and it cannot follow [data-virtual-keyboard='open'], which hides the
    float. Hug the top unless a floating chip is actually overlaying. */
-:root[data-shell='portal'] [data-chat-surface]:has([data-prompt-jump]) {
+:root[data-shell='portal'] [data-chat-surface][data-prompt-jump-active] {
   --sticky-human-top: 0.5rem;
 }
 
 :root[data-shell='portal']:not([data-virtual-keyboard='open'])
-  [data-chat-surface]:has([data-prompt-jump]):has(.chat-agent-chip-anchor[data-placement='floating']) {
+  [data-chat-surface][data-prompt-jump-active][data-floating-agent-chip] {
   --sticky-human-top: calc(var(--portal-space-compact) + 2rem + 0.375rem);
 }
 

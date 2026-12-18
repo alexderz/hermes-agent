@@ -4,6 +4,7 @@ import { createContext, type ReactNode, use } from 'react'
 import { ranOnUserDevice, UserDeviceMark } from '@/components/assistant-ui/tool/user-device-badge'
 import { SCAFFOLD_LABEL_CLASS, ScaffoldRow } from '@/components/chat/scaffold-row'
 import { useI18n } from '@/i18n'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { isSilentTool, isVisibleWhenWorkFolded } from '@/lib/tool-render-class'
 
 /**
@@ -257,7 +258,9 @@ function cutoffFor(fold: FoldState | null, messageId: string): number {
 export function workFolded(fold: FoldParts, messageId: string, index: number): boolean {
   const answerAt = fold.lateAfter[messageId]
 
-  return index <= (fold.cutoffs[messageId] ?? -1) || (answerAt !== undefined && Number.isFinite(index) && index > answerAt)
+  return (
+    index <= (fold.cutoffs[messageId] ?? -1) || (answerAt !== undefined && Number.isFinite(index) && index > answerAt)
+  )
 }
 
 /** Whether the part (or part group) starting at `index` is folded away right now. */
@@ -276,6 +279,11 @@ export function useWorkFolded(messageId: string, index: number): boolean {
 export function FoldedMessageMark(): ReactNode {
   const messageId = useAuiState(s => s.message.id)
   const whole = cutoffFor(use(TurnWorkFoldContext), messageId) === ALL_PARTS
+  const markFolded = useAncestorFlags({
+    active: true,
+    flag: 'data-work-folded',
+    selector: '[data-slot="aui_assistant-message-root"]'
+  })
 
   const keepsSomething = useAuiState(
     s =>
@@ -283,7 +291,9 @@ export function FoldedMessageMark(): ReactNode {
       s.message.content.some(part => part.type === 'tool-call' && isVisibleWhenWorkFolded(part.toolName))
   )
 
-  return whole && !keepsSomething ? <span aria-hidden className="hidden" data-slot="aui_work-folded-message" /> : null
+  return whole && !keepsSomething ? (
+    <span aria-hidden className="hidden" data-slot="aui_work-folded-message" ref={markFolded} />
+  ) : null
 }
 
 /**

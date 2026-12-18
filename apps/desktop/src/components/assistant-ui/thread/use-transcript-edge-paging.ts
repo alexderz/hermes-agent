@@ -88,10 +88,14 @@ interface NewerPagePinOptions {
 export function useNewerPagePin({ budgetCut, groupKeys, groups, holding, sessionKey }: NewerPagePinOptions) {
   const [pin, setPin] = useState<{ key: string; sessionKey: string | null | undefined } | null>(null)
   const live = pin !== null && holding && pin.sessionKey === sessionKey
+  const pinRef = useRef(pin)
+  pinRef.current = pin
 
-  if (pin !== null && !live) {
-    setPin(null)
-  }
+  useEffect(() => {
+    if (pin !== null && !live) {
+      setPin(null)
+    }
+  }, [live, pin])
 
   const pinned = live ? groupKeys.indexOf(pin.key) : -1
   const held = pinned >= 0 && pinned < budgetCut
@@ -115,8 +119,21 @@ export function useNewerPagePin({ budgetCut, groupKeys, groups, holding, session
 
   const pinFirstMountedRow = useCallback(() => {
     const key = groupKeys[hiddenCount]
+    const current = pinRef.current
 
-    setPin(key === undefined ? null : { key, sessionKey })
+    if (key === undefined) {
+      if (current !== null) {
+        setPin(null)
+      }
+
+      return
+    }
+
+    if (current !== null && current.key === key && current.sessionKey === sessionKey) {
+      return
+    }
+
+    setPin({ key, sessionKey })
   }, [groupKeys, hiddenCount, sessionKey])
 
   return { growBudget, hiddenCount, pinFirstMountedRow }
@@ -348,17 +365,21 @@ export function useTranscriptEdgePaging({
         return
       }
 
-      const remaining = el.scrollHeight - el.scrollTop - el.clientHeight
-
-      // A collapse can clamp a reader to the end. A deliberate downward
-      // gesture there emits no scroll event, but should resume follow.
+      // Passive downward scroll ticks in a live chat have no wheel delta and
+      // nothing to page, so skip the layout reads entirely.
       if (!isHistorical) {
-        if (!atLiveBottom && wheelDeltaY && wheelDeltaY > 0 && remaining <= 1) {
-          requestToLatest()
+        if (!atLiveBottom && wheelDeltaY && wheelDeltaY > 0) {
+          const remaining = el.scrollHeight - el.scrollTop - el.clientHeight
+
+          if (remaining <= 1) {
+            requestToLatest()
+          }
         }
 
         return
       }
+
+      const remaining = el.scrollHeight - el.scrollTop - el.clientHeight
 
       if (
         shouldAutoShowNewer({

@@ -529,11 +529,7 @@ function useReloadsOwnerChat(): boolean {
 /** The modes the page addresses. An agent's own settings pin this view to that agent and address
  *  every mode, Tools included; classic keeps its single page. The redesign's two pages each own
  *  one half. */
-const capabilityModes = (
-  redesign: boolean,
-  pinned: boolean,
-  surface: CapabilitySurface
-): readonly CapabilityMode[] => {
+const capabilityModes = (redesign: boolean, pinned: boolean, surface: CapabilitySurface): readonly CapabilityMode[] => {
   if (pinned) {
     return CAPABILITY_MODES
   }
@@ -632,6 +628,36 @@ function capabilitiesShellMeta({
  *  to the page header (HADESK-624) — above the tab row, so it visibly governs both tabs — while the
  *  tools row below stays the tab's own. Connections and Messaging keep it beside their one-row
  *  toolbar, so those pages never grow a second row. */
+/** Header scope chip wrapped so the page header's title can flag its scope
+ *  with a static attribute instead of a `:has()` relation. */
+function CapabilityHeaderScope({ scope }: { scope: CapabilityScope }) {
+  const attach = useCallback((node: HTMLDivElement | null) => {
+    if (!node) {
+      return
+    }
+
+    const title = node.closest<HTMLElement>('.portal-page-header-title')
+
+    if (!title) {
+      return
+    }
+
+    title.setAttribute('data-has-capability-scope', '')
+
+    return () => {
+      if (title.isConnected) {
+        title.removeAttribute('data-has-capability-scope')
+      }
+    }
+  }, [])
+
+  return (
+    <div className="capability-header-scope" data-slot="capability-scope" ref={attach}>
+      <CapabilityScopeSelector align="start" quiet scope={scope} />
+    </div>
+  )
+}
+
 function capabilitiesHeaderActions(
   presentation: CapabilitiesPresentation,
   mode: CapabilityMode,
@@ -646,12 +672,7 @@ function capabilitiesHeaderActions(
     return {}
   }
 
-  const scopeEl =
-    scope.options.length > 1 ? (
-      <div className="capability-header-scope" data-slot="capability-scope">
-        <CapabilityScopeSelector align="start" quiet scope={scope} />
-      </div>
-    ) : undefined
+  const scopeEl = scope.options.length > 1 ? <CapabilityHeaderScope scope={scope} /> : undefined
 
   // `secondary: null` still mounts the tools row: the catalog portals its toolbar into it even when
   // the page itself has no action left to place there.

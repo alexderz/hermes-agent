@@ -1,10 +1,10 @@
 /* Keep list/detail controls usable when window chrome and the page header take most of the height. */
 @media (max-height: 600px) {
-  [data-page-surface]:not(.page-single-scroll):has(.master-detail) {
+  [data-page-surface]:not(.page-single-scroll)[data-has-master-detail] {
     overflow-y: auto;
   }
 
-  [data-page-surface] .page-search-body:has(.master-detail) {
+  [data-page-surface] .page-search-body[data-has-master-detail] {
     min-height: 24rem;
     flex-shrink: 0;
   }
@@ -496,7 +496,7 @@
 /* A master-detail page (Messaging) shares the page's column and single outer scroller: give its
    search row breathing room under the sticky bar and disarm nested `overscroll-contain` scrollers
    so wheel scrolling works from anywhere over the list or detail pane. */
-:root[data-shell='portal'] .page-redesigned .page-scroll > .page-search-body:has(.master-detail) {
+:root[data-shell='portal'] .page-redesigned .page-scroll > .page-search-body[data-has-master-detail] {
   width: 100%;
   max-width: var(--page-content-max-width);
   margin-inline: auto;
@@ -507,7 +507,7 @@
 :root[data-shell='portal']
   .page-redesigned
   .page-scroll
-  > .page-search-body:has(.master-detail)
+  > .page-search-body[data-has-master-detail]
   :is(
     section,
     .page-search-body,
@@ -551,7 +551,7 @@
 
 /* Let Connections' scroller span the full stage width (same geometry as .capabilities-scroll on
    Hermes Market): scrollbar at the stage edge, children centred on --page-content-max-width. */
-.page-redesigned .capabilities-page:has(> .conn-page) {
+.page-redesigned .capabilities-page[data-has-conn-page] {
   max-width: none;
   padding-inline: 0;
 }

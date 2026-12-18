@@ -12,7 +12,12 @@ import { $promptJumpBySession, isPromptJumpScrollSuppressed } from '@/store/prom
 import { requestThreadPageScroll } from '@/store/thread-scroll'
 import { $hideThreadTimeline } from '@/store/thread-timeline'
 
-import { alreadyAtLanding, measurePromptJumpLanding, PROMPT_JUMP_SLACK_EPSILON_PX, readPromptOuterTop } from './prompt-jump-geometry'
+import {
+  alreadyAtLanding,
+  measurePromptJumpLanding,
+  PROMPT_JUMP_SLACK_EPSILON_PX,
+  readPromptOuterTop
+} from './prompt-jump-geometry'
 import { PromptJumpPill } from './prompt-jump-pill'
 import * as timelineIndex from './timeline-index'
 import { TranscriptWindowProvider, type TranscriptWindowValue } from './transcript-window'
@@ -28,7 +33,13 @@ import { Thread } from '.'
 
 const createdAt = new Date('2026-06-01T00:00:00.000Z')
 
-function textMessage(id: string, role: 'user' | 'assistant', text: string, rowId?: number, attachmentRefs?: string[]): ThreadMessage {
+function textMessage(
+  id: string,
+  role: 'user' | 'assistant',
+  text: string,
+  rowId?: number,
+  attachmentRefs?: string[]
+): ThreadMessage {
   const custom = {
     ...(rowId !== undefined ? { rowId } : {}),
     ...(attachmentRefs ? { attachmentRefs } : {})
@@ -789,7 +800,9 @@ describe('J3 step past the earliest loaded prompt', () => {
     const writes: number[] = []
 
     function Fixture({ fail = false }: { fail?: boolean }) {
-      const [messages, setMessages] = useState<ThreadMessage[]>([textMessage('earliest', 'user', 'First mounted prompt', 50)])
+      const [messages, setMessages] = useState<ThreadMessage[]>([
+        textMessage('earliest', 'user', 'First mounted prompt', 50)
+      ])
       const [prompts, setPrompts] = useState([{ id: 'earliest', contentY: 900 }])
 
       const expand = fail
@@ -911,7 +924,9 @@ describe('older page without a human prompt', () => {
     )
 
     function Fixture() {
-      const [messages, setMessages] = useState<ThreadMessage[]>([textMessage('earliest', 'user', 'First mounted prompt', 50)])
+      const [messages, setMessages] = useState<ThreadMessage[]>([
+        textMessage('earliest', 'user', 'First mounted prompt', 50)
+      ])
 
       const expand = async (callback?: () => void) => {
         const result = expandWindow(callback)
@@ -1096,7 +1111,14 @@ describe('J5 fold and the 640px boundary', () => {
     const view = render(
       <Runtime messages={messages}>
         <TranscriptWindowProvider value={{ olderAvailable: true, expandWindow }}>
-          <JumpSurface expandWindow={expandWindow} initialScroll={900 - 43.68} messages={messages} olderAvailable prompts={[{ id: 'earliest', contentY: 900 }]} topPillMode />
+          <JumpSurface
+            expandWindow={expandWindow}
+            initialScroll={900 - 43.68}
+            messages={messages}
+            olderAvailable
+            prompts={[{ id: 'earliest', contentY: 900 }]}
+            topPillMode
+          />
         </TranscriptWindowProvider>
       </Runtime>
     )
@@ -1255,7 +1277,9 @@ describe('J6 focus, empty sessions, motion, attachments, and notices', () => {
 
 describe('timeline index reach', () => {
   it('limits label lookup to one in-flight call per anchor and ignores an unreachable mark', async () => {
-    const fetchSpy = vi.spyOn(timelineIndex, 'fetchTimelineIndex').mockImplementation(() => new Promise(() => undefined as never))
+    const fetchSpy = vi
+      .spyOn(timelineIndex, 'fetchTimelineIndex')
+      .mockImplementation(() => new Promise(() => undefined as never))
     const previousSpy = vi.spyOn(timelineIndex, 'previousPromptRowId').mockResolvedValue(10)
     vi.spyOn(timelineIndex, 'cachedTimelineIndex').mockReturnValue(undefined)
     const storedId = atom<string | null>('stored-1')
@@ -1333,7 +1357,14 @@ describe('session switch aborts an in-flight jump', () => {
     const prompts = [{ id: 'current', contentY: 900 }]
 
     const view = render(
-      <JumpHarness clientHeight={400} initialScroll={1100} messages={messages} prompts={prompts} scrollHeight={5000} sessionId="session-a" />
+      <JumpHarness
+        clientHeight={400}
+        initialScroll={1100}
+        messages={messages}
+        prompts={prompts}
+        scrollHeight={5000}
+        sessionId="session-a"
+      />
     )
 
     await waitFor(() => expect(pillOf(view.container)?.textContent).toContain('Ship the footer'))
@@ -1344,7 +1375,14 @@ describe('session switch aborts an in-flight jump', () => {
     expect(hopFrames.length).toBeGreaterThanOrEqual(2)
 
     view.rerender(
-      <JumpHarness clientHeight={400} initialScroll={1100} messages={messages} prompts={prompts} scrollHeight={5000} sessionId="session-b" />
+      <JumpHarness
+        clientHeight={400}
+        initialScroll={1100}
+        messages={messages}
+        prompts={prompts}
+        scrollHeight={5000}
+        sessionId="session-b"
+      />
     )
 
     const restored = 40
@@ -1389,7 +1427,9 @@ describe('session switch aborts an in-flight jump', () => {
     )
 
     function Fixture({ sessionId }: { sessionId: string }) {
-      const [messages, setMessages] = useState<ThreadMessage[]>([textMessage('earliest', 'user', 'First mounted prompt', 50)])
+      const [messages, setMessages] = useState<ThreadMessage[]>([
+        textMessage('earliest', 'user', 'First mounted prompt', 50)
+      ])
       const [prompts, setPrompts] = useState([{ id: 'earliest', contentY: 900 }])
 
       const expand = async (callback?: () => void) => {
@@ -1467,7 +1507,14 @@ describe('session switch aborts an in-flight jump', () => {
     const prompts = [{ id: 'current', contentY: 900 }]
 
     const view = render(
-      <JumpHarness clientHeight={400} initialScroll={1100} messages={messages} prompts={prompts} scrollHeight={5000} sessionId="session-a" />
+      <JumpHarness
+        clientHeight={400}
+        initialScroll={1100}
+        messages={messages}
+        prompts={prompts}
+        scrollHeight={5000}
+        sessionId="session-a"
+      />
     )
 
     await waitFor(() => expect(pillOf(view.container)?.textContent).toContain('Ship the footer'))
@@ -1521,7 +1568,9 @@ describe('session switch aborts an in-flight jump', () => {
     )
 
     function HiddenFixture({ paneVisible }: { paneVisible: boolean }) {
-      const [threadMessages, setThreadMessages] = useState<ThreadMessage[]>([textMessage('earliest', 'user', 'First mounted prompt', 50)])
+      const [threadMessages, setThreadMessages] = useState<ThreadMessage[]>([
+        textMessage('earliest', 'user', 'First mounted prompt', 50)
+      ])
       const [threadPrompts, setThreadPrompts] = useState([{ id: 'earliest', contentY: 900 }])
 
       const expand = async (callback?: () => void) => {
@@ -1602,7 +1651,9 @@ describe('top-clamped layout land settles loading', () => {
     )
 
     function Fixture() {
-      const [messages, setMessages] = useState<ThreadMessage[]>([textMessage('earliest', 'user', 'First mounted prompt', 50)])
+      const [messages, setMessages] = useState<ThreadMessage[]>([
+        textMessage('earliest', 'user', 'First mounted prompt', 50)
+      ])
       const [prompts, setPrompts] = useState([{ id: 'earliest', contentY: 900 }])
 
       const expand = async (callback?: () => void) => {
@@ -1681,7 +1732,9 @@ describe('top-clamped layout land settles loading', () => {
     )
 
     function Fixture() {
-      const [messages, setMessages] = useState<ThreadMessage[]>([textMessage('earliest', 'user', 'First mounted prompt', 50)])
+      const [messages, setMessages] = useState<ThreadMessage[]>([
+        textMessage('earliest', 'user', 'First mounted prompt', 50)
+      ])
       const [prompts, setPrompts] = useState([{ id: 'earliest', contentY: 900 }])
       const [olderAvailable, setOlderAvailable] = useState(true)
       const [showEarlier, setShowEarlier] = useState(true)

@@ -417,7 +417,7 @@
   outline: none;
 }
 
-.portal-sidebar .portal-sidebar-search:has(input:focus-visible) {
+.portal-sidebar .portal-sidebar-search[data-focus-visible='input'] {
   box-shadow: inset 0 0 0 var(--portal-focus-ring-width) var(--portal-focus-ring-color);
 }
 
@@ -592,7 +592,7 @@ button.portal-section-title:hover {
 
   .portal-sidebar
     [data-slot='pinned-section']:not([data-details-hidden])
-    .portal-section-header:is(:hover, :has(:focus-visible))
+    .portal-section-header:is(:hover, [data-focus-visible])
     .portal-pinned-details-toggle {
     opacity: 1;
   }
@@ -859,7 +859,7 @@ button.portal-section-title:hover {
 
 .portal-session-item:hover > .portal-session-row:not([aria-current='page'])::before,
 .portal-session-item[data-state='open'] > .portal-session-row:not([aria-current='page'])::before,
-.portal-session-item:has(.portal-row-action[data-state='open'])
+.portal-session-item[data-menu-open]
   > .portal-session-row:not([aria-current='page'])::before,
 .portal-session-row:not([aria-current='page']):hover::before {
   opacity: 1;
@@ -908,7 +908,7 @@ button.portal-section-title:hover {
   font-weight: var(--portal-weight-semibold);
 }
 
-[data-slot='gateway-heading']:has(> :is(.portal-machine-row, .portal-machine-status):active) {
+[data-slot='gateway-heading']:active {
   background: var(--portal-sidebar-press);
 }
 
@@ -927,7 +927,7 @@ button.portal-section-title:hover {
   outline: none;
 }
 
-.portal-sidebar .portal-session-row:has(.portal-session-open:focus-visible) {
+.portal-sidebar .portal-session-row[data-focus-visible='portal-session-open'] {
   outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
   outline-offset: var(--portal-focus-ring-offset);
   box-shadow: none;
@@ -1132,14 +1132,15 @@ button.portal-section-title:hover {
   color: var(--ui-text-primary);
 }
 
-.portal-session-item:is(:hover, :has(:focus-visible), [data-state='open'], :has(.portal-row-action[data-state='open'])):not(
-    :has(.portal-session-source-badge:is(:hover, :focus-visible, [data-state='open']))
+.portal-session-item:is(:hover, [data-focus-visible], [data-state='open'], [data-menu-open]):not(
+    [data-source-badge-active],
+    [data-focus-visible='session-source-badge']
   )
   > .portal-row-action {
   opacity: 1;
 }
 
-.portal-session-item:has(.portal-session-source-badge:is(:hover, :focus-visible, [data-state='open']))
+.portal-session-item:is([data-source-badge-active], [data-focus-visible='session-source-badge'])
   > .portal-row-action {
   opacity: 0;
   pointer-events: none;
@@ -1147,10 +1148,10 @@ button.portal-section-title:hover {
 
 .portal-session-item[data-actions]:is(
     :hover,
-    :has(:focus-visible),
+    [data-focus-visible],
     [data-state='open'],
-    :has(.portal-row-action[data-state='open'])
-  ):not(:has(.portal-session-source-badge:is(:hover, :focus-visible, [data-state='open'])))
+    [data-menu-open]
+  ):not([data-source-badge-active], [data-focus-visible='session-source-badge'])
   :is(
     .portal-session-meta > :not(.portal-session-source-badge),
     [data-slot='canonical-group-meta'],
@@ -1187,11 +1188,11 @@ button.portal-section-title:hover {
   margin-top: var(--portal-sidebar-section-gap);
 }
 
-.portal-sidebar [data-slot='gateway-group']:has(> [data-tone='online']) {
+.portal-sidebar [data-slot='gateway-group'][data-tone='online'] {
   --portal-machine-tone: var(--portal-sidebar-green);
 }
 
-.portal-sidebar [data-slot='gateway-group']:has(> [data-tone='pending']) {
+.portal-sidebar [data-slot='gateway-group'][data-tone='pending'] {
   --portal-machine-tone: var(--portal-sidebar-orange);
 }
 
@@ -1227,7 +1228,7 @@ button.portal-section-title:hover {
 }
 
 .portal-sidebar
-  [data-slot='gateway-heading']:is(:hover, :has(:focus-visible), :has(.portal-machine-status[data-state='open'])) {
+  [data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open]) {
   background: var(--portal-sidebar-hover);
 }
 
@@ -1407,12 +1408,12 @@ button.portal-section-title:hover {
 }
 
 /* Focus-visible, not focus: a mouse click's leftover focus must not pin the ellipsis (HADESK-209). */
-[data-slot='gateway-heading']:is(:hover, :has(:focus-visible), :has(.portal-machine-status[data-state='open']))
+[data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open])
   .portal-status-value {
   opacity: 0;
 }
 
-[data-slot='gateway-heading']:is(:hover, :has(:focus-visible), :has(.portal-machine-status[data-state='open']))
+[data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open])
   .portal-status-more {
   opacity: 1;
 }
@@ -1469,13 +1470,13 @@ button.portal-section-title:hover {
 
 .portal-sidebar
   [data-slot='gateway-group'][data-open='true']
-  > [data-slot='gateway-heading']:is(:hover, :has(:focus-visible), :has(.portal-machine-status[data-state='open'])) {
+  > [data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open]) {
   --portal-machine-head-state: var(--portal-sidebar-hover);
 }
 
 .portal-sidebar
   [data-slot='gateway-group'][data-open='true']
-  > [data-slot='gateway-heading']:has(> :is(.portal-machine-row, .portal-machine-status):active) {
+  > [data-slot='gateway-heading']:active {
   --portal-machine-head-state: var(--portal-sidebar-press);
 }
 
@@ -1596,7 +1597,7 @@ button.portal-section-title:hover {
 /* HADESK-861 "After B": an agent whose own Bot Chat is the focused tab wears the deeper solid Bot
    Mode cobalt, so the card reads differently from the open-chat Brand Tint above. Driven directly
    from SimplifiedBotChatRow's aria-current="page" rather than duplicating store subscriptions. */
-.portal-sidebar [data-slot='agent-heading'][data-active-agent]:has(> .portal-agent-chat[aria-current='page']) {
+.portal-sidebar [data-slot='agent-heading'][data-active-agent][data-chat-current] {
   --portal-agent-card-fill: var(--portal-sidebar-agent-fill-bot);
   --portal-agent-card-rule: var(--portal-sidebar-agent-rule-bot);
 }
@@ -1605,7 +1606,7 @@ button.portal-section-title:hover {
   --portal-agent-card-hover: var(--portal-sidebar-agent-hover);
 }
 
-.portal-sidebar [data-slot='agent-heading']:has(.portal-agent-chat:focus-visible) {
+.portal-sidebar [data-slot='agent-heading'][data-focus-visible='portal-agent-chat'] {
   outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
   outline-offset: var(--portal-focus-ring-offset);
 }
@@ -1620,9 +1621,7 @@ button.portal-section-title:hover {
 }
 
 .portal-sidebar
-  [data-slot='agent-group']:has(
-    > .portal-agent-body-clip > .portal-agent-sessions :is([data-session-key], [data-slot='portal-project-group'])
-  )
+  [data-slot='agent-group'][data-group-has-sessions]
   + [data-slot='agent-group'] {
   margin-top: 0;
 }
@@ -1708,7 +1707,7 @@ button.portal-section-title:hover {
 }
 
 .portal-sidebar
-  [data-slot='agent-heading']:is(:hover, :has(:focus-visible), :has(.portal-agent-menu-trigger[data-state='open']))
+  [data-slot='agent-heading']:is(:hover, [data-focus-visible], [data-menu-open])
   :is(.portal-agent-new, .portal-agent-menu-trigger),
 .portal-sidebar .portal-agent-collapse,
 /* A new chat still being created stays shown, so the pointer leaving the card cannot hide the
@@ -1792,7 +1791,7 @@ button.portal-section-title:hover {
   text-align: end;
 }
 
-:root[data-portal-sidebar] .portal-sidebar [data-slot='agent-heading']:not(:has(.portal-agent-collapse)) {
+:root[data-portal-sidebar] .portal-sidebar [data-slot='agent-heading']:not([data-has-collapse]) {
   padding-inline-end: calc(
     var(--portal-sidebar-agent-pad-end) - 0.5rem + var(--portal-target-min) + var(--portal-sidebar-agent-action-gap) +
       0.125rem
@@ -1826,14 +1825,14 @@ button.portal-section-title:hover {
 
   :root[data-portal-sidebar]
     .portal-sidebar
-    [data-slot='agent-heading']:is(:hover, :has(:focus-visible), :has(.portal-agent-menu-trigger[data-state='open']))
+    [data-slot='agent-heading']:is(:hover, [data-focus-visible], [data-menu-open])
     .portal-agent-subtitle {
     opacity: 0;
   }
 
   :root[data-portal-sidebar]
     .portal-sidebar
-    [data-slot='agent-heading']:is(:hover, :has(:focus-visible), :has(.portal-agent-menu-trigger[data-state='open']))
+    [data-slot='agent-heading']:is(:hover, [data-focus-visible], [data-menu-open])
     .portal-agent-text {
     padding-inline-end: calc(2 * (var(--portal-target-min) + var(--portal-sidebar-agent-action-gap)));
   }
@@ -1854,14 +1853,14 @@ button.portal-section-title:hover {
 
 :root[data-portal-sidebar]
   .portal-sidebar
-  [data-slot='new-session-split']:not(:hover, :has(:focus-visible))
+  [data-slot='new-session-split']:not(:hover):not([data-focus-visible])
   [data-slot='new-session-shortcut'] {
   opacity: 0;
 }
 
 :root[data-portal-sidebar]
   .portal-sidebar
-  [data-slot='new-session-split']:not(:hover, :has(:focus-visible))
+  [data-slot='new-session-split']:not(:hover):not([data-focus-visible])
   .portal-new-session-picker:not([data-state='open']) {
   opacity: var(--portal-text-quiet-opacity);
 }
@@ -1883,13 +1882,13 @@ button.portal-section-title:hover {
   padding-block: var(--portal-sidebar-chats-pad);
 }
 
-.portal-agent-sessions:not(:has([data-session-key], [data-slot='portal-project-group'])) {
+.portal-agent-sessions:not([data-has-sessions]):not([data-has-projects]) {
   display: none;
 }
 
 /* Its pager for chats still on the backend is content too (HADESK-268): an agent whose loaded chats
    are all pinned still pages in the older ones. */
-.portal-agent-sessions:has([data-load-more]) {
+.portal-agent-sessions[data-has-load-more] {
   display: block;
 }
 
@@ -1907,7 +1906,7 @@ button.portal-section-title:hover {
   padding: 0;
 }
 
-.portal-agent-screen:has(+ .portal-agent-sessions :is([data-session-key], [data-slot='portal-project-group'])) {
+.portal-agent-screen[data-has-list-after] {
   padding-block-end: 0;
 }
 
@@ -1929,25 +1928,16 @@ button.portal-section-title:hover {
 .portal-agent-sessions
   .portal-session-item:is(
     :hover,
-    :has(:focus-visible),
+    [data-focus-visible],
     [data-state='open'],
-    :has(.portal-row-action[data-state='open'])
+    [data-menu-open]
   )
   > .portal-session-row,
 .portal-agent-sessions
   .portal-session-row:is(
     [aria-current='page'],
-    :has(> [role='status']),
-    :has(
-      > .portal-row-mark:is(
-        [data-state='unread'],
-        [data-state='working'],
-        [data-state='stalled'],
-        [data-state='delegating'],
-        [data-state='background'],
-        [data-state='needs-input']
-      )
-    )
+    [data-has-status],
+    [data-has-live-mark]
   ) {
   color: var(--portal-sidebar-row-selected-ink);
 }
@@ -2317,12 +2307,12 @@ button.portal-section-title:hover {
   pointer-events: none;
 }
 
-.portal-hidden-row[data-attention]:is(:hover, :has(:focus-visible)) .portal-hidden-show {
+.portal-hidden-row[data-attention]:is(:hover, [data-focus-visible]) .portal-hidden-show {
   opacity: 1;
   pointer-events: auto;
 }
 
-.portal-hidden-row[data-attention]:is(:hover, :has(:focus-visible)) > .portal-hidden-dot {
+.portal-hidden-row[data-attention]:is(:hover, [data-focus-visible]) > .portal-hidden-dot {
   opacity: 0;
 }
 
@@ -2546,13 +2536,13 @@ button.portal-section-title:hover {
     min-width: 0;
   }
 
-  .portal-session-row:has(.portal-session-main),
-  .portal-agent-sessions .portal-branch-list .portal-session-row:has(.portal-session-main) {
+  .portal-session-row[data-session-main],
+  .portal-agent-sessions .portal-branch-list .portal-session-row[data-session-main] {
     align-items: center;
     min-height: var(--portal-touch-target);
   }
 
-  .portal-session-item[data-actions] > .portal-session-row:has(.portal-session-main) {
+  .portal-session-item[data-actions] > .portal-session-row[data-session-main] {
     padding-inline-end: var(--portal-touch-target);
   }
 
@@ -2743,7 +2733,7 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
   text-align: start;
 }
 
-.portal-project-item:is(:hover, [data-state='open'], :has([data-state='open'])) > .portal-project-row,
+.portal-project-item:is(:hover, [data-state='open'], [data-menu-open]) > .portal-project-row,
 .portal-project-row:focus-visible {
   background: var(--portal-sidebar-hover);
 }
@@ -2808,11 +2798,11 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
   transform: rotate(90deg);
 }
 
-.portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-collapsed-rollup,
-.portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-project-live,
-.portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-project-time,
-.portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-project-count,
-.portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-project-chevron {
+.portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-collapsed-rollup,
+.portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-project-live,
+.portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-project-time,
+.portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-project-count,
+.portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-project-chevron {
   opacity: 0;
 }
 
@@ -2833,7 +2823,7 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
   color: var(--portal-text-primary);
 }
 
-.portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-project-actions {
+.portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-project-actions {
   opacity: 1;
 }
 
@@ -2848,11 +2838,11 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
     display: none;
   }
 
-  .portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-collapsed-rollup,
-  .portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-project-live,
-  .portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-project-time,
-  .portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-project-count,
-  .portal-project-item:is(:hover, :focus-within, :has([data-state='open'])) .portal-project-chevron {
+  .portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-collapsed-rollup,
+  .portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-project-live,
+  .portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-project-time,
+  .portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-project-count,
+  .portal-project-item:is(:hover, :focus-within, [data-menu-open]) .portal-project-chevron {
     opacity: 1;
   }
 
@@ -3297,7 +3287,7 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
 
 :root[data-shell='portal']
   .portal-sidebar:not([data-hud-shell] *)
-  .portal-session-item:is(:hover, [data-state='open'], :has(.portal-row-action[data-state='open']))
+  .portal-session-item:is(:hover, [data-state='open'], [data-menu-open])
   > .portal-session-row[data-session-row-identity]:not([aria-current='page']),
 :root[data-shell='portal']
   .portal-sidebar:not([data-hud-shell] *)

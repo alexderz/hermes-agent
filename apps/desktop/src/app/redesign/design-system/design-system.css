@@ -15,7 +15,7 @@
 
 @media (min-width: 1024px) {
   /* Wide (breakpoints.ts): below it the panel is the band menu's sheet, not a column. */
-  .ds-page:has(> .page-sidebar-panel) {
+  .ds-page[data-has-page-sidebar] {
     padding-inline-start: var(--portal-panel-width);
   }
 }
@@ -384,7 +384,7 @@
 
 /* An entry whose example is a whole surface (the page header, a settings card, a table) takes the
    full row. */
-.ds-examples:has(> .ds-example > .ds-example-stage > :is(.portal-page-header, .global-settings-section, [data-slot='alert'], .ds-masonry, [data-slot='reel'])) {
+.ds-examples[data-has-full-example] {
   grid-template-columns: minmax(0, 1fr);
 }
 

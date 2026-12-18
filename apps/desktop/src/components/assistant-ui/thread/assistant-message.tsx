@@ -57,6 +57,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { SquareAlertIcon } from '@/components/ui/square-alert'
 import { useI18n } from '@/i18n'
 import type { Translations } from '@/i18n/types'
+import { useAncestorFlags, useScaffoldEdgeRef } from '@/lib/ancestor-flags'
 import { branchableAt } from '@/lib/chat-messages'
 import {
   ERROR_SETUP_GUIDE_URLS,
@@ -365,6 +366,7 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
   // Double-click the reply to heart it (iMessage). Undefined while reactions
   // are off, so the root carries no listener at all.
   const onDoubleClick = useTapbackDoubleClick(messageId, 'assistant')
+  const markContentEdges = useScaffoldEdgeRef()
 
   return (
     <MessagePrimitive.Root
@@ -387,6 +389,7 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
           <div
             className="wrap-anywhere min-w-0 max-w-full overflow-hidden text-pretty text-[length:var(--conversation-text-font-size)] leading-(--dt-line-height) text-foreground"
             data-slot="aui_assistant-message-content"
+            ref={markContentEdges}
           >
             {/* Todos render in the composer status stack now, not inline. */}
             {MESSAGE_PARTS}
@@ -1524,6 +1527,11 @@ const AssistantActionBar: FC<MessageActionProps & { durationS?: number }> = ({
   const copy = t.assistant.thread
   const { reload: reloadMessage, disabled: reloadDisabled } = useActionBarReload()
   const touch = useStore($touchPointer)
+  const markActions = useAncestorFlags({
+    active: true,
+    flag: 'data-has-actions',
+    selector: '[data-slot="aui_message-group"]'
+  })
 
   const [pickerOpen, setPickerOpen] = useState(false)
   const { enabled: reactionsEnabled, react, reactions: shownReactions } = useMessageReactions(messageId, 'assistant')
@@ -1595,7 +1603,7 @@ const AssistantActionBar: FC<MessageActionProps & { durationS?: number }> = ({
         }
         data-slot="aui_msg-actions"
       >
-        <div className="aui-message-actions-desktop flex items-center justify-end gap-1.5">
+        <div className="aui-message-actions-desktop flex items-center justify-end gap-1.5" ref={markActions}>
           <MessageHoverTime className="mr-1 px-0.5" />
           {branchInNewChat && (
             <TooltipIconButton onClick={branchInNewChat} tooltip={copy.branchNewChat}>

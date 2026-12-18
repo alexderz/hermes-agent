@@ -1,6 +1,7 @@
 import { compactNumber } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import type * as React from 'react'
+import { useCallback } from 'react'
 
 import { type NewSessionSplitHandler, startNewProjectDrag, startNewSessionDrag } from '@/app/chat/new-session-drag'
 import { Button } from '@/components/ui/button'
@@ -150,7 +151,10 @@ export function SidebarDateDivider({
         <button
           aria-expanded={toggle.open}
           aria-label={toggle.ariaLabel}
-          className={cn('flex min-w-0 flex-1 items-center gap-2 rounded-sm bg-transparent text-left', SIDEBAR_FOCUS_VISIBLE)}
+          className={cn(
+            'flex min-w-0 flex-1 items-center gap-2 rounded-sm bg-transparent text-left',
+            SIDEBAR_FOCUS_VISIBLE
+          )}
           onClick={toggle.onToggle}
           type="button"
         >
@@ -211,7 +215,12 @@ export function SidebarRowCluster({ className, ...props }: React.ComponentProps<
 
 /** Session row main tap target. */
 export function SidebarRowBody({ className, ...props }: React.ComponentProps<'button'>) {
-  return <RowButton className={cn(SIDEBAR_ROW_INSET, 'bg-transparent text-left', SIDEBAR_FOCUS_VISIBLE, className)} {...props} />
+  return (
+    <RowButton
+      className={cn(SIDEBAR_ROW_INSET, 'bg-transparent text-left', SIDEBAR_FOCUS_VISIBLE, className)}
+      {...props}
+    />
+  )
 }
 
 /** Tappable label — underline/truncate live on the inner span, not the button. */
@@ -222,7 +231,10 @@ export function SidebarRowLink({
   ...props
 }: React.ComponentProps<'button'> & { labelClassName?: string }) {
   return (
-    <RowButton className={cn('min-w-0 shrink rounded-sm bg-transparent p-0 text-left', SIDEBAR_FOCUS_VISIBLE, className)} {...props}>
+    <RowButton
+      className={cn('min-w-0 shrink rounded-sm bg-transparent p-0 text-left', SIDEBAR_FOCUS_VISIBLE, className)}
+      {...props}
+    >
       <span className={cn(SIDEBAR_ROW_LABEL, labelClassName)}>{children}</span>
     </RowButton>
   )
@@ -251,6 +263,44 @@ export interface SidebarGroupTotals {
  * with the session rows it heads. `toggle` omitted keeps the caret's space with
  * nothing to reveal.
  */
+/** Group facts yield to the row's actions on focus or while any action menu is open. */
+function SidebarGroupActions({ children }: { children: React.ReactNode }) {
+  const attach = useCallback((node: HTMLDivElement | null) => {
+    if (!node) {
+      return
+    }
+
+    const sync = () => {
+      if (node.querySelector('[data-state="open"]')) {
+        node.setAttribute('data-has-open', '')
+      } else {
+        node.removeAttribute('data-has-open')
+      }
+    }
+
+    sync()
+
+    if (typeof MutationObserver === 'undefined') {
+      return () => node.removeAttribute('data-has-open')
+    }
+
+    const observer = new MutationObserver(sync)
+
+    observer.observe(node, { attributeFilter: ['data-state'], attributes: true, subtree: true })
+
+    return () => {
+      observer.disconnect()
+      node.removeAttribute('data-has-open')
+    }
+  }, [])
+
+  return (
+    <div className="sidebar-group-actions relative flex items-center" ref={attach}>
+      {children}
+    </div>
+  )
+}
+
 export function SidebarGroupRow({
   actions,
   className,
@@ -284,12 +334,12 @@ export function SidebarGroupRow({
         // makes with its kebab and age — you read the number or you act on the
         // group, never both at once.
         facts.length ? (
-          <div className="sidebar-group-actions relative flex items-center">
+          <SidebarGroupActions>
             <span className="sidebar-group-totals min-w-9 whitespace-nowrap text-right text-[0.625rem] leading-none text-(--ui-text-tertiary) transition-opacity group-hover/workspace:opacity-0">
               {facts.join(' · ')}
             </span>
             {actions ? <div className="absolute right-0 flex items-center">{actions}</div> : null}
-          </div>
+          </SidebarGroupActions>
         ) : (
           actions
         )
@@ -305,7 +355,10 @@ export function SidebarGroupRow({
             <button
               aria-expanded={toggle.open}
               aria-label={toggle.ariaLabel}
-              className={cn('flex flex-1 items-center self-stretch rounded-sm bg-transparent p-0', SIDEBAR_FOCUS_VISIBLE)}
+              className={cn(
+                'flex flex-1 items-center self-stretch rounded-sm bg-transparent p-0',
+                SIDEBAR_FOCUS_VISIBLE
+              )}
               data-row-actions
               onClick={toggle.onToggle}
               type="button"

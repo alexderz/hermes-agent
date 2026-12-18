@@ -17,7 +17,17 @@ import {
   useSortable
 } from '@dnd-kit/sortable'
 import { useStore } from '@nanostores/react'
-import { createContext, type ReactNode, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router'
 
@@ -293,6 +303,40 @@ export function PortalStatusBar({ children }: { children?: ReactNode }) {
     return () => root.removeAttribute(OPEN_ATTRIBUTE)
   }, [claimInset])
 
+  const attachFrame = useCallback((node: HTMLDivElement | null) => {
+    if (!node) {
+      return
+    }
+
+    const sync = () => {
+      if (node.querySelector('[data-state="open"], [aria-expanded="true"]')) {
+        node.setAttribute('data-has-open', '')
+      } else {
+        node.removeAttribute('data-has-open')
+      }
+    }
+
+    sync()
+
+    if (typeof MutationObserver === 'undefined') {
+      return () => node.removeAttribute('data-has-open')
+    }
+
+    const observer = new MutationObserver(sync)
+
+    observer.observe(node, {
+      attributeFilter: ['data-state', 'aria-expanded'],
+      attributes: true,
+      childList: true,
+      subtree: true
+    })
+
+    return () => {
+      observer.disconnect()
+      node.removeAttribute('data-has-open')
+    }
+  }, [])
+
   if (!shown) {
     return null
   }
@@ -306,21 +350,21 @@ export function PortalStatusBar({ children }: { children?: ReactNode }) {
   }
 
   const frame = (
-    <div data-open={open || undefined} data-slot="portal-status-bar">
+    <div data-open={open || undefined} data-slot="portal-status-bar" ref={attachFrame}>
       <CompactPluginCount.Provider value={() => undefined}>
         <PortalStatusBarMenuContext.Provider value={open}>{children}</PortalStatusBarMenuContext.Provider>
       </CompactPluginCount.Provider>
       <Tip label={<TipKeybindLabel actionId="view.toggleStatusbar" text={label} />}>
-          <button
-            aria-expanded={open}
-            aria-label={label}
-            data-slot="portal-status-bar-toggle"
-            onClick={() => setPortalStatusBarOpen(!open)}
-            type="button"
-          >
-            <span aria-hidden />
-          </button>
-        </Tip>
+        <button
+          aria-expanded={open}
+          aria-label={label}
+          data-slot="portal-status-bar-toggle"
+          onClick={() => setPortalStatusBarOpen(!open)}
+          type="button"
+        >
+          <span aria-hidden />
+        </button>
+      </Tip>
     </div>
   )
 

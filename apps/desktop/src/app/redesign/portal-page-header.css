@@ -180,7 +180,7 @@
   }
 }
 
-:where(:root[data-shell='portal']) .portal-page-header-actions:has(> .contents:empty) {
+:where(:root[data-shell='portal']) .portal-page-header-actions[data-actions-empty] {
   display: none;
 }
 
@@ -188,7 +188,7 @@
    pane, not the window, decides when it stacks: past a narrow column the scope drops under the
    description, left-aligned, so the title and its copy keep full width. */
 @container portal-header (max-width: 680px) {
-  :where(:root[data-shell='portal']) .portal-page-header-title:has([data-slot='capability-scope']) {
+  :where(:root[data-shell='portal']) .portal-page-header-title[data-has-capability-scope] {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
       'title'
@@ -197,7 +197,7 @@
   }
 
   :where(:root[data-shell='portal'])
-    .portal-page-header-title:has([data-slot='capability-scope'])
+    .portal-page-header-title[data-has-capability-scope]
     .portal-page-header-actions {
     flex-wrap: wrap;
     justify-content: flex-start;
@@ -285,7 +285,7 @@
 
 /* When JS measures the sliding indicator, it owns the selected underline so the bar glides 150ms. */
 :where(:root[data-shell='portal'])
-  .portal-page-tabs-list:has(> .portal-page-tabs-indicator)
+  .portal-page-tabs-list[data-indicator]
   > [aria-selected='true'] {
   border-bottom-color: transparent;
 }
@@ -557,7 +557,7 @@
 
 /* At rest over hero artwork, a segmented tab bar carries no heavy slab or divider line. */
 :where(:root[data-shell='portal'])
-  .portal-page-sticky-bar:has(.portal-page-tabs[data-variant='segmented']):not([data-pinned]) {
+  .portal-page-sticky-bar[data-segmented-tabs]:not([data-pinned]) {
   --portal-page-bar-divider: transparent;
 }
 

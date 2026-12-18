@@ -41,6 +41,7 @@ import { openSessionInNewWindow } from '@/store/windows'
 
 import { useAnimationsDisabled } from '../portal/portal-placeholder'
 
+import { useComposerPresenceFlag } from './drawer'
 import { buildVisibleGroups, durableStatusTarget, useDurableStatusItems } from './durable-status'
 import { PreviewStatusRow } from './preview-row'
 import {
@@ -511,6 +512,7 @@ function useInstantExitEpoch(present: boolean, animate: boolean): number {
 function StatusTray({ outputs, scrolledUp, sections, sessionId }: StatusTrayProps) {
   const portal = usePortalShell()
   const motionOff = useAnimationsDisabled()
+  const presenceRef = useComposerPresenceFlag('data-has-status-stack')
   const animate = portal && !motionOff && outputs
   const present = sections.length > 0
   const epoch = useInstantExitEpoch(present, animate)
@@ -526,6 +528,7 @@ function StatusTray({ outputs, scrolledUp, sections, sessionId }: StatusTrayProp
           initial={animate ? { height: 0, opacity: 0 } : false}
           key="tray"
           onPointerDownCapture={() => blurComposerInput()}
+          ref={presenceRef}
         >
           <StatusTrayCard scrolledUp={scrolledUp} sections={sections} />
         </motion.div>

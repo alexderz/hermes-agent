@@ -12,6 +12,7 @@ import type { DesktopMarketplaceSearchItem } from '@/global'
 import { saveHermesConfig } from '@/hermes'
 import { useWheelHandoff } from '@/hooks/use-wheel-handoff'
 import { useI18n } from '@/i18n'
+import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { triggerHaptic } from '@/lib/haptics'
 import { Check, Download, Loader2, Palette, Trash2 } from '@/lib/icons'
 import { selectableCardClass } from '@/lib/selectable-card'
@@ -882,6 +883,16 @@ function WindowTranslucencySetting() {
   const a = t.settings.appearance
   const translucency = useStore($translucency)
   const glassMode = translucency.mode === 'glass' && GLASS_SUPPORTED
+  const markPeekAction = useAncestorFlags({
+    active: true,
+    flag: 'data-has-translucency-peek',
+    selector: '[data-overlay-surface]'
+  })
+  const markPeekBelow = useAncestorFlags({
+    active: true,
+    flag: 'data-has-translucency-peek',
+    selector: '[data-overlay-surface]'
+  })
 
   // Shared by the mode/frost/area pickers: apply the choice, then show it
   // through the overlay it just altered (a pulse, not a hold — see the peek
@@ -906,6 +917,7 @@ function WindowTranslucencySetting() {
           // ghosting rules in styles.css scope to it, so no other
           // overlay pays for an opacity transition it never uses.
           data-translucency-peek-scope=""
+          ref={markPeekAction}
         >
           {GLASS_SUPPORTED && (
             <SegmentedControl
@@ -928,7 +940,7 @@ function WindowTranslucencySetting() {
       }
       below={
         glassMode ? (
-          <div className="mt-3 flex flex-col gap-2.5" data-translucency-peek-scope="">
+          <div className="mt-3 flex flex-col gap-2.5" data-translucency-peek-scope="" ref={markPeekBelow}>
             <GlassRow label={a.translucencyTintTitle}>
               <TranslucencySlider
                 label={a.translucencyTintTitle}
@@ -980,13 +992,18 @@ function BubbleRow({ copy }: RowProps) {
   const { t } = useI18n()
   const a = t.settings.appearance
   const userBubbleTransparency = useStore($userBubbleTransparency)
+  const markPeek = useAncestorFlags({
+    active: true,
+    flag: 'data-has-translucency-peek',
+    selector: '[data-overlay-surface]'
+  })
 
   return (
     <ListRow
       action={
         // Same peek as the window lever: the bubble being tuned sits behind this overlay, so the
         // overlay ghosts while the hand is on the slider.
-        <div className="flex items-center gap-3" data-translucency-peek-scope="">
+        <div className="flex items-center gap-3" data-translucency-peek-scope="" ref={markPeek}>
           <TranslucencySlider
             label={copy?.[0] ?? a.userBubbleTitle}
             onChange={setUserBubbleTransparency}
@@ -1495,10 +1512,7 @@ function AppearanceSettingsDetail({ search, subpage }: AppearanceSettingsDetailP
   )
 
   const petRow = show('pet') && (
-    <div
-      className={cn(subpage === undefined ? 'mt-6' : 'global-settings-card-body')}
-      id={settingElementId(ids.pet)}
-    >
+    <div className={cn(subpage === undefined ? 'mt-6' : 'global-settings-card-body')} id={settingElementId(ids.pet)}>
       <PetSettings />
     </div>
   )
@@ -1534,9 +1548,7 @@ function AppearanceSettingsDetail({ search, subpage }: AppearanceSettingsDetailP
           </>
         )}
 
-        <div className={subpage === undefined ? 'mt-2' : undefined}>
-          {bodyRows}
-        </div>
+        <div className={subpage === undefined ? 'mt-2' : undefined}>{bodyRows}</div>
       </div>
 
       {petRow}

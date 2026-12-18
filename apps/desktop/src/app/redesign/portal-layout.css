@@ -15,7 +15,7 @@
    it and the H1 stays at the same y as every top-level Settings page's (HADESK-387). */
 :root[data-shell='portal']
   [data-page-surface]
-  [data-slot='overlay-main']:has(> .portal-page-header[data-breadcrumb]) {
+  [data-slot='overlay-main'][data-has-breadcrumb-header] {
   padding-block-start: var(--portal-page-top-breadcrumb);
 }
 

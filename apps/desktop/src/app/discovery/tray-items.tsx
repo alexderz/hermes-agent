@@ -72,7 +72,12 @@ export function TrayCard({ action, clear: ownClear, description, glyph, title, u
   const clear = ownClear ?? (clearFromTray && { label: copy.tray.dismiss, run: clearFromTray })
 
   return (
-    <article className="discovery-tray-card" data-slot="tray-card" data-unseen={unseen || undefined}>
+    <article
+      className="discovery-tray-card"
+      data-has-clear={clear ? '' : undefined}
+      data-slot="tray-card"
+      data-unseen={unseen || undefined}
+    >
       <Codicon aria-hidden className="discovery-welcome-glyph" name={glyph} />
       <div className="discovery-welcome-place-text">
         <h3 className="discovery-welcome-place-name discovery-tray-card-title">

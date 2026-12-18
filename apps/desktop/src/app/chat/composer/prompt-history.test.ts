@@ -15,6 +15,15 @@ describe('suggestFromHistory', () => {
     expect(suggestFromHistory('fix the lint errors', entries)).toBeNull()
     expect(suggestFromHistory('   ', entries)).toBeNull()
     expect(suggestFromHistory('Fix', entries)).toBeNull()
+    expect(suggestFromHistory('fix the t', ['', '\nfix the tests', 'fix the\n'])).toBe('ests')
+    expect(suggestFromHistory('fix the t', ['fix the tests\n'])).toBe('ests')
+    expect(suggestFromHistory('fix the t', ['prefix fix the tests'])).toBeNull()
+  })
+
+  it('walks lines starting at offset 1 without looping', () => {
+    expect(suggestFromHistory('bar', ['\nfoobar'])).toBeNull()
+    expect(suggestFromHistory('fo', ['\nfoobar'])).toBe('obar')
+    expect(suggestFromHistory('bar', ['\n\nfoobar'])).toBeNull()
   })
 })
 

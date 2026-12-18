@@ -1,5 +1,5 @@
 import { useAuiState } from '@assistant-ui/react'
-import { type MouseEvent, type ReactElement, useContext, useMemo } from 'react'
+import { type MouseEvent, type ReactElement, useCallback, useContext, useMemo } from 'react'
 
 import { usePortalBranchCopy } from '@/app/chat/sidebar/portal/portal-branch-copy'
 import { openSession, openSessionIntentFromModifiers } from '@/app/open-session'
@@ -228,6 +228,17 @@ export function useBranchForkInfo(
 export function BranchForkMarker({ fork, visible = true }: { fork: BranchForkInfo | null; visible?: boolean }) {
   const copy = usePortalBranchCopy()
   const navigate = useContext(StableNavigateContext)
+  const attach = useCallback((node: HTMLDivElement | null) => {
+    const previous = node?.previousElementSibling
+
+    if (!(previous instanceof HTMLElement) || previous.getAttribute('data-slot') !== 'aui_message-group') {
+      return
+    }
+
+    previous.setAttribute('data-before-fork-marker', '')
+
+    return () => previous.removeAttribute('data-before-fork-marker')
+  }, [])
 
   if (!fork || !visible) {
     return null
@@ -253,7 +264,7 @@ export function BranchForkMarker({ fork, visible = true }: { fork: BranchForkInf
   }
 
   return (
-    <div className="portal-branch-fork-marker" data-slot="branch-fork-marker" role="separator">
+    <div className="portal-branch-fork-marker" data-slot="branch-fork-marker" ref={attach} role="separator">
       <span aria-hidden="true" className="portal-branch-fork-rule" />
       <span className="portal-branch-fork-label">
         {copy.branchedFrom.before}
@@ -348,5 +359,9 @@ export function spliceBranchForkMarker(
 
   const index = Math.max(0, Math.min(visibleIndex, rendered.length))
 
-  return [...rendered.slice(0, index), <BranchForkMarker fork={fork} key="branch-fork-marker" />, ...rendered.slice(index)]
+  return [
+    ...rendered.slice(0, index),
+    <BranchForkMarker fork={fork} key="branch-fork-marker" />,
+    ...rendered.slice(index)
+  ]
 }

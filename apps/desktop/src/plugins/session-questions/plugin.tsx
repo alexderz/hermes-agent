@@ -29,7 +29,7 @@ import {
   useValue
 } from '@hermes/plugin-sdk'
 import { atom, type ReadableAtom } from 'nanostores'
-import type { ReactNode } from 'react'
+import { type ReactNode, useCallback } from 'react'
 
 import { AllQuestionsPage } from './all-questions-page'
 import { createApi } from './api'
@@ -181,6 +181,17 @@ export function SessionQuestionsMarker({ sessionId }: SessionRowSlotProps): Reac
   const counts = useValue($openCounts)
   const sessions = useValue($sessions)
   const count = counts[sessionId] ?? openCount(sessions[sessionId])
+  const attach = useCallback((node: HTMLSpanElement | null) => {
+    const row = node?.closest<HTMLElement>('.portal-session-row')
+
+    if (!row) {
+      return
+    }
+
+    row.setAttribute('data-has-status', '')
+
+    return () => row.removeAttribute('data-has-status')
+  }, [])
 
   if (count <= 0) {
     return null
@@ -194,6 +205,7 @@ export function SessionQuestionsMarker({ sessionId }: SessionRowSlotProps): Reac
         aria-label={label}
         className="inline-flex shrink-0 items-center gap-0.5 text-amber-500"
         data-testid="session-questions-marker"
+        ref={attach}
         role="status"
       >
         <RaisedHandIcon />

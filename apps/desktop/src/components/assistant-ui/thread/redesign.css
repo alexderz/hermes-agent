@@ -496,7 +496,7 @@
 }
 
 /* The hover actions under a reply fill the turn gap rather than adding to it. */
-:root[data-shell='portal'] [data-slot='aui_message-group']:has([data-slot='aui_msg-actions']) {
+:root[data-shell='portal'] [data-slot='aui_message-group'][data-has-actions] {
   padding-bottom: 0;
 }
 
@@ -507,7 +507,7 @@
 
 /* ── Branched chat fork boundary marker (Figma 3159:10935) ─────────────── */
 
-:root[data-shell='portal'] [data-slot='aui_message-group']:has(+ [data-slot='branch-fork-marker']) {
+:root[data-shell='portal'] [data-slot='aui_message-group'][data-before-fork-marker] {
   padding-bottom: 0;
 }
 
@@ -766,7 +766,7 @@
   border-color: var(--ui-stroke-secondary);
 }
 
-:root[data-shell='portal'] .composer-human-message :has(> [data-slot='aui_user-message-text']) {
+:root[data-shell='portal'] .composer-human-message [data-user-text-wrap] {
   min-height: 0;
 }
 
@@ -781,7 +781,7 @@
 
 /* The prompt's pin (mouse) sits in the bubble's own end corner, since a narrow column has no room
    beside a full-width bubble; the bubble keeps that corner clear of text. */
-:root[data-shell='portal'] .composer-human-message:has(~ [data-slot='aui_user-prompt-pin']) {
+:root[data-shell='portal'] .composer-human-message[data-has-prompt-pin] {
   padding-inline-end: 2rem;
 }
 
@@ -1626,9 +1626,7 @@
    under one resting quiet opacity that lifts cleanly on hover/focus. */
 :root[data-shell='portal']
   :is([data-slot='aui_turn-activity'], [data-slot='aui_response-loading'])[data-conversation-scaffold]:not(
-    :hover,
-    :has(:focus-visible)
-  ) {
+    :hover):not([data-focus-visible]) {
   opacity: var(--portal-text-quiet-opacity);
 }
 

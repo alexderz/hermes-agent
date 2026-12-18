@@ -136,16 +136,9 @@ describe('portal keyboard-open space', () => {
 
     expect(surface.at(-1)?.declarations.get('padding')).toBe('4px 6px')
     expect(surface.at(-1)?.declarations.get('--composer-input-max-height')).toBe('3.75rem')
-    expect(surface.at(-1)?.selector).toContain(':not(:has([data-dictating], [data-voice-active]))')
+    expect(surface.at(-1)?.selector).toContain(':not([data-dictating], [data-voice-active])')
 
-    expect(
-      decl(
-        composer,
-        "[data-slot='composer-rich-input']",
-        'max-height',
-        KEYBOARD
-      )
-    ).toBe('3.75rem')
+    expect(decl(composer, "[data-slot='composer-rich-input']", 'max-height', KEYBOARD)).toBe('3.75rem')
 
     const attachments = composer.find(
       rule =>
@@ -158,9 +151,7 @@ describe('portal keyboard-open space', () => {
     expect(attachments?.declarations.get('overflow-x')).toBe('auto')
     expect(attachments?.declarations.get('padding')).toBe('4px 2px 2px')
     expect(attachments?.declarations.get('max-height')).toBe('calc(2rem + 6px)')
-    expect(
-      decl(composer, "[data-slot='composer-attachment']", 'max-height', KEYBOARD)
-    ).toBe('2rem')
+    expect(decl(composer, "[data-slot='composer-attachment']", 'max-height', KEYBOARD)).toBe('2rem')
 
     expect(decl(stage, KEYBOARD, '--portal-composer-dock-floor')).toBe('2px')
     expect(decl(stage, KEYBOARD, '--portal-composer-dock-fade')).toBe('2px')
@@ -179,15 +170,15 @@ describe('portal keyboard-open space', () => {
         rule.declarations.has('grid-template-areas')
     )
 
-    expect(row?.declarations.get('grid-template-areas')?.replace(/\s+/g, ' ')).toBe("'q q q' 'chips chips chips' 'add field tools'")
+    expect(row?.declarations.get('grid-template-areas')?.replace(/\s+/g, ' ')).toBe(
+      "'q q q' 'chips chips chips' 'add field tools'"
+    )
     expect(row?.declarations.get('align-items')).toBe('end')
     expect(row?.selector.includes('[data-expanded]')).toBe(false)
 
     expect(
       composer.some(
-        rule =>
-          matches(rule, KEYBOARD) &&
-          rule.declarations.get('grid-template-areas')?.includes('field field field')
+        rule => matches(rule, KEYBOARD) && rule.declarations.get('grid-template-areas')?.includes('field field field')
       )
     ).toBe(false)
 
@@ -196,7 +187,7 @@ describe('portal keyboard-open space', () => {
         rule =>
           matches(rule, KEYBOARD) &&
           !rule.at.some(condition => condition.includes(NARROW)) &&
-          rule.selector.includes(".portal-composer-model:not(:has([aria-expanded='true']))") &&
+          rule.selector.includes('.portal-composer-model:not([data-menu-open])') &&
           rule.declarations.get('display') === 'none'
       )
     ).toBe(true)
@@ -220,7 +211,11 @@ describe('portal keyboard-open space', () => {
       )
     ).toBe('3px 4px')
 
-    const shrink = composer.find(rule => rule.at.some(condition => condition.includes('max-width: 400px')) && rule.declarations.has('--composer-control-size'))
+    const shrink = composer.find(
+      rule =>
+        rule.at.some(condition => condition.includes('max-width: 400px')) &&
+        rule.declarations.has('--composer-control-size')
+    )
 
     expect(shrink?.declarations.get('--composer-control-size')).toBe('2rem')
     expect(shrink?.at.some(condition => condition.includes(NARROW))).toBe(true)
@@ -230,7 +225,7 @@ describe('portal keyboard-open space', () => {
       rule =>
         matches(rule, KEYBOARD, NARROW) &&
         rule.declarations.get('width') === 'var(--composer-control-size)' &&
-        rule.selector.includes(":is(button, a)")
+        rule.selector.includes(':is(button, a)')
     )
 
     expect(squared?.selector).toContain(":not([data-testid='model-pill'])")
@@ -241,9 +236,15 @@ describe('portal keyboard-open space', () => {
     expect(shell.find(rule => rule.declarations.get('--portal-chat-bar-height') === '2.5rem')?.at).toEqual([])
     expect(decl(shell, KEYBOARD, 'max-height')).toBe('2rem')
     expect(
-      chip.find(rule => rule.selector.includes("[data-placement='floating']") && rule.selector.includes(KEYBOARD))?.declarations.get('display')
+      chip
+        .find(rule => rule.selector.includes("[data-placement='floating']") && rule.selector.includes(KEYBOARD))
+        ?.declarations.get('display')
     ).toBe('none')
-    expect(chip.some(rule => rule.selector.includes("[data-placement='band']") && rule.declarations.get('display') === 'none')).toBe(false)
+    expect(
+      chip.some(
+        rule => rule.selector.includes("[data-placement='band']") && rule.declarations.get('display') === 'none'
+      )
+    ).toBe(false)
   })
 
   it('hides the prompt-jump pill and tightens the last-line gap while a keyboard is open', () => {
@@ -266,7 +267,9 @@ describe('portal keyboard-open space', () => {
 
     expect(touch?.declarations.get('min-height')).toBe('1.375rem')
     expect(touch?.declarations.get('height')).toBe('1.375rem')
-    expect(touch?.at.some(condition => condition.includes('pointer: coarse') || condition.includes('hover: none'))).toBe(true)
+    expect(
+      touch?.at.some(condition => condition.includes('pointer: coarse') || condition.includes('hover: none'))
+    ).toBe(true)
     expect(touch?.selector).toContain(KEYBOARD)
   })
 
@@ -280,12 +283,14 @@ describe('portal keyboard-open space', () => {
     expect(resting?.declarations.get('padding')).toBe('7px 7px 9px')
     expect(resting?.selector.includes(KEYBOARD)).toBe(false)
 
-    expect(shell.some(rule => !rule.selector.includes(KEYBOARD) && rule.declarations.get('--portal-chat-bar-height') === '2.5rem')).toBe(false)
+    expect(
+      shell.some(
+        rule => !rule.selector.includes(KEYBOARD) && rule.declarations.get('--portal-chat-bar-height') === '2.5rem'
+      )
+    ).toBe(false)
     expect(
       composer.some(
-        rule =>
-          rule.declarations.get('padding') === '4px 6px' &&
-          !rule.selector.includes('[data-portal-composer]')
+        rule => rule.declarations.get('padding') === '4px 6px' && !rule.selector.includes('[data-portal-composer]')
       )
     ).toBe(false)
   })

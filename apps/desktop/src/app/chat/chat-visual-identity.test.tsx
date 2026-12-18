@@ -301,7 +301,7 @@ describe('chat frame geometry', () => {
 
   it('drops the card hairline for any chat inside it and restores it on non-chat outer edges', () => {
     const desktop = desktopFrameCss()
-    const card = desktop.match(/\[data-slot='layout-tree'\]:has\(\[data-chat-identity\]\)\s*\{[^}]*\}/)?.[0]
+    const card = desktop.match(/\[data-slot='layout-tree'\]\[data-has-chat-identity\]\s*\{[^}]*\}/)?.[0]
 
     expect(card).toBeDefined()
     expect(card).toContain('border-width: 0;')

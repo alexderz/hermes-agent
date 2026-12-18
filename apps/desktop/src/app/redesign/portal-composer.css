@@ -68,14 +68,14 @@
    byte-for-byte what it was. */
 :root[data-shell='portal']
   [data-redesigned-composer]
-  [data-slot='composer-root']:not([data-popped-out]):has(> [data-slot='composer-drag-region']) {
+  [data-slot='composer-root']:not([data-popped-out])[data-has-drag-region] {
   padding-block-start: 0.375rem;
 }
 
 :root[data-shell='portal']
   [data-redesigned-composer]
-  [data-slot='composer-root']:not([data-popped-out]):has(> [data-slot='composer-drag-region'])
-  [data-slot='composer-drag-region']:is(:hover, [data-dragging]) {
+  [data-slot='composer-root']:not([data-popped-out])[data-has-drag-region]
+  > [data-slot='composer-drag-region']:is(:hover, [data-dragging]) {
   opacity: 0.55;
 }
 
@@ -99,7 +99,7 @@
 }
 
 /* The spectrum edge sits under the card, not over its fill. */
-:root[data-shell='portal'] [data-slot='composer-surface']:has(> .portal-composer-edge) {
+:root[data-shell='portal'] [data-slot='composer-surface'][data-portal-composer-edge] {
   padding-bottom: 2px;
 }
 
@@ -368,7 +368,7 @@
   /* An open menu keeps its row, as in the browser-signal rule below. */
   :root[data-shell='portal']
     [data-redesigned-composer]
-    [data-slot='composer-model-row']:not(:has([aria-expanded='true'])) {
+    [data-slot='composer-model-row']:not([data-menu-open]) {
     display: none;
   }
 
@@ -409,7 +409,7 @@
    tooltip owns its data-state, so the open menu shows only in aria-expanded. */
 :root[data-shell='portal']:is([data-viewport-short], [data-virtual-keyboard='open'])
   [data-redesigned-composer]
-  [data-slot='composer-model-row']:not(:has([aria-expanded='true'])) {
+  [data-slot='composer-model-row']:not([data-menu-open]) {
   display: none;
 }
 
@@ -456,7 +456,7 @@
 }
 
 :root[data-shell='portal']
-  [data-redesigned-composer]:has([data-portal-composer] [data-slot='composer-surface']:focus-within)
+  [data-redesigned-composer][data-surface-focused]
   [data-slot='composer-status-stack']
   > div {
   border-color: var(--portal-stroke-field);
@@ -469,7 +469,7 @@
    it, and the card's top hairline is the single divider between them. A folded drawer hands the
    card its rounded corners back. */
 :root[data-shell='portal']
-  [data-redesigned-composer]:has(> [data-portal-composer])
+  [data-redesigned-composer][data-portal-composer-dock]
   [data-slot='composer-status-stack']
   > div {
   margin-inline: 5px;
@@ -480,7 +480,7 @@
    composer are siblings in the dock column. */
 :root[data-shell='portal']
   [data-redesigned-composer]
-  > .status-drawer:not([data-collapsed]):has([data-slot='composer-status-stack'])
+  > .status-drawer:not([data-collapsed])[data-has-status-stack]
   ~ [data-portal-composer]
   [data-slot='composer-surface'] {
   border-top-left-radius: 0;
@@ -492,7 +492,7 @@
    is open; the 5px grab margin down both sides and under the card stays the drag target. */
 :root[data-shell='portal']
   [data-redesigned-composer]
-  > .status-drawer:not([data-collapsed]):has([data-slot='composer-status-stack'])
+  > .status-drawer:not([data-collapsed])[data-has-status-stack]
   ~ [data-portal-composer] {
   padding-block-start: 0;
 }
@@ -607,7 +607,7 @@
 :root[data-shell='portal']
   [data-redesigned-composer]
   [data-slot='composer-model-row']
-  [data-testid='reasoning-pill']:has([role='status']) {
+  [data-testid='reasoning-pill'][data-pending] {
   display: none;
 }
 
@@ -655,7 +655,7 @@
   box-shadow: 0 0 0 1px var(--portal-stroke-hairline);
 }
 
-:root[data-shell='portal'] [data-room-composer-surface]:has(> [data-room-composer-edge]) {
+:root[data-shell='portal'] [data-room-composer-surface][data-has-room-edge] {
   padding-bottom: 2px;
 }
 
@@ -676,19 +676,19 @@
   column-gap: 4px;
 }
 
-:root[data-shell='portal'] [data-room-composer-grid]:has(> [data-room-reply-slot]) {
+:root[data-shell='portal'] [data-room-composer-grid][data-has-reply-slot] {
   grid-template-areas:
     'reply reply reply'
     'attach input send';
 }
 
-:root[data-shell='portal'] [data-room-composer-grid]:has([data-room-files]) {
+:root[data-shell='portal'] [data-room-composer-grid][data-has-files] {
   grid-template-areas:
     'files files files'
     'attach input send';
 }
 
-:root[data-shell='portal'] [data-room-composer-grid]:has(> [data-room-reply-slot]):has([data-room-files]) {
+:root[data-shell='portal'] [data-room-composer-grid][data-has-reply-slot][data-has-files] {
   grid-template-areas:
     'reply reply reply'
     'files files files'
@@ -1091,29 +1091,27 @@
 /* When the mic and chevron form a split cluster, paint one unified hover/open pill across both
    (matching the Model and Effort pills beside it) instead of clipping the chevron outside a
    square mic hover box. Keep active recording highlight and standalone mic hover intact. */
-:root[data-shell='portal'] [data-portal-composer] .portal-composer-voice:has(.portal-composer-voice-toggle) {
+:root[data-shell='portal'] [data-portal-composer] .portal-composer-voice[data-voice-toggle] {
   padding-inline-end: 0.125rem;
 }
 
 @media (hover: hover) {
   :root[data-shell='portal']
     [data-portal-composer]
-    .portal-composer-voice:has(.portal-composer-voice-toggle):hover:not(
-      :has(.portal-composer-voice-toggle:is([aria-expanded='true'], [data-state='open']))
-    ) {
+    .portal-composer-voice[data-voice-toggle]:hover:not([data-menu-open]) {
     background-color: var(--portal-raw-ink-4);
   }
 }
 
 :root[data-shell='portal']
   [data-portal-composer]
-  .portal-composer-voice:has(.portal-composer-voice-toggle:is([aria-expanded='true'], [data-state='open'])) {
+  .portal-composer-voice[data-menu-open] {
   background-color: var(--portal-raw-ink-10);
 }
 
 :root[data-shell='portal']
   [data-portal-composer]
-  .portal-composer-voice:has(.portal-composer-voice-toggle)
+  .portal-composer-voice[data-voice-toggle]
   :is(.portal-composer-mic:not([aria-pressed='true']), .portal-composer-voice-toggle):is(
     :hover,
     [aria-expanded='true'],
@@ -1922,14 +1920,14 @@
    lines, tighten the card, and keep attachments on one scrolling row so a short unfolded
    pane still shows the incoming chat. The single-row collapse below applies at every width. */
 :root[data-shell='portal'][data-virtual-keyboard='open']
-  [data-portal-composer]:not(:has([data-dictating], [data-voice-active]))
+  [data-portal-composer]:not([data-dictating], [data-voice-active])
   [data-slot='composer-surface'] {
   padding: 4px 6px;
   --composer-input-max-height: 3.75rem;
 }
 
 :root[data-shell='portal'][data-virtual-keyboard='open']
-  [data-portal-composer]:not(:has([data-dictating], [data-voice-active]))
+  [data-portal-composer]:not([data-dictating], [data-voice-active])
   [data-slot='composer-rich-input'] {
   max-height: 3.75rem;
 }
@@ -1973,7 +1971,7 @@
 
 /* A collapsed or empty status drawer must not reserve a grip above the card. */
 :root[data-shell='portal'][data-virtual-keyboard='open']
-  [data-slot='composer-dock']:has([data-portal-composer])
+  [data-slot='composer-dock'][data-portal-composer-dock]
   .status-drawer[data-collapsed] {
   display: none;
   min-height: 0;
@@ -1982,9 +1980,9 @@
 }
 
 :root[data-shell='portal'][data-virtual-keyboard='open']
-  [data-slot='composer-dock']:has([data-portal-composer]):is(
-    :has(.status-drawer[data-collapsed]),
-    :not(:has([data-slot='composer-status-stack'], .coding-status-bar))
+  [data-slot='composer-dock'][data-portal-composer-dock]:is(
+    [data-status-collapsed],
+    :not([data-has-status-stack]):not([data-has-coding-bar])
   )
   [data-slot='status-drawer-toggle'] {
   display: none;
@@ -2012,7 +2010,7 @@
 :root[data-shell='portal'][data-virtual-keyboard='open']
   [data-portal-composer]
   .portal-composer-body:not([data-dictating], [data-voice-active])
-  .portal-composer-model:not(:has([aria-expanded='true'])) {
+  .portal-composer-model:not([data-menu-open]) {
   display: none;
 }
 
@@ -2048,7 +2046,7 @@
 /* An open model menu must keep its anchor. Let that lane wrap rather than clip the pill. */
 :root[data-shell='portal'][data-virtual-keyboard='open']
   [data-portal-composer]
-  .portal-composer-body:has([aria-expanded='true'])
+  .portal-composer-body[data-menu-open]
   .portal-composer-tools {
   flex-wrap: wrap;
 }

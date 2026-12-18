@@ -1,7 +1,7 @@
 import './chat-identity-chip.css'
 
 import { useStore } from '@nanostores/react'
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router'
@@ -55,7 +55,11 @@ function useChatIdentityChipInput({
   enabled,
   sessionId,
   title
-}: { enabled?: boolean; sessionId?: string; title?: string }) {
+}: {
+  enabled?: boolean
+  sessionId?: string
+  title?: string
+}) {
   const view = useSessionView()
   const storedId = useStore(view.$storedId)
   const runtimeId = useStore(view.$runtimeId)
@@ -64,7 +68,9 @@ function useChatIdentityChipInput({
   const sessionTiles = useStore($sessionTiles)
   const botChatScopes = useStore($botChatScopes)
   const resolvedSessionId = sessionId || storedId || runtimeId || ''
-  const row = resolvedSessionId ? sessions.find(session => sessionMatchesStoredId(session, resolvedSessionId)) : undefined
+  const row = resolvedSessionId
+    ? sessions.find(session => sessionMatchesStoredId(session, resolvedSessionId))
+    : undefined
   const scopedTitle = botChatScopes[resolvedSessionId]?.workspaceTabTitle
   const resolvedTitle = title || (row ? sessionTitle(row) : scopedTitle || NEW_SESSION_TITLE)
   const contributed = useChatHeaderIdentity({ sessionId: resolvedSessionId, title: resolvedTitle })
@@ -87,9 +93,7 @@ function useChatChipBandHost() {
   const simple = !useStore($showsAdvancedChrome)
   const paneVisible = usePaneVisible()
   const hostId = simpleChatChipHostId(usePaneGroup())
-  const host = useStoreSelector($simpleChatChipHosts, hosts =>
-    simple && paneVisible ? (hosts[hostId] ?? null) : null
-  )
+  const host = useStoreSelector($simpleChatChipHosts, hosts => (simple && paneVisible ? (hosts[hostId] ?? null) : null))
 
   return { host, paneVisible, simple }
 }
@@ -104,6 +108,26 @@ function ChatIdentityChipMenu({ identity, inBand }: ChipMenuProps) {
   const { t } = useI18n()
   const compact = useStore($chatAgentChipCompact)
   const [menuOpen, setMenuOpen] = useState(false)
+  const attach = useCallback(
+    (node: HTMLDivElement | null) => {
+      const surface = node?.closest<HTMLElement>('[data-chat-surface]')
+
+      if (!surface) {
+        return
+      }
+
+      if (inBand) {
+        surface.removeAttribute('data-floating-agent-chip')
+      } else {
+        surface.setAttribute('data-floating-agent-chip', '')
+      }
+
+      return () => {
+        surface.removeAttribute('data-floating-agent-chip')
+      }
+    },
+    [inBand]
+  )
 
   const openAgent = () => {
     if (!identity.profile) {
@@ -127,6 +151,7 @@ function ChatIdentityChipMenu({ identity, inBand }: ChipMenuProps) {
         className="chat-agent-chip-anchor"
         data-placement={inBand ? 'band' : 'floating'}
         data-slot="chat-agent-chip-anchor"
+        ref={attach}
       >
         <Tip label={compact && !menuOpen ? identity.title : undefined}>
           <button
@@ -150,9 +175,7 @@ function ChatIdentityChipMenu({ identity, inBand }: ChipMenuProps) {
             type="button"
           >
             <span className="chat-agent-chip-avatar" data-slot="chat-agent-chip-avatar">
-              {identity.badge ?? (
-                <AgentOrb connectionId={identity.connectionId} profile={identity.profile} size={20} />
-              )}
+              {identity.badge ?? <AgentOrb connectionId={identity.connectionId} profile={identity.profile} size={20} />}
             </span>
             {!compact && (
               <span className="chat-agent-chip-name" data-slot="chat-agent-chip-name">

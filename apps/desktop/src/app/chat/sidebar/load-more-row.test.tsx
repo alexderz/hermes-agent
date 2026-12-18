@@ -73,7 +73,7 @@ describe('sidebar pagination layout', () => {
 
   it('HADESK-238: keeps .portal-agent-sessions visible when an expanded agent has only collapsed projects', () => {
     expect(SIDEBAR_CSS).not.toMatch(/\.portal-agent-sessions:not\(:has\(\[data-session-key\]\)\)/)
-    expect(ruleBody(".portal-agent-sessions:not(:has([data-session-key], [data-slot='portal-project-group']))")).toMatch(
+    expect(ruleBody('.portal-agent-sessions:not([data-has-sessions]):not([data-has-projects])')).toMatch(
       /display:\s*none;/
     )
   })

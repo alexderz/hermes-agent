@@ -2,9 +2,20 @@ import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useSta
 
 import type { HermesGateway } from '@/hermes'
 import { hasCredentialShape } from '@/lib/browser-client-log-redaction'
-import { chatMessageText } from '@/lib/chat-messages'
-import { deriveUserHistory } from '@/store/composer-input-history'
+import { type ChatMessage, chatMessageText } from '@/lib/chat-messages'
 import { $gatewaySocketStates } from '@/store/gateway-socket-states'
+import {
+  $activeSessionId,
+  $cronSessions,
+  $messagingSessions,
+  $selectedStoredSessionId,
+  $sessionOwnerHintsVersion,
+  $sessions,
+  $unlistedSessionOwnerRows
+} from '@/store/session'
+import { $runtimeSessionOwnersVersion } from '@/store/session-runtime-owners'
+import { $sessionTiles } from '@/store/session-states'
+import { $storedIdByRuntime } from '@/store/stored-id-by-runtime'
 
 import { completionOwner } from './hooks/completion-route'
 import {
@@ -37,6 +48,78 @@ const MIRRORED_STYLES = [
   'direction',
   'tabSize'
 ] as const
+
+type MirroredKey = (typeof MIRRORED_STYLES)[number]
+type MirroredStyles = Record<MirroredKey, string>
+
+const historyCache = new WeakMap<readonly ChatMessage[], readonly string[]>()
+const messageHistoryCache = new WeakMap<ChatMessage, string | null>()
+const ownerStoreIds = new WeakMap<object, number>()
+let nextOwnerStoreId = 0
+
+function historyForMessages(messages: readonly ChatMessage[]): readonly string[] {
+  const cached = historyCache.get(messages)
+
+  if (cached) {
+    return cached
+  }
+
+  // The owner keeps a credential shape out of the shared history; this chat's
+  // own copy follows the same rule. Cache per message object as well as per
+  // array so streaming's new arrays only inspect the new message.
+  const filtered: string[] = []
+
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!
+    let text = messageHistoryCache.get(message)
+
+    if (text === undefined) {
+      const raw = message.role === 'user' ? chatMessageText(message).trim() : ''
+      text = raw && !hasCredentialShape(raw) ? raw : null
+      messageHistoryCache.set(message, text)
+    }
+
+    if (text !== null) {
+      filtered.push(text)
+    }
+  }
+
+  historyCache.set(messages, filtered)
+
+  return filtered
+}
+
+function ownerStoreIdentity(value: unknown): number | string {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+    return String(value)
+  }
+
+  const key = value as object
+  let id = ownerStoreIds.get(key)
+
+  if (id === undefined) {
+    id = ++nextOwnerStoreId
+    ownerStoreIds.set(key, id)
+  }
+
+  return id
+}
+
+function ownerResolutionKey(sessionId: null | string | undefined): string {
+  return [
+    ownerStoreIdentity($sessionTiles.get()),
+    ownerStoreIdentity($sessions.get()),
+    ownerStoreIdentity($cronSessions.get()),
+    ownerStoreIdentity($messagingSessions.get()),
+    ownerStoreIdentity($unlistedSessionOwnerRows.get()),
+    $sessionOwnerHintsVersion.get(),
+    ownerStoreIdentity($storedIdByRuntime.get()),
+    $runtimeSessionOwnersVersion.get(),
+    $activeSessionId.get() ?? '',
+    $selectedStoredSessionId.get() ?? '',
+    sessionId ?? ''
+  ].join('|')
+}
 
 /** Whether the collapsed caret sits at the very end of the editor's content. */
 function caretAtEnd(editor: HTMLElement): boolean {
@@ -89,36 +172,65 @@ export function useHistorySuggestion({
   sessionId: null | string | undefined
 }) {
   const scope = useComposerScope()
+  const ownerCacheRef = useRef<{ key: string; owner: ReturnType<typeof completionOwner> } | null>(null)
+  const resolveOwner = useCallback((id: null | string | undefined) => {
+    const key = ownerResolutionKey(id)
+    const cached = ownerCacheRef.current
+
+    if (cached && cached.key === key) {
+      return cached.owner
+    }
+
+    const owner = completionOwner(id)
+    ownerCacheRef.current = { key, owner }
+
+    return owner
+  }, [])
   const argsRef = useRef({ gateway, profile, sessionId })
+  const candidatesCacheRef = useRef<{
+    history: readonly string[]
+    merged: readonly string[]
+    userHistory: readonly string[]
+  } | null>(null)
   argsRef.current = { gateway, profile, sessionId }
 
   useEffect(() => {
     if (gateway) {
-      loadPromptHistory(gateway, completionOwner(sessionId), profile)
+      loadPromptHistory(gateway, resolveOwner(sessionId), profile)
     }
-  }, [gateway, profile, sessionId])
+  }, [gateway, profile, resolveOwner, sessionId])
 
-  // Read per call: the session's owner can resolve after mount, and this chat's
-  // newest prompts lead (they may not have reached the shared file yet).
+  // Read per call: this chat's newest prompts lead (they may not have reached
+  // the shared file yet).
   const candidates = useCallback((): readonly string[] => {
-    const owner = completionOwner(sessionId)
+    const owner = resolveOwner(sessionId)
 
     if (gateway) {
       loadPromptHistory(gateway, owner, profile)
     }
 
-    // The owner keeps a credential shape out of the shared history; this chat's own copy follows the same rule.
-    return [
-      ...deriveUserHistory(scope.$messages.get(), chatMessageText).filter(text => !hasCredentialShape(text)),
-      ...promptHistoryEntries(owner, profile, gateway)
-    ]
-  }, [gateway, profile, scope, sessionId])
+    const userHistory = historyForMessages(scope.$messages.get())
+    const history = promptHistoryEntries(owner, profile, gateway)
+    const cached = candidatesCacheRef.current
 
-  const remember = useCallback((text: string) => {
-    const { gateway: gw, profile: p, sessionId: sid } = argsRef.current
+    if (cached && cached.userHistory === userHistory && cached.history === history) {
+      return cached.merged
+    }
 
-    rememberPrompt(gw ?? null, completionOwner(sid), p, text)
-  }, [])
+    const merged = [...userHistory, ...history]
+    candidatesCacheRef.current = { history, merged, userHistory }
+
+    return merged
+  }, [gateway, profile, resolveOwner, scope, sessionId])
+
+  const remember = useCallback(
+    (text: string) => {
+      const { gateway: gw, profile: p, sessionId: id } = argsRef.current
+
+      rememberPrompt(gw ?? null, resolveOwner(id), p, text)
+    },
+    [resolveOwner]
+  )
 
   return { candidates, remember }
 }
@@ -151,12 +263,72 @@ export function HistoryGhost({
   trigger: unknown
 }) {
   const [ghost, setGhost] = useState<Ghost | null>(null)
+  const [styleEpoch, setStyleEpoch] = useState(0)
+  const ghostRef = useRef<Ghost | null>(null)
   const overlayRef = useRef<HTMLDivElement | null>(null)
+  const resizeObserverRef = useRef<ResizeObserver | null>(null)
+  const observedEditorRef = useRef<HTMLElement | null>(null)
+  const mirrorRef = useRef<{
+    applied: Record<string, string>
+    editor: HTMLElement | null
+    overlay: HTMLDivElement | null
+    styles: MirroredStyles | null
+  }>({ applied: {}, editor: null, overlay: null, styles: null })
   // The suffix the user can actually see; only that is taken.
   const paintedRef = useRef<null | string>(null)
   const suppressed = disabled || Boolean(trigger)
   const beforeAcceptRef = useRef(onBeforeAccept)
   beforeAcceptRef.current = onBeforeAccept
+  ghostRef.current = ghost
+
+  const invalidate = useCallback(() => {
+    mirrorRef.current.styles = null
+
+    if (ghostRef.current) {
+      setStyleEpoch(current => current + 1)
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    const theme = new MutationObserver(invalidate)
+
+    theme.observe(document.documentElement, {
+      attributeFilter: ['class', 'style', 'data-theme', 'data-shell', 'data-portal-density'],
+      attributes: true
+    })
+
+    return () => theme.disconnect()
+  }, [invalidate])
+
+  // The editor node can be replaced while the ghost stays mounted; follow it.
+  useLayoutEffect(() => {
+    const editor = editorRef.current
+
+    if (observedEditorRef.current === editor) {
+      return
+    }
+
+    resizeObserverRef.current?.disconnect()
+    resizeObserverRef.current = null
+    observedEditorRef.current = editor
+
+    if (!editor || typeof ResizeObserver === 'undefined') {
+      return
+    }
+
+    const observer = new ResizeObserver(invalidate)
+    observer.observe(editor)
+    resizeObserverRef.current = observer
+  })
+
+  useEffect(
+    () => () => {
+      resizeObserverRef.current?.disconnect()
+      resizeObserverRef.current = null
+      observedEditorRef.current = null
+    },
+    []
+  )
 
   useEffect(() => {
     const editor = editorRef.current
@@ -235,6 +407,7 @@ export function HistoryGhost({
   useLayoutEffect(() => {
     const editor = editorRef.current
     const overlay = overlayRef.current
+    const mirror = mirrorRef.current
 
     paintedRef.current = null
 
@@ -242,17 +415,55 @@ export function HistoryGhost({
       return
     }
 
-    const computed = window.getComputedStyle(editor)
-
-    for (const key of MIRRORED_STYLES) {
-      overlay.style[key] = computed[key]
+    if (mirror.editor !== editor) {
+      mirror.editor = editor
+      mirror.overlay = null
+      mirror.styles = null
+      mirror.applied = {}
     }
 
-    overlay.style.left = `${editor.offsetLeft + editor.clientLeft}px`
-    overlay.style.top = `${editor.offsetTop + editor.clientTop}px`
-    overlay.style.width = `${editor.clientWidth}px`
-    overlay.style.height = `${editor.clientHeight}px`
-    overlay.scrollTop = editor.scrollTop
+    if (!mirror.styles) {
+      const computed = window.getComputedStyle(editor)
+      const styles = {} as MirroredStyles
+
+      for (const key of MIRRORED_STYLES) {
+        styles[key] = computed[key]
+      }
+
+      mirror.styles = styles
+    }
+
+    if (mirror.overlay !== overlay) {
+      mirror.overlay = overlay
+      mirror.applied = {}
+    }
+
+    // Read all editor geometry before writing any overlay style, so each write
+    // never forces a fresh synchronous layout for the next read.
+    const left = editor.offsetLeft + editor.clientLeft
+    const top = editor.offsetTop + editor.clientTop
+    const width = editor.clientWidth
+    const height = editor.clientHeight
+    const scrollTop = editor.scrollTop
+
+    const write = (key: string, value: string) => {
+      if (mirror.applied[key] === value) {
+        return
+      }
+
+      mirror.applied[key] = value
+      ;(overlay.style as unknown as Record<string, string>)[key] = value
+    }
+
+    for (const key of MIRRORED_STYLES) {
+      write(key, mirror.styles[key])
+    }
+
+    write('left', `${left}px`)
+    write('top', `${top}px`)
+    write('width', `${width}px`)
+    write('height', `${height}px`)
+    overlay.scrollTop = scrollTop
 
     // The suggestion stays on the caret's line, clipped at the edge as in a
     // terminal. Where it cannot start there, it is not shown, nor taken.
@@ -263,7 +474,7 @@ export function HistoryGhost({
       typedEnd?.length && restStart && Math.abs(typedEnd[typedEnd.length - 1]!.top - restStart.top) < 2
     )
 
-    overlay.style.visibility = onCaretLine ? '' : 'hidden'
+    write('visibility', onCaretLine ? '' : 'hidden')
     paintedRef.current = onCaretLine ? ghost.suffix : null
 
     const sync = () => {
@@ -273,7 +484,7 @@ export function HistoryGhost({
     editor.addEventListener('scroll', sync)
 
     return () => editor.removeEventListener('scroll', sync)
-  }, [editorRef, ghost])
+  }, [editorRef, ghost, styleEpoch])
 
   if (!ghost) {
     return null

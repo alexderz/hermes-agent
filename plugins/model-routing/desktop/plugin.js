@@ -4,7 +4,7 @@
 import {
   Button, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, Tip, queryClient, useQuery
 } from '@hermes/plugin-sdk'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'model-routing'
@@ -220,7 +220,7 @@ function ciTone(spend) {
 const METER_CSS = `
   [data-usage-compact] { display: none; }
   [data-usage-full], [data-usage-compact] { max-width: 100%; min-width: 0; font-variant-numeric: tabular-nums; }
-  [data-slot="statusbar"] > :last-child:has([data-subscription-meter]) {
+  [data-slot="statusbar"] > [data-subscription-meter-slot] {
     flex-shrink: 0;
     min-width: 0;
     max-width: calc(100dvw - 2.5rem);
@@ -558,6 +558,23 @@ function Meter({ ctx }) {
     refetchInterval: 60000,
     staleTime: 30000
   })
+  const hasData = Boolean(data)
+  // Mark the statusbar slot wrapper that holds the meter (the bar's last
+  // cluster) once the meter renders so the layout rule stays static instead of
+  // using a `:has()`.
+  useEffect(() => {
+    if (!hasData) return
+    const slots = [...document.querySelectorAll('[data-subscription-meter]')]
+      .map(button => {
+        const last = button.closest('[data-slot="statusbar"]')?.lastElementChild
+        return last?.contains(button) ? last : null
+      })
+      .filter(Boolean)
+    for (const slot of slots) slot.setAttribute('data-subscription-meter-slot', '')
+    return () => {
+      for (const slot of slots) slot.removeAttribute('data-subscription-meter-slot')
+    }
+  }, [hasData])
   if (error && !data) {
     return jsx(Tip, { label: 'Usage meter: the model-routing backend is not reachable. Is the plugin enabled in plugins.enabled?',
       children: jsx('span', { style: { fontSize: 11, color: 'var(--ui-text-quaternary)', padding: '0 6px' }, children: 'usage –' }) })
