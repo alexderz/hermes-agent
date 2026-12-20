@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { openSession } from '@/app/open-session'
 import { ConfirmHost } from '@/components/confirm-host'
 import { $narrowViewport } from '@/components/pane-shell/tree/store'
+import { registry } from '@/contrib/registry'
 import type { SessionInfo } from '@/hermes'
+import { SESSION_MENU_ACTIONS_AREA, type SessionMenuTarget } from '@/lib/menu-action-contribs'
 import { $confirmRequest } from '@/store/confirm'
 import { notify } from '@/store/notifications'
 import {
@@ -718,7 +720,11 @@ it('exports a remote search result using the exact owner from its row', async ()
 it.each([false, true])('offers Move to project on another owner’s row (redesign=%s)', async redesign => {
   $shellChoice.set(redesign)
   render(
-    <SessionActionsMenu ownerRoute={{ connectionId: 'remote-b', profile: 'research' }} sessionId="remote" title="Remote">
+    <SessionActionsMenu
+      ownerRoute={{ connectionId: 'remote-b', profile: 'research' }}
+      sessionId="remote"
+      title="Remote"
+    >
       <button>Actions</button>
     </SessionActionsMenu>
   )
@@ -739,7 +745,13 @@ it('reads an older project chat’s filing from its hydrated project rows, so Un
     { id: 'p_alpha', name: 'Alpha' },
     { id: 'p_beta', name: 'Beta' }
   ])
-  const oldChat = { connection_id: 'remote-b', id: 'old-chat', profile: 'research', project_id: 'p_alpha', started_at: 1 }
+  const oldChat = {
+    connection_id: 'remote-b',
+    id: 'old-chat',
+    profile: 'research',
+    project_id: 'p_alpha',
+    started_at: 1
+  }
   $portalProjectSessions.set({
     [portalProjectCacheKey(owner, 'p_alpha')]: {
       failed: false,
@@ -831,4 +843,80 @@ it('passes git_repo_root to the Portal project submenu so deeper repo-owned work
       fallbackProject: expect.objectContaining({ id: 'p_repo' })
     })
   )
+})
+
+describe('SessionActionsMenu contributed actions', () => {
+  function openMenu() {
+    const trigger = screen.getByRole('button', { name: 'Session actions' })
+
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(trigger)
+  }
+
+  it('renders no contributed rows or separators when no session actions contribute', async () => {
+    renderMenu()
+    openMenu()
+
+    expect(await screen.findByRole('menuitem', { name: /rename/i })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: /demo/i })).toBeNull()
+    expect(screen.getAllByRole('separator')).toHaveLength(3)
+
+    const dispose = registry.register({
+      area: SESSION_MENU_ACTIONS_AREA,
+      data: { getItems: () => [] },
+      id: 'demo-empty:session'
+    })
+
+    try {
+      fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+      await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+      openMenu()
+
+      expect(await screen.findByRole('menuitem', { name: /rename/i })).toBeTruthy()
+      expect(screen.queryByRole('menuitem', { name: /demo/i })).toBeNull()
+      expect(screen.getAllByRole('separator')).toHaveLength(3)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('renders contributed session rows before Archive and passes the session target', async () => {
+    const onOpen = vi.fn()
+    let captured: SessionMenuTarget | undefined
+    const dispose = registry.register({
+      area: SESSION_MENU_ACTIONS_AREA,
+      data: {
+        getItems: (target: SessionMenuTarget) => {
+          captured = target
+          return [{ icon: 'link-external', id: 'demo.open', label: 'Open in demo', onSelect: onOpen }]
+        }
+      },
+      id: 'demo-session:session'
+    })
+
+    try {
+      render(
+        <SessionActionsMenu ownerRoute={{ connectionId: 'gw-1', profile: 'work' }} sessionId="s1" title="My session">
+          <button aria-label="Session actions" type="button">
+            ⋮
+          </button>
+        </SessionActionsMenu>
+      )
+      openMenu()
+
+      const item = await screen.findByRole('menuitem', { name: 'Open in demo' })
+      const labels = screen.getAllByRole('menuitem').map(entry => entry.textContent?.trim() ?? '')
+
+      expect(labels.indexOf('Open in demo')).toBeGreaterThan(-1)
+      expect(labels.indexOf('Open in demo')).toBeLessThan(labels.indexOf('Archive'))
+      expect(screen.getAllByRole('separator')).toHaveLength(4)
+      expect(captured).toMatchObject({ connectionId: 'gw-1', id: 's1', profile: 'work', title: 'My session' })
+
+      fireEvent.click(item)
+      expect(onOpen).toHaveBeenCalledTimes(1)
+    } finally {
+      dispose()
+    }
+  })
 })

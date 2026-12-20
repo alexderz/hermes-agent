@@ -46,6 +46,18 @@ export {
   type ChatTextEffect,
   useChatOverlay
 } from '@/lib/chat-overlay'
+/** Plugin-agnostic menu action seams: register `data.getItems(target)` on
+ *  `PROJECT_MENU_ACTIONS_AREA` or `SESSION_MENU_ACTIONS_AREA` to add rows to
+ *  project and session menus without touching core markup. */
+export {
+  type MenuActionItem,
+  PROJECT_MENU_ACTIONS_AREA,
+  type ProjectMenuActionsContribution,
+  type ProjectMenuTarget,
+  SESSION_MENU_ACTIONS_AREA,
+  type SessionMenuActionsContribution,
+  type SessionMenuTarget
+} from '@/lib/menu-action-contribs'
 /** Draw your package's OWN tool calls as a transcript card, before the generic
  *  tool row and outside run summaries (ownership is checked against the
  *  backend's tool registry). */

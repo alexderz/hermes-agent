@@ -1,0 +1,9 @@
+{
+  "name": "t3-provider",
+  "label": "T3 Provider",
+  "description": "Sync Hermes projects to T3 Code and open Hermes sessions as idle T3 threads.",
+  "icon": "Link",
+  "version": "0.1.0",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}

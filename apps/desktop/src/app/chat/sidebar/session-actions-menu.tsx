@@ -30,6 +30,7 @@ import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { ArchiveOff } from '@/lib/icons'
 import { isSubmitEnter } from '@/lib/ime'
+import { type MenuActionItem, type SessionMenuTarget, useSessionMenuActions } from '@/lib/menu-action-contribs'
 import { PROFILE_SWATCHES } from '@/lib/profile-color'
 import { exportSession } from '@/lib/session-export'
 import { useStoreSelector, useStoresSelector } from '@/lib/use-session-slice'
@@ -150,8 +151,7 @@ export async function renameSessionPreferringRpc(
   const requestedProfile = (profile ?? '').trim()
   const matchedRow = ownerLookupSessionRows().find(
     s =>
-      sessionMatchesStoredId(s, storedSessionId) &&
-      (!requestedProfile || (s.profile || 'default') === requestedProfile)
+      sessionMatchesStoredId(s, storedSessionId) && (!requestedProfile || (s.profile || 'default') === requestedProfile)
   )
   const resolvedProfile = requestedProfile || matchedRow?.profile || undefined
   const resolvedOwner = ownerRoute ?? (matchedRow ? sessionOwnerRouteFromRow(matchedRow) : undefined)
@@ -340,7 +340,11 @@ function PortalMoveToProjectItems({
 
   const agentLabel = owner.profile
   const entry = agentPortalProjectsFor(allProjects, owner)
-  const backendSupportsProjectId = ownerSupportsProjectMembership(owner, session ? [session] : undefined, backendSupport)
+  const backendSupportsProjectId = ownerSupportsProjectMembership(
+    owner,
+    session ? [session] : undefined,
+    backendSupport
+  )
   const optimistic = optimisticMap[portalOptimisticKey(owner, sessionId)]
   const sessionProbe = {
     cwd: session?.cwd,
@@ -495,6 +499,35 @@ function sessionActionScope(
   }
 }
 
+function sessionMenuTarget(
+  ownerRoute: SessionOwnerRoute | undefined,
+  profile: string | undefined,
+  scopeProfile: string | null,
+  sessionId: string,
+  title: string
+): SessionMenuTarget {
+  return {
+    connectionId: ownerRoute?.connectionId ?? ambientOwnerConnectionId(),
+    id: sessionId,
+    profile: ownerRoute?.targetProfile || ownerRoute?.profile || profile || scopeProfile || undefined,
+    title
+  }
+}
+
+/** Extra plugin action rows; renders nothing (no stray separator) when none contribute. */
+function contributedMenuItems(kit: MenuKit, items: readonly MenuActionItem[]) {
+  if (items.length === 0) {
+    return null
+  }
+
+  return (
+    <>
+      <kit.Separator />
+      {items.map(item => renderActionItem(kit, { ...item, key: item.id }))}
+    </>
+  )
+}
+
 /** The row menu always leads with this item; when the session is already a tab it stays in place,
  *  disabled with the "Already open" hint so the rest of the menu never shifts. */
 function openInNewTabMenuItem({
@@ -551,6 +584,9 @@ function useSessionActions({
   const portal = usePortalShell()
 
   const actionScope = sessionActionScope(ownerRoute, profile, ambientOnly, scope.profile)
+  const contributedItems = useSessionMenuActions(
+    sessionMenuTarget(ownerRoute, profile, scope.profile, sessionId, title)
+  )
   const [renameOpen, setRenameOpen] = useState(false)
   // The rename item opens a Dialog. When a menu closes, Radix restores focus to
   // its trigger — for a sidebar row that trigger is the row's own <button>, so
@@ -891,6 +927,7 @@ function useSessionActions({
         </>
       )}
       {extraItems?.(kit)}
+      {contributedMenuItems(kit, contributedItems)}
       <kit.Separator />
       {dangerItems.map(item => renderActionItem(kit, item))}
       {onHideTabBar && (
@@ -1051,7 +1088,9 @@ function RenameSessionDialog({
       // Same all-slices resolution as above: a messaging row's rename must
       // carry its owning bot profile, not the ambient gateway profile.
       const targetProfile =
-        (profile ?? '').trim() || ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, sessionId))?.profile || undefined
+        (profile ?? '').trim() ||
+        ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, sessionId))?.profile ||
+        undefined
 
       const result = await renameSessionPreferringRpc(sessionId, next, targetProfile, ownerRoute)
       const finalTitle = result.title || next || ''

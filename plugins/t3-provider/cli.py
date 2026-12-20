@@ -51,6 +51,14 @@ try:
         load_t3_provider_config,
     )
     from .project_sync import is_local_t3_target
+    from .workspace_sync import (
+        T3ProjectNotFoundError,
+        T3SessionNotFoundError,
+        T3SyncError,
+        open_session_in_t3,
+        sync_all_projects_to_t3,
+        sync_project_to_t3,
+    )
     from .rpc_client import (
         T3AuthError,
         T3ConnectionError,
@@ -72,6 +80,14 @@ except ImportError:  # pragma: no cover - direct / standalone import
         load_t3_provider_config,
     )
     from project_sync import is_local_t3_target  # type: ignore[no-redef]
+    from workspace_sync import (  # type: ignore[no-redef]
+        T3ProjectNotFoundError,
+        T3SessionNotFoundError,
+        T3SyncError,
+        open_session_in_t3,
+        sync_all_projects_to_t3,
+        sync_project_to_t3,
+    )
     from rpc_client import (  # type: ignore[no-redef]
         T3AuthError,
         T3ConnectionError,
@@ -670,6 +686,139 @@ def _cmd_tools_token_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_sync_project(args: argparse.Namespace) -> int:
+    raw_cfg = _load_raw_config()
+    try:
+        config = load_t3_provider_config(raw_cfg)
+    except T3ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    selector = (getattr(args, "selector", None) or "").strip()
+    use_all = bool(getattr(args, "all", False))
+    if use_all and selector:
+        print("Error: pass either a project selector or --all, not both.", file=sys.stderr)
+        return 1
+    if not use_all and not selector:
+        print("Error: pass a project id/slug or --all.", file=sys.stderr)
+        return 1
+    host = getattr(args, "host", None)
+    with_sessions = bool(getattr(args, "with_sessions", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    try:
+        if use_all:
+            info = _run_async(
+                sync_all_projects_to_t3(
+                    host=host,
+                    with_sessions=with_sessions,
+                    dry_run=dry_run,
+                    config=config,
+                    hermes_home=get_hermes_home(),
+                )
+            )
+        else:
+            info = _run_async(
+                sync_project_to_t3(
+                    selector,
+                    host=host,
+                    with_sessions=with_sessions,
+                    dry_run=dry_run,
+                    config=config,
+                    hermes_home=get_hermes_home(),
+                )
+            )
+    except (
+        T3AuthError,
+        T3ConnectionError,
+        T3RpcError,
+        T3TransportSecurityError,
+        T3TokenStoreError,
+        T3ProjectNotFoundError,
+        T3SessionNotFoundError,
+        T3SyncError,
+    ) as exc:
+        print(f"Error: {_scrub_url_userinfo(str(exc))}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(info, indent=2, sort_keys=True, default=str))
+        return 0 if info.get("ok", True) else 1
+    if use_all:
+        print(
+            f"Synced {info.get('synced', 0)}/{info.get('total', 0)} projects "
+            f"(failed={info.get('failed', 0)}, dry_run={str(bool(info.get('dry_run'))).lower()})."
+        )
+        for item in info.get("projects", []):
+            if not item.get("ok"):
+                err = item.get("error") or "error"
+                print(f"  - {item.get('slug') or item.get('hermes_project_id')}: FAILED ({err})")
+                continue
+            print(
+                f"  - {item.get('slug')} -> {item.get('host')} project={item.get('project_id')} "
+                f"created={str(bool(item.get('created'))).lower()} "
+                f"added={len(item.get('tracked_folders_added') or [])} "
+                f"skipped={len(item.get('skipped_folders') or [])}"
+            )
+        return 0 if info.get("ok", True) else 1
+    print(
+        f"Synced project '{info.get('slug')}' to {info.get('host')}: "
+        f"t3_project_id={info.get('project_id')} created={str(bool(info.get('created'))).lower()} "
+        f"workspace_root={info.get('workspace_root')} "
+        f"added_folders={len(info.get('tracked_folders_added') or [])} "
+        f"skipped_folders={len(info.get('skipped_folders') or [])}"
+    )
+    if info.get("url"):
+        print(f"  URL: {_scrub_url_userinfo(str(info['url']))}")
+    for item in info.get("sessions") or []:
+        if item.get("ok") is False:
+            print(f"  session {item.get('session_id')}: FAILED ({item.get('error')})")
+        else:
+            print(f"  session {item.get('session_id')} -> thread {item.get('thread_id')}")
+    return 0
+
+
+def _cmd_open_session(args: argparse.Namespace) -> int:
+    raw_cfg = _load_raw_config()
+    try:
+        config = load_t3_provider_config(raw_cfg)
+    except T3ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    try:
+        info = _run_async(
+            open_session_in_t3(
+                args.session_id,
+                host=getattr(args, "host", None),
+                force_new=bool(getattr(args, "force_new", False)),
+                seed_history=bool(getattr(args, "seed_history", False)),
+                config=config,
+                hermes_home=get_hermes_home(),
+            )
+        )
+    except (
+        T3AuthError,
+        T3ConnectionError,
+        T3RpcError,
+        T3TransportSecurityError,
+        T3TokenStoreError,
+        T3ProjectNotFoundError,
+        T3SessionNotFoundError,
+        T3SyncError,
+    ) as exc:
+        print(f"Error: {_scrub_url_userinfo(str(exc))}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(info, indent=2, sort_keys=True, default=str))
+        return 0
+    print(
+        f"Opened session {info.get('session_id')} in T3 host '{info.get('host')}' "
+        f"(thread={info.get('thread_id')}, reused={str(bool(info.get('reused'))).lower()})."
+    )
+    if info.get("url"):
+        print(f"  URL: {_scrub_url_userinfo(str(info['url']))}")
+    if info.get("handoff_prompt"):
+        print(f"  Handoff prompt ready ({len(str(info['handoff_prompt']))} chars).")
+    return 0
+
+
 def setup_t3_parser(parser: argparse.ArgumentParser) -> None:
     """Attach ``pair``, ``status``, and ``tools-token`` subcommands to the ``hermes t3`` parser."""
     sub = parser.add_subparsers(dest="t3_command", metavar="COMMAND")
@@ -764,6 +913,34 @@ def setup_t3_parser(parser: argparse.ArgumentParser) -> None:
     tt_list.add_argument("--json", action="store_true", help="Output token metadata as JSON")
     tt_list.add_argument("--store", default=None, help="Override path to hermes-tools-tokens.json")
     tt_list.set_defaults(t3_handler=_cmd_tools_token_list)
+
+    sync_p = sub.add_parser(
+        "sync-project",
+        help="Sync a Hermes project (or all projects) to T3 Code",
+    )
+    sync_p.add_argument("selector", nargs="?", default=None, help="Hermes project id or slug")
+    sync_p.add_argument("--all", action="store_true", help="Sync every active Hermes project")
+    sync_p.add_argument("--host", default=None, help="T3 host alias")
+    sync_p.add_argument("--with-sessions", action="store_true", help="Also open sessions as idle threads")
+    sync_p.add_argument("--dry-run", action="store_true", help="Report the plan without calling T3")
+    sync_p.add_argument("--json", action="store_true", help="Output JSON")
+    sync_p.set_defaults(t3_handler=_cmd_sync_project)
+
+    open_p = sub.add_parser(
+        "open-session",
+        help="Open a Hermes session as a visible idle T3 thread",
+    )
+    open_p.add_argument("session_id", help="Hermes session id")
+    open_p.add_argument("--host", default=None, help="T3 host alias")
+    open_p.add_argument("--new", action="store_true", dest="force_new", help="Create a fresh thread")
+    open_p.add_argument(
+        "--seed-history",
+        action="store_true",
+        dest="seed_history",
+        help="Build a redacted handoff prompt from prior Hermes turns",
+    )
+    open_p.add_argument("--json", action="store_true", help="Output JSON")
+    open_p.set_defaults(t3_handler=_cmd_open_session)
 
     parser.set_defaults(_t3_parser=parser, _tt_parser=tt_p)
 

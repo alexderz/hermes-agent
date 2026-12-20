@@ -26,11 +26,11 @@ __all__ = [
     "DEFAULT_HIDDEN_TAG",
     "DEFAULT_LOCAL_HOST_ALIAS",
     "DEFAULT_PRIMARY_URL",
-    "LEASE_AWARE_INSTANCE_IDS",
     "DEFAULT_RECONNECT_MAX_ATTEMPTS",
     "DEFAULT_RECONNECT_WINDOW_S",
     "DEFAULT_RUNTIME_MODE",
     "DEFAULT_TURN_TIMEOUT_S",
+    "LEASE_AWARE_INSTANCE_IDS",
     "T3ClientTokenStore",
     "T3ConfigError",
     "T3HostConfig",
@@ -40,6 +40,8 @@ __all__ = [
     "T3TokenRecord",
     "T3TokenStoreError",
     "T3TokenStorePermissionError",
+    "build_t3_project_url",
+    "build_t3_thread_url",
     "load_t3_provider_config",
     "normalize_pin_url",
 ]
@@ -115,6 +117,117 @@ def normalize_pin_url(url: str) -> str:
     return f"{scheme}://{netloc}{path}"
 
 
+def _validate_web_url(value: Any, field_name: str) -> str | None:
+    """Validate an optional T3 web UI base URL and strip trailing slashes.
+
+    Accepts http/https URLs with a hostname, optional port and path, and no
+    embedded userinfo, fragment or query string.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise T3ConfigError(f"{field_name} must be a non-empty http(s) URL string")
+    raw = value.strip()
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise T3ConfigError(f"{field_name} is not a valid URL: {value!r}") from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise T3ConfigError(f"{field_name} must use http or https, got {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise T3ConfigError(f"{field_name} must not contain embedded credentials")
+    if parsed.fragment:
+        raise T3ConfigError(f"{field_name} must not contain a URL fragment")
+    if parsed.query:
+        raise T3ConfigError(f"{field_name} must not contain a query string")
+    if not parsed.hostname:
+        raise T3ConfigError(f"{field_name} is missing a hostname: {value!r}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise T3ConfigError(f"{field_name} has an invalid port: {value!r}") from exc
+    return raw.rstrip("/")
+
+
+def _require_url_segment(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise T3ConfigError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+def _quote_segment(value: str) -> str:
+    from urllib.parse import quote
+
+    return quote(value, safe="")
+
+
+def build_t3_thread_url(
+    web_url: str,
+    environment_id: str,
+    thread_id: str,
+    *,
+    primary_environment_id: str | None = None,
+    primary_web_url: str | None = None,
+) -> str:
+    """Build a direct or peer-linked T3 web UI deep link for a thread.
+
+    Direct: ``<web_url>/<env>/<thread>``.
+    Peer-linked: ``<primary_web_url>/linked/<primary_env>/<env>/<thread>``.
+    Each path segment is URL-encoded and embedded credentials are refused.
+    """
+    base = _validate_web_url(web_url, "web_url")
+    if base is None:
+        raise T3ConfigError("web_url must be a non-empty http(s) URL string")
+    target_env = _require_url_segment(environment_id, "environment_id")
+    thread = _require_url_segment(thread_id, "thread_id")
+    if primary_environment_id is not None and primary_web_url is not None:
+        primary_env = _require_url_segment(primary_environment_id, "primary_environment_id")
+        primary_base = _validate_web_url(primary_web_url, "primary_web_url")
+        if primary_base is None:
+            raise T3ConfigError("primary_web_url must be a non-empty http(s) URL string")
+        if primary_env != target_env:
+            return (
+                f"{primary_base}/linked/{_quote_segment(primary_env)}/"
+                f"{_quote_segment(target_env)}/{_quote_segment(thread)}"
+            )
+    return f"{base}/{_quote_segment(target_env)}/{_quote_segment(thread)}"
+
+
+def build_t3_project_url(
+    web_url: str,
+    environment_id: str,
+    project_id: str,
+    *,
+    primary_environment_id: str | None = None,
+    primary_web_url: str | None = None,
+) -> str:
+    """Build a T3 web UI URL that opens the Projects view.
+
+    T3's SPA router has no per-environment project route (``/ENV/projects/ID``
+    and ``/linked/.../projects/ID`` 404), so the real ``/projects`` route is
+    returned on the primary web client when the target environment is
+    peer-linked, and on ``web_url`` otherwise. ``environment_id`` and
+    ``project_id`` are still validated for API hygiene.
+    """
+    base = _validate_web_url(web_url, "web_url")
+    if base is None:
+        raise T3ConfigError("web_url must be a non-empty http(s) URL string")
+    target_env = _require_url_segment(environment_id, "environment_id")
+    _require_url_segment(project_id, "project_id")
+    primary_base: str | None = None
+    if primary_web_url is not None:
+        primary_base = _validate_web_url(primary_web_url, "primary_web_url")
+        if primary_base is None:
+            raise T3ConfigError("primary_web_url must be a non-empty http(s) URL string")
+    primary_env: str | None = None
+    if primary_environment_id is not None:
+        primary_env = _require_url_segment(primary_environment_id, "primary_environment_id")
+    if primary_env is not None and primary_base is not None and primary_env != target_env:
+        return f"{primary_base}/projects"
+    return f"{base}/projects"
+
+
 def _parse_positive_float(value: Any, name: str, default: float) -> float:
     if value is None:
         return default
@@ -175,12 +288,16 @@ class T3HostConfig:
     runtime_mode: str | None = None
     instance_map: dict[str, str] = field(default_factory=dict)
     local: bool = False
+    web_url: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.local, bool):
             raise T3ConfigError(
                 f"t3_provider.hosts.{self.alias}.local must be a boolean, got {self.local!r}"
             )
+        normalized = _validate_web_url(self.web_url, f"t3_provider.hosts.{self.alias}.web_url")
+        if normalized != self.web_url:
+            object.__setattr__(self, "web_url", normalized)
 
     @classmethod
     def from_dict(cls, alias: str, raw: Any) -> T3HostConfig:
@@ -201,6 +318,7 @@ class T3HostConfig:
         rt_mode = raw.get("runtime_mode")
         if rt_mode is not None and (not isinstance(rt_mode, str) or not rt_mode.strip()):
             raise T3ConfigError(f"t3_provider.hosts.{alias}.runtime_mode must be a non-empty string")
+        web_url = _validate_web_url(raw.get("web_url"), f"t3_provider.hosts.{alias}.web_url")
         inst_map = _parse_instance_map(raw.get("instance_map"), f"t3_provider.hosts.{alias}.instance_map")
         if "local" not in raw:
             is_local = False
@@ -218,6 +336,7 @@ class T3HostConfig:
             runtime_mode=rt_mode.strip() if isinstance(rt_mode, str) else None,
             instance_map=inst_map,
             local=is_local,
+            web_url=web_url,
         )
 
 
@@ -226,6 +345,7 @@ class T3ProviderConfig:
     """Typed configuration for the bundled T3 Code delegated-loop provider."""
 
     primary_url: str = DEFAULT_PRIMARY_URL
+    web_url: str | None = None
     local_host_alias: str = DEFAULT_LOCAL_HOST_ALIAS
     runtime_mode: str = DEFAULT_RUNTIME_MODE
     hidden_tag: str = DEFAULT_HIDDEN_TAG
@@ -254,6 +374,7 @@ class T3ProviderConfig:
         if not isinstance(primary_url_raw, str) or not primary_url_raw.strip():
             raise T3ConfigError("t3_provider.primary_url must be a non-empty string")
         primary_url = primary_url_raw.strip().rstrip("/")
+        web_url = _validate_web_url(section.get("web_url"), "t3_provider.web_url")
 
         local_alias_raw = section.get("local_host_alias", DEFAULT_LOCAL_HOST_ALIAS)
         if not isinstance(local_alias_raw, str) or not HOST_ALIAS_RE.fullmatch(local_alias_raw):
@@ -295,6 +416,7 @@ class T3ProviderConfig:
 
         return cls(
             primary_url=primary_url,
+            web_url=web_url,
             local_host_alias=local_alias_raw,
             runtime_mode=runtime_mode,
             hidden_tag=hidden_tag_raw,
@@ -334,6 +456,32 @@ class T3ProviderConfig:
         if host == self.local_host_alias:
             return self.primary_url.rstrip("/")
         return None
+
+    def web_url_for_host(self, host: str) -> str | None:
+        """Return configured web UI base URL for ``host``, falling back to its HTTP endpoint."""
+        host_cfg = self.hosts.get(host)
+        if host_cfg and host_cfg.web_url:
+            return host_cfg.web_url
+        if host == self.local_host_alias and self.web_url:
+            return self.web_url
+        raw = self.url_for_host(host)
+        if not raw:
+            return None
+        if raw.startswith("ws://"):
+            raw = "http://" + raw[5:]
+        elif raw.startswith("wss://"):
+            raw = "https://" + raw[6:]
+        try:
+            return _validate_web_url(raw, f"t3_provider.hosts.{host}.web_url")
+        except T3ConfigError:
+            return None
+
+    def has_explicit_web_url(self, host: str) -> bool:
+        """True when ``host`` (or the local primary) configures an explicit web UI URL."""
+        host_cfg = self.hosts.get(host)
+        if host_cfg and host_cfg.web_url:
+            return True
+        return bool(host == self.local_host_alias and self.web_url)
 
     def is_host_local(self, host: str) -> bool:
         """Return True for ``local_host_alias`` or a host opted in via ``local: true``."""
@@ -495,8 +643,11 @@ class T3ClientTokenStore:
             # instead of silently loosening/mutating operator permissions.
             self._assert_dir_permissions()
         else:
+            parent_existed = self._tokens_dir.parent.exists()
             self._tokens_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(self._tokens_dir, 0o700)
+            if not parent_existed and self._tokens_dir.parent.is_dir():
+                os.chmod(self._tokens_dir.parent, 0o700)
             self._assert_dir_permissions()
 
     def save(self, host: str, record: T3TokenRecord) -> Path:

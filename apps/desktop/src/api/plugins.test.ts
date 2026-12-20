@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { setApiRequestConnection, setApiRequestProfile } from '@/hermes'
 import { RECONNECT_ATTEMPT_TIMEOUT_MS } from '@/lib/with-timeout'
 
-import { activeConnection, pluginSocket, setPluginRequestOwner } from './plugins'
+import { activeConnection, pluginRest, pluginSocket, setPluginRequestOwner } from './plugins'
 
 // desktop.getConnection/getConnectionFor are IPC round-trips into the main
 // process with no timeout of their own (#93454). A wedged main-process
@@ -72,7 +72,10 @@ describe('pluginSocket credentials and refusals (PLG-1)', () => {
     }
   }
 
-  const desktop = (connection: Record<string, unknown>, minted: unknown = 'ws://127.0.0.1:9/api/plugins/kanban/events?native_dial=n') => {
+  const desktop = (
+    connection: Record<string, unknown>,
+    minted: unknown = 'ws://127.0.0.1:9/api/plugins/kanban/events?native_dial=n'
+  ) => {
     const getPluginWsUrl = vi.fn(async (): Promise<unknown> => minted)
     Object.defineProperty(window, 'hermesDesktop', {
       configurable: true,
@@ -109,8 +112,15 @@ describe('pluginSocket credentials and refusals (PLG-1)', () => {
     const dispose = pluginSocket('kanban', '/events?board=b', () => undefined)
     await vi.advanceTimersByTimeAsync(0)
 
-    expect(mint).toHaveBeenCalledWith({ connectionId: null, path: '/events?board=b', pluginId: 'kanban', profile: 'coder' })
-    expect(FakeSocket.all.map(socket => socket.url)).toEqual(['ws://127.0.0.1:9/api/plugins/kanban/events?native_dial=n'])
+    expect(mint).toHaveBeenCalledWith({
+      connectionId: null,
+      path: '/events?board=b',
+      pluginId: 'kanban',
+      profile: 'coder'
+    })
+    expect(FakeSocket.all.map(socket => socket.url)).toEqual([
+      'ws://127.0.0.1:9/api/plugins/kanban/events?native_dial=n'
+    ])
     dispose()
   })
 
@@ -267,7 +277,9 @@ describe('pluginSocket credentials and refusals (PLG-1)', () => {
     setApiRequestConnection('homelab')
     await vi.advanceTimersByTimeAsync(0)
     expect(mint).toHaveBeenCalledTimes(11)
-    expect(FakeSocket.all.map(socket => socket.url)).toEqual(['ws://127.0.0.1:9/api/plugins/kanban/events?native_dial=m'])
+    expect(FakeSocket.all.map(socket => socket.url)).toEqual([
+      'ws://127.0.0.1:9/api/plugins/kanban/events?native_dial=m'
+    ])
     dispose()
 
     // A disposed socket no longer follows the scope.
@@ -330,7 +342,9 @@ describe('pluginSocket credentials and refusals (PLG-1)', () => {
     resolveAlpha(remote('alpha'))
     await vi.advanceTimersByTimeAsync(600_000)
 
-    expect(FakeSocket.all.map(socket => socket.url)).toEqual(['ws://beta.invalid/api/plugins/kanban/events?profile=beta&token=tok'])
+    expect(FakeSocket.all.map(socket => socket.url)).toEqual([
+      'ws://beta.invalid/api/plugins/kanban/events?profile=beta&token=tok'
+    ])
     dispose()
   })
 
@@ -450,7 +464,9 @@ describe('pluginSocket credentials and refusals (PLG-1)', () => {
       socket.onclose?.()
       await vi.advanceTimersByTimeAsync(31_000)
 
-      if (FakeSocket.all.at(-1) !== socket) {delays.push(FakeSocket.all.at(-1)!.at - closedAt)}
+      if (FakeSocket.all.at(-1) !== socket) {
+        delays.push(FakeSocket.all.at(-1)!.at - closedAt)
+      }
     }
 
     expect(FakeSocket.all).toHaveLength(5)
@@ -471,5 +487,70 @@ describe('pluginSocket credentials and refusals (PLG-1)', () => {
     expect(mint).toHaveBeenCalledTimes(2)
     expect(FakeSocket.all).toHaveLength(1)
     dispose()
+  })
+})
+
+describe('pluginRest explicit profile and connection overrides', () => {
+  const api = vi.fn(async (request: Record<string, unknown>) => request)
+
+  afterEach(() => {
+    setPluginRequestOwner(null)
+    setApiRequestConnection(null)
+    setApiRequestProfile(null)
+    Reflect.deleteProperty(window, 'hermesDesktop')
+    api.mockClear()
+  })
+
+  function bridge() {
+    Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: { api } })
+  }
+
+  it('lets explicit profile and connectionId override the plugin owner, including default', async () => {
+    bridge()
+    setPluginRequestOwner(atom({ connectionId: 'owner-connection', profile: 'owner-profile' }))
+
+    await pluginRest('t3-provider', '/sync-project', {
+      body: { project_id: 'p1' },
+      connectionId: 'selected-connection',
+      method: 'POST',
+      profile: 'default'
+    })
+
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api.mock.calls[0][0]).toMatchObject({
+      body: { project_id: 'p1' },
+      connectionId: 'selected-connection',
+      method: 'POST',
+      path: '/api/plugins/t3-provider/sync-project',
+      profile: 'default'
+    })
+  })
+
+  it('falls back to the plugin owner when overrides are omitted', async () => {
+    bridge()
+    setPluginRequestOwner(atom({ connectionId: 'owner-connection', profile: 'owner-profile' }))
+
+    await pluginRest('t3-provider', '/open-session', { body: { session_id: 's1' }, method: 'POST' })
+
+    expect(api.mock.calls[0][0]).toMatchObject({
+      body: { session_id: 's1' },
+      connectionId: 'owner-connection',
+      method: 'POST',
+      path: '/api/plugins/t3-provider/open-session',
+      profile: 'owner-profile'
+    })
+  })
+
+  it('lets one explicit field override while the other follows the owner', async () => {
+    bridge()
+    setPluginRequestOwner(atom({ connectionId: 'owner-connection', profile: 'owner-profile' }))
+
+    await pluginRest('t3-provider', '/hosts', { profile: 'work' })
+
+    expect(api.mock.calls[0][0]).toMatchObject({
+      connectionId: 'owner-connection',
+      path: '/api/plugins/t3-provider/hosts',
+      profile: 'work'
+    })
   })
 })

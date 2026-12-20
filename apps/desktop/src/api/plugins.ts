@@ -76,6 +76,10 @@ export async function activeConnection(scope: PluginRequestScope = pluginRequest
 export interface PluginRestOptions {
   method?: string
   body?: unknown
+  /** Explicit profile override for this call (takes precedence over the plugin owner). */
+  profile?: string
+  /** Explicit connection override for this call (takes precedence over the plugin owner). */
+  connectionId?: string
   /** Single-file multipart upload (see HermesApiRequest.upload). */
   upload?: { filename: string; contentType?: string; bytes: ArrayBuffer }
   timeoutMs?: number
@@ -110,6 +114,8 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
 
   const suffix = pluginPathSuffix('pluginRest', path)
   const owner = $pluginOwner?.get()
+  const profile = opts.profile !== undefined ? opts.profile : owner?.profile
+  const connectionId = opts.connectionId !== undefined ? opts.connectionId : owner?.connectionId
 
   return hermesApi<T>({
     path: `/api/plugins/${pluginId}${suffix}`,
@@ -118,8 +124,8 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
     upload: opts.upload,
     timeoutMs: opts.timeoutMs,
     ...profileScoped(),
-    ...(owner?.profile ? { profile: owner.profile } : {}),
-    ...(owner?.connectionId ? { connectionId: owner.connectionId } : {})
+    ...(profile ? { profile } : {}),
+    ...(connectionId ? { connectionId } : {})
   })
 }
 
@@ -216,11 +222,14 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
     // socket reconnect loops — an immediate-retry loop across many
     // desktop clients floods the gateway with connection attempts
     // during a restart.
-    window.setTimeout(() => {
-      if (dial === generation) {
-        void connect()
-      }
-    }, reconnectBackoffDelayMs(attempt, { baseDelayMs: 500, capMs: 30_000 }))
+    window.setTimeout(
+      () => {
+        if (dial === generation) {
+          void connect()
+        }
+      },
+      reconnectBackoffDelayMs(attempt, { baseDelayMs: 500, capMs: 30_000 })
+    )
     attempt += 1
   }
 

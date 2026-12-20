@@ -3,7 +3,7 @@ import { type DragEvent, type ReactNode, useEffect, useMemo, useRef, useState } 
 
 import { requestComposerFocus } from '@/app/chat/composer/focus'
 import { $contextMenu } from '@/app/context-menu/store'
-import { ActionsContextMenu, ActionsMenu, type MenuKit } from '@/components/ui/actions-menu'
+import { ActionsContextMenu, ActionsMenu, type MenuKit, renderActionItem } from '@/components/ui/actions-menu'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { PortalStatusGlyph } from '@/components/ui/portal-status-glyph'
@@ -14,6 +14,7 @@ import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { hostHas } from '@/lib/host-capabilities'
 import { ChevronRight, MoreVertical, Pencil, Plus, Trash2 } from '@/lib/icons'
 import { isSubmitEnter } from '@/lib/ime'
+import { useProjectMenuActions } from '@/lib/menu-action-contribs'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { agentSidebarKey, type AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
@@ -94,6 +95,13 @@ const DRAGGING = 'opacity-60'
 
 const DEFAULT_PROJECT_ICON = 'folder'
 
+/** A backend project's slug when present, else its id (the stable sync key). */
+function projectMenuSlug(project: PortalProject): string {
+  const slug = (project as PortalProject & { slug?: null | string }).slug
+
+  return typeof slug === 'string' && slug.trim() ? slug.trim() : project.id
+}
+
 interface ProjectRowProps {
   activity?: PortalProjectActivity
   agent: SimplifiedAgent
@@ -166,6 +174,14 @@ function PortalProjectMenuItems({
   const p = t.sidebar.projects
   const copy = usePortalProjectsCopy()
   const activeProjectId = useStore($activeProjectId)
+  const contributedItems = useProjectMenuActions({
+    connectionId: owner.connectionId ?? undefined,
+    id: project.id,
+    name: project.name,
+    path: project.path ?? null,
+    profile: owner.profile,
+    slug: projectMenuSlug(project)
+  })
 
   return (
     <>
@@ -236,6 +252,12 @@ function PortalProjectMenuItems({
           <kit.Item disabled={moveDownDisabled} onSelect={() => onMove(1)}>
             {t.sidebar.gatewayGroups.moveDown}
           </kit.Item>
+        </>
+      )}
+      {contributedItems.length > 0 && (
+        <>
+          <kit.Separator />
+          {contributedItems.map(item => renderActionItem(kit, { ...item, key: item.id }))}
         </>
       )}
       <kit.Separator />

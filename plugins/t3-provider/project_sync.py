@@ -9,21 +9,26 @@ still create a single-directory T3 project.
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import os
 import shutil
 import sqlite3
 import stat
 import tempfile
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence, TypeVar
 from urllib.parse import urlsplit
 
 __all__ = [
     "MAX_TRACKED_FOLDERS",
     "HermesProjectContext",
+    "find_hermes_project",
     "is_local_t3_target",
+    "list_hermes_projects",
+    "read_sqlite_snapshot",
     "resolve_hermes_project_context",
 ]
 
@@ -69,6 +74,9 @@ class _Folder:
     path: str
     label: str | None
     is_primary: bool
+
+
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -207,17 +215,21 @@ def _regular_file_sig(path: Path) -> tuple[bool, int, int, int, int] | None:
     return (True, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _load_projects_from_home(hermes_home: Path) -> list[_Project] | None:
-    """Load active projects from a consistent, zero-write temp snapshot of ``projects.db``.
+def read_sqlite_snapshot(
+    db_path: Path | str,
+    loader: Callable[[sqlite3.Connection], _T],
+    *,
+    prefix: str = "hermes-t3-ro-",
+) -> _T | None:
+    """Run ``loader`` against a consistent zero-write temporary snapshot of ``db_path``.
 
-    Copies ``projects.db`` plus any ``-wal`` / ``-journal`` sidecars into a
-    private temporary directory, verifying file stat signatures before and
-    after the copy so torn mid-write snapshots are retried or discarded. SQLite
-    then performs full WAL replay or hot-journal rollback recovery strictly on
-    the disposable copy, guaranteeing zero writes or sidecar creation in
-    ``hermes_home`` and never reading uncommitted rollback-journal pages.
+    Copies the database plus any ``-wal`` / ``-journal`` sidecars into a private
+    temporary directory, verifying file stat signatures before and after the copy
+    so torn mid-write snapshots are retried or discarded. SQLite replays WAL or
+    rolls back hot journals strictly on the disposable copy, so no write or
+    sidecar file is ever created beside the live database.
     """
-    path = Path(hermes_home) / "projects.db"
+    path = Path(db_path)
     try:
         if not path.is_file():
             return None
@@ -227,13 +239,12 @@ def _load_projects_from_home(hermes_home: Path) -> list[_Project] | None:
 
     wal_path = Path(f"{resolved}-wal")
     journal_path = Path(f"{resolved}-journal")
-
     try:
-        with tempfile.TemporaryDirectory(prefix="hermes-t3-projects-ro-") as tmp_dir_str:
+        with tempfile.TemporaryDirectory(prefix=prefix) as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
-            tmp_db = tmp_dir / "projects.db"
-            tmp_wal = tmp_dir / "projects.db-wal"
-            tmp_journal = tmp_dir / "projects.db-journal"
+            tmp_db = tmp_dir / "snapshot.db"
+            tmp_wal = tmp_dir / "snapshot.db-wal"
+            tmp_journal = tmp_dir / "snapshot.db-journal"
 
             copied = False
             for _ in range(_SNAPSHOT_COPY_ATTEMPTS):
@@ -247,13 +258,11 @@ def _load_projects_from_home(hermes_home: Path) -> list[_Project] | None:
                 assert before[0] is not None and before[1] is not None and before[2] is not None
                 if not before[0][0]:
                     return None
-
                 for leftover in (tmp_db, tmp_wal, tmp_journal):
                     try:
                         leftover.unlink()
                     except FileNotFoundError:
                         pass
-
                 try:
                     shutil.copyfile(resolved, tmp_db)
                     if before[1][0]:
@@ -261,9 +270,7 @@ def _load_projects_from_home(hermes_home: Path) -> list[_Project] | None:
                     if before[2][0]:
                         shutil.copyfile(journal_path, tmp_journal)
                 except FileNotFoundError:
-                    # A sidecar disappeared mid-copy (e.g. checkpoint/commit); retry.
                     continue
-
                 after = (
                     _regular_file_sig(resolved),
                     _regular_file_sig(wal_path),
@@ -272,18 +279,17 @@ def _load_projects_from_home(hermes_home: Path) -> list[_Project] | None:
                 if before == after:
                     copied = True
                     break
-
             if not copied:
-                logger.debug("Hermes projects.db changed concurrently during snapshot copy")
+                logger.debug("Hermes database %s changed concurrently during snapshot copy", path.name)
                 return None
 
             conn: sqlite3.Connection | None = None
             try:
                 conn = sqlite3.connect(str(tmp_db))
                 conn.row_factory = sqlite3.Row
-                return _load_projects(conn)
+                return loader(conn)
             except sqlite3.Error as exc:
-                logger.debug("Hermes projects.db lookup failed: %s", type(exc).__name__)
+                logger.debug("Hermes %s snapshot read failed: %s", path.name, type(exc).__name__)
                 return None
             finally:
                 if conn is not None:
@@ -293,6 +299,15 @@ def _load_projects_from_home(hermes_home: Path) -> list[_Project] | None:
                         pass
     except (OSError, sqlite3.Error, ValueError):
         return None
+
+
+def _load_projects_from_home(hermes_home: Path) -> list[_Project] | None:
+    """Load active projects from a consistent, zero-write temp snapshot of ``projects.db``."""
+    return read_sqlite_snapshot(
+        Path(hermes_home) / "projects.db",
+        _load_projects,
+        prefix="hermes-t3-projects-ro-",
+    )
 
 
 def _load_projects(conn: sqlite3.Connection) -> list[_Project]:
@@ -329,6 +344,122 @@ def _load_projects(conn: sqlite3.Connection) -> list[_Project]:
             )
         )
     return list(grouped.values())
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.Error:
+        return set()
+    return {str(row["name"]) for row in rows if row["name"]}
+
+
+def _optional_text(row: sqlite3.Row, column: str) -> str:
+    value = row[column] if column in row.keys() else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _load_project_dicts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    project_cols = _table_columns(conn, "projects")
+    if not project_cols or "id" not in project_cols:
+        raise sqlite3.OperationalError("projects table missing")
+    optional = [
+        name
+        for name in ("description", "icon", "color", "board_slug", "created_at")
+        if name in project_cols
+    ]
+    archived_clause = " WHERE COALESCE(p.archived, 0) = 0" if "archived" in project_cols else ""
+    select_cols = ["p.id AS id", "p.slug AS slug", "p.name AS name", "p.primary_path AS primary_path"]
+    select_cols.extend(f"p.{name} AS {name}" for name in optional)
+    rows = conn.execute(f"SELECT {', '.join(select_cols)} FROM projects AS p{archived_clause}").fetchall()
+    projects: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        raw_id = row["id"]
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        project_id = raw_id.strip()
+        primary = normalize_strict_abs_path(
+            row["primary_path"] if isinstance(row["primary_path"], str) else None
+        )
+        item: dict[str, Any] = {
+            "id": project_id,
+            "slug": (row["slug"] or "").strip() if isinstance(row["slug"], str) else "",
+            "name": (row["name"] or "").strip() if isinstance(row["name"], str) else "",
+            "description": _optional_text(row, "description"),
+            "icon": _optional_text(row, "icon"),
+            "color": _optional_text(row, "color"),
+            "board_slug": _optional_text(row, "board_slug"),
+            "primary_path": primary or None,
+            "created_at": row["created_at"] if "created_at" in row.keys() else None,
+            "folders": [],
+        }
+        projects[project_id] = item
+
+    folder_cols = _table_columns(conn, "project_folders")
+    if folder_cols and {"project_id", "path"} <= folder_cols:
+        label_expr = "label" if "label" in folder_cols else "NULL AS label"
+        primary_expr = "is_primary" if "is_primary" in folder_cols else "0 AS is_primary"
+        folder_rows = conn.execute(
+            f"SELECT project_id, path, {label_expr}, {primary_expr} FROM project_folders"
+        ).fetchall()
+        for row in folder_rows:
+            project_id = row["project_id"]
+            project = projects.get(project_id) if isinstance(project_id, str) else None
+            if project is None:
+                continue
+            folder_path = normalize_strict_abs_path(row["path"] if isinstance(row["path"], str) else None)
+            if not folder_path:
+                continue
+            project["folders"].append(
+                {
+                    "path": folder_path,
+                    "label": (row["label"] or "").strip() if isinstance(row["label"], str) else "",
+                    "is_primary": bool(row["is_primary"]),
+                }
+            )
+    for project in projects.values():
+        project["folders"].sort(key=lambda item: (0 if item["is_primary"] else 1, item["path"]))
+    return sorted(projects.values(), key=lambda item: (item["slug"], item["id"]))
+
+
+def list_hermes_projects(
+    hermes_home: str | os.PathLike[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return non-archived Hermes projects and their folders from a read-only snapshot."""
+    if hermes_home is None:
+        from hermes_constants import get_hermes_home
+
+        home = Path(get_hermes_home())
+    else:
+        home = Path(hermes_home)
+    projects = read_sqlite_snapshot(
+        home / "projects.db",
+        _load_project_dicts,
+        prefix="hermes-t3-projects-ro-",
+    )
+    return projects or []
+
+
+def find_hermes_project(
+    selector: str,
+    hermes_home: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Find an active Hermes project by ``id`` or ``slug``."""
+    if not isinstance(selector, str) or not selector.strip():
+        return None
+    needle = selector.strip()
+    projects = list_hermes_projects(hermes_home)
+    for project in projects:
+        if project["id"] == needle:
+            return project
+    for project in projects:
+        if project["slug"] == needle:
+            return project
+    folded = needle.casefold()
+    for project in projects:
+        if project["slug"].casefold() == folded:
+            return project
+    return None
 
 
 def _select_project(projects: Sequence[_Project], cwd: str) -> _Project | None:
@@ -525,3 +656,83 @@ def is_local_t3_target(
     except ValueError:
         return False
     return _hostname_is_loopback(hostname)
+
+
+_INVALID_PATH_TAGS = frozenset({"ProjectInvalidError"})
+_PATH_ACCESS_KEYWORDS = (
+    "no such file",
+    "does not exist",
+    "not a directory",
+    "permission denied",
+    "eacces",
+    "enoent",
+    "unreadable",
+    "not accessible",
+    "invalid path",
+    "workspace root",
+)
+
+
+def _invalid_path_error(exc: Any) -> bool:
+    """True when T3 rejected a project or tracked folder path."""
+    if exc.error_tag in _INVALID_PATH_TAGS:
+        return True
+    combined = f"{exc.error_tag or ''} {exc} {exc.error_data.get('message', '')}".lower()
+    return any(keyword in combined for keyword in _PATH_ACCESS_KEYWORDS)
+
+
+def _skip_reason(exc: Any) -> str:
+    tag = (exc.error_tag or "").strip()
+    return tag or str(exc)[:200]
+
+
+def _thread_not_found(exc: Any) -> bool:
+    combined = f"{exc.error_tag or ''} {exc}".lower()
+    compact = combined.replace("_", "").replace("-", "")
+    return (
+        "notfound" in compact
+        or "not found" in combined
+        or "does not exist" in combined
+        or "projectionstorethreadnotfound" in compact
+    )
+
+
+def _normalize_model_selection(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, Mapping):
+        return None
+    instance_id = value.get("instanceId") or value.get("instance_id")
+    model = value.get("model")
+    if isinstance(instance_id, str) and instance_id.strip() and isinstance(model, str) and model.strip():
+        return {"instanceId": instance_id.strip(), "model": model.strip()}
+    return None
+
+
+def candidate_project_roots(
+    workspace_root: str,
+    tracked_folders: Sequence[Mapping[str, str]] | None,
+    match_paths: Sequence[str] | None,
+) -> list[str]:
+    """Ordered, deduplicated workspaceRoot candidates for optimistic creation."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: Any) -> None:
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        expanded = os.path.expanduser(raw.strip())
+        if not os.path.isabs(expanded):
+            return
+        norm = normalize_strict_abs_path(expanded) or expanded
+        if norm not in seen:
+            seen.add(norm)
+            candidates.append(norm)
+
+    add(workspace_root)
+    for folder in tracked_folders or ():
+        if isinstance(folder, Mapping):
+            add(folder.get("path"))
+    for path in match_paths or ():
+        add(path)
+    return candidates
+
+

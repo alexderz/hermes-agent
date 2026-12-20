@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - direct / standalone import
 
 __all__ = [
     "DEFAULT_HISTORY_SEED_MAX_CHARS",
+    "build_t3_handoff_context",
     "build_t3_initial_message",
 ]
 
@@ -28,6 +29,12 @@ _HEADER = (
     "Prior conversation from this Hermes session "
     "(a fresh T3 thread was started for this turn; "
     "treat these turns as already having happened and continue from them):"
+)
+HANDOFF_CAVEAT = "Hermes-specific tools, memory, intercom, and session state do not carry over to T3."
+_HANDOFF_HEADER = (
+    "Prior conversation from this Hermes session "
+    "(this T3 thread was opened with the Hermes history below; "
+    "treat these turns as already having happened and continue from them)."
 )
 _TEXT_BLOCK_TYPES = frozenset({"text", "input_text", "output_text"})
 
@@ -111,8 +118,12 @@ def _metadata_lines(
     cwd: str | None,
     project_name: str | None,
     project_folders: Sequence[str],
+    title: str | None = None,
 ) -> list[str]:
     lines: list[str] = []
+    session_title = _nonempty(title)
+    if session_title:
+        lines.append(f"Session title: {_redact_text(session_title)}")
     session = _nonempty(session_id)
     if session:
         lines.append(f"Hermes session: {session}")
@@ -181,4 +192,49 @@ def build_t3_initial_message(
         f"</prior_hermes_session_history>\n\n"
         f"[CURRENT USER MESSAGE]\n"
         f"{user_message}"
+    )
+
+
+def build_t3_handoff_context(
+    messages: Sequence[Mapping[str, Any]] | None,
+    *,
+    session_id: str | None = None,
+    title: str | None = None,
+    cwd: str | None = None,
+    project_name: str | None = None,
+    project_folders: Sequence[str] = (),
+    max_seed_chars: int = DEFAULT_HISTORY_SEED_MAX_CHARS,
+) -> str | None:
+    """Render prior Hermes turns as redacted context for an idle T3 thread.
+
+    Returns ``None`` when there are no renderable prior turns. The Hermes
+    transcript is never modified and no T3 turn is started or charged.
+    """
+    rows: list[Any] = list(messages) if messages else []
+    rendered = [_render_row(row) for row in rows if isinstance(row, Mapping)]
+    rendered = [row for row in rendered if row]
+    if not rendered:
+        return None
+
+    body = "\n\n".join(rendered)
+    limit = max_seed_chars if isinstance(max_seed_chars, int) and max_seed_chars > 0 else 0
+    if len(body) > limit:
+        tail = body[-limit:] if limit else ""
+        body = "[… earlier turns omitted …]\n\n" + tail
+
+    meta = _metadata_lines(
+        session_id=session_id,
+        title=title,
+        cwd=cwd,
+        project_name=project_name,
+        project_folders=project_folders,
+    )
+    header = _HANDOFF_HEADER + "\n" + HANDOFF_CAVEAT
+    if meta:
+        header = header + "\n" + "\n".join(meta)
+    return (
+        f"{header}\n\n"
+        f"<prior_hermes_session_history>\n"
+        f"{body}\n"
+        f"</prior_hermes_session_history>"
     )

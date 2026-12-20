@@ -1439,10 +1439,7 @@ export type { ComposerFeature, ComposerInsertMode } from '@/app/chat/composer/fo
  *  at the active composer reach the handlers `claim` passes (focus, insert,
  *  draft, image paste, dictation, Escape), and every feature it does not pass
  *  goes on to the chat beside it. */
-export {
-  type ActiveComposerClaim,
-  useActiveComposerClaim
-} from '@/app/chat/composer/hooks/use-active-composer-claim'
+export { type ActiveComposerClaim, useActiveComposerClaim } from '@/app/chat/composer/hooks/use-active-composer-claim'
 /** Dictation for a plugin text field: the composer's recorder and transcription;
  *  render `DictationStrip` with its `activity` while `status` is not `idle`. */
 export { type SurfaceDictation, useSurfaceDictation } from '@/app/chat/composer/hooks/use-surface-dictation'
@@ -1760,6 +1757,18 @@ export { OVERLAY_SURFACE as OVERLAY_SURFACE_SELECTOR } from '@/lib/keybinds/comb
 export { LruCache } from '@/lib/lru-cache'
 /** Capture a gateway file download alongside a REST read (see the SDK guide). */
 export { captureGatewayFileDownload } from '@/lib/media'
+/** Plugin-agnostic menu action seams: register `data.getItems(target)` on
+ *  `PROJECT_MENU_ACTIONS_AREA` or `SESSION_MENU_ACTIONS_AREA` to add rows to
+ *  project and session menus without touching core markup. */
+export {
+  type MenuActionItem,
+  PROJECT_MENU_ACTIONS_AREA,
+  type ProjectMenuActionsContribution,
+  type ProjectMenuTarget,
+  SESSION_MENU_ACTIONS_AREA,
+  type SessionMenuActionsContribution,
+  type SessionMenuTarget
+} from '@/lib/menu-action-contribs'
 /** True when a saved provider id names this `model.options` row: its slug,
  *  display name, or a custom-provider alias (`custom:<key>` vs the bare key). */
 export { catalogProviderMatches } from '@/lib/model-options'

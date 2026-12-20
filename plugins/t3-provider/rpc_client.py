@@ -59,6 +59,11 @@ try:
     from .project_sync import (
         MAX_TRACKED_FOLDERS,
         _hostname_is_loopback,
+        _invalid_path_error,
+        _normalize_model_selection,
+        _skip_reason,
+        _thread_not_found,
+        candidate_project_roots,
         folder_contains_workspace,
         is_within_root,
         path_forms,
@@ -67,6 +72,11 @@ except ImportError:  # pragma: no cover - direct / standalone import
     from project_sync import (  # type: ignore[no-redef]
         MAX_TRACKED_FOLDERS,
         _hostname_is_loopback,
+        _invalid_path_error,
+        _normalize_model_selection,
+        _skip_reason,
+        _thread_not_found,
+        candidate_project_roots,
         folder_contains_workspace,
         is_within_root,
         path_forms,
@@ -1502,6 +1512,224 @@ class T3RpcClient:
                 return existing_id
             await self._track_folders_best_effort(created, filtered, timeout=timeout)
             return created
+
+    async def _track_folders_detailed(
+        self,
+        project_id: str,
+        folders: Sequence[Mapping[str, str]],
+        *,
+        timeout: float | None,
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        """Add folders additively and report every added or skipped path."""
+        pending = [dict(folder) for folder in folders if isinstance(folder, Mapping)]
+        if not pending:
+            return [], []
+        try:
+            await self.update_project(project_id, track_folders=pending, timeout=timeout)
+            return [str(f.get("path", "")) for f in pending if f.get("path")], []
+        except (T3AuthError, T3TransportSecurityError, T3ConnectionError):
+            raise
+        except T3RpcCallError as exc:
+            if len(pending) == 1:
+                return [], [{"path": str(pending[0].get("path", "")), "reason": _skip_reason(exc)}]
+            logger.debug("T3 batch trackFolders failed for %s (%s); retrying per folder", project_id, _skip_reason(exc))
+        added: list[str] = []
+        skipped: list[dict[str, str]] = []
+        for folder in pending:
+            path = str(folder.get("path", ""))
+            try:
+                await self.update_project(project_id, track_folders=[folder], timeout=timeout)
+                if path:
+                    added.append(path)
+            except (T3AuthError, T3TransportSecurityError, T3ConnectionError):
+                raise
+            except T3RpcCallError as exc:
+                skipped.append({"path": path, "reason": _skip_reason(exc)})
+            except T3RpcError as exc:
+                skipped.append({"path": path, "reason": type(exc).__name__})
+        return added, skipped
+
+    async def _create_detailed_at_root(
+        self, candidate_root: str, candidate_id: str, proj_title: str,
+        tracked_folders: Sequence[Mapping[str, str]] | None,
+        *, resolve_symlinks: bool, timeout: float | None,
+    ) -> tuple[str, list[str], list[dict[str, str]]]:
+        """Create a project at ``candidate_root``; retry without folders if rejected."""
+        filtered = _select_track_folders(tracked_folders, root=candidate_root, resolve_symlinks=resolve_symlinks)
+        try:
+            created = await self._create_project_record(candidate_id, proj_title, candidate_root, filtered, timeout=timeout)
+            return created, [str(f.get("path", "")) for f in filtered if f.get("path")], []
+        except T3RpcCallError as exc:
+            if _is_project_conflict(exc) or not filtered:
+                raise
+            logger.warning("T3 project.create with tracked folders failed (%s); retrying without folders", _skip_reason(exc))
+        created = await self._create_project_record(candidate_id, proj_title, candidate_root, [], timeout=timeout)
+        added, skipped = await self._track_folders_detailed(created, filtered, timeout=timeout)
+        return created, added, skipped
+
+    async def _existing_detailed(
+        self,
+        existing_id: str,
+        snapshot: Mapping[str, Any] | None,
+        workspace_root: str,
+        tracked_folders: Sequence[Mapping[str, str]] | None,
+        title: str | None,
+        *,
+        resolve_symlinks: bool,
+        timeout: float | None,
+    ) -> dict[str, Any]:
+        added: list[str] = []
+        skipped: list[dict[str, str]] = []
+        existing_title = None
+        if snapshot is not None:
+            missing = _missing_track_folders(tracked_folders, workspace_root, snapshot, resolve_symlinks=resolve_symlinks)
+            if missing:
+                added, skipped = await self._track_folders_detailed(existing_id, missing, timeout=timeout)
+            effective_root = _project_root_norm(snapshot) or _normalize_workspace_path(workspace_root)
+            raw_title = snapshot.get("title")
+            existing_title = raw_title if isinstance(raw_title, str) else None
+        else:
+            effective_root = _normalize_workspace_path(workspace_root)
+        if title and title != existing_title:
+            await self.update_project(existing_id, title=title, timeout=timeout)
+            existing_title = title
+        return {
+            "project_id": existing_id, "created": False, "workspace_root": effective_root,
+            "tracked_folders_added": added, "skipped_folders": skipped,
+            "title": existing_title or title or Path(effective_root).name or "Hermes Workspace",
+        }
+
+    async def ensure_project_detailed(
+        self,
+        workspace_root: str,
+        *,
+        title: str | None = None,
+        tracked_folders: Sequence[Mapping[str, str]] | None = None,
+        match_paths: Sequence[str] | None = None,
+        project_id: str | None = None,
+        resolve_symlinks: bool | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Reuse or create a T3 project and report folders added and skipped.
+        Unreadable workspaceRoot candidates are skipped with a reason and the
+        next candidate folder is promoted. Folders rejected by T3 are reported
+        in ``skipped_folders`` instead of aborting the sync.
+        """
+        if not isinstance(workspace_root, str) or not workspace_root.strip():
+            raise ValueError("workspace_root must be a non-empty string")
+        use_symlinks = _is_loopback_base_url(self.base_url) if resolve_symlinks is None else bool(resolve_symlinks)
+        norm_root = _normalize_workspace_path(workspace_root)
+        try:
+            listed: list[dict[str, Any]] | None = await self.projects_list(timeout=timeout)
+        except (T3AuthError, T3TransportSecurityError):
+            raise
+        except (T3RpcError, T3ConnectionError) as exc:
+            logger.debug("T3 project listing failed (%s); trying create", type(exc).__name__)
+            listed = None
+        if listed is not None:
+            matched = _match_listed_project(listed, norm_root, match_paths, resolve_symlinks=use_symlinks)
+            if matched is not None:
+                existing_id = _project_record_id(matched)
+                if existing_id is None:
+                    raise T3RpcError("Matched T3 project is missing an id")
+                return await self._existing_detailed(
+                    existing_id, matched, workspace_root, tracked_folders, title,
+                    resolve_symlinks=use_symlinks, timeout=timeout,
+                )
+        candidates = candidate_project_roots(workspace_root, tracked_folders, match_paths) or [norm_root]
+        candidate_id = project_id or f"proj-hermes-{uuid.uuid4().hex[:8]}"
+        skipped_roots: list[dict[str, str]] = []
+        for candidate_root in candidates:
+            proj_title = title or Path(candidate_root).name or "Hermes Workspace"
+            try:
+                created_id, added, folder_skips = await self._create_detailed_at_root(
+                    candidate_root, candidate_id, proj_title, tracked_folders,
+                    resolve_symlinks=use_symlinks, timeout=timeout,
+                )
+            except T3RpcCallError as exc:
+                if _is_project_conflict(exc):
+                    existing_id, snapshot = await self._resolve_conflict_project(
+                        exc, candidate_root, match_paths, resolve_symlinks=use_symlinks, timeout=timeout,
+                    )
+                    if existing_id is None:
+                        raise
+                    result = await self._existing_detailed(
+                        existing_id, snapshot, candidate_root, tracked_folders, title,
+                        resolve_symlinks=use_symlinks, timeout=timeout,
+                    )
+                    result["skipped_folders"] = skipped_roots + list(result["skipped_folders"])
+                    return result
+                if _invalid_path_error(exc):
+                    skipped_roots.append({"path": candidate_root, "reason": _skip_reason(exc)})
+                    continue
+                raise
+            return {
+                "project_id": created_id, "created": True, "workspace_root": candidate_root,
+                "tracked_folders_added": added, "skipped_folders": skipped_roots + folder_skips,
+                "title": proj_title,
+            }
+        paths = ", ".join(skip["path"] for skip in skipped_roots)
+        raise T3RpcError(
+            f"T3 rejected every candidate workspace root ({paths}); "
+            f"skipped folders: {json.dumps(skipped_roots, ensure_ascii=False)}"
+        )
+
+    async def create_idle_thread(
+        self,
+        *,
+        project_id: str,
+        title: str,
+        model_selection: Mapping[str, Any],
+        thread_id: str | None = None,
+        runtime_mode: str = "full-access",
+        interaction_mode: str = "default",
+        branch: str | None = None,
+        worktree_path: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Create a visible idle thread with zero messages and zero runs."""
+        if not isinstance(project_id, str) or not project_id.strip():
+            raise ValueError("project_id must be a non-empty string")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("title must be a non-empty string")
+        selection = _normalize_model_selection(model_selection)
+        if selection is None:
+            raise ValueError("model_selection must contain instanceId and model")
+        tid = thread_id or f"thr-hermes-{uuid.uuid4().hex[:12]}"
+        payload = {
+            "type": "thread.create", "commandId": str(uuid.uuid4()), "threadId": tid,
+            "createdBy": "user", "creationSource": "web", "projectId": project_id.strip(),
+            "title": title, "modelSelection": selection, "runtimeMode": runtime_mode,
+            "interactionMode": interaction_mode, "branch": branch, "worktreePath": worktree_path,
+        }
+        result = await self.request("orchestration.dispatchCommand", payload, timeout=timeout)
+        out = dict(result) if isinstance(result, Mapping) else {"result": result}
+        out.setdefault("threadId", tid)
+        return out
+
+    async def thread_exists_and_active(
+        self, thread_id: str, *, timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the thread projection when alive and not deleted or archived."""
+        if not isinstance(thread_id, str) or not thread_id.strip():
+            return None
+        try:
+            projection = await self.get_thread_projection(thread_id, timeout=timeout)
+        except T3RpcCallError as exc:
+            if _thread_not_found(exc):
+                return None
+            raise
+        thread = projection.get("thread") if isinstance(projection, Mapping) else None
+        if isinstance(thread, Mapping):
+            record = dict(thread)
+        elif isinstance(projection, Mapping) and isinstance(projection.get("id"), str):
+            record = dict(projection)
+        else:
+            return None
+        if record.get("deletedAt") is not None or record.get("archivedAt") is not None:
+            return None
+        return record
+
 
     async def launch_thread(
         self,

@@ -7,6 +7,7 @@ capabilities:
   - delegated_runtime
 config_keys:
   - t3_provider.primary_url
+  - t3_provider.web_url
   - t3_provider.local_host_alias
   - t3_provider.runtime_mode
   - t3_provider.hidden_tag

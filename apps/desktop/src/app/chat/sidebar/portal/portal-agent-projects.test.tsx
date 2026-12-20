@@ -10,8 +10,10 @@ import { $contextMenu } from '@/app/context-menu/store'
 import { StableNavigateProvider } from '@/app/stable-navigate'
 import { ConfirmHost } from '@/components/confirm-host'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { registry } from '@/contrib/registry'
 import type { SessionInfo } from '@/hermes'
 import { I18nProvider } from '@/i18n'
+import { PROJECT_MENU_ACTIONS_AREA, type ProjectMenuTarget } from '@/lib/menu-action-contribs'
 import { agentSidebarKey } from '@/store/agent-sidebar-preferences'
 import { $confirmRequest } from '@/store/confirm'
 import type * as GatewayStore from '@/store/gateway'
@@ -362,9 +364,30 @@ describe('PortalAgentProjects (HADESK-230)', () => {
 
   it('draws the default folder for a stored icon it cannot render (HADESK-811)', () => {
     mergeBackendPortalProjects(remoteOwner, [
-      { created_at: 1, folders: [{ path: '/srv/t' }], icon: '🎯', id: 'p_emoji', name: 'Target', primary_path: '/srv/t' },
-      { created_at: 2, folders: [{ path: '/srv/u' }], icon: 'not-a-codicon', id: 'p_unknown', name: 'Unknown', primary_path: '/srv/u' },
-      { created_at: 3, folders: [{ path: '/srv/s' }], icon: 'squirrel', id: 'p_cli', name: 'Squirrel', primary_path: '/srv/s' }
+      {
+        created_at: 1,
+        folders: [{ path: '/srv/t' }],
+        icon: '🎯',
+        id: 'p_emoji',
+        name: 'Target',
+        primary_path: '/srv/t'
+      },
+      {
+        created_at: 2,
+        folders: [{ path: '/srv/u' }],
+        icon: 'not-a-codicon',
+        id: 'p_unknown',
+        name: 'Unknown',
+        primary_path: '/srv/u'
+      },
+      {
+        created_at: 3,
+        folders: [{ path: '/srv/s' }],
+        icon: 'squirrel',
+        id: 'p_cli',
+        name: 'Squirrel',
+        primary_path: '/srv/s'
+      }
     ])
 
     renderProjectList({})
@@ -1204,5 +1227,94 @@ describe('PortalAgentProjects worktree branch tags (HADESK-531)', () => {
     fireEvent.click(screen.getByText('fix-dark-mode', { selector: '.portal-session-branch' }))
 
     expect(onResume).toHaveBeenCalledWith('feature-chat', expect.objectContaining({ id: 'feature-chat' }))
+  })
+})
+
+describe('PortalAgentProjects contributed menu actions', () => {
+  const localOwner = { connectionId: null, profile: 'default' }
+  const localAgent = { ...remoteAgent, connectionId: null }
+
+  function openMenu(name: string) {
+    const trigger = screen.getByRole('button', { name: `Project actions: ${name}` })
+
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(trigger)
+  }
+
+  it('renders the stock project menu with no extra rows or separators by default', async () => {
+    createPortalProject(localOwner, 'Alpha', undefined, '/srv/alpha')
+
+    renderProjectList({ agent: localAgent, owner: localOwner })
+    openMenu('Alpha')
+
+    expect(await screen.findByRole('menuitem', { name: 'Copy path' })).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: 'Delete project' })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: /demo/i })).toBeNull()
+    expect(screen.getAllByRole('separator')).toHaveLength(3)
+
+    const dispose = registry.register({
+      area: PROJECT_MENU_ACTIONS_AREA,
+      data: { getItems: () => [] },
+      id: 'demo-empty:actions'
+    })
+
+    try {
+      fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+      await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+      openMenu('Alpha')
+
+      expect(await screen.findByRole('menuitem', { name: 'Copy path' })).toBeTruthy()
+      expect(screen.queryByRole('menuitem', { name: /demo/i })).toBeNull()
+      expect(screen.getAllByRole('separator')).toHaveLength(3)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('renders contributed project rows before Delete and passes the project target', async () => {
+    const projectId = createPortalProject(localOwner, 'Alpha', undefined, '/srv/alpha')!.project.id
+    const onSync = vi.fn()
+    let captured: ProjectMenuTarget | undefined
+    const dispose = registry.register({
+      area: PROJECT_MENU_ACTIONS_AREA,
+      data: {
+        getItems: (target: ProjectMenuTarget) => {
+          captured = target
+          return [
+            { id: 'demo.sync', icon: 'sync', label: 'Sync to demo', onSelect: onSync },
+            { disabled: true, id: 'demo.plan', label: 'Plan in demo', onSelect: vi.fn() }
+          ]
+        }
+      },
+      id: 'demo-actions:actions'
+    })
+
+    try {
+      renderProjectList({ agent: localAgent, owner: localOwner })
+      openMenu('Alpha')
+
+      const syncItem = await screen.findByRole('menuitem', { name: 'Sync to demo' })
+      const planItem = screen.getByRole('menuitem', { name: 'Plan in demo' })
+      const labels = screen.getAllByRole('menuitem').map(item => item.textContent?.trim() ?? '')
+
+      expect(planItem.getAttribute('aria-disabled')).toBe('true')
+      expect(labels.indexOf('Sync to demo')).toBeGreaterThan(-1)
+      expect(labels.indexOf('Sync to demo')).toBeLessThan(labels.indexOf('Delete project'))
+      expect(screen.getAllByRole('separator')).toHaveLength(4)
+      expect(captured).toMatchObject({
+        id: projectId,
+        name: 'Alpha',
+        path: '/srv/alpha',
+        profile: 'default',
+        slug: projectId
+      })
+      expect(captured?.connectionId).toBeUndefined()
+
+      fireEvent.click(syncItem)
+      expect(onSync).toHaveBeenCalledTimes(1)
+    } finally {
+      dispose()
+    }
   })
 })
