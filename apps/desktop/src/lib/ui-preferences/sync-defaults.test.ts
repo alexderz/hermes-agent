@@ -9,6 +9,7 @@ import {
   parseUiPreferencesWrite,
   readUiPreferences,
   type UiPreferencesSnapshot,
+  type UiPreferencesWrite,
   writeUiPreferences
 } from '../../../electron/ui-preferences'
 
@@ -23,6 +24,7 @@ const AUTO_SPEAK = 'hermes.desktop.autoSpeakReplies'
 const THEME = 'hermes-desktop-theme-v2'
 const KEYBINDS = 'hermes.desktop.keybinds'
 const HAPTICS_MUTED = 'hermes.desktop.hapticsMuted'
+const COMPOSER_AUTOPREDICT = 'hermes.desktop.composerAutopredict.v1'
 
 // Every store that writes its value the moment its module evaluates.
 const LOAD_WRITERS = [
@@ -49,10 +51,15 @@ function storeFile(): string {
 
 function realBridge(file: string) {
   let changed: ((snapshot: UiPreferencesSnapshot) => void) | null = null
+  const writes: UiPreferencesWrite[] = []
 
   const bridge: UiPreferencesBridge = {
     read: async () => readUiPreferences(file),
-    write: payload => writeUiPreferences(file, parseUiPreferencesWrite(payload)),
+    write: payload => {
+      writes.push(payload)
+
+      return writeUiPreferences(file, parseUiPreferencesWrite(payload))
+    },
     onChanged: callback => {
       changed = callback
 
@@ -60,7 +67,7 @@ function realBridge(file: string) {
     }
   }
 
-  return { bridge, push: () => changed?.(readUiPreferences(file)) }
+  return { bridge, push: () => changed?.(readUiPreferences(file)), writes }
 }
 
 /** One page load, as boot.ts + main.tsx run it: capture, hydrate, then the app's stores. */
@@ -69,12 +76,12 @@ async function load(file: string, app: () => Promise<void>) {
   const sync = await import('./sync')
   sync.captureOwnPreferences()
   sync.hydrateFromSnapshot(readUiPreferences(file))
-  const { bridge, push } = realBridge(file)
+  const { bridge, push, writes } = realBridge(file)
   const stop = sync.startUiPreferencesSync(bridge)
   await app()
   await tick()
 
-  return { push, stop }
+  return { push, stop, writes }
 }
 
 /** One page load in production order: the app's stores evaluate before main.tsx starts the sync. */
@@ -167,6 +174,22 @@ it('a migrated auto-speak value stays put here while the store lacks it, and a r
   native.stop()
 
   expect(readUiPreferences(file).values).toEqual({ [AUTO_SPEAK]: 'false', [THEME]: 'mono' })
+})
+
+it('a fresh tab hydrates a preseeded composer autopredict false without writing it back', async () => {
+  const file = storeFile()
+  await writeUiPreferences(file, { values: { [COMPOSER_AUTOPREDICT]: 'false' } })
+  const before = readUiPreferences(file)
+
+  const { stop, writes } = await load(file, async () => {
+    const { $composerAutopredict } = await import('@/store/composer-autopredict')
+    expect($composerAutopredict.get()).toBe(false)
+  })
+  stop()
+
+  expect(window.localStorage.getItem(COMPOSER_AUTOPREDICT)).toBe('false')
+  expect(writes).toEqual([])
+  expect(readUiPreferences(file)).toEqual(before)
 })
 
 it('a fresh browser that reloads before native connects never fills the store with its defaults', async () => {

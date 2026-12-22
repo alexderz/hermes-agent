@@ -163,10 +163,13 @@ function ghostFor(editor: HTMLElement, entries: readonly string[]): Ghost | null
  * ({@link HistoryGhost} paints it and owns the keys).
  */
 export function useHistorySuggestion({
+  enabled = true,
   gateway,
   profile,
   sessionId
 }: {
+  /** False while composer autopredict is off: nothing paints, so do not fetch the history. */
+  enabled?: boolean
   gateway: HermesGateway | null | undefined
   profile: null | string | undefined
   sessionId: null | string | undefined
@@ -186,23 +189,27 @@ export function useHistorySuggestion({
 
     return owner
   }, [])
-  const argsRef = useRef({ gateway, profile, sessionId })
+  const argsRef = useRef({ enabled, gateway, profile, sessionId })
   const candidatesCacheRef = useRef<{
     history: readonly string[]
     merged: readonly string[]
     userHistory: readonly string[]
   } | null>(null)
-  argsRef.current = { gateway, profile, sessionId }
+  argsRef.current = { enabled, gateway, profile, sessionId }
 
   useEffect(() => {
-    if (gateway) {
+    if (enabled && gateway) {
       loadPromptHistory(gateway, resolveOwner(sessionId), profile)
     }
-  }, [gateway, profile, resolveOwner, sessionId])
+  }, [enabled, gateway, profile, resolveOwner, sessionId])
 
   // Read per call: this chat's newest prompts lead (they may not have reached
   // the shared file yet).
   const candidates = useCallback((): readonly string[] => {
+    if (!argsRef.current.enabled) {
+      return []
+    }
+
     const owner = resolveOwner(sessionId)
 
     if (gateway) {
@@ -411,7 +418,7 @@ export function HistoryGhost({
 
     paintedRef.current = null
 
-    if (!ghost || !editor || !overlay) {
+    if (!ghost || suppressed || !editor || !overlay) {
       return
     }
 
@@ -484,9 +491,9 @@ export function HistoryGhost({
     editor.addEventListener('scroll', sync)
 
     return () => editor.removeEventListener('scroll', sync)
-  }, [editorRef, ghost, styleEpoch])
+  }, [editorRef, ghost, styleEpoch, suppressed])
 
-  if (!ghost) {
+  if (!ghost || suppressed) {
     return null
   }
 

@@ -11,6 +11,7 @@ import { CHAT_VISUAL_IDENTITY_STRENGTHS } from '@/lib/chat-visual-identity'
 import { triggerHaptic } from '@/lib/haptics'
 import { $chatTextScale, CHAT_TEXT_SCALE_PRESETS, setChatTextScale } from '@/store/chat-text-scale'
 import { $chatVisualIdentity, setChatVisualIdentityStrength } from '@/store/chat-visual-identity'
+import { $composerAutopredict, setComposerAutopredict } from '@/store/composer-autopredict'
 import { $edgeHoverReveal, setEdgeHoverReveal } from '@/store/edge-hover-reveal'
 import { recordIaAction } from '@/store/ia-metrics'
 import { $spentTipCount, $tipsEnabled, resetTips, setTipsEnabled } from '@/store/tips'
@@ -49,6 +50,7 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
   const ownsArtwork = themeName === defaultThemeName
   const chatTextScale = useStore($chatTextScale)
   const chatVisualIdentity = useStore($chatVisualIdentity)
+  const composerAutopredict = useStore($composerAutopredict)
   const edgeHoverReveal = useStore($edgeHoverReveal)
   const tipsEnabled = useStore($tipsEnabled)
   const toursEnabled = useStore($toursEnabled)
@@ -121,6 +123,13 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
                 id={settingElementId(ids.edgeHoverReveal)}
                 label={t.settings.appearance.edgeHoverRevealTitle}
                 onChange={setEdgeHoverReveal}
+              />
+              <ToggleRow
+                checked={composerAutopredict}
+                description={t.settings.appearance.composerAutopredictDesc}
+                id={settingElementId(ids.composerAutopredict)}
+                label={t.settings.appearance.composerAutopredictTitle}
+                onChange={setComposerAutopredict}
               />
               <ListRow
                 action={

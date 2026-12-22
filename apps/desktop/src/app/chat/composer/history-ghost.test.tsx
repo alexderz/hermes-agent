@@ -1,10 +1,12 @@
+import { useStore } from '@nanostores/react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useRef } from 'react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import type { HermesGateway } from '@/hermes'
 import type * as RedactionModule from '@/lib/browser-client-log-redaction'
 import type { ChatMessage } from '@/lib/chat-messages'
+import { $composerAutopredict, setComposerAutopredict } from '@/store/composer-autopredict'
 import { noteGatewaySocketState } from '@/store/gateway-socket-states'
 import { $messages, $sessions } from '@/store/session'
 import { $sessionTiles } from '@/store/session-states'
@@ -46,13 +48,37 @@ function Composer({ gateway }: { gateway: HermesGateway }) {
   )
 }
 
+function GatedComposer({ gateway }: { gateway: HermesGateway }) {
+  const editorRef = useRef<HTMLDivElement>(null)
+  const enabled = useStore($composerAutopredict)
+  const { candidates } = useHistorySuggestion({ enabled, gateway, profile: 'default', sessionId: null })
+
+  return (
+    <>
+      <div contentEditable data-slot={RICH_INPUT_SLOT} ref={editorRef} role="textbox" tabIndex={0} />
+      <HistoryGhost
+        candidates={candidates}
+        disabled={!enabled}
+        editorRef={editorRef}
+        onBeforeAccept={vi.fn()}
+        trigger={null}
+      />
+    </>
+  )
+}
+
 const nextFrame = () =>
   act(async () => {
     await new Promise(resolve => window.requestAnimationFrame(resolve))
   })
 
+beforeEach(() => {
+  setComposerAutopredict(true)
+})
+
 afterEach(() => {
   cleanup()
+  setComposerAutopredict(true)
   resetPromptHistoryCache()
   $messages.set([])
   $sessions.set([])
@@ -290,4 +316,75 @@ it.each([
   fireEvent.keyDown(editor, { key })
 
   expect(editor.textContent).toBe(full)
+})
+
+const autopredictGateway = (entries: string[]) =>
+  ({
+    socketIdentity: {} as object | null,
+    request: vi.fn().mockResolvedValue({ entries })
+  }) as unknown as HermesGateway
+
+it('clears a painted suffix and releases Right arrow and End when autopredict is turned off', async () => {
+  vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
+  render(<GatedComposer gateway={autopredictGateway(['private suffix'])} />)
+  const editor = await typeDraft('priv')
+  expect(screen.queryByText('ate suffix')).not.toBeNull()
+
+  act(() => setComposerAutopredict(false))
+
+  // No stale ghost stays painted, and the editor's own accept keys work again.
+  expect(screen.queryByText('ate suffix')).toBeNull()
+
+  for (const key of ['ArrowRight', 'End']) {
+    let defaultAllowed = false
+    act(() => {
+      defaultAllowed = fireEvent.keyDown(editor, { key })
+    })
+    expect(defaultAllowed).toBe(true)
+    expect(editor.textContent).toBe('priv')
+  }
+})
+
+it('returns no candidates from a retained callback after autopredict is turned off', async () => {
+  const request = vi.fn().mockResolvedValue({ entries: ['private suffix'] })
+  const gateway = { socketIdentity: {} as object | null, request } as unknown as HermesGateway
+  let retained: (() => readonly string[]) | null = null
+
+  function Capture() {
+    const enabled = useStore($composerAutopredict)
+    const { candidates } = useHistorySuggestion({ enabled, gateway, profile: 'default', sessionId: null })
+    retained = candidates
+
+    return null
+  }
+
+  render(<Capture />)
+  await nextFrame()
+  expect(retained).not.toBeNull()
+  const candidates = retained!
+  request.mockClear()
+  resetPromptHistoryCache()
+
+  act(() => setComposerAutopredict(false))
+
+  expect(candidates()).toEqual([])
+  expect(request).not.toHaveBeenCalled()
+})
+
+it('skips the history fetch while off and paints again once switched back on', async () => {
+  setComposerAutopredict(false)
+  const gateway = autopredictGateway(['private suffix'])
+  vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
+  render(<GatedComposer gateway={gateway} />)
+  await typeDraft('priv')
+
+  expect(gateway.request).not.toHaveBeenCalled()
+  expect(screen.queryByText('ate suffix')).toBeNull()
+
+  act(() => setComposerAutopredict(true))
+  await nextFrame()
+  // A fresh keystroke re-derives the suggestion from the now-warm history cache.
+  await typeDraft('priv')
+
+  expect(screen.queryByText('ate suffix')).not.toBeNull()
 })
