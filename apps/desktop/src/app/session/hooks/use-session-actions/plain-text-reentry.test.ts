@@ -130,9 +130,9 @@ it('does not append an old plain turn after a paginated tail extends past the ca
   const preceding = [...older, ...prefix]
   const olderPage = page(preceding, true)
   olderPage.pagination!.offset = newest.length
-  vi.mocked(getOlderSessionMessages).mockResolvedValueOnce(olderPage)
+  vi.mocked(getOlderSessionMessages).mockResolvedValueOnce(olderPage).mockResolvedValueOnce(page([], true))
   const messages = await heldReentry(page(newest, true))
-  expect(getOlderSessionMessages).toHaveBeenCalledExactlyOnceWith(STORED, expect.anything(), newest.length)
+  expect(getOlderSessionMessages).toHaveBeenNthCalledWith(1, STORED, expect.anything(), newest.length)
   expect(labels(messages)).toEqual(labels(toChatMessages([...preceding, ...newest])))
 })
 

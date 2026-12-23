@@ -2,29 +2,36 @@ import { ActionBarPrimitive, BranchPickerPrimitive, MessagePrimitive, useAuiStat
 import { useStore } from '@nanostores/react'
 import { type FC, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 
+import { useComposerScope } from '@/app/chat/composer/scope'
 import { $widthClass } from '@/app/redesign/breakpoints'
 import { DirectiveContent, isMediaAttachmentRef } from '@/components/assistant-ui/directive-content'
 import { isAttachmentRef } from '@/components/assistant-ui/reference-kinds'
 import { inboundGist } from '@/components/assistant-ui/thread/agent-gist'
 import { useClampLineDirection } from '@/components/assistant-ui/thread/clamp-line-direction'
-import {
-  messageAttachmentRefs,
-  messageContentText,
-  PROCESS_NOTIFICATION_RE
-} from '@/components/assistant-ui/thread/content'
+import { messageAttachmentRefs, messageContentText } from '@/components/assistant-ui/thread/content'
 import { MessageHoverTime } from '@/components/assistant-ui/thread/message-hover-time'
 import { ReactionBadge, ReactionPicker } from '@/components/assistant-ui/thread/message-reactions'
+import { ScheduledReport } from '@/components/assistant-ui/thread/scheduled-report'
 import { BackgroundResult } from '@/components/assistant-ui/thread/system-message'
 import { threadUserOrdinal } from '@/components/assistant-ui/thread/thread-message-index'
 import { MessageTimelineTimestamp } from '@/components/assistant-ui/thread/timeline-timestamp'
 import { type RestoreMessageTarget } from '@/components/assistant-ui/thread/types'
 import { useMessageReactions } from '@/components/assistant-ui/thread/use-message-reactions'
 import { UserMessageText } from '@/components/assistant-ui/thread/user-message-text'
+import {
+  replyGate,
+  replyTargetAttrs,
+  startReplyToMessage,
+  USER_ACTION_ICON_BUTTON_CLASS,
+  UserReplyActionButton,
+  UserReplyHeader
+} from '@/components/assistant-ui/thread/user-reply-header'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { Tip } from '@/components/ui/tooltip'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
 import { useI18n } from '@/i18n'
+import { legacyCronReport } from '@/lib/chat-messages/scheduled-report'
 import { triggerHaptic } from '@/lib/haptics'
 import { StopFilled } from '@/lib/icons'
 import { LruCache } from '@/lib/lru-cache'
@@ -32,6 +39,7 @@ import { $touchPointer, isTouchInteraction } from '@/lib/touch-interaction'
 import { cn } from '@/lib/utils'
 import { $gateway } from '@/store/gateway'
 import { togglePromptPinned, usePromptPinActive } from '@/store/prompt-pin'
+import type { ReplyTarget } from '@/store/reply-target'
 import { usePortalShell } from '@/store/shell-variant'
 import { notifyThreadEditOpen } from '@/store/thread-scroll'
 import { isSecondaryWindow, isWatchWindow } from '@/store/windows'
@@ -48,11 +56,19 @@ export function hasTextSelection(): boolean {
 export function StickyHumanMessageContainer({
   attachments,
   children,
-  messageId
+  messageId,
+  replyEnabled = true,
+  replyRowId,
+  sessionKey
 }: {
   attachments?: ReactNode
   children: ReactNode
   messageId?: string
+  /** False for a message with no quotable text (attachment-only, watch window): it is
+   *  no quote source and offers no Reply. The row anchor still lands for a persisted quote. */
+  replyEnabled?: boolean
+  replyRowId?: number
+  sessionKey?: null | string
 }) {
   // Unpinned (store/prompt-pin.ts), the prompt stays in flow and scrolls away with its turn.
   // Narrow and touch replace the pin outright: the bubble stays in flow, and the
@@ -75,6 +91,7 @@ export function StickyHumanMessageContainer({
         )}
         data-message-id={messageId}
         data-prompt-unpinned={pinned ? undefined : ''}
+        {...replyTargetAttrs(replyEnabled, messageId, replyRowId, sessionKey)}
         data-role="user"
         data-slot="aui_user-message-root"
       >
@@ -104,10 +121,6 @@ export const USER_BUBBLE_BASE_CLASS =
 export const userBubbleDragClass = (secondaryWindow: boolean): string =>
   secondaryWindow ? '[-webkit-app-region:no-drag]' : ''
 
-export const USER_ACTION_ICON_BUTTON_CLASS =
-  'grid place-items-center rounded-md bg-transparent text-(--ui-text-secondary) transition-colors hover:bg-(--ui-control-active-background) hover:text-foreground disabled:cursor-default disabled:text-(--ui-text-quaternary) disabled:opacity-70'
-
-export const USER_ACTION_ICON_SIZE = '0.6875rem'
 export const StopGlyph = <StopFilled aria-hidden className="size-3.5 -translate-y-px" />
 
 // Agent-to-agent deliveries ("Message from 🤖 <sender>: …", the Bot Mode /
@@ -315,6 +328,7 @@ interface UserBubbleActionsProps {
   fullText: string
   messageId: string
   onCancel?: () => Promise<void> | void
+  onReply?: () => void
   onRequestRestoreConfirm?: (messageId: string, target: RestoreMessageTarget) => void
   runtimeUserOrdinal: RestoreMessageTarget['userOrdinal']
   showRestore: boolean
@@ -329,6 +343,7 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
   fullText,
   messageId,
   onCancel,
+  onReply,
   onRequestRestoreConfirm,
   runtimeUserOrdinal,
   showRestore,
@@ -337,7 +352,7 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
 }) => {
   const copy = useI18n().t.assistant.thread
 
-  if (touch && !showStop && !showRestore) {
+  if (touch && !showStop && !showRestore && !onReply) {
     return null
   }
 
@@ -351,7 +366,8 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
       )}
       data-slot="aui_user-bubble-tail"
     >
-      {!touch && <MessageHoverTime className={cn(!showStop && !showRestore && 'pr-0.5')} />}
+      {!touch && <MessageHoverTime className={cn(!showStop && !showRestore && !onReply && 'pr-0.5')} />}
+      {onReply ? <UserReplyActionButton label={copy.reply} onReply={onReply} touch={touch} /> : null}
       {showStop ? (
         <button
           aria-label={copy.stop}
@@ -628,6 +644,49 @@ function promptPinAttr(pinnable: boolean, touch: boolean): '' | undefined {
   return pinnable && !touch ? '' : undefined
 }
 
+/** Machine-authored user-role notices retain their stored role and raw edit source. */
+function userDeliveryNotice(
+  messageText: string,
+  readOnly: boolean,
+  attachmentRefs: readonly string[],
+  legacyProcessNotice: boolean
+) {
+  // A background-process notice stored before producers declared their presentation (hydration
+  // flags only such a row): rendered as it always was, after all hooks above have run.
+  if (legacyProcessNotice) {
+    return (
+      <MessagePrimitive.Root
+        className="flex w-full min-w-0 flex-col items-stretch"
+        data-role="user"
+        data-slot="aui_user-message-root"
+      >
+        <ProcessNotificationNote text={messageText.trim()} />
+      </MessagePrimitive.Root>
+    )
+  }
+
+  // Agent-to-agent delivery, not a human prompt — attributed inter-agent card.
+  if (AGENT_MESSAGE_RE.test(messageText.trim())) {
+    return (
+      <MessagePrimitive.Root
+        className="flex w-full min-w-0 flex-col items-stretch pb-(--conversation-turn-gap)"
+        data-role="user"
+        data-slot="aui_user-message-root"
+      >
+        <AgentMessageNote text={messageText.trim()} />
+      </MessagePrimitive.Root>
+    )
+  }
+
+  const report = legacyCronReport(messageText, attachmentRefs.length > 0)
+
+  if (report) {
+    return <ScheduledReport {...report} attachmentRefs={attachmentRefs} editable={!readOnly} />
+  }
+
+  return null
+}
+
 export const UserMessage: FC<{
   onCancel?: () => Promise<void> | void
   onRequestRestoreConfirm?: (messageId: string, target: RestoreMessageTarget) => void
@@ -639,6 +698,9 @@ export const UserMessage: FC<{
   const content = useAuiState(s => s.message.content)
   const messageText = messageContentText(content)
   const threadRunning = useAuiState(s => s.thread.isRunning)
+  const scope = useComposerScope()
+  const replyTo = useAuiState(s => s.message.metadata?.custom?.replyTo as undefined | ReplyTarget)
+  const rootRowId = useAuiState(s => s.message.metadata?.custom?.rowId as number | undefined)
 
   const latestUserId = useAuiState(s => {
     for (let i = s.thread.messages.length - 1; i >= 0; i--) {
@@ -680,31 +742,26 @@ export const UserMessage: FC<{
   const pinnable = usePromptPinOffered()
   const hasPromptPin = promptPinAttr(pinnable, touch)
 
-  // Injected background-process notification, not a human prompt — render the
-  // compact system-style notice (after all hooks above have run).
-  if (PROCESS_NOTIFICATION_RE.test(messageText.trim())) {
-    return (
-      <MessagePrimitive.Root
-        className="flex w-full min-w-0 flex-col items-stretch"
-        data-role="user"
-        data-slot="aui_user-message-root"
-      >
-        <ProcessNotificationNote text={messageText.trim()} />
-      </MessagePrimitive.Root>
-    )
-  }
+  const startReply = useCallback(
+    () =>
+      startReplyToMessage({
+        author: 'user',
+        messageId,
+        readOnly,
+        rowId: rootRowId,
+        scopeKey: scope.sessionKey,
+        target: scope.target,
+        text: messageText
+      }),
+    [messageId, messageText, readOnly, rootRowId, scope.sessionKey, scope.target]
+  )
+  const { canReply, contentAttrs, onReply } = replyGate(readOnly, scope.sessionKey, messageText, startReply)
 
-  // Agent-to-agent delivery, not a human prompt — attributed inter-agent card.
-  if (AGENT_MESSAGE_RE.test(messageText.trim())) {
-    return (
-      <MessagePrimitive.Root
-        className="flex w-full min-w-0 flex-col items-stretch pb-(--conversation-turn-gap)"
-        data-role="user"
-        data-slot="aui_user-message-root"
-      >
-        <AgentMessageNote text={messageText.trim()} />
-      </MessagePrimitive.Root>
-    )
+  const legacyProcessNotice = useAuiState(s => s.message.metadata?.custom?.legacyProcessNotice === true)
+  const notice = userDeliveryNotice(messageText, readOnly, attachmentRefs, legacyProcessNotice)
+
+  if (notice) {
+    return notice
   }
 
   const hasBody = messageText.trim().length > 0
@@ -730,6 +787,7 @@ export const UserMessage: FC<{
     <div
       className={cn(clampActive && 'sticky-human-clamp')}
       data-clamped={clampActive && bodyClamped ? 'true' : undefined}
+      {...contentAttrs}
     >
       {/* Match the edit composer's collapsed line box (min-h-[1.25rem]) so
           clicking to edit can't grow the bubble by a sub-pixel and reflow the
@@ -765,13 +823,22 @@ export const UserMessage: FC<{
           ) : null
         }
         messageId={messageId}
+        replyEnabled={canReply}
+        replyRowId={rootRowId}
+        sessionKey={scope.sessionKey}
       >
         <ActionBarPrimitive.Root className="relative w-full max-w-full" data-slot="aui_user-bubble-actions">
           <div className="human-message-with-todos-wrapper flex w-full flex-col gap-0">
+            {/* Above the bubble, outside the pin's anchoring wrapper: CornerPromptPin is
+                absolutely placed against the bubble's top-end corner, so a quote header
+                inside that wrapper would push the pin down beside it. */}
+            <UserReplyHeader copy={copy} reply={replyTo} />
             <ReactionPicker
               onOpenChange={setPickerOpen}
+              onReply={onReply}
               onSelect={pickEmoji}
               open={pickerOpen}
+              replyLabel={copy.reply}
               selected={shownReactions.find(reaction => reaction.author === 'user')?.emoji}
             >
               <div
@@ -850,6 +917,13 @@ export const UserMessage: FC<{
                           return
                         }
 
+                        // A keyboard activation (Enter/Space: a click with no pointer
+                        // presses, detail 0) never had the pointerdown that takes the
+                        // edit hold, so take it here before the editor mounts.
+                        if (event.detail === 0) {
+                          notifyThreadEditOpen()
+                        }
+
                         triggerHaptic('selection')
                       }}
                       onPointerDown={() => {
@@ -870,6 +944,7 @@ export const UserMessage: FC<{
                   fullText={messageText}
                   messageId={messageId}
                   onCancel={onCancel}
+                  onReply={onReply}
                   onRequestRestoreConfirm={onRequestRestoreConfirm}
                   runtimeUserOrdinal={runtimeUserOrdinal}
                   showRestore={showRestore}

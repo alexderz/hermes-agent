@@ -62,6 +62,7 @@ from agent.conversation_compression_deadline import CompressionClock
 from agent.model_metadata import estimate_messages_tokens_rough
 from agent.native_compaction import native_compaction_enabled
 from persistence.core.errors import PersistenceError
+from persistence.workers.vocabulary import PREPARED_SUMMARY_MODEL_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +93,7 @@ _SUMMARY_CALL_TELEMETRY = (
 )
 
 # The session row's ``model_config`` key a closed chat's completed summary is saved under.
-SAVED_SUMMARY_KEY = "_prepared_compaction_summary"
+SAVED_SUMMARY_KEY = PREPARED_SUMMARY_MODEL_CONFIG_KEY
 _SAVED_VERSION = 1
 # Bounds on persisted carried mechanical sections (anchors, user quotes, milestone ledger)
 # so a corrupt or oversized saved row stays bounded on save and restore.
@@ -216,6 +217,8 @@ def _mismatch(window: _Window, messages: list[dict[str, Any]], session_id: str, 
         return _Miss("head_moved", f"head moved ({window.compress_start} -> {start})")
     if window.compress_end > len(messages):
         return _Miss("transcript_shorter", "transcript shorter than the prepared window")
+    if len(window.identities) != window.compress_end:
+        return _Miss("shape_changed", "prepared window does not identify every message it covers")
     for idx, ((structure, uid, digest), msg) in enumerate(zip(window.identities, messages)):
         now_structure, now_uid, now_digest = _message_identity(msg)
         if now_structure != structure:
@@ -274,10 +277,16 @@ def _from_saved_row(row: Any) -> Optional[PreparedSummary]:
         if row.get("version") != _SAVED_VERSION:
             return None
         identities = tuple((str(s), None if u is None else str(u), str(d)) for s, u, d in row["identities"])
+        start, end = int(row["compress_start"]), int(row["compress_end"])
+        # Every message of the window needs its identity: _mismatch zips identities against the live
+        # transcript, so a short list would vouch only for the messages it covers. An empty identity
+        # list cannot vouch for any message and is refused at splice time by _mismatch too.
+        if not 0 <= start < end or (identities and len(identities) != end):
+            return None
         carried = _sanitize_carried_sections(row.get("carried_lean_sections"))
         call_state: dict[str, Any] = {"_carried_lean_sections_state": carried} if carried else {}
         return PreparedSummary(
-            str(row["session_id"]), int(row["compress_start"]), int(row["compress_end"]), identities,
+            str(row["session_id"]), start, end, identities,
             str(row["summary"]), str(row["body"]), call_state=call_state,
             telemetry=dict(row.get("telemetry") or {}), base_seq=_parse_base_seq(row.get("base_seq")),
             restored=True,
@@ -574,8 +583,12 @@ class PreparedCompaction:
             return True  # another path owns compaction, or history is rewritten every turn
         if self._needs_provider_context or _blocked_for_platform(agent, origin):
             return True
-        if compressor.awaiting_real_usage_after_compression or compressor._fallback_compression_streak >= 2:
-            return True  # no real usage yet, or the summary model is benched after repeated fallbacks
+        if (
+            compressor.awaiting_real_usage_after_compression
+            or compressor._fallback_compression_streak >= 2
+            or getattr(getattr(compressor, "_refill_watch", None), "tripped", False)
+        ):
+            return True  # no real usage yet, summary model benched, or rapid-refill pause active
         tokens = compressor.last_prompt_tokens
         band_floor = int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO))
         if tokens <= 0 or compressor.threshold_tokens <= 0 or tokens < band_floor:

@@ -1,6 +1,6 @@
 import { useAui, useAuiState } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
 import { sessionCreatedThisRun } from '@/app/session/hooks/use-session-actions/created-this-run'
@@ -23,7 +23,7 @@ import { PortalDictationTranscript } from './portal-dictation-transcript'
 import { PortalMicButton } from './portal-mic-button'
 import { PortalLiveWords } from './portal-mic-waveform'
 import { PortalMoreMenu } from './portal-more-menu'
-import { PortalPlaceholder, useCyclingPlaceholder } from './portal-placeholder'
+import { PortalCyclingPlaceholder } from './portal-placeholder'
 import { PortalVoiceOptionsMenu } from './portal-voice-options-menu'
 import { PortalVoiceStrip, useAgentName } from './portal-voice-strip'
 import type { PortalComposerProps } from './types'
@@ -170,6 +170,7 @@ export function PortalComposer(props: PortalComposerProps) {
   const grown = usePortalComposerExpanded(editorRef, attachments.length)
   const agent = useAgentName(effectiveProfile, effectiveConnectionId)
   const [touched, setTouched] = useState(false)
+  const fieldRef = useRef<HTMLDivElement | null>(null)
   const [attachOpen, setAttachOpen] = useState(false)
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const [reasoningMenuOpen, setReasoningMenuOpen] = useState(false)
@@ -179,6 +180,32 @@ export function PortalComposer(props: PortalComposerProps) {
   const { announce, region } = props
 
   useEffect(() => setTouched(false), [scopeKey])
+
+  // Static mirror of the editor's `data-prompt-suggestion` attribute for the stylesheet, replacing
+  // the relational selector that hid the cycling headline while a next-prompt suggestion is painted.
+  useLayoutEffect(() => {
+    const field = fieldRef.current
+    const editor = editorRef.current
+
+    if (!field) {
+      return
+    }
+
+    const sync = () => {
+      field.toggleAttribute('data-has-prompt-suggestion', Boolean(editor?.hasAttribute('data-prompt-suggestion')))
+    }
+
+    sync()
+
+    if (!editor) {
+      return
+    }
+
+    const observer = new MutationObserver(sync)
+    observer.observe(editor, { attributeFilter: ['data-prompt-suggestion'], attributes: true })
+
+    return () => observer.disconnect()
+  })
 
   // Mount auto-focus is not a user interaction: the editor takes focus on every new chat, and
   // treating that as "touched" stopped the placeholder on its first frame. Latch only on a real
@@ -211,20 +238,6 @@ export function PortalComposer(props: PortalComposerProps) {
     dictating,
     hasTypedChar,
     queued: Boolean(queued)
-  })
-  const placeholder = useCyclingPlaceholder({
-    agent,
-    scopeKey,
-    stopped: placeholderStopped({
-      attachments: attachments.length,
-      busy,
-      conversationActive: conversation.active,
-      dictating,
-      empty,
-      messagesEmpty,
-      scopeKey,
-      touched
-    })
   })
 
   if (conversation.active) {
@@ -281,9 +294,24 @@ export function PortalComposer(props: PortalComposerProps) {
         onInputCapture={() => setTouched(true)}
         onKeyDownCapture={() => setTouched(true)}
         onPointerDownCapture={() => setTouched(true)}
+        ref={fieldRef}
       >
         {input}
-        {view.showPlaceholder && <PortalPlaceholder {...placeholder} />}
+        <PortalCyclingPlaceholder
+          agent={agent}
+          scopeKey={scopeKey}
+          stopped={placeholderStopped({
+            attachments: attachments.length,
+            busy,
+            conversationActive: conversation.active,
+            dictating,
+            empty,
+            messagesEmpty,
+            scopeKey,
+            touched
+          })}
+          visible={view.showPlaceholder}
+        />
       </div>
       {/* Dictation on: the words stream in under the draft as they are spoken, and stay until the
           transcript takes their place in it (dictation off). Every control stays where it was. */}

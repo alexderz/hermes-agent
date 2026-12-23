@@ -2,6 +2,7 @@ import { randomUuid } from '@hermes/shared'
 
 import type { ComposerAttachment } from '@/store/composer'
 import type { SessionOwnerScope } from '@/store/session-request-router'
+import { submissionJournal } from '@/store/submission-journal'
 
 import type { SubmissionDestination } from './submission-destination'
 import type { SubmitTextOptions } from './utils'
@@ -42,7 +43,6 @@ export interface PreparedSubmission {
 const SPENT_PREFIX = 'hermes.desktop.preparedSubmissions.spent.v2:'
 // The pre-v2 single blob: still honored, drained entry by entry as each tombstone clears.
 const LEGACY_SPENT_KEY = 'hermes.desktop.preparedSubmissions.spent.v1'
-const retired = new Map<string, string>()
 // Browser-only in-memory fallback when localStorage still rejects a write after compacting and
 // evicting stale entries (e.g. origin storage full from unrelated keys or a tiny browser quota).
 // Native Electron journals never use this map: native writes still require durable IPC ACK.
@@ -125,7 +125,7 @@ function readLegacyBlobSafe(): Record<string, PreparedSubmission> {
 
 function readLegacySpent(): Record<string, string> {
   try {
-    const raw = window.localStorage.getItem(LEGACY_SPENT_KEY)
+    const raw = submissionJournal.read(LEGACY_SPENT_KEY)
     const parsed: unknown = raw ? JSON.parse(raw) : {}
 
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, string>) : {}
@@ -142,8 +142,7 @@ type Listed = Record<(typeof PREFIXES)[number], string[]>
 function listPrefixed(): Listed {
   const listed = Object.fromEntries(PREFIXES.map(prefix => [prefix, []])) as unknown as Listed
 
-  for (let index = 0; index < window.localStorage.length; index += 1) {
-    const key = window.localStorage.key(index)
+  for (const key of submissionJournal.keys()) {
     const prefix = PREFIXES.find(candidate => key?.startsWith(candidate))
 
     if (key && prefix) {
@@ -159,7 +158,7 @@ function readPrefixed(prefix: string, keys: Iterable<string>): Record<string, st
   const values: Record<string, string> = {}
 
   for (const key of keys) {
-    const value = window.localStorage.getItem(prefix + key)
+    const value = submissionJournal.read(prefix + key)
 
     if (value) {
       values[key] = value
@@ -175,17 +174,17 @@ function readPrefixed(prefix: string, keys: Iterable<string>): Record<string, st
 function readSpent(listed: string[], journal: Record<string, PreparedSubmission>): Record<string, string> {
   const keys = new Set([...listed, ...Object.keys(journal)])
 
-  return { ...readLegacySpent(), ...readPrefixed(SPENT_PREFIX, keys), ...Object.fromEntries(retired) }
+  return { ...readLegacySpent(), ...readPrefixed(SPENT_PREFIX, keys) }
 }
 
 function writeSpent(key: string, id: string | undefined): void {
   if (id !== undefined) {
-    window.localStorage.setItem(SPENT_PREFIX + key, id)
+    submissionJournal.write(SPENT_PREFIX + key, id)
 
     return
   }
 
-  window.localStorage.removeItem(SPENT_PREFIX + key)
+  submissionJournal.write(SPENT_PREFIX + key, null)
   const legacy = readLegacySpent()
 
   if (!(key in legacy)) {
@@ -194,9 +193,9 @@ function writeSpent(key: string, id: string | undefined): void {
   delete legacy[key]
 
   if (Object.keys(legacy).length) {
-    window.localStorage.setItem(LEGACY_SPENT_KEY, JSON.stringify(legacy))
+    submissionJournal.write(LEGACY_SPENT_KEY, JSON.stringify(legacy))
   } else {
-    window.localStorage.removeItem(LEGACY_SPENT_KEY)
+    submissionJournal.write(LEGACY_SPENT_KEY, null)
   }
 }
 
@@ -205,7 +204,7 @@ function writeSpent(key: string, id: string | undefined): void {
 async function readJournal(): Promise<Record<string, PreparedSubmission>> {
   const native = window.hermesDesktop?.preparedSubmissions
 
-  const parsed: unknown = JSON.parse(native ? await native.read() : window.localStorage.getItem(STORAGE_KEY) || '{}')
+  const parsed: unknown = JSON.parse(native ? await native.read() : submissionJournal.read(STORAGE_KEY) || '{}')
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Invalid prepared submission journal')
@@ -269,12 +268,16 @@ function readBrowserJournal(
 }
 
 function clearSpent(key: string): void {
-  retired.delete(key)
-
-  try {
-    writeSpent(key, undefined)
-  } catch (error) {
-    console.warn('[prepared-submission-tombstone-clear]', error)
+  // A failed deletion still needs its durable tombstone on reload.
+  if (
+    !submissionJournal.needsMirror(ENTRY_PREFIX + key) &&
+    !submissionJournal.needsMirror(LEGACY_RETIRED_PREFIX + key)
+  ) {
+    try {
+      writeSpent(key, undefined)
+    } catch (error) {
+      console.warn('[prepared-submission-tombstone-clear]', error)
+    }
   }
 }
 
@@ -289,7 +292,7 @@ async function retireJournalEntry(key: string, id: string): Promise<void> {
 
   browserFallbackEntries.delete(key)
   // Remove first: under a full quota, the space this frees can let the marker write succeed.
-  window.localStorage.removeItem(ENTRY_PREFIX + key)
+  submissionJournal.write(ENTRY_PREFIX + key, null)
   const legacy = readLegacyBlobSafe()
 
   // Only the entry carrying this id: the blob may hold a different send an earlier-build tab wrote.
@@ -366,6 +369,29 @@ const owned = new Map<string, () => void>()
 
 const webLocks = () => (typeof navigator === 'undefined' ? undefined : navigator.locks)
 
+async function requestSubmissionLock(
+  locks: LockManager,
+  key: string,
+  callback: LockGrantedCallback<Promise<void> | null>
+) {
+  const name = `${STORAGE_KEY}.${key}`
+
+  // Keep the same lock as older tabs wherever possible. A busy lock returns null,
+  // not a rejection: only retry WebKit's oversized-name refusal (#151619).
+  try {
+    return await locks.request(name, { ifAvailable: true }, callback)
+  } catch (error) {
+    if (name.length <= 1024 || !(error instanceof DOMException) || error.name !== 'NotSupportedError') {
+      throw error
+    }
+  }
+
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))
+  const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+
+  return locks.request(`${STORAGE_KEY}.sha256:${hex}`, { ifAvailable: true }, callback)
+}
+
 function holdPreparedSubmission(key: string): Promise<boolean> {
   const locks = webLocks()
 
@@ -379,8 +405,8 @@ function holdPreparedSubmission(key: string): Promise<boolean> {
     return Promise.resolve(true)
   }
 
-  return new Promise<boolean>(acquired => {
-    void locks.request(`${STORAGE_KEY}.${key}`, { ifAvailable: true }, lock => {
+  return new Promise<boolean>((acquired, reject) => {
+    void requestSubmissionLock(locks, key, lock => {
       if (!lock) {
         acquired(false)
 
@@ -391,7 +417,7 @@ function holdPreparedSubmission(key: string): Promise<boolean> {
         owned.set(key, release)
         acquired(true)
       })
-    })
+    }).catch(reject)
   })
 }
 
@@ -694,23 +720,27 @@ export async function writePreparedSubmission(key: string, entry: PreparedSubmis
   const compacted = compactEntryForBrowser(entry)
   const serialized = JSON.stringify(compacted)
 
-  if (tryWriteWithQuotaEviction(key, serialized)) {
+  if (entry.legacyAttempted) {
+    // A legacy send has no deduplication identity: its journal write must stay durable, never a
+    // silent in-memory fallback.
+    submissionJournal.write(ENTRY_PREFIX + key, serialized, true)
     browserFallbackEntries.delete(key)
-    clearSpent(key)
-
-    return
+  } else if (tryWriteWithQuotaEviction(key, serialized)) {
+    submissionJournal.write(ENTRY_PREFIX + key, serialized)
+    browserFallbackEntries.delete(key)
+  } else {
+    // Even after eviction, this single entry could not fit in localStorage (e.g. origin storage
+    // is filled by unrelated keys or a tiny browser cap). Keep the authoritative entry in memory
+    // for this tab so attaching and sending never abort on QuotaExceededError.
+    try {
+      window.localStorage.removeItem(ENTRY_PREFIX + key)
+    } catch {
+      /* ignore */
+    }
+    submissionJournal.write(ENTRY_PREFIX + key, null)
+    storeBrowserFallbackEntry(key, compacted)
+    console.warn('[prepared-submission-quota] Falling back to in-memory prepared submission journal for key', key)
   }
-
-  // Even after eviction, this single entry could not fit in localStorage (e.g. origin storage
-  // is filled by unrelated keys or a tiny browser cap). Keep the authoritative entry in memory
-  // for this tab so attaching and sending never abort on QuotaExceededError.
-  try {
-    window.localStorage.removeItem(ENTRY_PREFIX + key)
-  } catch {
-    /* ignore */
-  }
-  storeBrowserFallbackEntry(key, compacted)
-  console.warn('[prepared-submission-quota] Falling back to in-memory prepared submission journal for key', key)
   clearSpent(key)
 }
 
@@ -745,14 +775,7 @@ export function journalPreparedSubmission(
  *  journal removal is attempted, so a failed removal can only leave a stale file entry that every
  *  later read (this window, a reload, another window) hides and retries, never a reusable one. */
 export async function removePreparedSubmission(key: string, id: string): Promise<void> {
-  retired.set(key, id)
-
-  // The tombstone store failing too (quota) leaves the in-memory mark; the removal still runs.
-  try {
-    writeSpent(key, id)
-  } catch (error) {
-    console.warn('[prepared-submission-tombstone]', error)
-  }
+  writeSpent(key, id)
   await retireJournalEntry(key, id)
   clearSpent(key)
   releaseOwnedLock(key)

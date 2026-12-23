@@ -14,10 +14,13 @@ export function useReaderHold(
   const history = useRef(historical)
   const readingRef = useRef(false)
   history.current = historical
-  const hold = useMemo(() => {
-    const handle = {
+  const hold = useMemo<ReaderHold>(() => {
+    const handle: ReaderHold = {
       active: false,
-      set(value: boolean) {
+      // Only a direct scroll can make a hold eligible for a near-tail send.
+      // Restored offsets, selections and timeline jumps stay put.
+      set(value, readerScroll = false) {
+        handle.readerScroll = readerScroll
         if (handle.active === value) {
           return
         }
@@ -71,4 +74,8 @@ export function useReaderHold(
   return { hold, reading, stick, isAtBottom, scrollToBottomUnlessSelecting }
 }
 
-export type ReaderHold = ReturnType<typeof useReaderHold>['hold']
+export interface ReaderHold {
+  active: boolean
+  readerScroll?: boolean
+  set(value: boolean, readerScroll?: boolean): void
+}

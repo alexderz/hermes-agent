@@ -345,7 +345,7 @@ def test_import_records_disabled_names(tmp_path, monkeypatch):
     staging.profile_idents["scope-demo"] = seen["idents"]
     from providers.plugin_reload import _publish
 
-    _publish(layer, "scope-demo", "mod", "fp", staging, replacing=False)
+    _publish(layer, "scope-demo", ("mod", "fp"), staging)
     assert layer.profile_idents["scope-demo"] == seen["idents"]
 
 

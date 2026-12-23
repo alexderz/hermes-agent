@@ -7,20 +7,24 @@ import { useTitlebarToolContributions } from '@/app/contrib/panes'
 import { hudTargetSessionId } from '@/app/hud/handoff'
 import { toggleTerminalPane } from '@/app/right-sidebar/terminal/reveal-focus'
 import { $workspaceIsPage, appViewForPath, isOverlayView, routeSessionId, SETTINGS_ROUTE } from '@/app/routes'
-import { $openSheet, toggleShellSheet } from '@/app/shell/shell-sheet'
+import { CompactNavButton, CompactNavRow } from '@/app/shell/compact-nav'
 import { type TitlebarTool, TitlebarToolButton, useSidebarEdges, withCountBadge } from '@/app/shell/titlebar-controls'
 import { TitlebarIcon } from '@/app/shell/titlebar-icon'
 import { toggleLayoutEditMode } from '@/components/pane-shell/edit-mode'
 import { $narrowOverlayPaneIds } from '@/components/pane-shell/narrow-overlay-state'
+import type { GroupNode } from '@/components/pane-shell/tree/model'
 import { tabStripVisibleForZone } from '@/components/pane-shell/tree/renderer/strip-visibility'
 import { paneChrome } from '@/components/pane-shell/tree/renderer/track-model'
-import type { ZoneHeaderHook } from '@/components/pane-shell/tree/renderer/zone-header-provider'
+import type { ZoneHeaderChrome, ZoneHeaderHook } from '@/components/pane-shell/tree/renderer/zone-header-provider'
 import {
   $layoutTree,
   $narrowViewport,
   $paneVisible,
   activateTreePane,
-  closeTabPane
+  closeTabPane,
+  displayedPaneInGroup,
+  moveTreePanes,
+  noteActiveTreeGroup
 } from '@/components/pane-shell/tree/store'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
@@ -32,6 +36,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
+import { PaneStripGlyph } from '@/components/ui/pane-tab'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import {
@@ -46,20 +51,28 @@ import { $interfaceMode, $showsAdvancedChrome, shownInMode } from '@/store/inter
 import { $sidebarOpen, CHAT_SIDEBAR_PANE_ID, toggleSidebarOpen } from '@/store/layout'
 import { OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
+import { rememberSessionTileStack } from '@/store/session-states/chat-splits'
 import { usePortalShell } from '@/store/shell-variant'
 import { $tabStripDefault } from '@/store/tabstrip-prefs'
 
-import { $widthClass } from './breakpoints'
-import { $pageHasNavToggle } from './page-header'
 import {
   type OverflowTabEntry,
   PortalPanelAddToolMenu,
+  PortalPanelMoreContextMenu,
   PortalPanelMoreMenu,
   PortalPanelNewTabButton,
-  PortalTabOverflowChip
+  PortalTabOverflowChip,
+  usePortalPanelMoreItems
 } from './portal-tab-overflow'
 import { usePortalTouchDrawer } from './portal-touch-drawer'
-import { classifyPortalZone, isConversationPane, isPageTabPane } from './portal-zone-stripless'
+import {
+  $portalConversationZones,
+  classifyPortalZone,
+  isConversationPane,
+  isPageTabPane,
+  type PortalConversationZones,
+  visibleConversationGroups
+} from './portal-zone-stripless'
 
 export function usePortalConversation(paneId: string) {
   const portal = usePortalShell()
@@ -68,24 +81,121 @@ export function usePortalConversation(paneId: string) {
   return portal && isConversationPane(paneId) && (paneId !== 'workspace' || !page)
 }
 
-function shouldShowCompactWorkspacePageNav(opts: {
-  active: string
-  compact: boolean
-  minimized?: boolean
-  page: boolean
-  pageHasNavToggle: boolean
-  pathname: string
-  portal: boolean
-}): boolean {
+/** Close the split, not its conversations. Resolve both groups at click time: a stale
+ *  button must never close the last chat or move a tab out of a newly focused page. */
+function closeConversationPane(groupId: string) {
+  const groups = visibleConversationGroups($layoutTree.get())
+  const source = groups.find(group => group.id === groupId)
+  const target =
+    groups.find(group => group.id !== groupId && group.panes.includes('workspace')) ??
+    groups.find(group => group.id !== groupId)
+
+  if (!source || !target) {
+    return
+  }
+
+  const active = displayedPaneInGroup(target)
+  const before = source.panes.includes('workspace') ? target.panes[0] : null
+
+  moveTreePanes(source.panes, { before, groupId: target.id, pos: 'center' }, active)
+  noteActiveTreeGroup(target.id)
+  rememberSessionTileStack(active)
+}
+
+function CloseConversationPane({ groupId }: { groupId: string }) {
+  const { t } = useI18n()
+
   return (
-    opts.portal &&
-    opts.compact &&
-    !opts.minimized &&
-    opts.active === 'workspace' &&
-    opts.page &&
-    !isOverlayView(appViewForPath(opts.pathname)) &&
-    !opts.pageHasNavToggle
+    <PaneStripGlyph
+      icon={<Codicon name="close" size="0.875rem" />}
+      label={t.zones.closePane}
+      onSelect={() => closeConversationPane(groupId)}
+    />
   )
+}
+
+/** Conversation-zone chrome for one panel of the (possibly split) chat canvas.
+ *
+ *  A split puts several conversations on the same canvas: each needs its own tab chrome —
+ *  title, ✕, tab menu — but the window-level controls belong to ONE panel only. `leadingId`
+ *  is the top-left zone (compact nav), `trailingId` the top-right zone (chats / side panel /
+ *  View menu); an unsplit zone is both. A column split's TOP child owns both corners, so a
+ *  stacked right column never buries the controls halfway down the window. */
+function conversationZoneChrome(opts: {
+  active: string
+  isAdvanced: boolean
+  node: GroupNode
+  overflowTabs: () => OverflowTabEntry[]
+  shown: readonly string[]
+  touchDrawer: boolean
+  zones: PortalConversationZones
+}): ZoneHeaderChrome {
+  const { active, isAdvanced, node, overflowTabs, shown, touchDrawer, zones } = opts
+  const isSplit = zones.count > 1
+  const isLeading = !isSplit || zones.leadingId === node.id
+  const isTrailing = !isSplit || zones.trailingId === node.id
+  // Outside the scroller: a single tab, overflow and the compact picker all keep the same exit.
+  const conversationHeader = (
+    <>
+      {isSplit && <CloseConversationPane groupId={node.id} />}
+      {isTrailing &&
+        (isAdvanced ? <PortalConversationHeader paneId={active} /> : <PortalSimpleStackedTools paneId={active} />)}
+    </>
+  )
+
+  if (!isAdvanced) {
+    // One chat keeps the lone floating toggle: no top bar, no tabs — but only the workspace
+    // itself is the "one chat". A lone session/bot pane beside a full page (`/settings`,
+    // `/kanban`) is a secondary conversation and keeps its 48px bar, title, ✕ and tab menu.
+    // Stacked chats (session tabs and Group Chat tabs share this column) use one unified 48px
+    // bar with the tab strip and Simple's two toggles (no double-stacked headers, no Engineer
+    // View menu). Split panes get the same bar so every chat panel keeps its title, its ✕ and
+    // its tab menu.
+    if (shown.length > 1 || isSplit || active !== 'workspace') {
+      return {
+        conversationBar: true,
+        conversationHeader,
+        headerLeading: isLeading ? <PortalConversationLeading paneId={active} touchDrawer={touchDrawer} /> : null,
+        hideNewTab: true,
+        stripless: true,
+        stripVisible: true
+      }
+    }
+
+    return {
+      conversationBar: false,
+      conversationHeader: <PortalSimpleFloatingToggle groupId={node.id} paneId={active} />,
+      hideNewTab: true,
+      stripless: true,
+      stripVisible: false
+    }
+  }
+
+  const overflowCount = Math.max(0, shown.length - 5)
+  const closeAllExtra = () => {
+    for (const id of shown) {
+      if (id !== 'workspace') {
+        closeTabPane(id)
+      }
+    }
+  }
+
+  return {
+    conversationBar: true,
+    conversationHeader,
+    headerLeading: isLeading ? <PortalConversationLeading paneId={active} touchDrawer={touchDrawer} /> : null,
+    stripless: true,
+    stripTrailing:
+      overflowCount > 0 ? (
+        <PortalTabOverflowChip
+          hiddenCount={overflowCount}
+          onCloseAll={closeAllExtra}
+          searchable
+          tabs={overflowTabs()}
+        />
+      ) : null,
+    stripVisible: true
+  }
 }
 
 /** Zone header resolver for Portal (Figma 00 · Global / J / M):
@@ -96,12 +206,15 @@ function shouldShowCompactWorkspacePageNav(opts: {
  *    +N overflow, side-panel toggle, and View menu.
  *  - Engineer (Advanced) mode side panel: tab row with pinned Overview leftmost + `+` ("Open in this panel"). */
 export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
+  // The side panel's ⋮ rows, shared by the dropdown, the tools-cluster right-click,
+  // and the header's empty areas (gapMenu) — one items function for all of them.
+  const panelMenuItems = usePortalPanelMoreItems(options.shown)
   const portal = usePortalShell()
   const advanced = useStore($showsAdvancedChrome)
   const touchDrawer = usePortalTouchDrawer()
   const { pathname } = useLocation()
   const page = useStore($workspaceIsPage)
-  const pageHasNavToggle = useStore($pageHasNavToggle)
+  const conversationZones = useStore($portalConversationZones)
   useStore($tabStripDefault)
   const strip = tabStripVisibleForZone({ ...options, mode: node.tabStrip })
   const tree = $layoutTree.get()
@@ -156,6 +269,10 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
           <PortalPanelNewTabButton floating />
         </div>
       ),
+      // Right-click on the header's empty areas (gap, padding, spacer) opens the
+      // ⋮ rows at the cursor — the same items the strip's zone menu serves for a
+      // gap press and the tools cluster serves from its own trigger.
+      gapMenu: panelMenuItems,
       hideNewTab: true,
       pinFirstPaneId: OVERVIEW_PANE_ID,
       stripless: true,
@@ -163,10 +280,13 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
         <>
           {overflowCount > 0 && <PortalTabOverflowChip hiddenCount={overflowCount} tabs={toOverflowEntries()} />}
           {advanced ? (
-            <>
-              <PortalPanelAddToolMenu groupId={node.id} shownPanes={options.shown} />
-              <PortalPanelMoreMenu shownPanes={options.shown} />
-            </>
+            /* Right-click the `+` / ⋮ cluster: the ⋮ menu's exact rows at the cursor. */
+            <PortalPanelMoreContextMenu shownPanes={options.shown}>
+              <div className="flex items-center [-webkit-app-region:no-drag]" data-slot="portal-panel-tools">
+                <PortalPanelAddToolMenu groupId={node.id} shownPanes={options.shown} />
+                <PortalPanelMoreMenu shownPanes={options.shown} />
+              </div>
+            </PortalPanelMoreContextMenu>
           ) : (
             <PortalPanelNewTabButton />
           )}
@@ -177,83 +297,27 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
   }
 
   if (zoneKind === 'conversation') {
-    if (!advanced) {
-      // One chat keeps the lone floating toggle: no top bar, no tabs. Stacked chats (session tabs
-      // and Group Chat tabs share this column) use one unified 48px bar with the tab strip and
-      // Simple's two toggles (no double-stacked headers, no Engineer View menu).
-      const stacked = options.shown.length > 1
-
-      if (stacked) {
-        return {
-          conversationBar: true,
-          conversationHeader: <PortalSimpleStackedTools paneId={options.active} />,
-          headerLeading: <PortalConversationLeading paneId={options.active} touchDrawer={touchDrawer} />,
-          hideNewTab: true,
-          stripless: true,
-          stripVisible: true
-        }
-      }
-
-      return {
-        conversationBar: false,
-        conversationHeader: <PortalSimpleFloatingToggle groupId={node.id} paneId={options.active} />,
-        hideNewTab: true,
-        stripless: true,
-        stripVisible: false
-      }
-    }
-
-    const overflowCount = Math.max(0, options.shown.length - 5)
-    const closeAllExtra = () => {
-      for (const id of options.shown) {
-        if (id !== 'workspace') {
-          closeTabPane(id)
-        }
-      }
-    }
-
-    return {
-      conversationBar: true,
-      conversationHeader: <PortalConversationHeader paneId={options.active} />,
-      headerLeading: <PortalConversationLeading paneId={options.active} touchDrawer={touchDrawer} />,
-      stripless: true,
-      stripTrailing:
-        overflowCount > 0 ? (
-          <PortalTabOverflowChip
-            hiddenCount={overflowCount}
-            onCloseAll={closeAllExtra}
-            searchable
-            tabs={toOverflowEntries()}
-          />
-        ) : null,
-      stripVisible: true
-    }
+    return conversationZoneChrome({
+      isAdvanced: advanced,
+      node,
+      overflowTabs: toOverflowEntries,
+      shown: options.shown,
+      active: options.active,
+      touchDrawer,
+      zones: conversationZones
+    })
   }
 
   if (zoneKind === 'page') {
-    if (
-      shouldShowCompactWorkspacePageNav({
-        active: options.active,
-        compact: touchDrawer,
-        minimized: node.minimized,
-        page,
-        pageHasNavToggle,
-        pathname,
-        portal
-      })
-    ) {
-      return {
-        conversationBar: false,
-        conversationHeader: null,
-        headerLeading: <PortalCompactPageNavToggle />,
-        stripless: true,
-        stripVisible: strip
-      }
-    }
+    // The compact page's one navigation row: a 48px row above the page's own header, opening the
+    // global navigation sheet. Every workspace page gets it, whether or not the page scrolls its
+    // own title (HADESK-999).
+    const compactPage = portal && touchDrawer && !node.minimized && !isOverlayView(appViewForPath(pathname))
 
     return {
       conversationBar: false,
       conversationHeader: null,
+      headerLeading: compactPage ? <CompactNavRow /> : null,
       stripless: true,
       stripVisible: strip
     }
@@ -342,14 +406,16 @@ function simplePageTabChrome(zone: {
 }
 
 /** Simple mode's floating header strip: the chat list's own show/hide control (always present, so
- *  the list can be folded and restored without the rail), contributed right tools (Questions), the
- *  agent chip host, and the 32px right-sidebar toggle (Figma M0/J1/N1, HADESK-318, HADESK-602). */
+ *  the list can be folded and restored without the rail), the agent chip host, and the 32px
+ *  right-sidebar toggle at the trailing edge (Figma M0/J1/N1). Below wide the chat list is a sheet;
+ *  the same control is that sheet's one button (HADESK-318, HADESK-602). */
 function PortalSimpleFloatingToggle({ groupId, paneId }: { groupId: string; paneId: string }) {
   const { pathname } = useLocation()
   const navigate = useNavigate()
   const rightTools = useVisiblePortalRightTools()
   const page = useStore($workspaceIsPage)
   const hostId = simpleChatChipHostId(groupId)
+  const touchDrawer = usePortalTouchDrawer()
   // Stable, so React attaches it once per mount: the chip docks here for as long as the band is up.
   const publishHost = useCallback(
     (host: HTMLDivElement | null) => (host ? publishSimpleChatChipHost(hostId, host) : undefined),
@@ -362,13 +428,17 @@ function PortalSimpleFloatingToggle({ groupId, paneId }: { groupId: string; pane
 
   return (
     <div className="portal-simple-panel-toggle-wrap" data-slot="portal-simple-panel-toggle" data-window-drag="">
+      {/* The phone drawer (folded and unfolded touch) leads with the one navigation button, before
+          the chat identity chip (HADESK-999); desktop windows keep the chats-only control after
+          the chip. */}
+      {touchDrawer && <PortalCompactChatsButton />}
       <div
         className="portal-simple-chip-host [-webkit-app-region:no-drag]"
         data-slot={SIMPLE_CHAT_CHIP_HOST_SLOT}
         id={hostId}
         ref={publishHost}
       />
-      <PortalChatsToggle variant="simple" />
+      {!touchDrawer && <PortalChatsToggle variant="simple" />}
       <PortalChatIdentityMedallion paneId={paneId} />
       <div className="ml-auto flex items-center gap-(--portal-space-tight)">
         {rightTools.map(tool => (
@@ -430,8 +500,8 @@ function PortalSimplePanelToggle({ className }: { className?: string } = {}) {
   )
 }
 
-/** Trailing controls for stacked Simple chat tabs inside the single 48px header bar: chats toggle,
- *  contributed right tools (Questions), and right side-panel toggle (no Engineer View menu). */
+/** Trailing controls for stacked Simple chat tabs inside the single 48px header bar: chats toggle
+ *  and right side-panel toggle (no Engineer View menu). */
 function PortalSimpleStackedTools({ paneId }: { paneId: string }) {
   const { pathname } = useLocation()
   const page = useStore($workspaceIsPage)
@@ -470,6 +540,20 @@ export function PortalConversationHeader({ paneId }: { paneId: string }) {
   )
 }
 
+/** The chat's compact navigation button, wired to the combined navigation + chats drawer. */
+function PortalCompactChatsButton() {
+  const { t } = useI18n()
+  const { left } = useSidebarEdges()
+
+  return (
+    <CompactNavButton
+      label={left.open ? t.simplifiedAgents.hideChats : t.simplifiedAgents.showChats}
+      onToggle={left.toggle}
+      open={left.open}
+    />
+  )
+}
+
 const SESSION_TILE_PREFIX = 'session-tile:'
 
 /** Resolve the active session id owned by a conversation pane (`workspace` or `session-tile:<id>`). */
@@ -496,32 +580,8 @@ function PortalChatIdentityMedallion({ paneId }: { paneId: string }) {
   return identity ? <ChatIdentityMedallion identity={identity} /> : null
 }
 
-function PortalCompactNavToggleButton() {
-  const { t } = useI18n()
-  const { left } = useSidebarEdges()
-  const label = left.open ? t.simplifiedAgents.hideChats : t.simplifiedAgents.showChats
-
-  return (
-    <Tip label={label} placement="toolbar">
-      <Button
-        aria-expanded={Boolean(left.open)}
-        aria-label={label}
-        className="portal-chrome-button"
-        data-slot="portal-compact-nav-toggle"
-        onClick={() => left.toggle()}
-        onPointerDown={event => event.stopPropagation()}
-        size="icon-titlebar"
-        type="button"
-        variant="ghost"
-      >
-        <TitlebarIcon name="menu" />
-      </Button>
-    </Tip>
-  )
-}
-
-/** Leading cluster for Engineer mode's chat bar: compact nav trigger on touch drawers plus the
- *  active chat's visual identity medallion beside the chat title/tabs. */
+/** Leading cluster for the chat bar: the phone drawer's one navigation button (HADESK-367,
+ *  HADESK-999) plus the active chat's visual identity medallion beside the chat title/tabs. */
 function PortalConversationLeading({ paneId, touchDrawer }: { paneId: string; touchDrawer: boolean }) {
   const { pathname } = useLocation()
   const page = useStore($workspaceIsPage)
@@ -538,56 +598,28 @@ function PortalConversationLeading({ paneId, touchDrawer }: { paneId: string; to
 
   return (
     <div className="portal-chat-bar-leading" data-slot="portal-chat-bar-leading">
-      {touchDrawer && <PortalCompactNavToggleButton />}
+      {touchDrawer && <PortalCompactChatsButton />}
       {identity && <ChatIdentityMedallion identity={identity} />}
     </div>
   )
 }
 
-/** Leading left menu trigger for compact (<640px) full workspace pages without PageStickyBar
- *  (e.g. /kanban, GH #163341), opening the global navigation sheet so phone users are never stranded. */
-function PortalCompactPageNavToggle() {
-  const { t } = useI18n()
-  const navOpen = useStore($openSheet) === 'nav'
-  const label = navOpen ? t.titlebar.hideSidebar : t.titlebar.showSidebar
-
-  return (
-    <div className="portal-chat-bar-leading" data-slot="portal-chat-bar-leading">
-      <Tip label={label} placement="toolbar">
-        <Button
-          aria-expanded={navOpen}
-          aria-label={label}
-          className="portal-chrome-button"
-          data-slot="portal-workspace-page-nav-toggle"
-          onClick={() => toggleShellSheet('nav')}
-          onPointerDown={event => event.stopPropagation()}
-          size="icon-titlebar"
-          type="button"
-          variant="ghost"
-        >
-          <TitlebarIcon name="menu" />
-        </Button>
-      </Tip>
-    </div>
-  )
-}
-
 /** The conversation header's own chats control (HADESK-602): Hide chats while the list is on
- *  screen, Show chats while it is folded. Wide windows dock the list; below wide it is the layout's
- *  sessions sheet. Compact and the unfolded touch drawer already have a leading menu, so the chrome
- *  variant stays hidden there instead of painting a second control. */
+ *  screen, Show chats while it is folded, so the active Chats destination is a shortcut instead of
+ *  the only entry point. Wide windows dock the list; below wide it is the layout's sessions sheet,
+ *  which this button drives as that sheet's one control. Compact keeps its leading menu button
+ *  instead of a second header control. */
 export function PortalChatsToggle({ variant = 'chrome' }: { variant?: 'chrome' | 'simple' }) {
   const { t } = useI18n()
   const sidebarOpen = useStore($sidebarOpen)
   const narrow = useStore($narrowViewport)
   const overlayPanes = useStore($narrowOverlayPaneIds)
-  const compact = useStore($widthClass) === 'compact'
   const touchDrawer = usePortalTouchDrawer()
   const { left } = useSidebarEdges()
   const open = narrow ? overlayPanes.has(CHAT_SIDEBAR_PANE_ID) : sidebarOpen
   const label = open ? t.simplifiedAgents.hideChats : t.simplifiedAgents.showChats
 
-  if (variant === 'chrome' && (compact || touchDrawer)) {
+  if (touchDrawer) {
     return null
   }
 
@@ -599,9 +631,7 @@ export function PortalChatsToggle({ variant = 'chrome' }: { variant?: 'chrome' |
     }
   }
 
-  const icon = (
-    <TitlebarIcon name={compact || touchDrawer ? 'menu' : open ? 'layout-sidebar-left' : 'layout-sidebar-left-off'} />
-  )
+  const icon = <TitlebarIcon name={touchDrawer ? 'menu' : open ? 'layout-sidebar-left' : 'layout-sidebar-left-off'} />
 
   if (variant === 'simple') {
     return (
@@ -698,7 +728,7 @@ function PortalViewMenu() {
         <DropdownMenuLabel className="normal-case tracking-normal">{t.keybinds.categories.view}</DropdownMenuLabel>
         <DropdownMenuItem onSelect={() => right.toggle()}>
           <Codicon name="layout-sidebar-right" />
-          <span className="flex-1">{t.titlebar.showRightSidebar.replace(/^Show\s+/i, '')}</span>
+          <span className="flex-1 [&:lang(en)]:capitalize">{t.rightSidebar.aria}</span>
           {right.open && <Codicon className="text-(--portal-text-brand)" name="check" size="0.8125rem" />}
         </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => toggleTerminalPane()}>

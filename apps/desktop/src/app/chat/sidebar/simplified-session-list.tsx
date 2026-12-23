@@ -58,6 +58,7 @@ import {
   $messages,
   knownSessionOwner,
   ownerLookupSessionRows,
+  sessionMatchesStoredId,
   sessionPinId
 } from '@/store/session'
 import {
@@ -1254,7 +1255,8 @@ function useFocusedOwner(activeSessionId: string | null) {
   const [profile, connection, scopeConnection] = ownerKey.split('\u0000').map(decodeOwnerPart)
 
   return (row: SessionInfo) =>
-    row.id === activeSessionId &&
+    activeSessionId !== null &&
+    sessionMatchesStoredId(row, activeSessionId) &&
     (row.profile || 'default') === profile &&
     (row.connection_id || scopeConnection) === connection
 }

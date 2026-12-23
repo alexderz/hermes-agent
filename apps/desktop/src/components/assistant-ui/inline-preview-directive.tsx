@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { requestComposerSubmit } from '@/app/chat/composer/focus'
 import { useComposerScope } from '@/app/chat/composer/scope'
@@ -8,8 +8,10 @@ import { PreviewAttachment } from '@/components/chat/preview-attachment'
 import { Codicon } from '@/components/ui/codicon'
 import { PreviewDocumentFrame } from '@/components/ui/preview-document-frame'
 import { useThemeEpoch } from '@/hooks/use-theme-epoch'
-import { isReadFileErrorResult, readDesktopFileText } from '@/lib/desktop-fs'
+import { isDesktopFsRemoteMode, isReadFileErrorResult, readDesktopFileText } from '@/lib/desktop-fs'
 import { localPreviewTarget } from '@/lib/local-preview'
+import { deferNetworkPreview } from '@/lib/media'
+import { isContainedPath } from '@/lib/path-compare'
 
 import { INLINE_TABLE_CSS, inlineTableScript } from './inline-preview-tables'
 
@@ -43,7 +45,8 @@ import { INLINE_TABLE_CSS, inlineTableScript } from './inline-preview-tables'
  * `data-hermes-send` on any clickable element) routes the prompt through the
  * composer's send path as a user turn typed `display_kind=hidden`: the agent
  * wakes and the durable row exists (context, resume, audit via the DB), but
- * no bubble renders — the widget updating is the visible response. Token-
+ * no bubble renders — the widget updating is the visible response. It is
+ * always a turn: text shaped like a slash command is not run as one. Token-
  * gated, length-capped, throttled to human speed. Nothing is lost silently:
  * `send()` resolves a delivery ack, and an over-length, throttled, or
  * undeliverable intent resolves `{ ok: false, error }` instead of being
@@ -403,14 +406,22 @@ function InlineHtmlFrame({
   const [contentWidth, setContentWidth] = useState<number | 'fluid' | null>(null)
   const [collapsed, setCollapsed] = useState(false)
 
+  const frame = useRef<HTMLIFrameElement>(null)
+
   // One token per mount: the message listener only trusts reports from the
   // document THIS mount injected, so two previews in one transcript (or a
   // hostile page inventing messages) can't move each other's frames.
   const token = useMemo(() => Math.random().toString(36).slice(2), [])
 
   // Resolve against THIS session's cwd (the file was written by its agent).
+  // Only a file inside that workspace renders live unasked; any other path
+  // gets the card, so the user chooses to open a page from elsewhere.
   const resolved = localPreviewTarget(file, cwd || undefined)
-  const path = resolved?.path ?? null
+  const candidate = resolved?.path
+  const path =
+    candidate && cwd && isContainedPath(cwd, candidate) && (isDesktopFsRemoteMode() || !deferNetworkPreview(candidate))
+      ? candidate
+      : null
 
   useEffect(() => {
     // Wait for turn settle: mid-stream the file is often mid-write, and a
@@ -421,7 +432,7 @@ function InlineHtmlFrame({
 
     let alive = true
 
-    void Promise.resolve(readDesktopFileText(path))
+    void Promise.resolve(readDesktopFileText(path, undefined, { automatic: true, workspaceRoot: cwd }))
       .then(result => {
         if (!alive) {
           return
@@ -444,7 +455,7 @@ function InlineHtmlFrame({
     return () => {
       alive = false
     }
-  }, [path, streaming])
+  }, [cwd, path, streaming])
 
   useEffect(() => {
     // Human-speed gate on widget intents. A closure local, not state: it's
@@ -452,6 +463,13 @@ function InlineHtmlFrame({
     let lastIntentAt = 0
 
     const onMessage = (event: MessageEvent) => {
+      // Sandboxed origins all serialize as "null", so identify the sender by its window.
+      const source = frame.current?.contentWindow
+
+      if (!source || event.source !== source) {
+        return
+      }
+
       const decision = evaluateIntent(event.data, token, Date.now(), lastIntentAt)
 
       if (decision !== null) {
@@ -474,9 +492,7 @@ function InlineHtmlFrame({
         // Reply only to the sender that proved it holds this mount's token.
         // The ack carries status, never app data; '*' because the sandboxed
         // frame's origin is opaque.
-        const source = event.source as Window | null
-
-        if (decision.id !== null && source) {
+        if (decision.id !== null) {
           source.postMessage(intentAckMessage(token, decision.id, ack), '*')
         }
 
@@ -561,6 +577,7 @@ function InlineHtmlFrame({
           >
             <PreviewDocumentFrame
               className="absolute inset-0 size-full border-0 bg-transparent"
+              frameRef={frame}
               loading="lazy"
               sandbox="allow-scripts"
               srcDoc={framedDoc}

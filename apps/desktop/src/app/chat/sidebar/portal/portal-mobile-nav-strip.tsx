@@ -4,7 +4,7 @@ import { useLocation, useNavigate } from 'react-router'
 
 import { useConnectionsCopy } from '@/app/capabilities/connectors/redesign/connections-copy'
 import { useDiscoveryCopy } from '@/app/discovery/discovery-copy'
-import { NotificationTrayPanel, openNotificationTray } from '@/app/discovery/notification-tray'
+import { NotificationTrayPanel } from '@/app/discovery/notification-tray'
 import { notificationTray } from '@/app/discovery/tray-items'
 import { usePortalTouchDrawer } from '@/app/redesign/portal-touch-drawer'
 import { openMachinesSettings } from '@/app/redesign/portal-update-row'
@@ -181,14 +181,11 @@ function MobileMoreMenu({
   const copy = useDiscoveryCopy()
   const navigate = useNavigate()
   const [trayOpen, setTrayOpen] = useState(false)
-  const [newOnOpen, setNewOnOpen] = useState<ReadonlySet<string>>(new Set())
   const handedOff = useRef(false)
-  const trayRef = useRef<HTMLDivElement>(null)
   const hasNews = unseenCount > 0 || Boolean(routinesAlert)
 
   const openTray = () => {
     window.setTimeout(() => {
-      setNewOnOpen(openNotificationTray())
       setTrayOpen(true)
     }, 0)
   }
@@ -329,22 +326,12 @@ function MobileMoreMenu({
             event.preventDefault()
           }
         }}
-        ref={trayRef}
         side="bottom"
         sideOffset={8}
         tabIndex={-1}
         variant="menu"
       >
-        <NotificationTrayPanel
-          handOff={handOff}
-          newOnOpen={newOnOpen}
-          onClear={id => {
-            notificationTray.clear(id)
-            trayRef.current?.focus({ preventScroll: true })
-          }}
-          onDismiss={() => setTrayOpen(false)}
-          onMarkRead={() => setNewOnOpen(new Set())}
-        />
+        <NotificationTrayPanel close={() => setTrayOpen(false)} handOff={handOff} />
       </PopoverContent>
     </Popover>
   )

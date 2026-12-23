@@ -75,7 +75,7 @@ import { useSidebarMessagingViewMetric } from '../use-sidebar-messaging'
 import { agentKey, agentOwner, sessionAgentLabeler } from '../use-simplified-agents'
 
 import { AGENT_CHAT_CAP, AGENT_CHAT_STEP, computeAgentChatLimits, computeShowMoreStep } from './agent-chat-cap'
-import { arrangeAgentChats } from './agent-chat-order'
+import { arrangeAgentChats, orderProjectPage } from './agent-chat-order'
 import { bucketAgentSessions } from './agent-session-buckets'
 import { CreateAccountCard } from './create-account-card'
 import { PortalAgentProjects } from './portal-agent-projects'
@@ -498,6 +498,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
     loadMore,
     resumePinned,
     ordering,
+    turnActivity,
     statusFilter,
     showArchived,
     hideMessaging,
@@ -794,7 +795,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
               const listedSessions = searching
                 ? sessions
                 : sessions.filter(row => !shared.pinnedIds.has(sessionRowKey(row)))
-              const ordered = sortPortalSessions(listedSessions, ordering, dotStates, chatOrder[key])
+              const ordered = sortPortalSessions(listedSessions, ordering, dotStates, chatOrder[key], turnActivity)
               const backendSupportsProjectId = ownerSupportsProjectMembership(owner, sessions, backendSupport)
               const resolvedMap = resolvedProjectsByAgent.get(agentKey(agent))
               const backendOwnerMap = backendOwnersByAgent.get(agentKey(agent))
@@ -849,8 +850,9 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                     removedIds: removedSessionIds,
                     searching
                   })
+                  const projectRows = orderProjectPage(view.sessions, allAgentSessionsById, turnActivity)
                   const sortedProjectSessions = prioritizeProjectSessions(
-                    sortPortalSessions(view.sessions, ordering, dotStates, chatOrder[key]),
+                    sortPortalSessions(projectRows, ordering, dotStates, chatOrder[key], turnActivity),
                     projectSessionPriority
                   )
                   sessionsByProject.set(project.id, [
@@ -878,6 +880,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                   {!showArchived && (
                     <PortalAgentProjects
                       agent={agent}
+                      agentRoster={agents.agents}
                       allAgentSessionIds={allAgentSessionIds}
                       gatewayOpen={gatewayState === 'open'}
                       onNewSessionSplit={props.onNewSessionSplit}

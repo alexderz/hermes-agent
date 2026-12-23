@@ -1,7 +1,5 @@
 import './portal-page-header.css'
 
-import { useStore } from '@nanostores/react'
-import { atom } from 'nanostores'
 import {
   type ComponentProps,
   type CSSProperties,
@@ -9,7 +7,6 @@ import {
   type KeyboardEvent,
   type ReactNode,
   useCallback,
-  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -17,17 +14,11 @@ import {
   useState
 } from 'react'
 
-import { WorkspacePageHeaderHostContext } from '@/app/contrib/workspace-page-header'
-import { $openSheet, toggleShellSheet } from '@/app/shell/shell-sheet'
-import { TitlebarIcon } from '@/app/shell/titlebar-icon'
-import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { tabMetaContent } from '@/components/ui/tab-dropdown'
 import { useI18n } from '@/i18n'
 import { ChevronDown } from '@/lib/icons'
 import { cn } from '@/lib/utils'
-
-import { usePortalTouchDrawer } from './portal-touch-drawer'
 
 // The redesign's one page header (DESIGN.md › Page header): every routed page with a title and/or
 // tabs renders it, so the H1, its description, the actions and the tab bar sit at the same place on
@@ -171,14 +162,6 @@ interface PageStickyBarProps extends Omit<ComponentProps<'div'>, 'title'> {
   children?: ReactNode
 }
 
-let pageNavToggleMounts = 0
-
-/** True while a workspace PageStickyBar is showing the phone-drawer nav toggle.
- *  Only bars inside the workspace pane count, and only while that toggle is on screen: a
- *  `sm:hidden` button must not suppress `PortalCompactPageNavToggle`, and a visible one must,
- *  so a page never has zero toggles or two. A route tile stays mounted while hidden behind it. */
-export const $pageHasNavToggle = atom(false)
-
 /**
  * The one slim bar a scrolling page keeps at its top (DESIGN.md › Page header): the compact page
  * name once the H1 has gone, the tabs, and the search/filter controls. It is opaque and sits above
@@ -195,28 +178,7 @@ export function PageStickyBar({
   title,
   ...props
 }: PageStickyBarProps) {
-  const { t } = useI18n()
   const segmentedTabs = isValidElement(tabs) && (tabs.props as { variant?: string }).variant === 'segmented'
-  const navOpen = useStore($openSheet) === 'nav'
-  const touchDrawer = usePortalTouchDrawer()
-  const workspaceHosted = useContext(WorkspacePageHeaderHostContext)
-
-  useLayoutEffect(() => {
-    // The button stays mounted (sm:hidden) when the rail is docked. Claim the fallback toggle
-    // only while this one is actually on screen, or an unfolded page is left with neither.
-    if (!workspaceHosted || !touchDrawer) {
-      return
-    }
-
-    pageNavToggleMounts += 1
-    $pageHasNavToggle.set(true)
-
-    return () => {
-      pageNavToggleMounts = Math.max(0, pageNavToggleMounts - 1)
-      $pageHasNavToggle.set(pageNavToggleMounts > 0)
-    }
-  }, [touchDrawer, workspaceHosted])
-
   return (
     <div
       className={cn('portal-page-sticky-bar', className)}
@@ -228,18 +190,6 @@ export function PageStickyBar({
       {...props}
     >
       <div className="portal-page-sticky-row" data-slot="page-sticky-row">
-        <Button
-          aria-expanded={navOpen}
-          aria-label={navOpen ? t.titlebar.hideSidebar : t.titlebar.showSidebar}
-          className={cn('portal-chrome-button shrink-0', !touchDrawer && 'sm:hidden')}
-          data-slot="page-nav-toggle"
-          onClick={() => toggleShellSheet('nav')}
-          size="icon-titlebar"
-          type="button"
-          variant="ghost"
-        >
-          <TitlebarIcon name={navOpen ? 'layout-sidebar-left' : 'layout-sidebar-left-off'} />
-        </Button>
         {/* Foundations 03.1 (HADESK-236): only the tab bar pins on tabbed pages — never prepend
             a repeated page title that pushes tabs sideways. Tab-less sticky bars keep the title. */}
         {!tabs && title !== undefined && (

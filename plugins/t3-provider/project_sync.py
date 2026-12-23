@@ -1,7 +1,9 @@
 """Read-only Hermes project lookup for local T3 workspace sync.
 
-Reads ``<hermes_home>/projects.db`` through a verified temporary snapshot copy
-and never writes, migrates, or creates SQLite sidecar files in ``hermes_home``.
+Reads the host's shared ``projects.db`` (or a named profile's legacy local DB
+before migration) through a verified temporary snapshot copy and never writes,
+migrates, or creates SQLite sidecar files in ``hermes_home``. On shared v1.1.0+
+databases, projects are scoped to the home's profile via ``project_agents``.
 A missing, unreadable, or unexpected database yields ``None`` so a turn can
 still create a single-directory T3 project.
 """
@@ -301,17 +303,81 @@ def read_sqlite_snapshot(
         return None
 
 
+def _projects_store(hermes_home: Path | str) -> tuple[Path, str]:
+    """Return ``(db_path, profile)`` for ``hermes_home`` under v1.1.0 shared projects.
+
+    Named profiles live at ``<root>/profiles/<name>`` and share ``<root>/projects.db``.
+    When that shared DB is absent, a named profile falls back to its own legacy
+    ``<profile_home>/projects.db``. Plain homes (including the default profile) keep
+    using their own ``projects.db`` and map to profile ``default``.
+    """
+    home = Path(hermes_home)
+    raw_name: str | None
+    try:
+        from hermes_constants import profile_layout_name, profile_layout_root
+    except ImportError:
+        if home.parent.name == "profiles":
+            host_root = home.parent.parent
+            raw_name = home.name
+        else:
+            host_root = home
+            raw_name = None
+    else:
+        host_root = Path(profile_layout_root(home))
+        raw_name = profile_layout_name(home)
+
+    profile = raw_name.strip() if isinstance(raw_name, str) else ""
+    if not profile or profile.casefold() == "default":
+        profile = "default"
+    else:
+        profile = profile.lower()
+
+    db_path = host_root / "projects.db"
+    if host_root != home and not db_path.is_file():
+        db_path = home / "projects.db"
+    return db_path, profile
+
+
 def _load_projects_from_home(hermes_home: Path) -> list[_Project] | None:
-    """Load active projects from a consistent, zero-write temp snapshot of ``projects.db``."""
+    """Load active projects for ``hermes_home``'s profile from a zero-write snapshot."""
+    db_path, profile = _projects_store(hermes_home)
     return read_sqlite_snapshot(
-        Path(hermes_home) / "projects.db",
-        _load_projects,
+        db_path,
+        lambda conn: _load_projects(conn, profile=profile),
         prefix="hermes-t3-projects-ro-",
     )
 
 
-def _load_projects(conn: sqlite3.Connection) -> list[_Project]:
-    rows = conn.execute(_PROJECT_SQL).fetchall()
+def _project_agent_filter(conn: sqlite3.Connection, profile: str) -> tuple[str, tuple[str, ...]]:
+    """SQL condition and params scoping projects to ``profile`` via ``project_agents``.
+
+    Shared DBs (v1.1.0+) record per-profile ownership in ``project_agents``. The
+    default profile also keeps legacy unattached projects. A database without the
+    table (or its key columns) is pre-sharing and keeps the original unfiltered view.
+    """
+    columns = _table_columns(conn, "project_agents")
+    if not {"project_id", "profile"} <= columns:
+        return "", ()
+    raw = profile.strip() if isinstance(profile, str) else ""
+    name = "default" if not raw or raw.casefold() == "default" else raw.lower()
+    if name == "default":
+        clause = (
+            "(EXISTS (SELECT 1 FROM project_agents pa "
+            "WHERE pa.project_id = p.id AND pa.profile = ?) "
+            "OR NOT EXISTS (SELECT 1 FROM project_agents pa WHERE pa.project_id = p.id))"
+        )
+        return clause, ("default",)
+    clause = (
+        "EXISTS (SELECT 1 FROM project_agents pa "
+        "WHERE pa.project_id = p.id AND pa.profile = ?)"
+    )
+    return clause, (name,)
+
+
+def _load_projects(conn: sqlite3.Connection, profile: str = "default") -> list[_Project]:
+    agent_clause, params = _project_agent_filter(conn, profile)
+    sql = _PROJECT_SQL if not agent_clause else f"{_PROJECT_SQL}\n  AND {agent_clause}"
+    rows = conn.execute(sql, params).fetchall()
     grouped: dict[str, _Project] = {}
     for row in rows:
         project_id = row["project_id"]
@@ -359,7 +425,7 @@ def _optional_text(row: sqlite3.Row, column: str) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _load_project_dicts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def _load_project_dicts(conn: sqlite3.Connection, profile: str = "default") -> list[dict[str, Any]]:
     project_cols = _table_columns(conn, "projects")
     if not project_cols or "id" not in project_cols:
         raise sqlite3.OperationalError("projects table missing")
@@ -368,10 +434,18 @@ def _load_project_dicts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         for name in ("description", "icon", "color", "board_slug", "created_at")
         if name in project_cols
     ]
-    archived_clause = " WHERE COALESCE(p.archived, 0) = 0" if "archived" in project_cols else ""
+    conditions: list[str] = []
+    agent_clause, params = _project_agent_filter(conn, profile)
+    if "archived" in project_cols:
+        conditions.append("COALESCE(p.archived, 0) = 0")
+    if agent_clause:
+        conditions.append(agent_clause)
+    where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     select_cols = ["p.id AS id", "p.slug AS slug", "p.name AS name", "p.primary_path AS primary_path"]
     select_cols.extend(f"p.{name} AS {name}" for name in optional)
-    rows = conn.execute(f"SELECT {', '.join(select_cols)} FROM projects AS p{archived_clause}").fetchall()
+    rows = conn.execute(
+        f"SELECT {', '.join(select_cols)} FROM projects AS p{where_clause}", params
+    ).fetchall()
     projects: dict[str, dict[str, Any]] = {}
     for row in rows:
         raw_id = row["id"]
@@ -432,9 +506,10 @@ def list_hermes_projects(
         home = Path(get_hermes_home())
     else:
         home = Path(hermes_home)
+    db_path, profile = _projects_store(home)
     projects = read_sqlite_snapshot(
-        home / "projects.db",
-        _load_project_dicts,
+        db_path,
+        lambda conn: _load_project_dicts(conn, profile=profile),
         prefix="hermes-t3-projects-ro-",
     )
     return projects or []

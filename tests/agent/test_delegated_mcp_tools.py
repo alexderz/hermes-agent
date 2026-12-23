@@ -1901,10 +1901,11 @@ def test_delegation_result_flag_stays_false_for_non_operator_context(monkeypatch
 
     def _cron_exec():
         from cron.execution_identity import CronExecution, _BoundCronExecution, _CURRENT
+        from hermes_constants import hermes_home_key
 
         _bind_turn_origin("delegation_result")
         execution = CronExecution("job", "name", "exec", "builtin", None, None, "default")
-        _CURRENT.set(_BoundCronExecution(execution, {}))
+        _CURRENT.set(_BoundCronExecution(execution, {}, hermes_home_key()))
 
     def _source(name):
         def _setup():

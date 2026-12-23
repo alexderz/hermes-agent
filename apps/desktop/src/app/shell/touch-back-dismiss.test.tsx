@@ -827,6 +827,16 @@ function HistoryProbe({ log, resumeSession }: { log: string[]; resumeSession: Re
       >
         Open settings
       </button>
+      <button
+        onClick={() => {
+          void Promise.resolve(navigate('/connections')).then(() => {
+            $narrowOverlayPaneIds.set(new Set())
+          })
+        }}
+        type="button"
+      >
+        Open connections
+      </button>
     </>
   )
 }
@@ -1031,7 +1041,7 @@ describe('touch back swipe and HashRouter', () => {
     expect(screen.getByTestId('route').getAttribute('data-nav')).toBe('PUSH')
   })
 
-  it('forwards past a stale sentinel onto the settings route that was pushed over it', async () => {
+  it('forwards past a stale sentinel onto the workspace route that was pushed over it', async () => {
     const resumeSession = vi.fn(async () => undefined)
     const log: string[] = []
 
@@ -1045,11 +1055,11 @@ describe('touch back swipe and HashRouter', () => {
     await flush()
     expect(sentinel()).toBe(true)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Open settings' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Open connections' }))
     await flush()
 
-    expect(screen.getByTestId('route').getAttribute('data-path')).toBe('/settings')
-    expect(window.location.hash).toBe('#/settings')
+    expect(screen.getByTestId('route').getAttribute('data-path')).toBe('/connections')
+    expect(window.location.hash).toBe('#/connections')
 
     await swipeBack()
 
@@ -1059,13 +1069,13 @@ describe('touch back swipe and HashRouter', () => {
 
     await swipeForward()
 
-    expect(screen.getByTestId('route').getAttribute('data-path')).toBe('/settings')
-    expect(window.location.hash).toBe('#/settings')
+    expect(screen.getByTestId('route').getAttribute('data-path')).toBe('/connections')
+    expect(window.location.hash).toBe('#/connections')
     expect(sentinel()).toBe(false)
-    expect(log.at(-1)).toBe('POP:/settings')
+    expect(log.at(-1)).toBe('POP:/connections')
   })
 
-  it('backs from a pushed settings route onto the chat, not a stale sentinel', async () => {
+  it('backs from a pushed workspace route onto the chat, not a stale sentinel', async () => {
     const resumeSession = vi.fn(async () => undefined)
     const log: string[] = []
 
@@ -1079,12 +1089,12 @@ describe('touch back swipe and HashRouter', () => {
     await flush()
     expect(sentinel()).toBe(true)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Open settings' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Open connections' }))
     await flush()
 
-    expect(screen.getByTestId('route').getAttribute('data-path')).toBe('/settings')
+    expect(screen.getByTestId('route').getAttribute('data-path')).toBe('/connections')
     expect(sentinel()).toBe(false)
-    expect(window.location.hash).toBe('#/settings')
+    expect(window.location.hash).toBe('#/connections')
 
     await swipeBack()
 

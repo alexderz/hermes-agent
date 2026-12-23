@@ -14,6 +14,7 @@ import { SearchField } from '@/components/ui/search-field'
 import { useI18n } from '@/i18n'
 import { useAncestorFlags } from '@/lib/ancestor-flags'
 import { ChevronDown } from '@/lib/icons'
+import { qualifiedAgentLabel } from '@/lib/machine-label'
 import { $lastRoster } from '@/plugins/hermes-bots/data'
 import { useBots } from '@/plugins/hermes-bots/i18n'
 import type { RosterRow } from '@/plugins/hermes-bots/types'
@@ -139,7 +140,7 @@ function AgentRows({ agents, isDefault, selected }: AgentRowsProps) {
       <PageSidebarCaption>{t.agents.agentsCount(agents.length)}</PageSidebarCaption>
       {agents.map(agent => (
         <PageSidebarRow
-          aria-label={`${agent.label} · ${agent.gateway}`}
+          aria-label={qualifiedAgentLabel(agent.label, agent.gateway)}
           current={selected?.(agent)}
           key={agent.id}
           onClick={() => navigate(agentTabHref(agent, search))}
@@ -203,7 +204,7 @@ function AgentDirectoryGrid({ agents, isDefault, onNewSection }: AgentDirectoryG
 
           const card = (
             <button
-              aria-label={`${agent.label} · ${agent.gateway}`}
+              aria-label={qualifiedAgentLabel(agent.label, agent.gateway)}
               className="agent-directory-card"
               draggable={onNewSection ? true : undefined}
               key={agent.id}

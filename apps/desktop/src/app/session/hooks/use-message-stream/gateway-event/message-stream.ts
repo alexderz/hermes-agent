@@ -7,6 +7,7 @@ import { freshTurnBoundaryAfter, type GatewayEventPayload, markQueuedPromptStart
 import { coerceGatewayText, coerceThinkingText } from '@/lib/chat-runtime'
 import { playCompletionSound } from '@/lib/completion-sound'
 import { parseErrorSurface } from '@/lib/error-surface'
+import { executionAdmission } from '@/lib/execution-authority'
 import { triggerHaptic } from '@/lib/haptics'
 import { billingCtaLabel, clearBillingBlock, runBillingRecovery, setBillingBlock } from '@/store/billing-block'
 import { clearSettledClarifyRequest } from '@/store/clarify'
@@ -224,6 +225,7 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
     // the prompt already below it, so later text, tools, and thinking must
     // seed under that prompt instead of painting into the older bubble.
     const freshTurnBelowStream = freshTurnBoundaryAfter(messages, streamIndex)
+    const admissionId = state.turnStartedAt === null && !ctx.event.replayed ? executionAdmission(ctx.event) : null
 
     return {
       ...state,
@@ -231,6 +233,8 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
       // Rows on screen now are earlier turns (or this turn's prompt): an
       // interim seal on one of them no longer means its call is running.
       turnAnchorId: messages.at(-1)?.id ?? null,
+      turnAnchorAdmissionId: executionAdmission(ctx.event),
+      failedTurnMessageId: null,
       busy: true,
       awaitingResponse: true,
       sawAssistantPayload: false,
@@ -244,6 +248,7 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
       // frame (#119569) can no longer claim its heartbeat-settled bubble.
       heartbeatSettledStreamId: null,
       streamTurnId: turnId || null,
+      serverTurnStart: admissionId ? { admissionId, at: ctx.occurredAt } : null,
       // Keep the submit-time seed (submit.ts seedOptimistic) — resetting
       // here would hide the submit→accept round trip from the timer.
       // Backend-originated turns (queue drain elsewhere, goal follow-up)

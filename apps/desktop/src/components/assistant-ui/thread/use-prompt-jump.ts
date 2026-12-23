@@ -19,7 +19,7 @@ import { $connection, getSessionOwnerHint } from '@/store/session'
 import { onThreadPageScrollRequest } from '@/store/thread-scroll'
 import { transcriptTailState } from '@/store/transcript-tail'
 
-import { messageAttachmentRefs, messageContentText, PROCESS_NOTIFICATION_RE } from './content'
+import { messageAttachmentRefs, messageContentText } from './content'
 import {
   alreadyAtLanding,
   measurePromptJumpLanding,
@@ -48,7 +48,7 @@ const HOP_MS = 170
 interface JumpMessage {
   content: unknown
   id: string
-  metadata?: { custom?: { attachmentRefs?: unknown; rowId?: unknown } }
+  metadata?: { custom?: { attachmentRefs?: unknown; legacyProcessNotice?: unknown; rowId?: unknown } }
   role?: string
 }
 
@@ -97,9 +97,15 @@ function rowIdOf(message: JumpMessage): number | undefined {
   return typeof rowId === 'number' && Number.isSafeInteger(rowId) ? rowId : undefined
 }
 
+const PROCESS_NOTIFICATION_RE = /^\[IMPORTANT: Background process [\s\S]*\]$/
+
 export function humanPrompts(messages: readonly JumpMessage[]): JumpMessage[] {
   return messages.filter(message => {
     if (message.role !== 'user' || !message.id) {
+      return false
+    }
+
+    if (message.metadata?.custom?.legacyProcessNotice === true) {
       return false
     }
 

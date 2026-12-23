@@ -6,7 +6,7 @@ import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { recordIaAction } from '@/store/ia-metrics'
 import { themeModePick } from '@/store/ia-metrics-contract'
-import { $portalAccent, pickPortalAccent, PORTAL_ACCENTS } from '@/store/portal-accent'
+import { $visibleAccent, pickPortalAccent, PORTAL_ACCENTS } from '@/store/portal-accent'
 import { $portalDensity, PORTAL_DENSITIES, setPortalDensity } from '@/store/portal-density'
 import { useTheme } from '@/themes/context'
 
@@ -22,6 +22,7 @@ import {
 import { appearanceAdvancedCopy } from '../settings/appearance-advanced-copy'
 import { appearanceOverviewCopy } from '../settings/appearance-overview-copy'
 
+import { CustomAccentSwatch } from './custom-accent-swatch'
 import { useFirstTimeCopy } from './first-time-copy'
 // Automatic follows the OS (`prefers-color-scheme`), the default for someone who has never picked.
 const MODES = ['system', 'light', 'dark'] as const
@@ -107,10 +108,10 @@ export function MakeItYours() {
   )
 }
 
-/** The eight accent swatches, shared by Make it yours and Settings › Appearance › Accent. */
+/** The accent swatches, shared by Make it yours and Settings › Appearance › Accent. */
 export function AccentSwatches({ legend }: { legend: string }) {
   const copy = useFirstTimeCopy().splash.theme
-  const accent = useStore($portalAccent)
+  const accent = useStore($visibleAccent)
   const group = useId()
 
   return (
@@ -139,6 +140,7 @@ export function AccentSwatches({ legend }: { legend: string }) {
           <span aria-hidden className="discovery-theme-swatch" />
         </label>
       ))}
+      <CustomAccentSwatch />
     </fieldset>
   )
 }

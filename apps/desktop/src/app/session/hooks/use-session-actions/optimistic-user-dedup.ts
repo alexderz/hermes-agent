@@ -1,5 +1,5 @@
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
-import { type ChatMessage, chatMessageText, sameAttachmentTurn } from '@/lib/chat-messages'
+import { type ChatMessage, chatMessageText, heldSubmissionIds, sameAttachmentTurn } from '@/lib/chat-messages'
 import { withoutPageTruncatedCoveredPrefix } from '@/lib/chat-messages/coverage'
 import { isLiveTailReplyId } from '@/lib/spoken-reply'
 
@@ -26,11 +26,23 @@ export function withoutCarriedLocalTurnRows(next: ChatMessage[], previous: ChatM
             message.id.startsWith('assistant-stream-') ||
             (index === previous.length - 1 &&
               message.rowId === undefined &&
+              // Stored rows rendered without a row id keep their generated
+              // timestamp-index-role id; they are server rows, not local.
+              !/^\d+-\d+-assistant$/.test(message.id) &&
               !message.hidden &&
               !message.interim &&
               chatMessageText(message).trim() !== '')))
     )
   )
+
+  // A page that brings no row the cached window lacks only re-laid the same
+  // rows (an unchanged refresh); the carried rows are still its whole tail,
+  // so stripping them would erase the only copy the reconciliation can match.
+  const previousIds = new Set(previous.map(message => message.id))
+
+  if (!next.some(message => !previousIds.has(message.id))) {
+    return next
+  }
 
   const authoritative = next.filter(message => !carried.has(message))
 
@@ -43,6 +55,34 @@ export function isGatewaySystemMarker(message: ChatMessage): boolean {
 
 export function isPromptMessage(message: ChatMessage): boolean {
   return message.role === 'user' && !isGatewaySystemMarker(message)
+}
+
+/** A prompt row that is not one of the gateway's `inflight`/`queued` projections. */
+export const isCommittedPrompt = (message: ChatMessage): boolean =>
+  isPromptMessage(message) && !message.id.startsWith('user-inflight-') && !message.id.startsWith('user-queued-')
+
+/** The live prompt's rows under `id`, without a system notice (a delivered result's prompt)
+ *  whose stored twin this turn already wrote: the prompt-run checks see user rows only. */
+export function unstoredLiveRows(messages: ChatMessage[], live: ChatMessage[], turnStartedAt: unknown, id: string) {
+  const { latestPromptIndex } = latestPromptRunOf(messages, turnStartedAt)
+
+  const stored = messages
+    .slice(latestPromptIndex + 1)
+    .filter(
+      message =>
+        message.role === 'system' &&
+        (typeof turnStartedAt !== 'number' || (message.timestamp ?? -Infinity) >= turnStartedAt)
+    )
+
+  return live
+    .filter(
+      row =>
+        row.role !== 'system' ||
+        !stored.some(
+          message => message.asyncResult === row.asyncResult && chatMessageText(message) === chatMessageText(row)
+        )
+    )
+    .map(row => ({ ...row, id }))
 }
 
 /** Collect the latest turn's contiguous prompt run, excluding `[System:`
@@ -200,13 +240,34 @@ export function optimisticUserMatchesCommitted(message: ChatMessage, candidate: 
 
   return (
     !conflictingTranscriptIdentity(message, candidate) &&
-    (textWithoutReferenceLines(chatMessageText(candidate)) === textWithoutReferenceLines(chatMessageText(message)) ||
+    (heldSubmissionIds(candidate).some(id => message.id === `user-${id}`) ||
+      textWithoutReferenceLines(chatMessageText(candidate)) === textWithoutReferenceLines(chatMessageText(message)) ||
       sameAttachmentTurn(candidate, message))
   )
 }
 
 function isOptimisticUserMessage(message: ChatMessage): boolean {
   return message.role === 'user' && message.id.startsWith('user-')
+}
+
+/**
+ * `messages` without the optimistic `user-<submissionId>` prompts whose stored row is also there.
+ * `prompt.submit` is acknowledged before that row exists, so until the turn's receipt binds a rowId only the
+ * submission id ties the two. It names one send: a repeat of the same text has its own id and stays.
+ */
+export function withoutStoredOptimisticPrompts(messages: ChatMessage[]): ChatMessage[] {
+  const stored = new Set(
+    messages.filter(isCommittedPrompt).flatMap(message =>
+      heldSubmissionIds(message)
+        .map(id => `user-${id}`)
+        .filter(id => id !== message.id)
+    )
+  )
+
+  const isTwin = (message: ChatMessage) =>
+    message.role === 'user' && message.rowId === undefined && stored.has(message.id)
+
+  return messages.some(isTwin) ? messages.filter(message => !isTwin(message)) : messages
 }
 
 function optimisticUserMatchedOnPage(
@@ -244,7 +305,9 @@ function optimisticUserCoveredByTruncatedPage(
     return false
   }
 
-  const committedAssistants = nextMessages.filter(candidate => candidate.role === 'assistant' && !isLiveTailRow(candidate))
+  const committedAssistants = nextMessages.filter(
+    candidate => candidate.role === 'assistant' && !isLiveTailRow(candidate)
+  )
 
   return withoutPageTruncatedCoveredPrefix(committedAssistants, turnAssistants) !== null
 }
@@ -327,9 +390,7 @@ export function isInflightUserAlreadyPersisted(params: {
   }
 
   if (latestUserIndex < 0) {
-    const lastCommittedAssistant = messages.findLast(
-      message => message.role === 'assistant' && !isLiveTailRow(message)
-    )
+    const lastCommittedAssistant = messages.findLast(message => message.role === 'assistant' && !isLiveTailRow(message))
 
     return typeof lastCommittedAssistant?.timestamp === 'number' && lastCommittedAssistant.timestamp >= turnStartedAt
   }
@@ -338,7 +399,6 @@ export function isInflightUserAlreadyPersisted(params: {
   // the active turn's original prompt predates it (whether aged off this page
   // or still visible earlier on the page); never append a duplicate inflight row.
   return latestUserRun.some(
-    message =>
-      !isLiveTailRow(message) && typeof message.timestamp === 'number' && message.timestamp >= turnStartedAt
+    message => !isLiveTailRow(message) && typeof message.timestamp === 'number' && message.timestamp >= turnStartedAt
   )
 }

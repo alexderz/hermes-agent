@@ -51,7 +51,7 @@ import { PrettyLink, LinkifiedText as SharedLinkifiedText, urlSlugTitleLabel } f
 import { AlertCircle, CheckCircle2 } from '@/lib/icons'
 import { hasToolCardClaim } from '@/lib/tool-card-renderers'
 import { effectiveToolCall } from '@/lib/tool-media-renderers'
-import { isVisibleWhenWorkFolded } from '@/lib/tool-render-class'
+import { keepsWhenWorkFolded } from '@/lib/tool-render-class'
 import { toolResultRecord } from '@/lib/tool-result-metadata'
 import { type EnterAnimationRef, useEnterAnimation } from '@/lib/use-enter-animation'
 import { cn } from '@/lib/utils'
@@ -233,7 +233,7 @@ export function technicalTrace(args: unknown, result: unknown, maxChars?: number
   return clampForDisplay(parts.join('\n\n'), maxChars)
 }
 
-function statusGlyph(status: ToolStatus, copy: ToolStatusCopy): ReactNode {
+function statusGlyph(status: ToolStatus, copy: ToolStatusCopy, label?: string): ReactNode {
   if (status === 'running') {
     return (
       <GlyphSpinner
@@ -245,11 +245,11 @@ function statusGlyph(status: ToolStatus, copy: ToolStatusCopy): ReactNode {
   }
 
   if (status === 'error') {
-    return <AlertCircle aria-label={copy.statusError} className="size-3.5 shrink-0 text-destructive" />
+    return <AlertCircle aria-label={label ?? copy.statusError} className="size-3.5 shrink-0 text-destructive" />
   }
 
   if (status === 'warning') {
-    return <AlertCircle aria-label={copy.statusRecovered} className="size-3.5 shrink-0 text-ds-warning" />
+    return <AlertCircle aria-label={label ?? copy.statusRecovered} className="size-3.5 shrink-0 text-ds-warning" />
   }
 
   return <CheckCircle2 aria-label={copy.statusDone} className="size-3.5 shrink-0 text-ds-success" />
@@ -262,18 +262,21 @@ function ToolGlyph({
   copy,
   filePath,
   icon,
+  label,
   legendary,
   status
 }: {
   copy: ToolStatusCopy
   filePath?: string
   icon?: string
+  /** Names the status for assistive tech when the row has a more exact word than the status's own. */
+  label?: string
   /** Landed memory write — keep the brain glyph, tint it gold→purple. */
   legendary?: boolean
   status?: ToolStatus
 }) {
   const node = status ? (
-    statusGlyph(status, copy)
+    statusGlyph(status, copy, label)
   ) : filePath ? (
     <FileTypeIcon className="text-(--ui-text-tertiary)" path={filePath} size="0.875rem" />
   ) : icon ? (
@@ -374,6 +377,19 @@ function ToolTitle({
           title
         )}
       </FadeText>
+    </span>
+  )
+}
+
+/** Where a failed app call stopped ("Not sent", "Outcome unknown"), beside the row's title once it settles. */
+function ToolOutcomeLabel({ isPending, label }: { isPending: boolean; label?: string }) {
+  if (isPending || !label) {
+    return null
+  }
+
+  return (
+    <span className={SCAFFOLD_META_CLASS} data-slot="tool-outcome">
+      {label}
     </span>
   )
 }
@@ -789,6 +805,7 @@ function ToolEntry({ part }: ToolEntryProps) {
               copy={copy}
               filePath={isFileEdit ? view.subtitle : undefined}
               icon={view.icon}
+              label={view.outcomeLabel}
               legendary={memoryLegendary}
               status={leadingStatus(isPending, view.status)}
             />
@@ -799,6 +816,7 @@ function ToolEntry({ part }: ToolEntryProps) {
               title={view.title}
               titleAction={view.titleAction}
             />
+            <ToolOutcomeLabel isPending={isPending} label={view.outcomeLabel} />
             {!isPending && view.countLabel && (
               <span className={cn(SCAFFOLD_META_CLASS, memoryMetaClass)} data-slot="tool-meta">
                 {view.countLabel}
@@ -1473,20 +1491,34 @@ function ToolRunFrame({
 }
 
 // The name the run splitter classifies a part by: connector and MCP calls are cards, and so is set_theme
-// reached through the tool_call bridge (a reloaded transcript). A tool a plugin claims for its own
-// card keeps its real name too, so the summary cannot fold the card away.
-function toolGroupKey(toolName: string, args: ToolCallMessagePartProps['args']): string {
-  if (connectorCalls(toolName, args).length || mcpTargets(toolName, args).length) {
-    return CONNECTION_CARD_KEY
-  }
+// reached through the tool_call bridge (a reloaded transcript). Keep only the visibility bit,
+// not the receipt text, in the selector key.
+const KEEP_KEY_SUFFIX = '\u0001keep'
 
-  if (setThemeCall(toolName, args)) {
-    return SET_THEME_TOOL
-  }
-
+function toolGroupKey(part: {
+  args: ToolCallMessagePartProps['args']
+  result?: ToolCallMessagePartProps['result']
+  toolName: string
+}): string {
+  const { args, result, toolName } = part
+  const connectorCard = Boolean(connectorCalls(toolName, args).length || mcpTargets(toolName, args).length)
+  // A tool a plugin claims for its own card keeps its real name too, so the summary cannot fold the card away.
   const resolved = toolName === 'tool_call' && args ? effectiveToolCall({ args, toolName }).toolName : toolName
+  const card = connectorCard
+    ? CONNECTION_CARD_KEY
+    : setThemeCall(toolName, args)
+      ? SET_THEME_TOOL
+      : resolved && hasToolCardClaim(resolved)
+        ? resolved
+        : toolName
 
-  return resolved && hasToolCardClaim(resolved) ? resolved : toolName
+  return keepsWhenWorkFolded({ result, toolName: card }) ? `${card}${KEEP_KEY_SUFFIX}` : card
+}
+
+function toolGroupPart(key: string): { keep: boolean; toolName: string } {
+  const keep = key.endsWith(KEEP_KEY_SUFFIX)
+
+  return { keep, toolName: keep ? key.slice(0, -KEEP_KEY_SUFFIX.length) : key }
 }
 
 /**
@@ -1517,16 +1549,17 @@ export const ToolGroupSlot: FC<PropsWithChildren<{ endIndex: number; startIndex:
   const toolNameKey = useAuiState(state =>
     state.message.parts
       .slice(Math.max(0, startIndex), endIndex + 1)
-      .map(part => (part.type === 'tool-call' ? toolGroupKey(part.toolName, part.args) : ''))
+      .map(part => (part.type === 'tool-call' ? toolGroupKey(part) : ''))
       .join('\u0000')
   )
+  const partKeys = useMemo(() => toolNameKey.split('\u0000').map(toolGroupPart), [toolNameKey])
 
   const items = useMemo(() => {
     void cardClaims
-    const names = toolNameKey.split('\u0000')
+    const names = partKeys.map(part => part.toolName)
 
     return recordView ? [{ end: names.length - 1, kind: 'run', start: 0 } as const] : splitRunItems(names)
-  }, [cardClaims, recordView, toolNameKey])
+  }, [cardClaims, recordView, partKeys])
   const rows = Children.toArray(children)
   const messageId = useAuiState(state => state.message.id)
   const folded = useWorkFolded(messageId, startIndex)
@@ -1534,9 +1567,7 @@ export const ToolGroupSlot: FC<PropsWithChildren<{ endIndex: number; startIndex:
   // A finished turn's work is one line above the answer; only what the user
   // asked for or decided on (an image, a consent card) stays out of it.
   if (folded) {
-    const names = toolNameKey.split('\u0000')
-
-    return rows.filter((_, index) => isVisibleWhenWorkFolded(names[index] ?? ''))
+    return rows.filter((_, index) => partKeys[index]?.keep)
   }
 
   // The run scaffold ("Explored N files") is part of the tool feed and follows

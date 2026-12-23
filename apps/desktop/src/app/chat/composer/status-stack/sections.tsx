@@ -40,7 +40,9 @@ export interface StatusStackChromeInputs {
 /** What the structured controls would draw, or undefined when they have
  *  nothing: an error, a goal, a loop, or a heartbeat. */
 export function drawableControl(entry: SessionControlEntry | undefined): SessionControlEntry | undefined {
-  return entry?.error || entry?.snapshot?.goal || entry?.snapshot?.loop || entry?.snapshot?.heartbeat ? entry : undefined
+  return entry?.error || entry?.snapshot?.goal || entry?.snapshot?.loop || entry?.snapshot?.heartbeat
+    ? entry
+    : undefined
 }
 
 /** Billing wall, then the offers, then the structured controls: a blocker
@@ -72,15 +74,21 @@ export function statusStackChromeSections({
   if (control && sessionId) {
     sections.push({
       key: 'session-control',
-      node: <SessionControlSections entry={control} onSubmit={onSubmit} sessionId={sessionId} />
+      node: (
+        <SessionControlSections
+          displaySessionId={sessionId}
+          entry={control}
+          onSubmit={onSubmit}
+          sessionId={sessionId}
+        />
+      )
     })
   }
 
   return sections
 }
 
-const rowData = (contribution: Contribution) =>
-  contribution.data as Partial<StatusStackRowContribution> | undefined
+const rowData = (contribution: Contribution) => contribution.data as Partial<StatusStackRowContribution> | undefined
 
 /** Whether a `statusStack.rows` contribution claims a row in `sessionId`
  *  right now. The contract needs both halves, and a throwing `present()`
@@ -194,10 +202,7 @@ export function useStatusRows(onChangeHint: () => void): void {
 
 /** The retained todo disclosure: a settled snapshot, reviewable but never
  *  re-entering the live progress feed. */
-export function retainedTodoSection(
-  todos: readonly TodoItem[],
-  s: Translations['statusStack']
-): StatusStackSection {
+export function retainedTodoSection(todos: readonly TodoItem[], s: Translations['statusStack']): StatusStackSection {
   const done = todos.filter(todo => todo.status === 'completed').length
 
   return {

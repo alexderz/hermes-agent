@@ -600,7 +600,7 @@ async def test_a_delivered_steer_notifies_capacity_and_a_revert_does_not(tmp_pat
     db, authority, persistence = _authority(tmp_path, monkeypatch)
     raw_holder(persistence)._execute_write(lambda conn: conn.execute(
         "UPDATE sessions SET source='gui' WHERE id=?", (SESSION,)))
-    monkeypatch.setattr(session_queued_controls, "_deliver", lambda *args, **kwargs: delivered)
+    monkeypatch.setattr(session_queued_controls, "_deliver", lambda *args, **kwargs: (delivered, delivered))
     monkeypatch.setattr(authority, "_schedule", lambda ref: None)
     seen = []
     registered = authority.register_capacity_notify(seen.append)

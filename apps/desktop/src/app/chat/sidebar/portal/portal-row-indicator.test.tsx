@@ -1,156 +1,101 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from '@testing-library/react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { act, render } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { useTitleRevealMask } from './portal-row-indicator'
+import { type TitleRevealMaskState, useTitleRevealMask } from './portal-row-indicator'
+
+class TestResizeObserver {
+  static all: TestResizeObserver[] = []
+
+  readonly targets = new Set<Element>()
+
+  constructor(private readonly callback: ResizeObserverCallback) {
+    TestResizeObserver.all.push(this)
+  }
+
+  observe(target: Element) {
+    this.targets.add(target)
+  }
+
+  unobserve(target: Element) {
+    this.targets.delete(target)
+  }
+
+  disconnect() {
+    this.targets.clear()
+  }
+
+  fire(target: Element, width: number) {
+    this.callback(
+      [{ contentRect: { width } as DOMRect, target } as ResizeObserverEntry],
+      this as unknown as ResizeObserver
+    )
+  }
+}
+
+let api: TitleRevealMaskState
+
+function Row({ tick }: { tick: number }) {
+  api = useTitleRevealMask()
+
+  return (
+    <span data-testid="title" data-tick={tick} ref={api.titleRef}>
+      A title the status label can cover
+    </span>
+  )
+}
+
+function mountRow() {
+  vi.stubGlobal('ResizeObserver', TestResizeObserver)
+
+  const view = render(<Row tick={0} />)
+  const title = view.getByTestId('title')
+
+  return { ...view, title }
+}
 
 afterEach(() => {
-  cleanup()
-  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
-let latest: ReturnType<typeof useTitleRevealMask> | null = null
+describe('useTitleRevealMask width tracking', () => {
+  it('never reads clientWidth from a render, only from the shared resize observer', () => {
+    const { rerender, title } = mountRow()
+    let reads = 0
 
-function TitleRow({ label }: { label: string }) {
-  const mask = useTitleRevealMask()
-  latest = mask
+    Object.defineProperty(title, 'clientWidth', {
+      configurable: true,
+      get: () => {
+        reads += 1
 
-  return (
-    <span data-slot="session-title" data-testid="title" ref={mask.titleRef}>
-      {label}
-    </span>
-  )
-}
+        return 260
+      }
+    })
 
-function SwappingTitleRow({ label, swapped }: { label: string; swapped: boolean }) {
-  const mask = useTitleRevealMask()
-  latest = mask
-
-  return (
-    <span data-slot="session-title" data-testid="title" key={swapped ? 'second' : 'first'} ref={mask.titleRef}>
-      {label}
-    </span>
-  )
-}
-
-it('does not read clientWidth again on re-renders whose width did not change', () => {
-  const reads: Element[] = []
-  vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function (this: Element) {
-    reads.push(this)
-
-    return 120
-  })
-  const view = render(<TitleRow label="A chat title" />)
-  const title = view.getByTestId('title')
-  expect(reads.filter(element => element === title)).toHaveLength(1)
-
-  reads.length = 0
-  view.rerender(<TitleRow label="A renamed chat title" />)
-  view.rerender(<TitleRow label="A renamed chat title" />)
-
-  expect(reads.filter(element => element === title)).toHaveLength(0)
-})
-
-it('moves the width observer to a replacement title element', () => {
-  type MockObserver = { observed: Set<Element>; trigger(): void }
-  const observers: MockObserver[] = []
-
-  class MockResizeObserver {
-    readonly observed = new Set<Element>()
-    private readonly callback: ResizeObserverCallback
-
-    constructor(callback: ResizeObserverCallback) {
-      this.callback = callback
-      observers.push(this)
+    for (let tick = 1; tick <= 10; tick += 1) {
+      rerender(<Row tick={tick} />)
     }
 
-    disconnect() {
-      this.observed.clear()
-    }
-
-    observe(target: Element) {
-      this.observed.add(target)
-    }
-
-    trigger() {
-      this.callback([], this as unknown as ResizeObserver)
-    }
-
-    unobserve(target: Element) {
-      this.observed.delete(target)
-    }
-  }
-
-  vi.stubGlobal('ResizeObserver', MockResizeObserver)
-  const widths = new Map<Element, number>()
-  const reads: Element[] = []
-  vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function (this: Element) {
-    reads.push(this)
-
-    return widths.get(this) ?? 120
+    expect(reads).toBe(0)
   })
 
-  const view = render(<SwappingTitleRow label="A chat title" swapped={false} />)
-  const first = view.getByTestId('title')
-  expect(observers).toHaveLength(1)
-  expect(observers[0]!.observed).toEqual(new Set([first]))
+  it('reveals from the width the observer reported before the label shrank', () => {
+    const { title } = mountRow()
 
-  reads.length = 0
-  view.rerender(<SwappingTitleRow label="A chat title" swapped />)
-  const replacement = view.getByTestId('title')
-  // React attaches a fresh element; the ref callback must seed its width and observe it.
-  expect(replacement).not.toBe(first)
-  expect(observers).toHaveLength(2)
-  expect(observers[0]!.observed.size).toBe(0)
-  expect(observers[1]!.observed).toEqual(new Set([replacement]))
-  expect(reads.filter(element => element === replacement)).toHaveLength(1)
+    Object.defineProperty(title, 'clientWidth', { configurable: true, get: () => 300 })
+    Object.defineProperty(title, 'scrollWidth', { configurable: true, get: () => 1000 })
 
-  reads.length = 0
-  view.rerender(<SwappingTitleRow label="A renamed chat title" swapped />)
-  expect(reads.filter(element => element === replacement)).toHaveLength(0)
+    const observer = TestResizeObserver.all.find(entry => entry.targets.has(title))
+    expect(observer).toBeTruthy()
 
-  widths.set(replacement, 160)
-  observers[1]!.trigger()
-  expect(reads.filter(element => element === replacement)).toHaveLength(1)
-})
+    // The label still covers 40px of the title; this is the frame before it shrinks.
+    act(() => observer!.fire(title, 260))
 
-it('still reveals the widened title from its previous width', () => {
-  let width = 100
-  const isTitle = function (this: Element) {
-    return this.getAttribute('data-testid') === 'title'
-  }
+    act(() => api.onTransitionStart(0))
 
-  vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function (this: Element) {
-    return isTitle.call(this) ? width : 0
+    const style = api.titleStyle as Record<string, string> | undefined
+    expect(api.revealing).toBe(true)
+    expect(style?.['--rv-from']).toBe(`${260 + 32}px`)
+    expect(style?.['--rv-to']).toBe('300px')
   })
-  vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockImplementation(function (this: Element) {
-    return isTitle.call(this) ? 1000 : 0
-  })
-  window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-    matches: false,
-    media: query,
-    addEventListener() {},
-    removeEventListener() {},
-    addListener() {},
-    removeListener() {},
-    dispatchEvent() {
-      return false
-    },
-    onchange: null
-  })) as unknown as typeof window.matchMedia
-
-  render(<TitleRow label="A long chat title the status label used to cover" />)
-  expect(latest?.revealing).toBe(false)
-
-  act(() => {
-    width = 160
-    latest?.onTransitionStart(50)
-  })
-
-  expect(latest?.revealing).toBe(true)
-  const style = latest?.titleStyle as Record<string, string> | undefined
-  expect(style?.['--rv-from']).toBe('132px')
-  expect(style?.['--rv-to']).toBe('160px')
-  expect(style?.animationDelay).toBe('50ms')
 })

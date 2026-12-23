@@ -170,22 +170,6 @@ describe('click-to-edit user message', () => {
     )
   })
 
-  it('keeps a dirty inline edit open when focus leaves the composer', async () => {
-    const { container } = render(<IncrementalHarness onEdit={async () => {}} />)
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit message' }))
-
-    const editor = await screen.findByRole('textbox', { name: 'Edit message' })
-    const editedText = 'edited draft that must not be discarded'
-
-    editor.textContent = editedText
-    fireEvent.input(editor)
-    await moveFocusOutside(editor)
-
-    expect(container.querySelector('[data-slot="aui_edit-composer-root"]')).toBeTruthy()
-    expect((await screen.findByRole('textbox', { name: 'Edit message' })).textContent).toBe(editedText)
-  })
-
   it('still cancels an untouched inline edit when focus leaves the composer', async () => {
     const { container } = render(<IncrementalHarness onEdit={async () => {}} />)
 

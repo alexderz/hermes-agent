@@ -16,13 +16,20 @@ if _PLUGIN_DIR not in sys.path:
 
 from project_sync import (
     MAX_TRACKED_FOLDERS,
+    find_hermes_project,
     is_local_t3_target,
+    list_hermes_projects,
     resolve_hermes_project_context,
 )
 import project_sync
 
 
-def _write_db(home: Path, projects: list[dict]) -> Path:
+def _write_db(
+    home: Path,
+    projects: list[dict],
+    *,
+    profiles_by_project: dict[str, list[str]] | None = None,
+) -> Path:
     home.mkdir(parents=True, exist_ok=True)
     db_path = home / "projects.db"
     conn = sqlite3.connect(db_path)
@@ -43,6 +50,17 @@ def _write_db(home: Path, projects: list[dict]) -> Path:
         );
         """
     )
+    if profiles_by_project is not None:
+        conn.execute(
+            """
+            CREATE TABLE project_agents (
+                project_id TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                added_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (project_id, profile)
+            )
+            """
+        )
     for project in projects:
         conn.execute(
             "INSERT INTO projects (id, slug, name, primary_path, archived) VALUES (?, ?, ?, ?, ?)",
@@ -63,6 +81,11 @@ def _write_db(home: Path, projects: list[dict]) -> Path:
                     folder.get("label"),
                     1 if folder.get("is_primary") else 0,
                 ),
+            )
+        for profile in (profiles_by_project or {}).get(project["id"], []):
+            conn.execute(
+                "INSERT INTO project_agents (project_id, profile) VALUES (?, ?)",
+                (project["id"], profile),
             )
     conn.commit()
     conn.close()
@@ -770,3 +793,185 @@ def test_concurrent_writer_during_snapshot_retries_or_fails_closed(
         assert resolve_hermes_project_context(str(alpha), hermes_home=home) is None
     finally:
         writer.close()
+
+
+def test_shared_db_default_profile_sees_default_and_legacy_only(tmp_path: Path) -> None:
+    root = tmp_path / "hermes"
+    default_dir = tmp_path / "default-proj"
+    legacy_dir = tmp_path / "legacy-proj"
+    other_dir = tmp_path / "other-proj"
+    for path in (default_dir, legacy_dir, other_dir):
+        path.mkdir()
+
+    _write_db(
+        root,
+        [
+            _project(
+                "p-default",
+                "default-proj",
+                "Default Project",
+                [{"path": str(default_dir), "is_primary": 1}],
+                primary_path=str(default_dir),
+            ),
+            _project(
+                "p-legacy",
+                "legacy-proj",
+                "Legacy Project",
+                [{"path": str(legacy_dir), "is_primary": 1}],
+                primary_path=str(legacy_dir),
+            ),
+            _project(
+                "p-other",
+                "other-proj",
+                "Other Project",
+                [{"path": str(other_dir), "is_primary": 1}],
+                primary_path=str(other_dir),
+            ),
+        ],
+        profiles_by_project={"p-default": ["default"], "p-other": ["other"]},
+    )
+
+    listed_ids = {project["id"] for project in list_hermes_projects(root)}
+    assert listed_ids == {"p-default", "p-legacy"}
+    assert find_hermes_project("p-default", root) is not None
+    assert find_hermes_project("p-legacy", root) is not None
+    assert find_hermes_project("p-other", root) is None
+
+    assert resolve_hermes_project_context(str(default_dir), hermes_home=root).slug == "default-proj"  # type: ignore[union-attr]
+    assert resolve_hermes_project_context(str(legacy_dir), hermes_home=root).slug == "legacy-proj"  # type: ignore[union-attr]
+    assert resolve_hermes_project_context(str(other_dir), hermes_home=root) is None
+
+
+def test_named_profile_reads_shared_db_and_sees_only_its_projects(tmp_path: Path) -> None:
+    root = tmp_path / "hermes"
+    profile_home = root / "profiles" / "other"
+    profile_home.mkdir(parents=True)
+    default_dir = tmp_path / "default-proj"
+    legacy_dir = tmp_path / "legacy-proj"
+    other_dir = tmp_path / "other-proj"
+    for path in (default_dir, legacy_dir, other_dir):
+        path.mkdir()
+
+    _write_db(
+        root,
+        [
+            _project(
+                "p-default",
+                "default-proj",
+                "Default Project",
+                [{"path": str(default_dir), "is_primary": 1}],
+                primary_path=str(default_dir),
+            ),
+            _project(
+                "p-legacy",
+                "legacy-proj",
+                "Legacy Project",
+                [{"path": str(legacy_dir), "is_primary": 1}],
+                primary_path=str(legacy_dir),
+            ),
+            _project(
+                "p-other",
+                "other-proj",
+                "Other Project",
+                [{"path": str(other_dir), "is_primary": 1}],
+                primary_path=str(other_dir),
+            ),
+        ],
+        profiles_by_project={"p-default": ["default"], "p-other": ["other"]},
+    )
+    assert not (profile_home / "projects.db").exists()
+
+    listed = list_hermes_projects(profile_home)
+    assert [project["id"] for project in listed] == ["p-other"]
+    assert find_hermes_project("p-other", profile_home)["slug"] == "other-proj"  # type: ignore[index]
+    assert find_hermes_project("p-default", profile_home) is None
+    assert find_hermes_project("p-legacy", profile_home) is None
+
+    ctx = resolve_hermes_project_context(str(other_dir), hermes_home=profile_home)
+    assert ctx is not None and ctx.project_id == "p-other"
+    assert resolve_hermes_project_context(str(default_dir), hermes_home=profile_home) is None
+    assert resolve_hermes_project_context(str(legacy_dir), hermes_home=profile_home) is None
+
+
+def test_project_attached_to_both_profiles_is_visible_to_both(tmp_path: Path) -> None:
+    root = tmp_path / "hermes"
+    profile_home = root / "profiles" / "other"
+    profile_home.mkdir(parents=True)
+    shared_dir = tmp_path / "shared-proj"
+    shared_dir.mkdir()
+
+    _write_db(
+        root,
+        [
+            _project(
+                "p-shared",
+                "shared-proj",
+                "Shared Project",
+                [{"path": str(shared_dir), "is_primary": 1}],
+                primary_path=str(shared_dir),
+            )
+        ],
+        profiles_by_project={"p-shared": ["default", "other"]},
+    )
+
+    for home in (root, profile_home):
+        assert [project["id"] for project in list_hermes_projects(home)] == ["p-shared"]
+        assert find_hermes_project("p-shared", home) is not None
+        ctx = resolve_hermes_project_context(str(shared_dir), hermes_home=home)
+        assert ctx is not None and ctx.project_id == "p-shared"
+
+
+def test_legacy_projects_db_without_project_agents_is_unchanged(tmp_path: Path) -> None:
+    root = tmp_path / "legacy-home"
+    alpha_dir = tmp_path / "alpha"
+    beta_dir = tmp_path / "beta"
+    alpha_dir.mkdir()
+    beta_dir.mkdir()
+
+    _write_db(
+        root,
+        [
+            _project(
+                "p-alpha",
+                "alpha",
+                "Alpha",
+                [{"path": str(alpha_dir), "is_primary": 1}],
+                primary_path=str(alpha_dir),
+            ),
+            _project(
+                "p-beta",
+                "beta",
+                "Beta",
+                [{"path": str(beta_dir), "is_primary": 1}],
+                primary_path=str(beta_dir),
+            ),
+        ],
+    )
+
+    assert {project["id"] for project in list_hermes_projects(root)} == {"p-alpha", "p-beta"}
+    assert find_hermes_project("beta", root)["id"] == "p-beta"  # type: ignore[index]
+    assert resolve_hermes_project_context(str(alpha_dir), hermes_home=root).slug == "alpha"  # type: ignore[union-attr]
+
+
+def test_named_profile_falls_back_to_local_db_when_shared_missing(tmp_path: Path) -> None:
+    root = tmp_path / "hermes"
+    profile_home = root / "profiles" / "other"
+    local_dir = tmp_path / "local-proj"
+    local_dir.mkdir()
+    _write_db(
+        profile_home,
+        [
+            _project(
+                "p-local",
+                "local-proj",
+                "Local Project",
+                [{"path": str(local_dir), "is_primary": 1}],
+                primary_path=str(local_dir),
+            )
+        ],
+    )
+    assert not (root / "projects.db").exists()
+
+    assert [project["id"] for project in list_hermes_projects(profile_home)] == ["p-local"]
+    ctx = resolve_hermes_project_context(str(local_dir), hermes_home=profile_home)
+    assert ctx is not None and ctx.project_id == "p-local"

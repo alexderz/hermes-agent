@@ -72,9 +72,10 @@ def _pin_matched_entries(store: MemoryStore, payload: dict[str, Any]) -> Optiona
         if result.get("success"):
             payload["operations"] = [op if entry is None else {**op, "matched_entry": entry}
                                      for op, entry in zip(payload["operations"], result["matched_entries"])]
-    elif payload.get("action") in _PIN_ACTIONS:
-        result = store.resolve_entry(target, payload.get("old_text") or "", payload["action"])
-        if result.get("success"):
+    elif payload.get("action") in (*_PIN_ACTIONS, "add"):
+        result = store.resolve_entry(target, payload.get("old_text") or "", payload["action"],
+                                     content=payload.get("content"))
+        if result.get("success") and payload["action"] != "add":
             payload["matched_entry"] = result["matched_entry"]
     else:
         return None
@@ -229,7 +230,9 @@ def is_memory_pending_stale(payload: dict[str, Any], store: Optional[MemoryStore
         return False
     if _is_batch_payload(payload):
         working = list(entries)
-        for op in payload.get("operations") or []:
+        raw_ops = payload.get("operations") or []
+        singleton = len(raw_ops) == 1
+        for op in raw_ops:
             if not isinstance(op, dict):
                 continue
             act = str(op.get("action") or "")
@@ -251,7 +254,7 @@ def is_memory_pending_stale(payload: dict[str, Any], store: Optional[MemoryStore
             if matched_entry not in working:
                 return True
             err, _prev, _fc, _after = MemoryStore._apply_batch_op(
-                working, act, content, old_text, "op", matched_entry)
+                working, act, content, old_text, "op", matched_entry, singleton=singleton)
             if err is not None:
                 return False
         return False

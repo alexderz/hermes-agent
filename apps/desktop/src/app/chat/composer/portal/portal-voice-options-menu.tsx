@@ -21,10 +21,11 @@ import { engineShortName } from '@/lib/voice-live-copy'
 import { $activeConnectionId } from '@/store/connections'
 import { DESKTOP_BUTTON_ACTIONS, recordAction, recordFeatureToggle, recordFeatureUse } from '@/store/desktop-metrics'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $voiceLiveStatus } from '@/store/voice-live'
 import { $wakeWord, toggleWakeWord, wakeWordProblem } from '@/store/wake-word'
 
 import { GHOST_ICON_BTN } from '../control-classes'
+import { useVoiceLiveStatus } from '../hooks/use-voice-live-status'
+import { usePaneGatedMenu } from '../use-pane-gated-menu'
 import { titleCasePhrase, useWakeUnheardNotice } from '../wake-unheard'
 
 import { PORTAL_TIP_DELAY } from './tip'
@@ -52,6 +53,7 @@ export function PortalVoiceOptionsMenu({
   const { t } = useI18n()
   const c = t.composer
   const navigate = useNavigate()
+  const menu = usePaneGatedMenu()
   const wake = useStore($wakeWord)
   const activeProfile = useStore($activeGatewayProfile)
   const connectionId = useStore($activeConnectionId)
@@ -69,11 +71,13 @@ export function PortalVoiceOptionsMenu({
     <DropdownMenu
       onOpenChange={open => {
         onOpenChange?.(open)
+        menu.setOpen(open)
 
-        if (open) {
+        if (open && menu.paneVisible) {
           recordAction(DESKTOP_BUTTON_ACTIONS.composerVoiceOptions, 'click')
         }
       }}
+      open={menu.open}
     >
       <Tip delayDuration={PORTAL_TIP_DELAY} hoverable label={c.voiceOptions} placement="control">
         <DropdownMenuTrigger asChild>
@@ -89,7 +93,15 @@ export function PortalVoiceOptionsMenu({
           </Button>
         </DropdownMenuTrigger>
       </Tip>
-      <DropdownMenuContent align="end" className="min-w-56">
+      <DropdownMenuContent
+        align="end"
+        className="min-w-56"
+        onCloseAutoFocus={event => {
+          if (!menu.paneVisible) {
+            event.preventDefault()
+          }
+        }}
+      >
         <DropdownMenuItem
           aria-checked={wakeShownOn}
           className={cn(dropdownMenuRow, 'portal-composer-voice-row')}
@@ -181,7 +193,7 @@ export function PortalVoiceOptionsMenu({
 export function CallKindStatus() {
   const { t } = useI18n()
   const kinds = useVoiceKindsCopy()
-  const status = useStore($voiceLiveStatus)
+  const status = useVoiceLiveStatus()
 
   if (status === null) {
     return null
