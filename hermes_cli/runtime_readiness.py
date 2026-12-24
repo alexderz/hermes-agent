@@ -46,11 +46,14 @@ def readiness_failure(exc) -> dict:
 
 def runtime_has_credentials(runtime) -> bool:
     """Whether a resolved runtime carries a credential a request can use: a usable secret, a key
-    callable, an SDK/keyless placeholder (``aws-sdk``, ``no-key-required``) or an external-process
-    ``command``. The one predicate session readiness and ``hermes fallback check`` share."""
+    callable, an SDK/keyless placeholder (``aws-sdk``, ``no-key-required``), an external-process
+    ``command``, or a delegated runtime loop (its plugin authenticates with its own backend store
+    and intentionally carries an empty ``api_key``). The one predicate session readiness and
+    ``hermes fallback check`` share."""
+    from agent.delegated_runtime import is_delegated_runtime
     from hermes_cli.auth import has_usable_secret
     api_key = runtime.get('api_key')
-    if callable(api_key) or runtime.get('command'):
+    if callable(api_key) or runtime.get('command') or is_delegated_runtime(runtime.get('api_mode')):
         return True
     text = str(api_key or '').strip()
     return text in {'aws-sdk', 'no-key-required'} or has_usable_secret(text)
