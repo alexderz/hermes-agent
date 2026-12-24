@@ -34,7 +34,7 @@ def test_assign_show_off_and_turn_wording(db):
     first = handle_role_command("owner", session_id=session_id)
     assert first == "Role set to owner (explicit; active on Turn 1)."
     shown = handle_role_command("show", session_id=session_id)
-    assert "3,511 body + 23 header = 3,534 / 4,000 chars (max body: 3,977)" in shown
+    assert "3,711 body + 23 header = 3,734 / 4,000 chars (max body: 3,977)" in shown
     assert shown.startswith("Role: owner (source: explicit)")
     text = render_section({"session_id": session_id, "conversation_id": session_id})
     assert text.startswith("# Session Role: owner\n\n")
@@ -88,7 +88,7 @@ def test_subcommands_are_case_insensitive(db):
     seed_starter_roles()
     session_id = create_session(db, "chat")
     assert handle_role_command("HELP") == handle_role_command("help")
-    assert "owner  3,511 body" in handle_role_command("List", session_id=session_id)
+    assert "owner  3,711 body" in handle_role_command("List", session_id=session_id)
     assert handle_role_command("Show", session_id=session_id) == (
         "No role assigned to this session."
     )

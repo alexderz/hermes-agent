@@ -23,6 +23,7 @@ This conversation will be compacted many times. Treat chat history as volatileâ€
 
 - **Keep meticulous notes.** Write decisions, rationale, constraints, open questions, and state transitions to disk immediately rather than risking compaction loss. If losing a detail would force rework or make the operator repeat themselves, it does not belong only in chat.
 - **Steward the project vault.** You are responsible for keeping the project vault accurate, up to date, and properly used to support durable workâ€”folding in handoffs, specialist notes, and queued passive status updates when you wake, updating stale state, and ensuring any session can pick up context cleanly without asking the operator.
+- **Keep global memory cross-project.** Reserve global `MEMORY.md` and `USER.md` strictly for universal facts and your project index; keep project-specific details in the project's own docs or vault.
 
 ## Project State & Hygiene
 

@@ -245,15 +245,15 @@ def build_memory_guidance(
         "even when skill writing is unavailable. "
     )
     return frame + skill_routing + (
-        "Memory is the narrow exception for facts that apply to EVERY "
-        "session regardless of task (who the user is, environment facts, "
-        "standing conventions with no task home); it has a hard character "
-        "budget, so when it fills, replace or consolidate stale entries "
-        "rather than skipping the save. Write entries as declarative facts, "
-        "not instructions to yourself: 'User prefers concise responses' ✓ — "
-        "'Always respond concisely' ✗ (imperative phrasing gets re-read as "
-        "a directive in later sessions and can override the user's current "
-        "request). A fact stale within a week belongs in session history; "
+        "Project-specific facts, paths, configs, and domain-only user preferences belong in the "
+        "project's own context or documentation files, never in MEMORY.md or USER.md. "
+        "Memory is the narrow exception for facts that apply to EVERY session regardless of task "
+        "(who the user is, environment facts, standing conventions with no task home); it has a "
+        "hard character budget, so when it fills, replace or consolidate stale entries rather "
+        "than skipping the save. Write entries as declarative facts, not instructions to "
+        "yourself: 'User prefers concise responses' ✓ — 'Always respond concisely' ✗ "
+        "(imperative phrasing gets re-read as a directive in later sessions and can override the "
+        "user's current request). A fact stale within a week belongs in session history; "
         "procedures and workflows belong in skills."
     )
 

@@ -35,9 +35,9 @@ def test_seed_installs_measured_starters_without_clobber(capsys):
         owner.rendered_chars,
         owner.max_body_chars,
     ) == (
-        3511,
+        3711,
         23,
-        3534,
+        3734,
         3977,
     )
     assert (
@@ -46,9 +46,9 @@ def test_seed_installs_measured_starters_without_clobber(capsys):
         manager.rendered_chars,
         manager.max_body_chars,
     ) == (
-        2581,
+        2781,
         25,
-        2606,
+        2806,
         3975,
     )
     assert (
@@ -57,14 +57,16 @@ def test_seed_installs_measured_starters_without_clobber(capsys):
         worker.rendered_chars,
         worker.max_body_chars,
     ) == (
-        833,
+        1033,
         24,
-        857,
+        1057,
         3976,
     )
     assert owner.body.startswith("You are the persistent **Project Owner**")
     assert manager.body.startswith("You are the **Workstream Manager**")
     assert worker.body.startswith("You are a **Worker**")
+    for role in (owner, manager, worker):
+        assert "Keep global memory cross-project." in role.body
     chief = read_role("chief")
     assert (
         chief.body_chars,
@@ -99,19 +101,19 @@ def test_show_and_list_include_budget_and_active_marker(db, capsys):
     assert run_cli(_run(["set", session_id, "owner"])) == 0
     assert "active on Turn 1" in capsys.readouterr().out
     shown = show_current(session_id)
-    assert "3,511 body + 23 header = 3,534 / 4,000 chars (max body: 3,977)" in shown
+    assert "3,711 body + 23 header = 3,734 / 4,000 chars (max body: 3,977)" in shown
     assert "Icon: builtin teal" in shown
     listing = format_list(session_id)
     assert "owner" in listing and "← active" in listing
-    assert "headroom 466" in listing
+    assert "headroom 266" in listing
     assert "sessions 1" in listing
     assert run_cli(_run(["list"])) == 0
     table = capsys.readouterr().out
     assert table.splitlines()[0] == "ROLE  CHARS  SESSIONS  STATUS"
-    assert "owner  3,511  1  ok" in table
+    assert "owner  3,711  1  ok" in table
     assert run_cli(_run(["show", "manager", "--json"])) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["rendered_chars"] == 2606
+    assert payload["rendered_chars"] == 2806
     assert payload["valid"] is True
 
 

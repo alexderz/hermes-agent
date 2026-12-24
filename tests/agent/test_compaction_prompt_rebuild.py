@@ -283,6 +283,37 @@ class TestWorkspaceSnapshotPinnedAcrossCompaction(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_symlinked_session_cwd_replays_the_persisted_snapshot(self):
+        import tempfile, shutil
+        from pathlib import Path
+        from agent.system_prompt import build_system_prompt, invalidate_system_prompt
+
+        tmp = Path(tempfile.mkdtemp(prefix="test-pinned-symlink-"))
+        try:
+            repo = _init_repo(tmp / "real_repo", "init commit")
+            link = tmp / "link_repo"
+            link.symlink_to(repo, target_is_directory=True)
+            env = f"Host: x\nUser home directory: /h\nCurrent working directory: {link}"
+            agent = self._pin_agent(session_cwd=str(link))
+            with patch("agent.prompt_builder.load_soul_md", return_value=""), \
+                 patch("agent.prompt_builder.build_environment_hints", return_value=env):
+                stored = build_system_prompt(agent)
+                self.assertIn("Status: clean", stored)
+                (repo / "untracked.txt").write_text("wip\n")
+                invalidate_system_prompt(agent)
+                self.assertEqual(build_system_prompt(agent), stored)
+
+            # A fresh agent resuming from the persisted prompt with the symlinked session cwd
+            # must adopt the pinned snapshot instead of re-probing the dirty worktree.
+            db = SimpleNamespace(get_session=lambda sid: {"system_prompt": stored})
+            resumed = self._pin_agent(
+                _cached_system_prompt=None, _session_db=db, session_cwd=str(link))
+            with patch("agent.prompt_builder.load_soul_md", return_value=""), \
+                 patch("agent.prompt_builder.build_environment_hints", return_value=env):
+                self.assertEqual(build_system_prompt(resumed), stored)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_persisted_prompt_without_a_snapshot_does_not_pin_an_empty_one(self):
         """A session row built where no workspace block was emitted (a messaging surface) and
         resumed in the same repo must capture a real snapshot, not pin "no workspace" for good."""

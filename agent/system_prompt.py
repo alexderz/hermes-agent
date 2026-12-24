@@ -121,10 +121,27 @@ def _plugin_session_source(agent: Any) -> str:
         return ""
 
 
+def agent_context_cwd(agent: Any) -> Path | None:
+    """Project-context discovery root for *agent*: an explicit session workspace takes
+    precedence over the runtime-scoped cwd (``_SESSION_CWD`` / ``TERMINAL_CWD``), e.g. a routed
+    review fork inheriting its parent's workspace. A launch-artifact session cwd is ignored so
+    desktop defaults keep the profile's TERMINAL_CWD. The path stays unresolved, matching
+    ``runtime_cwd._existing_dir``."""
+    launch_artifact = getattr(agent, "_context_cwd_is_launch_artifact", False)
+    session_cwd = getattr(agent, "session_cwd", None)
+    if not launch_artifact and isinstance(session_cwd, str) and session_cwd.strip():
+        p = Path(session_cwd.strip()).expanduser()
+        try:
+            return p if p.is_dir() else None
+        except OSError:
+            return None
+    return resolve_context_cwd(include_session_override=not launch_artifact)
+
+
 def _plugin_session_info(agent: Any) -> dict[str, Any]:
     """Return immutable-at-render-time metadata exposed to prompt sections."""
     try:
-        cwd = str(resolve_context_cwd() or "")
+        cwd = str(agent_context_cwd(agent) or "")
     except Exception:
         cwd = ""
     info: dict[str, Any] = {
@@ -414,7 +431,7 @@ def _skills_prompt(agent: Any) -> str:
     avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
     try:
         from agent.coding_context import coding_compact_skill_categories
-        _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
+        _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=agent_context_cwd(agent))
     except Exception:
         _compact_cats = frozenset()
     return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
@@ -744,12 +761,12 @@ def _alibaba_identity_part(agent: Any) -> list[str]:
     ]
 
 
-def _workspace_pin_key() -> str:
+def _workspace_pin_key(cwd: Path | None = None) -> str:
     """The directory the workspace probe inspects, which is also the prompt's ``Current working
     directory``: a build with no cwd bound (launch dir) and a later one binding that same dir
     (TUI ``/compress``) are one workspace, not two."""
     try:
-        return str(resolve_context_cwd() or resolve_agent_cwd())
+        return str(cwd or resolve_agent_cwd())
     except OSError:  # deleted cwd
         return ""
 
@@ -829,8 +846,8 @@ def _coding_parts(agent: Any) -> tuple[list[str], list[str], list[str]]:
         from agent.coding_context import coding_system_prompt_parts
         if not agent.valid_tool_names:
             return [], [], []
-        cwd = resolve_context_cwd()
-        cwd_key = _workspace_pin_key()
+        cwd = agent_context_cwd(agent)
+        cwd_key = _workspace_pin_key(cwd)
         if getattr(agent, "_frozen_workspace_snapshot", None) is None:
             _seed_workspace_pin(agent, cwd_key)
         pinned = getattr(agent, "_frozen_workspace_snapshot", None)
@@ -874,8 +891,7 @@ def _context_files_part(agent: Any, ctx_len: Optional[int], soul_loaded: bool) -
     can reject Hermes's bundled AGENTS.md."""
     if agent.skip_context_files:
         return []
-    launch_artifact = getattr(agent, "_context_cwd_is_launch_artifact", False)
-    cwd = resolve_context_cwd(include_session_override=not launch_artifact)
+    cwd = agent_context_cwd(agent)
     return [_pb.build_context_files_prompt(
         cwd=cwd, skip_soul=soul_loaded, context_length=ctx_len,
         allow_install_tree_fallback=agent.platform in ("cli", "tui"), home_override=_agent_home(agent))]

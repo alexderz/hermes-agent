@@ -213,6 +213,58 @@ class TestContextFileCwd:
 
         assert "chosen workspace instructions" in context
 
+    def test_agent_session_cwd_loads_project_context(self, monkeypatch, tmp_path):
+        launch = tmp_path / "launch"
+        workspace = tmp_path / "workspace"
+        launch.mkdir()
+        workspace.mkdir()
+        monkeypatch.chdir(launch)
+        monkeypatch.setenv("TERMINAL_CWD", str(launch))
+        (launch / "AGENTS.md").write_text("launch instructions")
+        (workspace / "AGENTS.md").write_text("session workspace instructions")
+
+        agent = _make_agent(platform="desktop", session_cwd=str(workspace))
+        with (
+            patch("agent.prompt_builder.load_soul_md", return_value=""),
+            patch("agent.prompt_builder.build_environment_hints", return_value=""),
+        ):
+            context = build_system_prompt_parts(agent)["context"]
+
+        assert "session workspace instructions" in context
+        assert "launch instructions" not in context
+
+    def test_agent_session_cwd_symlink_is_not_resolved(self, tmp_path):
+        from agent.system_prompt import agent_context_cwd
+
+        real = tmp_path / "real"
+        real.mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(real, target_is_directory=True)
+
+        agent = _make_agent(platform="desktop", session_cwd=str(link))
+        assert agent_context_cwd(agent) == link
+
+    def test_launch_artifact_session_cwd_does_not_override_terminal_cwd(self, monkeypatch, tmp_path):
+        launch = tmp_path / "launch"
+        workspace = tmp_path / "workspace"
+        launch.mkdir()
+        workspace.mkdir()
+        monkeypatch.chdir(launch)
+        monkeypatch.setenv("TERMINAL_CWD", str(workspace))
+        (launch / "AGENTS.md").write_text("launch artifact instructions")
+        (workspace / "AGENTS.md").write_text("profile workspace instructions")
+
+        agent = _make_agent(
+            platform="desktop", session_cwd=str(launch), _context_cwd_is_launch_artifact=True)
+        with (
+            patch("agent.prompt_builder.load_soul_md", return_value=""),
+            patch("agent.prompt_builder.build_environment_hints", return_value=""),
+        ):
+            context = build_system_prompt_parts(agent)["context"]
+
+        assert "profile workspace instructions" in context
+        assert "launch artifact instructions" not in context
+
 
 def _stable_prompt(agent):
     with (

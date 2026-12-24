@@ -466,7 +466,13 @@ _MEMORY_ROUTING_BLOCK = (
     "communication and work style, personal details they revealed, and expectations about how you "
     "should behave.\n"
     "  • MEMORY.md (memory tool, target='memory'): facts about the ENVIRONMENT you operate in — "
-    "tool quirks, project conventions, config gotchas, paths and endpoints that matter.\n\n"
+    "tool quirks, config gotchas, and cross-project paths or endpoints that matter.\n\n"
+    "Global vs. project scope: MEMORY.md and USER.md load into EVERY session across ALL projects. "
+    "When this session is inside a project workspace (which has its own project context files, "
+    "docs, or vault), NEVER save project-specific paths, virtual environments, datasets, "
+    "ticket/issue IDs, run mechanics, or domain-only user preferences to MEMORY.md or USER.md — "
+    "skip global memory for those; the project's own context or docs own them. Save only "
+    "cross-project environment facts or universal user preferences to global memory.\n\n"
     "One fact goes to ONE store, never both — writing it to both bloats both files until they hit "
     "their size limits and crowds out the facts that matter; misrouting it puts it where the next "
     "session won't look. If the tool schema lists only one "
@@ -553,7 +559,9 @@ _SKILL_REVIEW_PROMPT = (
     "Target shape of the library: CLASS-LEVEL skills, each with a SKILL.md of always-on rules and a "
     "small `references/` set of topical depth. Not a flat list of narrow one-session skills, and "
     "not an umbrella hoarding a references/ file per session. This shapes HOW you update, not "
-    "WHETHER you update.\n\n" + _LESSON_LAYER_BLOCK +
+    "WHETHER you update. Keep project- or domain-specific procedures in a domain-scoped skill; "
+    "never append single-project rules to a general cross-project workflow skill.\n\n"
+    + _LESSON_LAYER_BLOCK +
     "Signals to look for (any one of these warrants action):\n"
     "  • User corrected your style, tone, format, legibility, or verbosity. Frustration signals "
     "like 'stop doing X', 'this is too verbose', 'don't format like this', 'why are you "
@@ -627,7 +635,9 @@ _COMBINED_REVIEW_PROMPT = (
     "outcome.\n\n"
     "Target shape of the skill library: CLASS-LEVEL skills with a SKILL.md of always-on rules and a "
     "small `references/` set of topical depth — not narrow one-session skills, and not an umbrella "
-    "hoarding a references/ file per session.\n\n" + _LESSON_LAYER_BLOCK +
+    "hoarding a references/ file per session. Keep project- or domain-specific procedures in a "
+    "domain-scoped skill; never append single-project rules to a general cross-project workflow "
+    "skill.\n\n" + _LESSON_LAYER_BLOCK +
     "Signals that warrant a skill update (any one is enough):\n"
     "  • User corrected your style, tone, format, legibility, verbosity, or approach. Frustration "
     "is a FIRST-CLASS skill signal, not just a memory signal. 'stop doing X', 'don't format like "
@@ -1060,8 +1070,17 @@ def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iteratio
         kwargs.update(acp_command=rt["command"], acp_args=rt.get("args") or [])
     if not routed:
         kwargs.update(_same_model_parity_kwargs(agent, voice))
-    elif (routed_cfg := _routed_reasoning_config(task_cfg)) is not None:
-        kwargs["reasoning_config"] = routed_cfg
+    else:
+        # A routed fork builds its own system prompt, so give it the parent session's workspace
+        # to resolve the same project context files (AGENTS.md, ...) the parent loaded. A
+        # launch-artifact session cwd (desktop default home pin) is not a chosen workspace:
+        # leave it off so the fork keeps TERMINAL_CWD and install-tree suppression (#64590).
+        session_cwd = getattr(agent, "session_cwd", None)
+        if (not getattr(agent, "_context_cwd_is_launch_artifact", False)
+                and isinstance(session_cwd, str) and session_cwd.strip()):
+            kwargs["cwd"] = session_cwd.strip()
+        if (routed_cfg := _routed_reasoning_config(task_cfg)) is not None:
+            kwargs["reasoning_config"] = routed_cfg
     return kwargs
 
 
@@ -1123,6 +1142,8 @@ def build_cache_parity_fork(
     # same-model path), so its turn-start/turn-exit log lines are otherwise
     # indistinguishable from live turns (#118693).
     review_agent._turn_origin = write_origin
+    review_agent._context_cwd_is_launch_artifact = bool(
+        getattr(agent, "_context_cwd_is_launch_artifact", False))
     review_agent._memory_store = agent._memory_store
     review_agent._memory_enabled = agent._memory_enabled
     review_agent._user_profile_enabled = agent._user_profile_enabled

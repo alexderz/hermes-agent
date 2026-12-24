@@ -228,3 +228,191 @@ class TestConsolidationProposalSurfaces:
         ]
         actions = bg.summarize_background_review_actions(review_messages, [])
         assert actions, f"expected single-op patch to surface in summary, got {actions!r}"
+
+
+class TestRoutedForkProjectCwd:
+    """A routed review fork builds its own prompt, so it must inherit the parent session's
+    workspace to load the same project context files (AGENTS.md, ...)."""
+
+    def _parent(self, session_cwd=None):
+        return SimpleNamespace(
+            model="parent-model", provider="openai", platform="cli", session_id="sess-1",
+            enabled_toolsets=None, disabled_toolsets=None, session_cwd=session_cwd,
+            reasoning_config=None, ephemeral_system_prompt=None, prefill_messages=[],
+        )
+
+    def _rt(self, routed: bool):
+        return {
+            "model": "aux-model", "provider": "custom", "routed": routed, "api_mode": None,
+            "base_url": None, "api_key": None, "credential_pool": None,
+            "request_overrides": {}, "max_tokens": None, "command": None, "args": [],
+        }
+
+    def test_routed_fork_forwards_session_cwd(self, tmp_path):
+        kwargs = bg._fork_init_kwargs(self._parent(str(tmp_path)), self._rt(True), True, 5, {})
+        assert kwargs["cwd"] == str(tmp_path)
+
+    def test_routed_fork_strips_session_cwd(self, tmp_path):
+        kwargs = bg._fork_init_kwargs(self._parent(f"  {tmp_path}  "), self._rt(True), True, 5, {})
+        assert kwargs["cwd"] == str(tmp_path)
+
+    @pytest.mark.parametrize("bad_cwd", [123, "   ", object()])
+    def test_routed_fork_ignores_invalid_session_cwd(self, bad_cwd):
+        kwargs = bg._fork_init_kwargs(self._parent(bad_cwd), self._rt(True), True, 5, {})
+        assert "cwd" not in kwargs
+
+    def test_routed_fork_omits_cwd_for_launch_artifact(self, tmp_path):
+        parent = self._parent(str(tmp_path))
+        parent._context_cwd_is_launch_artifact = True
+        kwargs = bg._fork_init_kwargs(parent, self._rt(True), True, 5, {})
+        assert "cwd" not in kwargs
+
+    def test_routed_fork_omits_cwd_without_session_cwd(self):
+        assert "cwd" not in bg._fork_init_kwargs(self._parent(None), self._rt(True), True, 5, {})
+        parent = self._parent(None)
+        del parent.session_cwd
+        assert "cwd" not in bg._fork_init_kwargs(parent, self._rt(True), True, 5, {})
+
+    def test_same_model_fork_keeps_cache_parity_kwargs(self, tmp_path):
+        kwargs = bg._fork_init_kwargs(self._parent(str(tmp_path)), self._rt(False), False, 5, {})
+        assert "cwd" not in kwargs
+        assert kwargs["reasoning_config"] is None
+        assert kwargs["ephemeral_system_prompt"] is None
+
+    def test_routed_fork_loads_project_context_from_session_cwd(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "AGENTS.md").write_text("# Project rules\nPROJECT-CONTEXT-MARKER\n", encoding="utf-8")
+        kwargs = bg._fork_init_kwargs(self._parent(str(project)), self._rt(True), True, 5, {})
+        from agent.system_prompt import _context_files_part
+
+        fork = SimpleNamespace(
+            session_cwd=kwargs["cwd"], skip_context_files=False, platform="cli",
+            _context_cwd_is_launch_artifact=False,
+        )
+        context = "\n".join(_context_files_part(fork, None, True))
+        assert "PROJECT-CONTEXT-MARKER" in context
+
+
+class TestRoutedForkProjectContextEndToEnd:
+    """Exercise build_cache_parity_fork with a real AIAgent."""
+
+    ROUTED_RUNTIME = {
+        "routed": True, "provider": "custom", "model": "aux-model",
+        "api_key": "fake-key", "base_url": "http://127.0.0.1:9/v1",
+        "api_mode": None, "credential_pool": None, "request_overrides": {},
+        "max_tokens": None, "command": None, "args": [],
+    }
+
+    def _make_parent(self, cwd, *, launch_artifact=False, platform="desktop"):
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            model="test-model", provider="custom", base_url="http://127.0.0.1:9/v1",
+            api_key="fake-key", quiet_mode=True, skip_memory=True,
+            skip_background_review=True, platform=platform, cwd=str(cwd),
+        )
+        agent.__dict__["_context_cwd_is_launch_artifact"] = launch_artifact
+        return agent
+
+    def _routed_fork(self, parent):
+        from agent.background_review import build_cache_parity_fork
+
+        with patch("agent.background_review._resolve_review_runtime",
+                   return_value=dict(self.ROUTED_RUNTIME)):
+            fork, _rt, routed = build_cache_parity_fork(parent, {}, max_iterations=5)
+        assert routed
+        return fork
+
+    def test_routed_fork_loads_project_agents_md(self, tmp_path):
+        from agent.system_prompt import _context_files_part
+
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "AGENTS.md").write_text("PROJECT-MARKER\n", encoding="utf-8")
+        fork = self._routed_fork(self._make_parent(project))
+        assert fork.session_cwd == str(project)
+        context = "\n".join(_context_files_part(fork, None, True))
+        assert "PROJECT-MARKER" in context
+
+    def test_launch_artifact_fork_ignores_session_cwd_and_keeps_terminal_cwd(
+        self, tmp_path, monkeypatch
+    ):
+        from agent import runtime_cwd
+        from agent.system_prompt import _context_files_part
+
+        launch, workspace = tmp_path / "launch", tmp_path / "workspace"
+        launch.mkdir()
+        workspace.mkdir()
+        (launch / "AGENTS.md").write_text("LAUNCH-MARKER\n", encoding="utf-8")
+        (workspace / "AGENTS.md").write_text("WORKSPACE-MARKER\n", encoding="utf-8")
+        monkeypatch.setenv("TERMINAL_CWD", str(workspace))
+        token = runtime_cwd.set_session_cwd(str(launch))
+        try:
+            fork = self._routed_fork(self._make_parent(launch, launch_artifact=True))
+            assert fork._context_cwd_is_launch_artifact is True
+            assert fork.session_cwd is None
+            context = "\n".join(_context_files_part(fork, None, True))
+            assert "WORKSPACE-MARKER" in context
+            assert "LAUNCH-MARKER" not in context
+        finally:
+            runtime_cwd.reset_session_cwd(token)
+
+    def test_launch_artifact_fork_suppresses_install_tree_agents_md(
+        self, tmp_path, monkeypatch
+    ):
+        from agent import runtime_cwd
+        from agent.system_prompt import _context_files_part
+
+        launch = tmp_path / "launch"
+        launch.mkdir()
+        (launch / "AGENTS.md").write_text("BUNDLED-MARKER\n", encoding="utf-8")
+        monkeypatch.setattr(runtime_cwd, "_PACKAGE_ROOT", launch.resolve())
+        monkeypatch.delenv("TERMINAL_CWD", raising=False)
+        token = runtime_cwd.set_session_cwd(str(launch))
+        try:
+            fork = self._routed_fork(self._make_parent(launch, launch_artifact=True))
+            context = "\n".join(_context_files_part(fork, None, True))
+            assert "BUNDLED-MARKER" not in context
+        finally:
+            runtime_cwd.reset_session_cwd(token)
+
+
+class TestGlobalVsProjectMemoryGuidance:
+    def test_memory_routing_block_has_project_scope_boundary(self):
+        block = bg._MEMORY_ROUTING_BLOCK
+        assert "project conventions" not in block
+        assert "Global vs. project scope" in block
+        assert "MEMORY.md and USER.md load into EVERY session across ALL projects" in block
+        assert "NEVER save project-specific paths" in block
+
+    @pytest.mark.parametrize("prompt", [
+        bg._MEMORY_REVIEW_PROMPT, bg._SKILL_REVIEW_PROMPT, bg._COMBINED_REVIEW_PROMPT,
+    ])
+    def test_review_prompts_do_not_advertise_project_conventions(self, prompt):
+        assert "project conventions" not in prompt
+
+    def test_skill_prompts_route_project_procedures_to_domain_skill(self):
+        assert "domain-scoped skill" in bg._SKILL_REVIEW_PROMPT
+        assert "domain-scoped skill" in bg._COMBINED_REVIEW_PROMPT
+
+    def test_combined_review_prompt_carries_project_scope_boundary(self):
+        assert "Global vs. project scope" in bg._COMBINED_REVIEW_PROMPT
+
+    def test_review_whitelist_stays_read_only_for_project_files(self):
+        whitelist, _extra = bg._review_tool_whitelist(_review_agent(), None, review_memory=True)
+        assert not {"write_file", "patch", "terminal"} & whitelist
+
+    def test_memory_schema_names_project_context_boundary(self):
+        from tools.memory_tool import MEMORY_SCHEMA
+
+        desc = MEMORY_SCHEMA["description"]
+        assert "project's own context or documentation files" in desc
+        assert "never in MEMORY.md or USER.md" in desc
+
+    def test_build_memory_guidance_names_project_context_boundary(self):
+        from agent.prompt_builder import build_memory_guidance
+
+        guidance = build_memory_guidance(True, True)
+        assert "project's own context or documentation files" in guidance
+        assert "never in MEMORY.md or USER.md" in guidance
