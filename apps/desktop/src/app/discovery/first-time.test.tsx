@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { $apiRequestScope } from '@/api/client'
 import { en } from '@/i18n/en'
 import { $artifactRegistry, upsertArtifact } from '@/store/artifacts'
+import { dismissCheckIn } from '@/store/check-in'
 import { $cronJobs } from '@/store/cron'
 import { bindDesktopMetrics, resetDesktopMetricsForTests } from '@/store/desktop-metrics'
 import { $developerViewOfferOpen } from '@/store/developer-view-offer'
@@ -122,6 +123,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  dismissCheckIn()
   cleanup()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
@@ -214,11 +216,12 @@ describe('the first-time splash in the shell', () => {
     const connections = placeRow('connections')
     // jsdom never reports :focus-visible, so say this focus arrived by keyboard.
     const native = Element.prototype.matches
-    const matches = vi
-      .spyOn(Element.prototype, 'matches')
-      .mockImplementation(function (this: Element, selector: string) {
-        return selector === ':focus-visible' ? this === connections : native.call(this, selector)
-      })
+    const matches = vi.spyOn(Element.prototype, 'matches').mockImplementation(function (
+      this: Element,
+      selector: string
+    ) {
+      return selector === ':focus-visible' ? this === connections : native.call(this, selector)
+    })
 
     fireEvent.focus(connections)
     expect(spotlight()?.dataset.dim).toBe('true')
@@ -263,18 +266,20 @@ describe('the first-time splash in the shell', () => {
 
     // jsdom has no layout: show the rail and the sidebar as visible, and let the hit test pick a place.
     const nativeComputed = window.getComputedStyle.bind(window)
-    vi.stubGlobal('getComputedStyle', (element: Element) =>
-      new Proxy(nativeComputed(element), {
-        get(target, property) {
-          if (property === 'overflowX' || property === 'overflowY') {
-            return 'visible'
+    vi.stubGlobal(
+      'getComputedStyle',
+      (element: Element) =>
+        new Proxy(nativeComputed(element), {
+          get(target, property) {
+            if (property === 'overflowX' || property === 'overflowY') {
+              return 'visible'
+            }
+
+            const value = Reflect.get(target, property)
+
+            return typeof value === 'function' ? value.bind(target) : value
           }
-
-          const value = Reflect.get(target, property)
-
-          return typeof value === 'function' ? value.bind(target) : value
-        }
-      })
+        })
     )
     const nativeFromPoint = window.document.elementFromPoint
     const restoreFromPoint = () => {
@@ -614,7 +619,7 @@ describe('the developer-view offer in a chat about code (C6)', () => {
     setInterfaceMode('advanced')
   })
 
-  it('is offered in Simple once an answer held a code artifact, and previews the view on hover', () => {
+  it('is offered in Simple once an answer held a code artifact, and previews the view on click', () => {
     setInterfaceMode('simple')
     const { rerender } = render(<DeveloperViewOffer sessionId="chat-1" />)
     expect(screen.queryByRole('region', { name: copy.developerView.title })).toBeNull()
@@ -626,9 +631,11 @@ describe('the developer-view offer in a chat about code (C6)', () => {
     const preview = screen.getByRole('button', { name: new RegExp(copy.developerView.preview) })
 
     fireEvent.pointerEnter(preview)
+    expect($interfaceMode.get()).toBe('simple')
+    fireEvent.click(preview)
     expect($interfaceMode.get()).toBe('advanced')
     expect(window.localStorage.getItem('hermes.desktop.interfaceMode.v1')).toBe('simple')
-    fireEvent.pointerLeave(preview)
+    fireEvent.click(preview)
     expect($interfaceMode.get()).toBe('simple')
 
     expect(
@@ -650,7 +657,7 @@ describe('the developer-view offer in a chat about code (C6)', () => {
     })
 
     const { rerender, unmount } = render(<DeveloperViewOffer sessionId="chat-1" />)
-    fireEvent.pointerEnter(screen.getByRole('button', { name: new RegExp(copy.developerView.preview) }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.developerView.preview) }))
     expect($interfaceMode.get()).toBe('advanced')
 
     // The chat changes out from under the card: it stops rendering without unmounting.
@@ -658,7 +665,7 @@ describe('the developer-view offer in a chat about code (C6)', () => {
     await waitFor(() => expect($interfaceMode.get()).toBe('simple'))
 
     rerender(<DeveloperViewOffer sessionId="chat-1" />)
-    fireEvent.pointerEnter(screen.getByRole('button', { name: new RegExp(copy.developerView.preview) }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(copy.developerView.preview) }))
     expect($interfaceMode.get()).toBe('advanced')
 
     unmount()

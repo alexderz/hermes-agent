@@ -208,7 +208,7 @@ describe('the portal picker filters the displayed catalog', () => {
     onOpenChange.mockClear()
 
     fireEvent.click(screen.getByRole('button', { name: 'Filter' }))
-    fireEvent.focus(screen.getByRole('button', { name: 'About task rankings' }))
+    fireEvent.click(screen.getByRole('button', { name: 'About task rankings' }))
 
     const help = screen.getByRole('dialog', { name: 'About task rankings' })
 
@@ -224,14 +224,14 @@ describe('the portal picker filters the displayed catalog', () => {
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
   })
 
-  it('keeps the picker open when focus enters the portalled benchmark help', async () => {
+  it('keeps the picker open when the portalled benchmark help is open', async () => {
     const { onOpenChange } = renderMenu()
 
     await screen.findByText('Gemini 3.1 Pro')
     onOpenChange.mockClear()
 
     fireEvent.click(screen.getByRole('button', { name: 'Filter' }))
-    fireEvent.focus(screen.getByRole('button', { name: 'About task rankings' }))
+    fireEvent.click(screen.getByRole('button', { name: 'About task rankings' }))
 
     const link = screen.getByRole('link', { name: 'View Hermes Bench (opens in a new tab)' })
 
@@ -250,7 +250,7 @@ describe('the portal picker filters the displayed catalog', () => {
     onOpenChange.mockClear()
 
     fireEvent.click(screen.getByRole('button', { name: 'Filter' }))
-    fireEvent.focus(screen.getByRole('button', { name: 'About task rankings' }))
+    fireEvent.click(screen.getByRole('button', { name: 'About task rankings' }))
     expect(screen.getByRole('dialog', { name: 'About task rankings' })).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: 'All providers' }))

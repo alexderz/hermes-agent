@@ -25,6 +25,7 @@ const THEME = 'hermes-desktop-theme-v2'
 const KEYBINDS = 'hermes.desktop.keybinds'
 const HAPTICS_MUTED = 'hermes.desktop.hapticsMuted'
 const COMPOSER_AUTOPREDICT = 'hermes.desktop.composerAutopredict.v1'
+const EDGE_HOVER = 'hermes.desktop.edgeHoverReveal.v1'
 
 // Every store that writes its value the moment its module evaluates.
 const LOAD_WRITERS = [
@@ -192,6 +193,22 @@ it('a fresh tab hydrates a preseeded composer autopredict false without writing 
   expect(readUiPreferences(file)).toEqual(before)
 })
 
+it('a fresh tab hydrates a preseeded edge-hover reveal true without writing it back', async () => {
+  const file = storeFile()
+  await writeUiPreferences(file, { values: { [EDGE_HOVER]: 'true' } })
+  const before = readUiPreferences(file)
+
+  const { stop, writes } = await load(file, async () => {
+    const { $edgeHoverReveal } = await import('@/store/edge-hover-reveal')
+    expect($edgeHoverReveal.get()).toBe(true)
+  })
+  stop()
+
+  expect(window.localStorage.getItem(EDGE_HOVER)).toBe('true')
+  expect(writes).toEqual([])
+  expect(readUiPreferences(file)).toEqual(before)
+})
+
 it('a fresh browser that reloads before native connects never fills the store with its defaults', async () => {
   const file = storeFile()
   await boot(file)
@@ -207,4 +224,18 @@ it('a fresh browser that reloads before native connects never fills the store wi
   expect(window.localStorage.getItem(KEYBINDS)).toBe(keybinds)
   expect(window.localStorage.getItem(HAPTICS_MUTED)).toBe('true')
   expect(readUiPreferences(file).values).toEqual({ [HAPTICS_MUTED]: 'true', [KEYBINDS]: keybinds })
+})
+
+it('defaults edge-hover reveal off for a fresh browser without writing it to the store', async () => {
+  const file = storeFile()
+
+  const { stop, writes } = await load(file, async () => {
+    const { $edgeHoverReveal } = await import('@/store/edge-hover-reveal')
+    expect($edgeHoverReveal.get()).toBe(false)
+  })
+  stop()
+
+  expect(window.localStorage.getItem(EDGE_HOVER)).toBeNull()
+  expect(writes).toEqual([])
+  expect(readUiPreferences(file).values).toEqual({})
 })

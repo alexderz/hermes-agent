@@ -127,20 +127,22 @@ describe('machine UI preferences sync', () => {
     stop = startUiPreferencesSync(store.bridge)
     await vi.runAllTimersAsync()
 
-    // Loaded here, not statically: the store persists its default as its module
+    // Loaded here, not statically: the store reads its seed as its module
     // evaluates, which must happen after this test's storage is set up.
     const { $edgeHoverReveal, setEdgeHoverReveal } = await import('@/store/edge-hover-reveal')
 
-    setEdgeHoverReveal(false)
-    await vi.runAllTimersAsync()
-    expect(store.snapshot().values).toEqual({ [EDGE_HOVER]: 'false' })
-    expect(window.localStorage.getItem(EDGE_HOVER)).toBe('false')
+    expect($edgeHoverReveal.get()).toBe(false)
 
-    // Another window turns it back on: this one follows without a reload.
-    store.external({ [EDGE_HOVER]: 'true' })
+    setEdgeHoverReveal(true)
     await vi.runAllTimersAsync()
-    expect($edgeHoverReveal.get()).toBe(true)
+    expect(store.snapshot().values).toEqual({ [EDGE_HOVER]: 'true' })
     expect(window.localStorage.getItem(EDGE_HOVER)).toBe('true')
+
+    // Another window turns it back off: this one follows without a reload.
+    store.external({ [EDGE_HOVER]: 'false' })
+    await vi.runAllTimersAsync()
+    expect($edgeHoverReveal.get()).toBe(false)
+    expect(window.localStorage.getItem(EDGE_HOVER)).toBe('false')
   })
 
   it('shares the composer autopredict switch with every open window', async () => {

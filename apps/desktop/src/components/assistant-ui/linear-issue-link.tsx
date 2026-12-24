@@ -18,6 +18,7 @@ import { atom } from 'nanostores'
 import {
   type ComponentProps,
   type CSSProperties,
+  type MouseEvent,
   type ReactNode,
   type RefObject,
   useCallback,
@@ -50,11 +51,6 @@ import { $findInPage } from '@/store/find-in-page'
 
 import { $githubPrCardTarget, closeGithubPrCard, placeGithubPrCard } from './github-pr-link'
 
-// Same rhythm as the PR card and the sidebar's subagent popover (WCAG 1.4.13): a short hover delay so
-// a pointer crossing the transcript does not flash cards, and a grace period that lets the pointer
-// travel from the link into the card.
-export const LINEAR_CARD_OPEN_DELAY_MS = 240
-export const LINEAR_CARD_HIDE_GRACE_MS = 160
 // A link starts its lookup once within this distance of the visible transcript.
 const NEAR_VIEWPORT_MARGIN = '200px'
 // At most this many label tags in the card's footer; the rest are left to Linear itself.
@@ -104,100 +100,35 @@ export function linearPriorityLabel(copy: LinearIssueLinkCopy, priority: number)
 interface CardTarget {
   anchorEl: HTMLElement
   cardId: string
-  /** Runs when the card actually opens (after the hover delay): re-asks a stale or failed preview. */
+  /** Runs when the card opens: re-asks a stale or failed preview. */
   onOpen?: () => void
 }
 
 export const $linearIssueCardTarget = atom<CardTarget | null>(null)
 
-let openTimer: null | number = null
-let hideTimer: null | number = null
-// The link under the pointer, directly or through its card. It and keyboard focus inside the link
-// each hold the card open; a hide waits until both have left, and Escape dismisses it regardless.
-let pointerAnchor: HTMLElement | null = null
-
-function clearOpenTimer() {
-  if (openTimer !== null) {
-    window.clearTimeout(openTimer)
-    openTimer = null
-  }
-}
-
-function cancelHide() {
-  if (hideTimer !== null) {
-    window.clearTimeout(hideTimer)
-    hideTimer = null
-  }
-}
-
-function heldOpen({ anchorEl }: CardTarget): boolean {
-  return pointerAnchor === anchorEl || anchorEl.contains(document.activeElement)
-}
-
-/** Opens a card, closing any open PR card first: one hover card at a time across the chat. */
+/** Opens a card, closing any open PR card first: one card at a time across the chat. */
 function showCard(target: CardTarget) {
   target.onOpen?.()
   closeGithubPrCard()
   $linearIssueCardTarget.set(target)
 }
 
-function scheduleOpen(target: CardTarget, immediate = false) {
-  clearOpenTimer()
-  cancelHide()
-
-  if (immediate || $linearIssueCardTarget.get()?.anchorEl === target.anchorEl) {
-    showCard(target)
-
-    return
-  }
-
-  // A pointer sweeping across a paragraph of links asks nothing: only a link still held after the
-  // delay re-asks its preview.
-  openTimer = window.setTimeout(() => {
-    openTimer = null
-
-    if (target.anchorEl.isConnected && heldOpen(target)) {
-      showCard(target)
-
-      return
-    }
-
-    const shown = $linearIssueCardTarget.get()
-
-    if (shown && !heldOpen(shown)) {
-      $linearIssueCardTarget.set(null)
-    }
-  }, LINEAR_CARD_OPEN_DELAY_MS)
-}
-
-function scheduleHide(immediate = false) {
-  clearOpenTimer()
-  cancelHide()
-
-  if (immediate) {
-    $linearIssueCardTarget.set(null)
-
-    return
-  }
-
-  hideTimer = window.setTimeout(() => {
-    hideTimer = null
-    const target = $linearIssueCardTarget.get()
-
-    if (target && !heldOpen(target)) {
-      $linearIssueCardTarget.set(null)
-    }
-  }, LINEAR_CARD_HIDE_GRACE_MS)
-}
-
 export function closeLinearIssueCard() {
-  pointerAnchor = null
-  scheduleHide(true)
+  $linearIssueCardTarget.set(null)
 }
 
-// A PR card opening elsewhere in the chat takes over: one hover card at a time. Listening here, not
-// in the card, also drops a Linear request still loading or waiting out its open delay, so it can't
-// open beside the PR card later.
+function toggleLinearIssueCard(target: CardTarget) {
+  if ($linearIssueCardTarget.get()?.anchorEl === target.anchorEl) {
+    closeLinearIssueCard()
+
+    return
+  }
+
+  showCard(target)
+}
+
+// A PR card opening elsewhere in the chat takes over: one card at a time. Listening here, not in the
+// card, also drops a Linear request still loading, so it can't open beside the PR card later.
 $githubPrCardTarget.listen(target => {
   if (target) {
     closeLinearIssueCard()
@@ -302,11 +233,13 @@ function WhoRow({ age, copy, data }: { age: string; copy: LinearIssueLinkCopy; d
 export function LinearIssueCardBody({
   copy,
   data,
+  href,
   locale,
   now = Date.now()
 }: {
   copy: LinearIssueLinkCopy
   data: LinearIssuePreview
+  href?: string
   locale?: string
   now?: number
 }) {
@@ -317,7 +250,11 @@ export function LinearIssueCardBody({
     <>
       <CardBand copy={copy} data={data} />
       <div className="linear-issue-card-body">
-        <div className="linear-issue-card-title">{data.title}</div>
+        <div className="linear-issue-card-title">
+          <ExternalLink className="linear-issue-card-title-link" href={href ?? data.url}>
+            {data.title}
+          </ExternalLink>
+        </div>
         {data.bodyExcerpt && <p className="linear-issue-card-excerpt">{data.bodyExcerpt}</p>}
       </div>
       <div className="linear-issue-card-foot">
@@ -331,17 +268,19 @@ export function LinearIssueCardBody({
 /** Escape belongs to the open card: claimed on the window's capture phase, ahead of the composer's
  *  own Esc, and registered as a layer so the global dispatcher yields too. A dialog or menu holding
  *  focus keeps its own Escape, and so does an open Find in Page bar. */
-function useCardEscape() {
+function useCardEscape(cardRef: RefObject<HTMLDivElement | null>) {
   useEffect(() => {
     const releaseLayer = pushEscapeLayer(ESCAPE_PRIORITY.linkCard)
 
     const onKeyDown = (event: KeyboardEvent) => {
+      const overlay = event.target instanceof Element ? event.target.closest(OVERLAY_SURFACE) : null
+
       if (
         event.key !== 'Escape' ||
         event.defaultPrevented ||
         $findInPage.get().active ||
         !isTopEscapeLayer(ESCAPE_PRIORITY.linkCard) ||
-        (event.target instanceof Element && event.target.closest(OVERLAY_SURFACE))
+        (overlay && overlay !== cardRef.current)
       ) {
         return
       }
@@ -357,7 +296,7 @@ function useCardEscape() {
       window.removeEventListener('keydown', onKeyDown, true)
       releaseLayer()
     }
-  }, [])
+  }, [cardRef])
 }
 
 type CardCoords = ReturnType<typeof placeGithubPrCard>
@@ -403,39 +342,35 @@ function useCardPosition(
 function LinearIssueCard({
   anchorEl,
   cardId,
-  data
+  data,
+  href
 }: {
   anchorEl: HTMLElement
   cardId: string
   data: LinearIssuePreview
+  href: string
 }) {
   const { locale, t } = useI18n()
   const cardRef = useRef<HTMLDivElement | null>(null)
   const coords = useCardPosition(anchorEl, cardRef, data)
 
-  useCardEscape()
+  useCardEscape(cardRef)
 
   return createPortal(
     <div
+      aria-label={data.title}
+      aria-modal="false"
       className="linear-issue-card"
       data-linear-state={data.stateType}
       data-placement={coords?.placement}
       data-positioned={coords ? 'true' : undefined}
       data-slot="linear-issue-card"
       id={cardId}
-      onMouseEnter={() => {
-        pointerAnchor = anchorEl
-        cancelHide()
-      }}
-      onMouseLeave={() => {
-        pointerAnchor = null
-        scheduleHide()
-      }}
       ref={cardRef}
-      role="tooltip"
+      role="dialog"
       style={coords ? { left: `${coords.left}px`, top: `${coords.top}px` } : undefined}
     >
-      <LinearIssueCardBody copy={t.linearIssueLink} data={data} locale={locale} />
+      <LinearIssueCardBody copy={t.linearIssueLink} data={data} href={href} locale={locale} />
     </div>,
     document.body
   )
@@ -482,7 +417,7 @@ function watchNearViewport(el: Element, onNear: () => void): () => void {
   return () => stopWatching(el)
 }
 
-/** True once the element has neared the viewport, or the user hovered / focused it (`latch`);
+/** True once the element has neared the viewport, or the user clicked / focused it (`latch`);
  *  stays true. Without `IntersectionObserver` every link counts as near. */
 function useNearViewport(ref: RefObject<HTMLElement | null>): [boolean, () => void] {
   const [near, setNear] = useState(() => typeof IntersectionObserver === 'undefined')
@@ -507,10 +442,6 @@ function useReleaseOnUnmount(wrapperRef: RefObject<HTMLSpanElement | null>) {
   useEffect(
     () => () => {
       const el = wrapperRef.current
-
-      if (el && pointerAnchor === el) {
-        pointerAnchor = null
-      }
 
       if (el && $linearIssueCardTarget.get()?.anchorEl === el) {
         $linearIssueCardTarget.set(null)
@@ -543,13 +474,14 @@ interface LinearIssueLinkProps extends Omit<ComponentProps<'a'>, 'children' | 'h
 }
 
 /** A Linear issue link: the identifier (or the authored label) led by a state-coloured workflow
- *  glyph, the only visible state in prose, plus a hover / focus card with the issue's details. It
+ *  glyph, the only visible state in prose, plus a click / keyboard-focus card with the issue's details. It
  *  reads and opens like every other chat link. */
 export function LinearIssueLink({ children, className, href, issueRef, label, ...rest }: LinearIssueLinkProps) {
   const { t } = useI18n()
   // A session tile's transcript asks its own gateway and profile, not the foreground window's.
   const scope = useComposerScope()
   const wrapperRef = useRef<HTMLSpanElement | null>(null)
+  const target = useStore($linearIssueCardTarget)
   // Only links near the viewport ask Linear; a long transcript's off-screen links wait.
   const [near, latchNear] = useNearViewport(wrapperRef)
 
@@ -559,23 +491,91 @@ export function LinearIssueLink({ children, className, href, issueRef, label, ..
     near
   )
 
+  // A press outside the card or its link dismisses it, even while its preview is still loading.
+  useEffect(() => {
+    if (!target || target.anchorEl !== wrapperRef.current) {
+      return
+    }
+
+    const onPointerDown = (event: PointerEvent) => {
+      const node = event.target
+
+      if (!(node instanceof Node)) {
+        return
+      }
+
+      if (wrapperRef.current?.contains(node)) {
+        return
+      }
+
+      if (node instanceof Element && node.closest('[data-slot="linear-issue-card"]')) {
+        return
+      }
+
+      closeLinearIssueCard()
+    }
+
+    document.addEventListener('pointerdown', onPointerDown, true)
+
+    return () => document.removeEventListener('pointerdown', onPointerDown, true)
+  }, [target])
+
   const data = entry?.status === 'ready' ? entry.data : null
   const shortened = isRestatedLinearIssueLabel(label, issueRef)
   const cardId = `linear-issue-card-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
-  const target = useStore($linearIssueCardTarget)
   const open = Boolean(data && target && target.anchorEl === wrapperRef.current)
 
   useReleaseOnUnmount(wrapperRef)
 
-  // The hover / focus request stands while the preview loads: the card renders once data arrives if
-  // the link is still held. Stale or retryable data is re-asked only when the card opens.
-  const request = (immediate: boolean) => {
+  // An explicit click toggles the card; keyboard focus-visible opens it too. A preview still loading
+  // when the link is activated renders once data arrives; stale data is re-asked as the card opens.
+  const cardTarget = (): CardTarget | null => {
     const el = wrapperRef.current
 
+    return el ? { anchorEl: el, cardId, onOpen: recheck } : null
+  }
+
+  const openCard = () => {
+    const next = cardTarget()
+
+    if (!next) {
+      return
+    }
+
+    latchNear()
+    showCard(next)
+  }
+
+  const toggleCard = (event: MouseEvent<HTMLAnchorElement>) => {
+    // Modifier clicks (open elsewhere/new tab) and links without a ready preview navigate normally.
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return
+    }
+
+    const next = cardTarget()
+
+    if (!next) {
+      return
+    }
+
+    // Keyboard activation of a link whose card is already open navigates instead of closing it.
+    if (event.detail === 0 && $linearIssueCardTarget.get()?.anchorEl === next.anchorEl) {
+      closeLinearIssueCard()
+
+      return
+    }
+
+    if (entry?.status === 'error' && !entry.retryable) {
+      return
+    }
+
+    event.preventDefault()
     latchNear()
 
-    if (el) {
-      scheduleOpen({ anchorEl: el, cardId, onOpen: recheck }, immediate)
+    if (data) {
+      toggleLinearIssueCard(next)
+    } else {
+      showCard(next)
     }
   }
 
@@ -585,19 +585,24 @@ export function LinearIssueLink({ children, className, href, issueRef, label, ..
       data-linear-state={data?.stateType}
       data-shortened={shortened ? 'true' : undefined}
       data-slot="linear-issue-link"
-      onBlur={() => scheduleHide()}
+      onBlur={event => {
+        const next = event.relatedTarget
+
+        if (!(next instanceof Node) || wrapperRef.current?.contains(next)) {
+          return
+        }
+
+        // The card is portaled to document.body: focus moving into it is not leaving the link.
+        if (wrapperRef.current?.ownerDocument.querySelector('[data-slot="linear-issue-card"]')?.contains(next)) {
+          return
+        }
+
+        closeLinearIssueCard()
+      }}
       onFocus={event => {
         if (event.target instanceof HTMLElement && event.target.matches(':focus-visible')) {
-          request(true)
+          openCard()
         }
-      }}
-      onMouseEnter={() => {
-        pointerAnchor = wrapperRef.current
-        request(false)
-      }}
-      onMouseLeave={() => {
-        pointerAnchor = null
-        scheduleHide()
       }}
       ref={wrapperRef}
     >
@@ -605,7 +610,7 @@ export function LinearIssueLink({ children, className, href, issueRef, label, ..
         aria-describedby={open ? cardId : undefined}
         className="linear-issue-link-anchor"
         href={href}
-        onClick={() => closeLinearIssueCard()}
+        onClick={toggleCard}
         title={data ? undefined : href}
         {...rest}
       >
@@ -613,7 +618,7 @@ export function LinearIssueLink({ children, className, href, issueRef, label, ..
         {shortened ? issueRef.identifier : children}
       </ExternalLink>
       {open && data && wrapperRef.current && (
-        <LinearIssueCard anchorEl={wrapperRef.current} cardId={cardId} data={data} />
+        <LinearIssueCard anchorEl={wrapperRef.current} cardId={cardId} data={data} href={href} />
       )}
     </span>
   )

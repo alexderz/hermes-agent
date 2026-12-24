@@ -23,6 +23,7 @@ import { $localModelsEnabled } from '@/store/local-models-flag'
 import { localModelsKey, localModelsOwner } from '@/store/local-runtime-jobs'
 import { setShowModelPricing } from '@/store/model-pricing'
 import {
+  $knownModels,
   $modelVisibilityOpen,
   $visibleModels,
   modelVisibilityKey,
@@ -72,6 +73,7 @@ beforeEach((): void => {
   queryClient.clear()
   queryClient.setDefaultOptions({ queries: { ...queryClient.getDefaultOptions().queries, retry: false } })
   window.localStorage.clear()
+  $knownModels.set(null)
   $visibleModels.set(null)
   $favoriteModels.set([])
   queryClient.setQueryData(localModelsKey(localModelsOwner(), 'jobs'), [])
@@ -500,8 +502,17 @@ function renderMenu(current: Partial<ModelMenuController['current']> = {}, host:
 
 it.each(['click', 'keyboard'])('replaces expired models and favorites with a sign-in action via %s', async input => {
   $favoriteModels.set([favoriteModelKey('google-ai-ultra', 'gemini-3.1-pro')])
-  getGlobalModelOptions.mockResolvedValue({ providers: [{ models: ['gemini-3.1-pro'], name: 'Google AI Ultra plan',
-    reauth_email: 'test@gmail.com', reauth_required: true, slug: 'google-ai-ultra' }] })
+  getGlobalModelOptions.mockResolvedValue({
+    providers: [
+      {
+        models: ['gemini-3.1-pro'],
+        name: 'Google AI Ultra plan',
+        reauth_email: 'test@gmail.com',
+        reauth_required: true,
+        slug: 'google-ai-ultra'
+      }
+    ]
+  })
   const select = renderMenu()
   const action = await screen.findByRole('menuitem', { name: /Session expired.*Sign in again/ })
   expect(action.textContent).toContain('test@gmail.com')
@@ -514,7 +525,10 @@ it.each(['click', 'keyboard'])('replaces expired models and favorites with a sig
     fireEvent.keyDown(search, { key: 'Enter' })
   }
   expect(select).not.toHaveBeenCalled()
-  expect(startManualProviderOAuth).toHaveBeenCalledWith('google-ai-ultra', expect.objectContaining({ profile: 'default' }))
+  expect(startManualProviderOAuth).toHaveBeenCalledWith(
+    'google-ai-ultra',
+    expect.objectContaining({ profile: 'default' })
+  )
 })
 
 // Curation is ONE global preference, so it belongs to the catalog rather than
@@ -914,29 +928,97 @@ describe('the per-row options submenu is discoverable', () => {
     await waitFor(() => expect(input.ownerDocument.activeElement).toBe(input))
   })
 
-  // That round trip is owed by the row we opened and by no other. Once the
-  // pointer takes the menu over, Radix closes the keyboard-opened sub without
-  // handing focus back — reclaiming it there would pull focus out from under
-  // an interaction already in progress.
-  it('leaves focus alone when the pointer takes over from a keyboard-opened sub', async () => {
+  it('does not open on hover, and toggles from the options button without selecting the model', async () => {
+    const select = renderMenu()
+    await screen.findByText(/Gemini 3\.1 Pro/i)
+
+    const trigger = screen.getByText(/Gemini 3\.1 Pro/i).closest('[data-slot="dropdown-menu-sub-trigger"]')!
+
+    fireEvent.pointerMove(trigger, { pointerType: 'mouse' })
+    expect(screen.queryByText('Effort')).toBeNull()
+    await waitFor(() => expect(trigger.getAttribute('data-state')).not.toBe('open'))
+
+    const options = screen.getByRole('button', { name: 'Options: Gemini 3.1 Pro' })
+    expect(options.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(options)
+
+    expect(await screen.findByText('Effort')).not.toBeNull()
+    expect(options.getAttribute('aria-expanded')).toBe('true')
+    expect(select).not.toHaveBeenCalled()
+    expect(closeMenu).not.toHaveBeenCalled()
+
+    fireEvent.click(options)
+    await waitFor(() => expect(screen.queryByText('Effort')).toBeNull())
+    expect(options.getAttribute('aria-expanded')).toBe('false')
+    expect(select).not.toHaveBeenCalled()
+    expect(closeMenu).not.toHaveBeenCalled()
+  })
+
+  it('closes the options submenu on a second click after focus has moved into it', async () => {
     renderMenu()
     await screen.findByText(/Gemini 3\.1 Pro/i)
 
+    const options = screen.getByRole('button', { name: 'Options: Gemini 3.1 Pro' })
+    fireEvent.click(options)
+    expect(await screen.findByText('Effort')).not.toBeNull()
+
+    const effortItem = screen.getByRole('menuitemradio', { name: 'Extra High' })
+    act(() => effortItem.focus())
+    fireEvent.mouseDown(options)
+    act(() => options.focus())
+    fireEvent.pointerDown(options, { pointerType: 'mouse' })
+    fireEvent.click(options)
+
+    await waitFor(() => expect(screen.queryByText('Effort')).toBeNull())
+    expect(options.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('keeps only one model row options submenu open at a time', async () => {
+    renderMenu()
+    await screen.findByText(/Gemini 3\.1 Pro/i)
+
+    const first = screen.getByRole('button', { name: 'Options: Gemini 3.1 Pro' })
+    const second = screen.getByRole('button', { name: 'Options: Gemini 2.5' })
+
+    fireEvent.click(first)
+    expect(await screen.findByText('Effort')).not.toBeNull()
+    expect(globalThis.document.querySelectorAll('[data-slot="dropdown-menu-sub-content"]')).toHaveLength(1)
+
+    // Opening another row's submenu closes the first even when focus stays where it was (touch).
+    fireEvent.pointerDown(second, { pointerType: 'touch' })
+    fireEvent.click(second)
+    await waitFor(() => expect(first.getAttribute('aria-expanded')).toBe('false'))
+    expect(second.getAttribute('aria-expanded')).toBe('true')
+    expect(globalThis.document.querySelectorAll('[data-slot="dropdown-menu-sub-content"]')).toHaveLength(1)
+  })
+
+  it('does not reopen an options submenu after its row is filtered out and back in', async () => {
+    renderMenu()
+    await screen.findByText(/Gemini 3\.1 Pro/i)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Options: Gemini 3.1 Pro' }))
+    expect(await screen.findByText('Effort')).not.toBeNull()
+
     const input = screen.getByRole('textbox', { name: 'Search models' })
+    fireEvent.change(input, { target: { value: 'flash' } })
+    await waitFor(() => expect(screen.queryByText(/Gemini 3\.1 Pro/i)).toBeNull())
+    expect(screen.queryByText('Effort')).toBeNull()
 
-    fireEvent.keyDown(input, { key: 'ArrowDown' })
-    fireEvent.keyDown(input, { key: 'ArrowRight' })
-    await screen.findByText('Effort')
+    fireEvent.change(input, { target: { value: '' } })
+    await screen.findByText(/Gemini 3\.1 Pro/i)
+    expect(screen.queryByText('Effort')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Options: Gemini 3.1 Pro' }).getAttribute('aria-expanded')).toBe('false')
+  })
 
-    // The row name no longer carries the variant (`-flash` is its own chip,
-    // #118083), so target the truncating name span and walk up to the sub
-    // trigger from there.
-    const hovered = screen.getByText('Gemini 2.5').closest('[data-slot="dropdown-menu-sub-trigger"]')
+  it('keeps the options button from triggering a hover-open when the pointer crosses another model row', async () => {
+    renderMenu()
+    await screen.findByText(/Gemini 3\.1 Pro/i)
 
-    fireEvent.pointerMove(hovered as Element, { pointerType: 'mouse' })
-    await waitFor(() => expect(hovered?.getAttribute('data-state')).toBe('open'))
+    const other = screen.getByText('Gemini 2.5').closest('[data-slot="dropdown-menu-sub-trigger"]')!
 
-    expect(input.ownerDocument.activeElement).not.toBe(input)
+    fireEvent.pointerMove(other, { pointerType: 'mouse' })
+    expect(screen.queryByText('Effort')).toBeNull()
+    expect(other.getAttribute('data-state')).not.toBe('open')
   })
 
   it('leaves ArrowRight to the search field while the caret is inside the query', async () => {

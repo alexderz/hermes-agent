@@ -357,134 +357,124 @@ describe('active running indicators (HADESK-284)', () => {
     expect(within(bgRow).getByRole('button', { name: 'Background job chat, Working' })).toBeTruthy()
   })
 
-  it('opens the subagent hover/focus popover only for chats with running subagents and supports Escape', () => {
-    vi.useFakeTimers()
+  it('opens the subagent task card only from an explicit click on its status trigger', () => {
+    const delegated = makeCwdSession('/www/app', {
+      connection_id: 'local',
+      id: 'pop-1',
+      profile: 'default',
+      title: 'Refactor auth middleware'
+    })
 
-    try {
-      const delegated = makeCwdSession('/www/app', {
-        connection_id: 'local',
-        id: 'pop-1',
-        profile: 'default',
-        title: 'Refactor auth middleware'
-      })
+    const plainWorking = makeCwdSession('/www/app', {
+      connection_id: 'local',
+      id: 'pop-2',
+      profile: 'default',
+      title: 'Plain working chat'
+    })
 
-      const plainWorking = makeCwdSession('/www/app', {
-        connection_id: 'local',
-        id: 'pop-2',
-        profile: 'default',
-        title: 'Plain working chat'
-      })
+    $sessions.set([delegated, plainWorking])
+    publishSessionState('rt-pop-1', { ...createClientSessionState('pop-1'), busy: true })
+    publishSessionState('rt-pop-2', { ...createClientSessionState('pop-2'), busy: true })
+    $subagentsBySession.set({
+      'rt-pop-1': [
+        {
+          delegationId: 'd1',
+          filesRead: [],
+          filesWritten: [],
+          goal: 'Checking contrast on 14 screens',
+          id: 'contrast-audit',
+          parentId: null,
+          startedAt: 100,
+          status: 'running',
+          stream: [],
+          taskCount: 2,
+          taskIndex: 0,
+          updatedAt: 200
+        },
+        {
+          delegationId: 'd1',
+          filesRead: [],
+          filesWritten: [],
+          goal: 'Done item',
+          id: 'done-audit',
+          parentId: null,
+          startedAt: 50,
+          status: 'completed',
+          stream: [],
+          taskCount: 2,
+          taskIndex: 1,
+          updatedAt: 150
+        }
+      ]
+    })
 
-      $sessions.set([delegated, plainWorking])
-      publishSessionState('rt-pop-1', { ...createClientSessionState('pop-1'), busy: true })
-      publishSessionState('rt-pop-2', { ...createClientSessionState('pop-2'), busy: true })
-      $subagentsBySession.set({
-        'rt-pop-1': [
-          {
-            delegationId: 'd1',
-            filesRead: [],
-            filesWritten: [],
-            goal: 'Checking contrast on 14 screens',
-            id: 'contrast-audit',
-            parentId: null,
-            startedAt: 100,
-            status: 'running',
-            stream: [],
-            taskCount: 2,
-            taskIndex: 0,
-            updatedAt: 200
-          },
-          {
-            delegationId: 'd1',
-            filesRead: [],
-            filesWritten: [],
-            goal: 'Done item',
-            id: 'done-audit',
-            parentId: null,
-            startedAt: 50,
-            status: 'completed',
-            stream: [],
-            taskCount: 2,
-            taskIndex: 1,
-            updatedAt: 150
-          }
-        ]
-      })
+    const { container } = render(
+      <MemoryRouter>
+        <StableNavigateProvider>
+          <RootTooltipProvider>
+            <SimplifiedSessionList
+              activeSessionId={null}
+              ambiguousIds={new Set()}
+              onArchiveSession={noop}
+              onBranchSession={noop}
+              onDeleteSession={noop}
+              onResumeSession={noop}
+              onUpdate={noop}
+              pinnedIds={new Set()}
+              sessions={[delegated, plainWorking]}
+            />
+            <PortalSubagentPopoverHost />
+          </RootTooltipProvider>
+        </StableNavigateProvider>
+      </MemoryRouter>
+    )
 
-      const { container } = render(
-        <MemoryRouter>
-          <StableNavigateProvider>
-            <RootTooltipProvider>
-              <SimplifiedSessionList
-                activeSessionId={null}
-                ambiguousIds={new Set()}
-                onArchiveSession={noop}
-                onBranchSession={noop}
-                onDeleteSession={noop}
-                onResumeSession={noop}
-                onUpdate={noop}
-                pinnedIds={new Set()}
-                sessions={[delegated, plainWorking]}
-              />
-              <PortalSubagentPopoverHost />
-            </RootTooltipProvider>
-          </StableNavigateProvider>
-        </MemoryRouter>
-      )
+    const rows = Array.from(container.querySelectorAll<HTMLElement>('.portal-session-row'))
+    const delegatedRow = rows.find(r => r.textContent?.includes('Refactor auth middleware'))!
+    const plainRow = rows.find(r => r.textContent?.includes('Plain working chat'))!
+    const delegatedTrigger = delegatedRow.querySelector<HTMLElement>('[data-slot="subagent-popover-trigger"]')!
 
-      const rows = Array.from(container.querySelectorAll<HTMLElement>('.portal-session-row'))
-      const delegatedRow = rows.find(r => r.textContent?.includes('Refactor auth middleware'))!
-      const plainRow = rows.find(r => r.textContent?.includes('Plain working chat'))!
+    // Plain working chat with 0 subagents never gets a task-card trigger.
+    expect(plainRow.querySelector('[data-slot="subagent-popover-trigger"]')).toBeNull()
 
-      // Plain working chat with 0 subagents never opens a popover.
-      fireEvent.mouseEnter(plainRow)
-      act(() => vi.advanceTimersByTime(400))
-      expect(screen.queryByRole('tooltip')).toBeNull()
+    // Hover over the row does not open the card; only the explicit click does.
+    fireEvent.mouseEnter(delegatedRow)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.mouseLeave(delegatedRow)
 
-      // The popover covers the row's overflow tooltip, so a truncated title rides along in it.
-      const delegatedTitle = delegatedRow.querySelector<HTMLElement>('[data-slot="session-title"]')!
-      Object.defineProperty(delegatedTitle, 'scrollWidth', { configurable: true, value: 400 })
-      Object.defineProperty(delegatedTitle, 'clientWidth', { configurable: true, value: 120 })
+    // Focus alone does not open it either.
+    fireEvent.focus(within(delegatedRow).getByRole('button', { name: 'Refactor auth middleware, 1 running' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
 
-      // Delegated working chat opens after the ~280ms hover delay in Simple mode.
-      fireEvent.mouseEnter(delegatedRow)
-      act(() => vi.advanceTimersByTime(100))
-      expect(screen.queryByRole('tooltip')).toBeNull()
-      act(() => vi.advanceTimersByTime(220))
+    // The popover covers the row's overflow tooltip, so a truncated title rides along in it.
+    const delegatedTitle = delegatedRow.querySelector<HTMLElement>('[data-slot="session-title"]')!
+    Object.defineProperty(delegatedTitle, 'scrollWidth', { configurable: true, value: 400 })
+    Object.defineProperty(delegatedTitle, 'clientWidth', { configurable: true, value: 120 })
 
-      const popover = screen.getByRole('tooltip')
-      expect(popover.textContent).toContain('Writing reply · 1 task running')
-      expect(popover.querySelector('.portal-subagent-popover-title')?.textContent).toBe('Refactor auth middleware')
-      expect(popover.textContent).toContain('Checking contrast on 14 screens')
-      expect(popover.textContent).toContain('Done item')
-      expect(popover.textContent).not.toContain('contrast-audit')
+    fireEvent.click(delegatedTrigger)
 
-      // Switching to Advanced mode reveals the monospace subagent id + Advanced copy.
-      act(() => setInterfaceMode('advanced'))
-      expect(popover.textContent).toContain('Writing reply · 1 subagent running')
-      expect(popover.textContent).toContain('contrast-audit')
+    const popover = screen.getByRole('dialog')
+    expect(popover.textContent).toContain('Writing reply · 1 task running')
+    expect(popover.querySelector('.portal-subagent-popover-title')?.textContent).toBe('Refactor auth middleware')
+    expect(popover.textContent).toContain('Checking contrast on 14 screens')
+    expect(popover.textContent).toContain('Done item')
+    expect(popover.textContent).not.toContain('contrast-audit')
 
-      // Moving the pointer onto the popover keeps it open (WCAG 1.4.13).
-      fireEvent.mouseLeave(delegatedRow)
-      fireEvent.mouseEnter(popover)
-      act(() => vi.advanceTimersByTime(300))
-      expect(screen.getByRole('tooltip')).toBeTruthy()
+    // Switching to Advanced mode reveals the monospace subagent id + Advanced copy.
+    act(() => setInterfaceMode('advanced'))
+    expect(screen.getByRole('dialog').textContent).toContain('Writing reply · 1 subagent running')
+    expect(screen.getByRole('dialog').textContent).toContain('contrast-audit')
 
-      // Escape dismisses immediately.
-      fireEvent.keyDown(window, { key: 'Escape' })
-      expect(screen.queryByRole('tooltip')).toBeNull()
+    // The row button describes itself with the open card while it is up.
+    const rowButton = within(delegatedRow).getByRole('button', { name: 'Refactor auth middleware, 1 subagent' })
+    expect(rowButton.getAttribute('aria-describedby')).toBe(popover.id)
 
-      // Keyboard focus opens with zero delay and sets aria-describedby.
-      const rowButton = within(delegatedRow).getByRole('button', { name: 'Refactor auth middleware, 1 subagent' })
-      fireEvent.focus(rowButton)
-      const focusedPopover = screen.getByRole('tooltip')
-      expect(rowButton.getAttribute('aria-describedby')).toBe(focusedPopover.id)
-    } finally {
-      vi.useRealTimers()
-    }
+    // A second click on the trigger dismisses it.
+    fireEvent.click(delegatedTrigger)
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  describe('the subagent popover stays while its row holds focus or the pointer', () => {
+  describe('the subagent task card opens from the status trigger and dismisses cleanly', () => {
     const delegatedTask = (id: string) => ({
       filesRead: [],
       filesWritten: [],
@@ -568,7 +558,11 @@ describe('active running indicators (HADESK-284)', () => {
           el.textContent?.includes(`Chat ${id}`)
         )!
 
-        return { row, rowButton: within(row).getByRole('button', { name: new RegExp(`^Chat ${id}, \\d+ running$`) }) }
+        return {
+          row,
+          rowButton: within(row).getByRole('button', { name: new RegExp(`^Chat ${id}, \\d+ running$`) }),
+          trigger: row.querySelector<HTMLElement>('[data-slot="subagent-popover-trigger"]')!
+        }
       }
 
       return { controls, rowOf }
@@ -578,198 +572,100 @@ describe('active running indicators (HADESK-284)', () => {
       return mountDelegatedRows(['hold-1']).rowOf('hold-1')
     }
 
-    it('keeps it open after the pointer passes over a focused row', () => {
-      vi.useFakeTimers()
+    it('opens from the trigger, and clicking the trigger again closes it', () => {
+      const { trigger } = mountDelegatedRow()
 
-      try {
-        const { row, rowButton } = mountDelegatedRow()
+      fireEvent.click(trigger)
+      expect(screen.getByRole('dialog').textContent).toContain('Audit hold-1')
 
-        act(() => rowButton.focus())
-        expect(screen.getByRole('tooltip')).toBeTruthy()
-
-        fireEvent.mouseEnter(row)
-        fireEvent.mouseLeave(row)
-        act(() => vi.advanceTimersByTime(400))
-        expect(screen.getByRole('tooltip')).toBeTruthy()
-
-        act(() => rowButton.blur())
-        act(() => vi.advanceTimersByTime(400))
-        expect(screen.queryByRole('tooltip')).toBeNull()
-      } finally {
-        vi.useRealTimers()
-      }
+      fireEvent.click(trigger)
+      expect(screen.queryByRole('dialog')).toBeNull()
     })
 
-    it('keeps it open after focus leaves a hovered row', () => {
-      vi.useFakeTimers()
+    it('ignores hover over the row and focus on the row button', () => {
+      const { row, rowButton } = mountDelegatedRow()
 
-      try {
-        const { row, rowButton } = mountDelegatedRow()
-
-        fireEvent.mouseEnter(row)
-        act(() => rowButton.focus())
-        expect(screen.getByRole('tooltip')).toBeTruthy()
-
-        act(() => rowButton.blur())
-        act(() => vi.advanceTimersByTime(400))
-        expect(screen.getByRole('tooltip')).toBeTruthy()
-
-        fireEvent.mouseLeave(row)
-        act(() => vi.advanceTimersByTime(400))
-        expect(screen.queryByRole('tooltip')).toBeNull()
-      } finally {
-        vi.useRealTimers()
-      }
+      fireEvent.mouseEnter(row)
+      fireEvent.mouseLeave(row)
+      act(() => rowButton.focus())
+      expect(screen.queryByRole('dialog')).toBeNull()
     })
 
-    it('keeps it open after focus leaves while the pointer rests on the popover', () => {
-      vi.useFakeTimers()
+    it('stays open after the pointer passes over the row', () => {
+      const { row, trigger } = mountDelegatedRow()
 
-      try {
-        const { rowButton } = mountDelegatedRow()
+      fireEvent.click(trigger)
+      expect(screen.getByRole('dialog')).toBeTruthy()
 
-        act(() => rowButton.focus())
-        const popover = screen.getByRole('tooltip')
-        fireEvent.mouseEnter(popover)
-
-        act(() => rowButton.blur())
-        act(() => vi.advanceTimersByTime(400))
-        expect(screen.getByRole('tooltip')).toBeTruthy()
-
-        fireEvent.mouseLeave(popover)
-        act(() => vi.advanceTimersByTime(400))
-        expect(screen.queryByRole('tooltip')).toBeNull()
-      } finally {
-        vi.useRealTimers()
-      }
+      fireEvent.mouseEnter(row)
+      fireEvent.mouseLeave(row)
+      expect(screen.getByRole('dialog').textContent).toContain('Audit hold-1')
     })
 
-    it("opens the hovered row's details though focus leaves another row before they appear", () => {
-      vi.useFakeTimers()
+    it('closes on Escape and restores nothing to the row', () => {
+      const { trigger } = mountDelegatedRow()
 
-      try {
-        const { rowOf } = mountDelegatedRows(['hold-a', 'hold-b'])
+      fireEvent.click(trigger)
+      expect(screen.getByRole('dialog')).toBeTruthy()
 
-        act(() => rowOf('hold-a').rowButton.focus())
-        expect(screen.getByRole('tooltip').textContent).toContain('Audit hold-a')
-
-        fireEvent.mouseEnter(rowOf('hold-b').row)
-        act(() => rowOf('hold-a').rowButton.blur())
-        act(() => vi.advanceTimersByTime(400))
-
-        expect(screen.getByRole('tooltip').textContent).toContain('Audit hold-b')
-      } finally {
-        vi.useRealTimers()
-      }
+      fireEvent.keyDown(window, { key: 'Escape' })
+      expect(screen.queryByRole('dialog')).toBeNull()
     })
 
-    it('opens nothing for a row the pointer only passed over', () => {
-      vi.useFakeTimers()
+    it('closes on an outside press', () => {
+      const { trigger } = mountDelegatedRow()
 
-      try {
-        const { row } = mountDelegatedRow()
+      fireEvent.click(trigger)
+      expect(screen.getByRole('dialog')).toBeTruthy()
 
-        fireEvent.mouseEnter(row)
-        act(() => vi.advanceTimersByTime(100))
-        fireEvent.mouseLeave(row)
-        act(() => vi.advanceTimersByTime(400))
+      fireEvent.pointerDown(globalThis.document.body)
+      expect(screen.queryByRole('dialog')).toBeNull()
+    })
 
-        expect(screen.queryByRole('tooltip')).toBeNull()
-      } finally {
-        vi.useRealTimers()
-      }
+    it('switches rows when another delegating row trigger is clicked', () => {
+      const { rowOf } = mountDelegatedRows(['hold-a', 'hold-b'])
+
+      fireEvent.click(rowOf('hold-a').trigger)
+      expect(screen.getByRole('dialog').textContent).toContain('Audit hold-a')
+
+      fireEvent.click(rowOf('hold-b').trigger)
+      expect(screen.getByRole('dialog').textContent).toContain('Audit hold-b')
     })
 
     it('closes with its row when the list drops the row', () => {
       const { controls, rowOf } = mountDelegatedRows(['hold-a', 'hold-b'])
 
-      act(() => rowOf('hold-a').rowButton.focus())
-      expect(screen.getByRole('tooltip')).toBeTruthy()
+      fireEvent.click(rowOf('hold-a').trigger)
+      expect(screen.getByRole('dialog')).toBeTruthy()
 
       // A collapsing group or a search filter re-renders the list, not the host beside it.
       act(() => controls.setShownIds(['hold-b']))
 
-      expect(screen.queryByRole('tooltip')).toBeNull()
+      expect(screen.queryByRole('dialog')).toBeNull()
     })
 
     it('closes when its row is rebuilt under a new wrapper', () => {
       const { controls, rowOf } = mountDelegatedRows(['hold-a'])
 
-      act(() => rowOf('hold-a').rowButton.focus())
-      expect(screen.getByRole('tooltip')).toBeTruthy()
+      fireEvent.click(rowOf('hold-a').trigger)
+      expect(screen.getByRole('dialog')).toBeTruthy()
 
       // A genuine twin with the same id drops the row's context menu wrapper: the row element is
       // replaced while the row component stays mounted.
       act(() => controls.setAmbiguousIds(new Set(['hold-a'])))
 
-      expect(screen.queryByRole('tooltip')).toBeNull()
+      expect(screen.queryByRole('dialog')).toBeNull()
     })
 
     it('closes when a page or overlay covers the sidebar', () => {
       const { controls, rowOf } = mountDelegatedRows(['hold-a'])
 
-      fireEvent.mouseEnter(rowOf('hold-a').row)
-      act(() => rowOf('hold-a').rowButton.focus())
-      expect(screen.getByRole('tooltip')).toBeTruthy()
+      fireEvent.click(rowOf('hold-a').trigger)
+      expect(screen.getByRole('dialog')).toBeTruthy()
 
       // Covered, the sidebar stays mounted and keeps focus and hover state, but nothing of it shows.
       act(() => controls.setHostVisible(false))
-      expect(screen.queryByRole('tooltip')).toBeNull()
-    })
-
-    it("keeps the shown row's details when the hovered row's work ends before its own appear", () => {
-      vi.useFakeTimers()
-
-      try {
-        const { rowOf } = mountDelegatedRows(['hold-a', 'hold-b'])
-
-        act(() => rowOf('hold-a').rowButton.focus())
-        fireEvent.mouseEnter(rowOf('hold-b').row)
-        act(() => $subagentsBySession.set({ ...$subagentsBySession.get(), 'rt-hold-b': [] }))
-        act(() => vi.advanceTimersByTime(400))
-
-        expect(screen.getByRole('tooltip').textContent).toContain('Audit hold-a')
-      } finally {
-        vi.useRealTimers()
-      }
-    })
-
-    it("hides the row the pointer left when the next row's work ends before its details appear", () => {
-      vi.useFakeTimers()
-
-      try {
-        const { rowOf } = mountDelegatedRows(['hold-a', 'hold-b'])
-
-        fireEvent.mouseEnter(rowOf('hold-a').row)
-        act(() => vi.advanceTimersByTime(400))
-        expect(screen.getByRole('tooltip').textContent).toContain('Audit hold-a')
-
-        fireEvent.mouseLeave(rowOf('hold-a').row)
-        fireEvent.mouseEnter(rowOf('hold-b').row)
-        act(() => $subagentsBySession.set({ ...$subagentsBySession.get(), 'rt-hold-b': [] }))
-        act(() => vi.advanceTimersByTime(400))
-
-        expect(screen.queryByRole('tooltip')).toBeNull()
-      } finally {
-        vi.useRealTimers()
-      }
-    })
-
-    it("opens the hovered row's details though the shown row's work ends before they appear", () => {
-      vi.useFakeTimers()
-
-      try {
-        const { rowOf } = mountDelegatedRows(['hold-a', 'hold-b'])
-
-        act(() => rowOf('hold-a').rowButton.focus())
-        fireEvent.mouseEnter(rowOf('hold-b').row)
-        act(() => $subagentsBySession.set({ ...$subagentsBySession.get(), 'rt-hold-a': [] }))
-        act(() => vi.advanceTimersByTime(400))
-
-        expect(screen.getByRole('tooltip').textContent).toContain('Audit hold-b')
-      } finally {
-        vi.useRealTimers()
-      }
+      expect(screen.queryByRole('dialog')).toBeNull()
     })
   })
 

@@ -29,7 +29,7 @@ const initialBackdrop = $backdrop.get()
 beforeEach(() => {
   $shellChoice.set(true)
   setChatTextScale(110)
-  setEdgeHoverReveal(true)
+  setEdgeHoverReveal(false)
   setComposerAutopredict(true)
   Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
 })
@@ -63,19 +63,19 @@ function segment(row: HTMLElement, value: number): HTMLElement {
 }
 
 describe('Appearance overview edge-hover reveal', () => {
-  it('renders the Switch on and persists turning it off', () => {
+  it('defaults off and persists opting in', () => {
     const { container } = renderOverview()
     const row = container.ownerDocument.getElementById(settingElementId(SETTING_IDS.appearance.edgeHoverReveal))!
     const toggle = within(row).getByRole('switch')
 
-    expect(toggle.getAttribute('aria-checked')).toBe('true')
-    expect($edgeHoverReveal.get()).toBe(true)
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect($edgeHoverReveal.get()).toBe(false)
 
     fireEvent.click(toggle)
 
-    expect($edgeHoverReveal.get()).toBe(false)
-    expect(toggle.getAttribute('aria-checked')).toBe('false')
-    expect(localStorage.getItem('hermes.desktop.edgeHoverReveal.v1')).toBe('false')
+    expect($edgeHoverReveal.get()).toBe(true)
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
+    expect(localStorage.getItem('hermes.desktop.edgeHoverReveal.v1')).toBe('true')
   })
 })
 

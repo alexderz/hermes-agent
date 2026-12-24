@@ -1,16 +1,16 @@
 /**
- * Hover actions for directive chips in a composer.
+ * Click actions for directive chips in a composer.
  *
  * A directive chip (`@url:`, `@session:`, …) reads as the thing it points at
  * and is coloured like one, but a composer is an editor — a click inside the
- * contenteditable only places the caret, so there's no way to *act* on the
- * reference. Instead, hovering a chip whose kind has an action floats a small
- * pill above it that runs it.
+ * contenteditable places the caret, so acting on a reference needs its own
+ * control. Clicking a chip whose kind has an action floats a small pill above
+ * it that runs it; a second click, an outside press or Escape dismisses it.
  *
  * The kind → action table (`DIRECTIVE_ACTIONS`) lives in `directive-text`, so
  * it is shared with the sent-message chip: one entry lights up both surfaces.
  */
-import { type RefObject, useCallback, useEffect, useRef, useState } from 'react'
+import { type RefObject, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import { DIRECTIVE_ACTIONS, type DirectiveAction } from '@/components/assistant-ui/directive-text'
@@ -20,12 +20,6 @@ import { useI18n } from '@/i18n'
 import { layoutRect, onBrowserZoomSettled } from '@/lib/browser-zoom'
 import { wantsNativeBrowser } from '@/lib/external-link'
 import { cn } from '@/lib/utils'
-
-/** Moving between the chip and the pill crosses a gap where neither is hovered.
- *  Long enough that a pointer travelling diagonally across that gap reaches the
- *  pill's own hover before the grace window closes; still reads as instant when
- *  leaving the chip for good. */
-const HIDE_DELAY_MS = 500
 
 /** The actionable directive chip under `target` that also belongs to `editor`,
  *  if there is one. */
@@ -58,8 +52,8 @@ function anchorFor(chip: HTMLElement): Anchor | null {
 }
 
 /**
- * Renders the action pill for whichever actionable chip in `editorRef` is
- * hovered.
+ * Renders the action pill for whichever actionable chip in `editorRef` was
+ * clicked.
  *
  * Listeners bind to `document`, not the editor, so mount timing can't strand
  * them: the edit composer's contenteditable isn't reliably attached when this
@@ -70,63 +64,79 @@ function anchorFor(chip: HTMLElement): Anchor | null {
 export function ComposerDirectiveActions({ editorRef }: { editorRef: RefObject<HTMLElement | null> }) {
   const { t } = useI18n()
   const [anchor, setAnchor] = useState<Anchor | null>(null)
-  const hideTimerRef = useRef<number | undefined>(undefined)
-
-  const cancelHide = useCallback(() => {
-    window.clearTimeout(hideTimerRef.current)
-  }, [])
-
-  const hideSoon = useCallback(() => {
-    cancelHide()
-    hideTimerRef.current = window.setTimeout(() => setAnchor(null), HIDE_DELAY_MS)
-  }, [cancelHide])
+  const anchorRef = useRef<Anchor | null>(null)
+  anchorRef.current = anchor
 
   useEffect(() => {
-    const onPointerOver = (event: PointerEvent) => {
+    const onDocumentClick = (event: MouseEvent) => {
+      const target = event.target
+
+      if (target instanceof Element && target.closest('[data-slot="composer-directive-action"]')) {
+        return
+      }
+
       const editor = editorRef.current
-      const chip = editor && actionableChipAt(event.target, editor)
+      const chip = editor && actionableChipAt(target, editor)
 
       if (!chip) {
+        setAnchor(null)
+
         return
       }
 
-      cancelHide()
-      setAnchor(current => (current?.chip === chip ? current : anchorFor(chip)))
+      // Clicking a chip toggles its pill; clicking another chip switches to it.
+      setAnchor(current => (current?.chip === chip ? null : anchorFor(chip)))
     }
 
-    const onPointerOut = (event: PointerEvent) => {
-      const editor = editorRef.current
-      const chip = editor && actionableChipAt(event.target, editor)
-
-      // Only this editor's chip departures start the grace window. The pill
-      // owns its own boundary; internal pill or unrelated document transitions
-      // must neither dismiss a hovered action nor postpone an existing leave.
-      if (!chip || !editor || chip === actionableChipAt(event.relatedTarget, editor)) {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.key !== 'Escape' || !anchorRef.current) {
         return
       }
 
-      hideSoon()
+      event.preventDefault()
+      event.stopPropagation()
+      setAnchor(null)
     }
 
-    // The chip can move or vanish under a parked pointer: the editor scrolls,
+    // The chip can move or vanish under an open pill: the editor scrolls,
     // the window resizes, or the user deletes the reference the pill points at.
     const reanchor = () => setAnchor(current => (current ? anchorFor(current.chip) : null))
 
-    document.addEventListener('pointerover', onPointerOver)
-    document.addEventListener('pointerout', onPointerOut)
+    document.addEventListener('click', onDocumentClick)
+    window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('scroll', reanchor, true)
     window.addEventListener('resize', reanchor)
     const unsubscribeZoom = onBrowserZoomSettled(reanchor)
 
     return () => {
       unsubscribeZoom()
-      document.removeEventListener('pointerover', onPointerOver)
-      document.removeEventListener('pointerout', onPointerOut)
+      document.removeEventListener('click', onDocumentClick)
+      window.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('scroll', reanchor, true)
       window.removeEventListener('resize', reanchor)
-      window.clearTimeout(hideTimerRef.current)
     }
-  }, [cancelHide, editorRef, hideSoon])
+  }, [editorRef])
+
+  // Deleting or replacing the chip under an open pill dismisses the pill.
+  useEffect(() => {
+    if (!anchor) {
+      return
+    }
+
+    const editor = editorRef.current
+
+    if (!editor) {
+      return
+    }
+
+    const observer = new MutationObserver(() => {
+      setAnchor(current => (current && !current.chip.isConnected ? null : current))
+    })
+
+    observer.observe(editor, { childList: true, subtree: true })
+
+    return () => observer.disconnect()
+  }, [anchor, editorRef])
 
   if (!anchor) {
     return null
@@ -137,8 +147,6 @@ export function ComposerDirectiveActions({ editorRef }: { editorRef: RefObject<H
       className="fixed z-(--z-over-modal) -translate-y-full pb-1"
       data-slot="composer-directive-action"
       data-value={anchor.value}
-      onMouseEnter={cancelHide}
-      onMouseLeave={hideSoon}
       style={{ left: anchor.left, top: anchor.top }}
     >
       <button

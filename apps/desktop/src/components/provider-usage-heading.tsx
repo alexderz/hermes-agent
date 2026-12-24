@@ -1,5 +1,5 @@
 import type { ModelOptionProvider, ProviderUsage, ProviderUsageShare } from '@hermes/shared'
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { type ReactNode, useId, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
 import { displayModelName } from '@/lib/model-status-label'
@@ -120,23 +120,16 @@ function Shares({ shares, precision }: { shares: ProviderUsageShare[]; precision
 }
 
 /** A provider's persistent pooled allowance (its `account_usage_policy()` says
- *  `display_mode: persistent`): a remaining-% chip with a micro-bar, plus a hover / click-to-pin
+ *  `display_mode: persistent`): a remaining-% chip with a micro-bar, plus a click-opened
  *  detail popover. Provider-agnostic: everything comes from the row's normalized `usage`. */
 export function PersistentUsageHeading({ provider, menu }: { provider: ModelOptionProvider; menu: boolean }) {
   const { t } = useI18n()
   const copy = t.shell.modelMenu
-  const [mode, setMode] = useState<'hover' | 'pinned' | null>(null)
-  const timer = useRef<number | undefined>(undefined)
+  const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLSpanElement>(null)
   const id = useId()
-  const cancel = () => window.clearTimeout(timer.current)
-  useEffect(() => cancel, [])
 
-  const leave = () => {
-    timer.current = window.setTimeout(() => setMode(value => (value === 'hover' ? null : value)), 180)
-  }
-
-  const close = () => setMode(null)
+  const close = () => setOpen(false)
   const usage = provider.usage
   const { danger, precision, showUnavailable, warn } = persistentUsageDisplay(usage)
   const window0 = usage?.windows?.[0]
@@ -165,31 +158,20 @@ export function PersistentUsageHeading({ provider, menu }: { provider: ModelOpti
 
   return (
     <Popover
-      onOpenChange={open => {
-        if (!open) {
+      onOpenChange={next => {
+        if (!next) {
           close()
         }
       }}
-      open={mode !== null}
+      open={open}
     >
       <PopoverAnchor asChild>
-        <span
-          className="ml-auto inline-flex shrink-0"
-          onPointerEnter={event => {
-            cancel()
-
-            if (event.pointerType === 'mouse') {
-              setMode(value => value ?? 'hover')
-            }
-          }}
-          onPointerLeave={leave}
-          ref={anchor}
-        >
+        <span className="ml-auto inline-flex shrink-0" ref={anchor}>
           <UsageAction
-            controls={mode ? id : undefined}
-            expanded={mode !== null}
+            controls={open ? id : undefined}
+            expanded={open}
             menu={menu}
-            onToggle={() => setMode(value => (value === 'pinned' ? null : 'pinned'))}
+            onToggle={() => setOpen(value => !value)}
           >
             <span
               className={cn(
@@ -227,8 +209,6 @@ export function PersistentUsageHeading({ provider, menu }: { provider: ModelOpti
           }
         }}
         onOpenAutoFocus={event => event.preventDefault()}
-        onPointerEnter={cancel}
-        onPointerLeave={leave}
         side="right"
       >
         <header className="mb-3 flex items-center justify-between text-sm font-semibold">

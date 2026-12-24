@@ -16,8 +16,6 @@ import { $interfaceMode } from '@/store/interface-mode'
 import { $sessionDotStateById } from '@/store/session-dot-state'
 import { $sessionSubagentSummaryById, EMPTY_SUBAGENT_SUMMARY } from '@/store/session-subagent-summary'
 
-const HOVER_OPEN_DELAY_MS = 280
-const HIDE_GRACE_MS = 160
 const POPOVER_GAP_PX = 8
 const VIEWPORT_MARGIN_PX = 8
 const HEADER_CENTER_OFFSET_PX = 22
@@ -69,27 +67,8 @@ export interface SubagentPopoverTarget {
 
 export const $subagentPopoverTarget = atom<SubagentPopoverTarget | null>(null)
 
-let openTimer: number | null = null
-let hideTimer: number | null = null
-// The row under the pointer, directly or through its popover. It and keyboard focus inside the row
-// each hold the popover open: a hide waits until both have left (WCAG 1.4.13), and Escape dismisses
-// it regardless. Both timers ask when they fire, so one row's blur or hover-out never cancels
-// another row's pending open.
-let pointerAnchor: HTMLElement | null = null
 // Mounted scrollable task list of the active popover host; cleared when the list unmounts.
 let activeListEl: HTMLUListElement | null = null
-
-function clearTimers() {
-  if (openTimer !== null) {
-    window.clearTimeout(openTimer)
-    openTimer = null
-  }
-
-  if (hideTimer !== null) {
-    window.clearTimeout(hideTimer)
-    hideTimer = null
-  }
-}
 
 export const subagentPopoverIdFor = (sessionId: string) =>
   `portal-subagent-popover-${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
@@ -99,55 +78,20 @@ export function isSubagentPopoverEligible(dotState: string, activeSubagents: num
 }
 
 export function scheduleSubagentPopoverOpen(target: SubagentPopoverTarget, immediate = false) {
-  clearTimers()
-
-  if (immediate || $subagentPopoverTarget.get()?.sessionId === target.sessionId) {
+  if (immediate || target.anchorEl.isConnected) {
     $subagentPopoverTarget.set(target)
+  }
+}
+
+/** Open the row's task card when it is closed, dismiss it when the same row asks again. */
+export function toggleSubagentPopover(target: SubagentPopoverTarget) {
+  if ($subagentPopoverTarget.get()?.anchorEl === target.anchorEl) {
+    closeSubagentPopover()
 
     return
   }
 
-  openTimer = window.setTimeout(() => {
-    openTimer = null
-
-    // The row may have stopped qualifying during the delay: replacing a shown row's details with
-    // ones the host then refuses would leave neither.
-    if (target.anchorEl.isConnected && heldOpen(target) && eligibleNow(target.sessionId)) {
-      $subagentPopoverTarget.set(target)
-
-      return
-    }
-
-    // Scheduling this open set aside the shown row's pending hide; it lands now instead.
-    const shown = $subagentPopoverTarget.get()
-
-    if (shown && !heldOpen(shown)) {
-      $subagentPopoverTarget.set(null)
-    }
-  }, HOVER_OPEN_DELAY_MS)
-}
-
-function eligibleNow(sessionId: string): boolean {
-  return isSubagentPopoverEligible(
-    $sessionDotStateById.get()[sessionId] ?? 'idle',
-    $sessionSubagentSummaryById.get()[sessionId]?.activeCount ?? 0
-  )
-}
-
-export function cancelSubagentPopoverHide() {
-  if (hideTimer !== null) {
-    window.clearTimeout(hideTimer)
-    hideTimer = null
-  }
-}
-
-/** Record the row the pointer is over (or the row whose popover it is over); null when it leaves. */
-export function noteSubagentPopoverPointer(anchorEl: HTMLElement | null) {
-  pointerAnchor = anchorEl
-}
-
-function heldOpen({ anchorEl }: SubagentPopoverTarget): boolean {
-  return pointerAnchor === anchorEl || anchorEl.contains(document.activeElement)
+  scheduleSubagentPopoverOpen(target, true)
 }
 
 /** Handle unmodified PageUp/PageDown for the open, focused, overflowing popover list.
@@ -199,36 +143,13 @@ export function handleSubagentPopoverScrollKey(event: KeyboardEvent): boolean {
   return true
 }
 
-export function scheduleSubagentPopoverHide(immediate = false) {
-  if (immediate) {
-    clearTimers()
-    $subagentPopoverTarget.set(null)
-
-    return
-  }
-
-  cancelSubagentPopoverHide()
-  hideTimer = window.setTimeout(() => {
-    hideTimer = null
-    const target = $subagentPopoverTarget.get()
-
-    if (target && !heldOpen(target)) {
-      $subagentPopoverTarget.set(null)
-    }
-  }, HIDE_GRACE_MS)
-}
-
 export function closeSubagentPopover() {
-  scheduleSubagentPopoverHide(true)
+  $subagentPopoverTarget.set(null)
 }
 
 /** A row leaving the list takes its details with it: the host beside the list doesn't re-render when
  *  a group collapses or a filter drops the row, so nothing else would notice. */
 export function releaseSubagentPopoverAnchor(anchorEl: HTMLElement) {
-  if (pointerAnchor === anchorEl) {
-    pointerAnchor = null
-  }
-
   if ($subagentPopoverTarget.get()?.anchorEl === anchorEl) {
     $subagentPopoverTarget.set(null)
   }
@@ -255,7 +176,7 @@ function measurePopoverPosition(
   return { left: Math.round(left), top: Math.round(top) }
 }
 
-/** Hover/focus subagent details popover (HADESK-284 § 4 & § 6, WCAG 1.4.13). */
+/** Click-opened subagent details popover (HADESK-284 § 4 & § 6). */
 export function PortalSubagentPopoverHost() {
   const target = useStore($subagentPopoverTarget)
   const mode = useStore($interfaceMode)
@@ -297,6 +218,31 @@ export function PortalSubagentPopoverHost() {
     }
   }, [eligible, target])
 
+  // A press outside the popover, or on the row outside its own trigger, dismisses it.
+  useEffect(() => {
+    if (!eligible || !target) {
+      return
+    }
+
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      const node = event.target
+
+      if (node instanceof Node && popoverRef.current?.contains(node)) {
+        return
+      }
+
+      if (node instanceof Element && node.closest('[data-slot="subagent-popover-trigger"]')) {
+        return
+      }
+
+      closeSubagentPopover()
+    }
+
+    document.addEventListener('pointerdown', onPointerDown, true)
+
+    return () => document.removeEventListener('pointerdown', onPointerDown, true)
+  }, [eligible, target])
+
   // Escape belongs to the open popover (desktop AGENTS.md: one cancel gesture does one thing). It claims
   // the key on the window's capture phase, ahead of the composer's own Esc (stop the turn) and every
   // window-level cancel, and registers its layer so the global dispatcher yields too. A dialog or menu
@@ -311,12 +257,14 @@ export function PortalSubagentPopoverHost() {
     const releaseLayer = pushEscapeLayer(ESCAPE_PRIORITY.subagentPopover)
 
     const onKeyDown = (event: KeyboardEvent) => {
+      const overlay = event.target instanceof Element ? event.target.closest(OVERLAY_SURFACE) : null
+
       if (
         event.key !== 'Escape' ||
         event.defaultPrevented ||
         $findInPage.get().active ||
         !isTopEscapeLayer(ESCAPE_PRIORITY.subagentPopover) ||
-        (event.target instanceof Element && event.target.closest(OVERLAY_SURFACE))
+        (overlay && overlay !== popoverRef.current)
       ) {
         return
       }
@@ -396,20 +344,14 @@ export function PortalSubagentPopoverHost() {
 
   const content = (
     <div
+      aria-label={anchorTitle ?? heading}
+      aria-modal="false"
       className="portal-subagent-popover"
       data-positioned={coords ? 'true' : undefined}
       data-slot="subagent-popover"
       id={target.popoverId}
-      onMouseEnter={() => {
-        noteSubagentPopoverPointer(target.anchorEl)
-        cancelSubagentPopoverHide()
-      }}
-      onMouseLeave={() => {
-        noteSubagentPopoverPointer(null)
-        scheduleSubagentPopoverHide()
-      }}
       ref={popoverRef}
-      role="tooltip"
+      role="dialog"
       style={coords ? { left: `${coords.left}px`, top: `${coords.top}px` } : undefined}
     >
       {anchorTitle && <div className="portal-subagent-popover-title">{anchorTitle}</div>}

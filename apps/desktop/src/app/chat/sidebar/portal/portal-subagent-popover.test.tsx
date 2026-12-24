@@ -81,7 +81,7 @@ function mountOpenPopover(extra: ReactNode = null, tasks: SubagentProgress[] = [
       true
     )
   )
-  expect(screen.getByRole('tooltip')).toBeTruthy()
+  expect(screen.getByRole('dialog')).toBeTruthy()
 
   return view
 }
@@ -122,9 +122,18 @@ describe('Escape over the open subagent popover', () => {
 
     escapeOn(composer)
 
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
     expect(composerEscape).not.toHaveBeenCalled()
     expect(windowEscape).not.toHaveBeenCalled()
+  })
+
+  it('closes when Escape is pressed with focus inside the popover dialog', () => {
+    mountOpenPopover()
+    const popover = screen.getByRole('dialog')
+
+    escapeOn(popover)
+
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('leaves the key to a menu that holds focus', () => {
@@ -140,7 +149,7 @@ describe('Escape over the open subagent popover', () => {
 
     escapeOn(item)
 
-    expect(screen.getByRole('tooltip')).toBeTruthy()
+    expect(screen.getByRole('dialog')).toBeTruthy()
     expect(windowEscape).toHaveBeenCalledTimes(1)
   })
 
@@ -151,7 +160,7 @@ describe('Escape over the open subagent popover', () => {
     try {
       mountOpenPopover()
       escapeOn(screen.getByTestId('row'))
-      expect(screen.getByRole('tooltip')).toBeTruthy()
+      expect(screen.getByRole('dialog')).toBeTruthy()
     } finally {
       window.removeEventListener('keydown', takeEscape, true)
     }
@@ -163,7 +172,7 @@ describe('Escape over the open subagent popover', () => {
 
     try {
       escapeOn(screen.getByTestId('row'))
-      expect(screen.getByRole('tooltip')).toBeTruthy()
+      expect(screen.getByRole('dialog')).toBeTruthy()
     } finally {
       releaseDrag()
     }
@@ -186,10 +195,10 @@ describe('Escape over the open subagent popover', () => {
 
     escapeOn(screen.getByTestId('row'))
     expect($findInPage.get().active).toBe(false)
-    expect(screen.getByRole('tooltip')).toBeTruthy()
+    expect(screen.getByRole('dialog')).toBeTruthy()
 
     escapeOn(screen.getByTestId('row'))
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('is not taken by the global dispatcher to answer a pending approval', () => {
@@ -210,7 +219,7 @@ describe('Escape over the open subagent popover', () => {
 
     escapeOn(screen.getByTestId('row'))
 
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
     expect(deny).not.toHaveBeenCalled()
   })
 })
@@ -268,7 +277,7 @@ describe('the popover task list', () => {
       )
     )
 
-    expect(screen.getByRole('tooltip').textContent).toContain('2 subagents running')
+    expect(screen.getByRole('dialog').textContent).toContain('2 subagents running')
     const rows = screen.getAllByRole('listitem')
 
     expect(rows.map(item => item.querySelector('.portal-subagent-popover-goal')?.textContent)).toEqual([
@@ -305,7 +314,7 @@ describe('the popover task list', () => {
       )
     )
 
-    expect(screen.getByRole('tooltip').textContent).toContain('2 subagents running')
+    expect(screen.getByRole('dialog').textContent).toContain('2 subagents running')
     expect(screen.queryByRole('list')).toBeNull()
   })
 })
@@ -359,7 +368,7 @@ describe('keyboard scrolling of an overflowing subagent popover (HADESK-308)', (
 
     act(() => scheduleSubagentPopoverOpen({ anchorEl: row, popoverId, sessionId }, true))
 
-    const tooltip = screen.getByRole('tooltip')
+    const tooltip = screen.getByRole('dialog')
     const list = within(tooltip).getByRole('list')
     setListGeometry(list, options?.clientHeight ?? 200, options?.scrollHeight ?? 528)
 
@@ -401,7 +410,7 @@ describe('keyboard scrolling of an overflowing subagent popover (HADESK-308)', (
 
       expect(list.scrollTop).toBe(0)
       expect(rowButton.matches(':focus')).toBe(true)
-      expect(screen.getByRole('tooltip').id).toBe(tooltip.id)
+      expect(screen.getByRole('dialog').id).toBe(tooltip.id)
       expect(threadScroll).not.toHaveBeenCalled()
     } finally {
       stopThreadScroll()
@@ -484,7 +493,7 @@ describe('keyboard scrolling of an overflowing subagent popover (HADESK-308)', (
       )
     )
 
-    const listA = within(screen.getByRole('tooltip')).getByRole('list')
+    const listA = within(screen.getByRole('dialog')).getByRole('list')
     setListGeometry(listA, 200, 528)
     listA.scrollTop = 180
     expect(listA.scrollTop).toBe(180)
@@ -497,7 +506,7 @@ describe('keyboard scrolling of an overflowing subagent popover (HADESK-308)', (
       )
     )
 
-    const listB = within(screen.getByRole('tooltip')).getByRole('list')
+    const listB = within(screen.getByRole('dialog')).getByRole('list')
     expect(listB.scrollTop).toBe(0)
   })
 
@@ -530,7 +539,7 @@ describe('keyboard scrolling of an overflowing subagent popover (HADESK-308)', (
     act(() => pinnedBtn.focus())
     act(() => scheduleSubagentPopoverOpen({ anchorEl: pinnedRow, popoverId, sessionId: SESSION_ID }, true))
 
-    const list = within(screen.getByRole('tooltip')).getByRole('list')
+    const list = within(screen.getByRole('dialog')).getByRole('list')
     setListGeometry(list, 200, 528)
     list.scrollTop = 180
 
@@ -540,12 +549,12 @@ describe('keyboard scrolling of an overflowing subagent popover (HADESK-308)', (
         [`rt-${SESSION_ID}`]: [...initialTasks, task('task-13', 'running', 12)]
       })
     })
-    expect(within(screen.getByRole('tooltip')).getByRole('list').scrollTop).toBe(180)
+    expect(within(screen.getByRole('dialog')).getByRole('list').scrollTop).toBe(180)
 
     // Moving focus to a second row representing the same session resets scrollTop to 0.
     act(() => agentBtn.focus())
     act(() => scheduleSubagentPopoverOpen({ anchorEl: agentRow, popoverId, sessionId: SESSION_ID }, true))
-    expect(within(screen.getByRole('tooltip')).getByRole('list').scrollTop).toBe(0)
+    expect(within(screen.getByRole('dialog')).getByRole('list').scrollTop).toBe(0)
   })
 
   it('preserves row overlap in very short viewports', () => {
@@ -595,7 +604,7 @@ describe('keyboard scrolling of an overflowing subagent popover (HADESK-308)', (
       // Mounting KeybindHarness after the popover is open puts its window capture listener second.
       rerender(ui(true))
 
-      const list = within(screen.getByRole('tooltip')).getByRole('list')
+      const list = within(screen.getByRole('dialog')).getByRole('list')
       setListGeometry(list, 200, 448)
 
       act(() => void fireEvent.keyDown(rowButton, { code: 'PageDown', key: 'PageDown' }))
@@ -651,7 +660,7 @@ describe('keyboard scrolling of an overflowing subagent popover (HADESK-308)', (
       act(() => rowButton.focus())
       threadScroll.mockReset()
       act(() => void fireEvent.keyDown(rowButton, { code: 'Escape', key: 'Escape' }))
-      expect(screen.queryByRole('tooltip')).toBeNull()
+      expect(screen.queryByRole('dialog')).toBeNull()
 
       act(() => void fireEvent.keyDown(rowButton, { code: 'PageDown', key: 'PageDown' }))
       expect(threadScroll).toHaveBeenCalledWith(1)
@@ -684,11 +693,11 @@ describe('the full-title tooltip on a truncated subagent task', () => {
       vi.advanceTimersByTime(400)
     })
 
-    // The popover itself is a `tooltip` role; the title tip is the distinct
-    // Radix bubble. Assert both exist and the bubble carries the full label.
+    // The popover is a non-modal dialog; the title tip is the distinct Radix bubble.
+    expect(screen.getByRole('dialog')).toBeTruthy()
     const tips = screen.getAllByRole('tooltip')
 
-    expect(tips).toHaveLength(2)
+    expect(tips).toHaveLength(1)
 
     const titleTip = tips.find(tip => tip.getAttribute('data-slot') === 'tooltip-content')
 
@@ -713,7 +722,8 @@ describe('the full-title tooltip on a truncated subagent task', () => {
       vi.advanceTimersByTime(400)
     })
 
-    expect(screen.getAllByRole('tooltip')).toHaveLength(1)
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(screen.queryAllByRole('tooltip')).toHaveLength(0)
   })
 })
 
@@ -754,7 +764,7 @@ describe('PortalSubagentPopoverHost under Webapp CSS zoom', () => {
         )
       )
 
-      const tooltip = screen.getByRole('tooltip')
+      const tooltip = screen.getByRole('dialog')
       // Sidebar right 300 / 1.25 = 240 (+8px gap = 248); row center 225 / 1.25 = 180 (-22px header offset = 158).
       expect(tooltip.style.left).toBe('248px')
       expect(tooltip.style.top).toBe('158px')

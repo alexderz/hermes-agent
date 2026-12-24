@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { I18nProvider } from '@/i18n'
@@ -36,8 +36,8 @@ function chips(editor: HTMLElement, kind: string) {
   return Array.from(editor.querySelectorAll(`[data-ref-kind="${kind}"]`))
 }
 
-function hover(node: Element) {
-  fireEvent.pointerOver(node, { bubbles: true })
+function clickChip(node: Element) {
+  fireEvent.click(node)
 }
 
 /** The reference the visible action pill points at, or null when there is none. */
@@ -62,7 +62,7 @@ describe('ComposerDirectiveActions', () => {
 
     const editor = mountEditor([{ kind: 'url', value: 'https://example.com/docs' }])
 
-    hover(chips(editor, 'url')[0]!)
+    clickChip(chips(editor, 'url')[0]!)
     fireEvent.click(screen.getByRole('button'))
 
     expect(openExternal).not.toHaveBeenCalled()
@@ -79,7 +79,7 @@ describe('ComposerDirectiveActions', () => {
 
     const editor = mountEditor([{ kind: 'url', value: 'https://example.com/docs' }])
 
-    hover(chips(editor, 'url')[0]!)
+    clickChip(chips(editor, 'url')[0]!)
     fireEvent.click(screen.getByRole('button'), IS_MAC ? { metaKey: true } : { ctrlKey: true })
 
     expect(openExternal).toHaveBeenCalledWith('https://example.com/docs')
@@ -89,7 +89,7 @@ describe('ComposerDirectiveActions', () => {
   it('runs the kind-specific action — a session chip opens the session', async () => {
     const editor = mountEditor([{ kind: 'session', value: 'default/20260722_204335_d62c16' }])
 
-    hover(chips(editor, 'session')[0]!)
+    clickChip(chips(editor, 'session')[0]!)
     fireEvent.click(screen.getByRole('button'))
     // openSessionRef lazy-imports the navigator, so the call lands a tick later.
     await vi.waitFor(() =>
@@ -100,12 +100,20 @@ describe('ComposerDirectiveActions', () => {
   it('leaves kinds with no action alone', () => {
     const editor = mountEditor([{ kind: 'file', value: 'src/main.tsx' }])
 
-    hover(chips(editor, 'file')[0]!)
+    clickChip(chips(editor, 'file')[0]!)
 
     expect(pillValue()).toBeNull()
   })
 
-  it('follows the pointer from one chip to the next', () => {
+  it('ignores hover over a chip', () => {
+    const editor = mountEditor([{ kind: 'url', value: 'https://example.com' }])
+    const chip = chips(editor, 'url')[0]!
+
+    fireEvent.pointerOver(chip, { bubbles: true })
+    expect(pillValue()).toBeNull()
+  })
+
+  it('switches from one chip to the next on click, and a second click closes it', () => {
     const editor = mountEditor([
       { kind: 'url', value: 'https://one.example' },
       { kind: 'url', value: 'https://two.example' }
@@ -113,63 +121,30 @@ describe('ComposerDirectiveActions', () => {
 
     const [first, second] = chips(editor, 'url')
 
-    hover(first!)
-
+    clickChip(first!)
     expect(pillValue()).toBe('https://one.example')
 
-    hover(second!)
-
+    clickChip(second!)
     expect(pillValue()).toBe('https://two.example')
+
+    clickChip(second!)
+    expect(pillValue()).toBeNull()
   })
 
-  it('keeps the pill up through a slow diagonal transit to it', () => {
-    vi.useFakeTimers()
-
+  it('stays open until an outside click or Escape dismisses it', () => {
     const editor = mountEditor([{ kind: 'url', value: 'https://example.com' }])
     const chip = chips(editor, 'url')[0]!
 
-    hover(chip)
-    fireEvent.pointerOut(chip, { relatedTarget: null })
-    // The pointer is still in the gap between chip and pill — beyond the old
-    // 120 ms window, not yet on the pill's own hover.
-    act(() => {
-      vi.advanceTimersByTime(300)
-    })
+    clickChip(chip)
     expect(pillValue()).toBe('https://example.com')
 
-    fireEvent.mouseEnter(screen.getByRole('button').parentElement!)
-    act(() => {
-      vi.advanceTimersByTime(500)
-    })
+    fireEvent.click(globalThis.document.body)
+    expect(pillValue()).toBeNull()
 
+    clickChip(chip)
     expect(pillValue()).toBe('https://example.com')
 
-    const button = screen.getByRole('button')
-    fireEvent.pointerOut(button, { relatedTarget: button.firstElementChild })
-    act(() => {
-      vi.advanceTimersByTime(750)
-    })
-    expect(pillValue()).toBe('https://example.com')
-  })
-
-  it('still hides shortly after the pointer leaves the pill for good', () => {
-    vi.useFakeTimers()
-
-    const editor = mountEditor([{ kind: 'url', value: 'https://example.com' }])
-    const chip = chips(editor, 'url')[0]!
-
-    hover(chip)
-    fireEvent.pointerOut(chip, { relatedTarget: null })
-    fireEvent.mouseEnter(screen.getByRole('button').parentElement!)
-    fireEvent.mouseLeave(screen.getByRole('button').parentElement!)
-    act(() => {
-      vi.advanceTimersByTime(300)
-    })
-    fireEvent.pointerOut(document.body, { relatedTarget: document.documentElement })
-    act(() => {
-      vi.advanceTimersByTime(200)
-    })
-
+    fireEvent.keyDown(window, { key: 'Escape' })
     expect(pillValue()).toBeNull()
   })
 
@@ -190,7 +165,7 @@ describe('ComposerDirectiveActions', () => {
 
     // Editor attached AFTER mount.
     document.body.append(editor)
-    hover(editor.querySelector('[data-ref-kind="url"]')!)
+    clickChip(editor.querySelector('[data-ref-kind="url"]')!)
 
     expect(pillValue()).toBe('https://late.example')
   })
@@ -205,7 +180,7 @@ describe('ComposerDirectiveActions', () => {
       Object.defineProperty(chip, 'currentCSSZoom', { configurable: true, value: 1.25 })
       vi.spyOn(chip, 'getBoundingClientRect').mockReturnValue(new DOMRect(500, 300, 150, 25))
 
-      hover(chip)
+      clickChip(chip)
 
       const pill = window.document.querySelector('[data-slot="composer-directive-action"]') as HTMLElement
       expect(pill.style.left).toBe('400px')
@@ -213,5 +188,31 @@ describe('ComposerDirectiveActions', () => {
     } finally {
       window.document.documentElement.style.removeProperty('--browser-ui-scale')
     }
+  })
+  it('closes the pill when the clicked chip is removed from the editor', async () => {
+    const editor = mountEditor([{ kind: 'url', value: 'https://gone.example' }])
+    const chip = chips(editor, 'url')[0]!
+
+    clickChip(chip)
+    expect(pillValue()).toBe('https://gone.example')
+
+    chip.remove()
+    await vi.waitFor(() => expect(pillValue()).toBeNull())
+  })
+
+  it('leaves Escape alone when an earlier handler already claimed it', () => {
+    const editor = mountEditor([{ kind: 'url', value: 'https://example.com' }])
+    const chip = chips(editor, 'url')[0]!
+
+    clickChip(chip)
+    expect(pillValue()).toBe('https://example.com')
+
+    const claimed = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Escape' })
+    claimed.preventDefault()
+    window.dispatchEvent(claimed)
+    expect(pillValue()).toBe('https://example.com')
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(pillValue()).toBeNull()
   })
 })

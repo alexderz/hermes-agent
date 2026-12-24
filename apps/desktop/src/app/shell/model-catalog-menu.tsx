@@ -29,6 +29,7 @@ import { PlanLimitLine, UsageBasisLine, UsageMultiplierChip } from '@/components
 import { ProviderStatusChip } from '@/components/provider-status-chip'
 import { PersistentUsageHeading } from '@/components/provider-usage-heading'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
 import {
@@ -115,7 +116,7 @@ import {
 
 // Lets the host dropdown (model-pill, a kanban field trigger, …) hand the panel
 // a way to dismiss itself so clicking a model row commits + closes, while the
-// hover-revealed edit submenu (reasoning/fast) stays open to play with (its
+// click-opened edit submenu (reasoning/fast) stays open to play with (its
 // items preventDefault on select).
 export const ModelMenuCloseContext = createContext<() => void>(() => {})
 
@@ -291,7 +292,7 @@ function useDownloadRows(owner: LocalModelsOwner, localModelsEnabled: boolean) {
 
 /**
  * THE model catalog menu: searchable, provider-grouped, `-fast` families
- * collapsed to one row, per-row hover submenu for thinking/effort/fast, full
+ * collapsed to one row, per-row click-opened submenu for thinking/effort/fast, full
  * keyboard selection. Shared verbatim by the composer's model pill and by
  * plugin surfaces that pick a model without a session behind it — so the two
  * can never drift apart.
@@ -380,6 +381,32 @@ function useFavoriteRows(
   )
 }
 
+function applyCatalogSubOpenChange(
+  open: boolean,
+  key: string,
+  setOpenSubKey: (update: (current: string | null) => string | null) => void,
+  keyboardSubRef: { current: { key: string; trigger: HTMLElement } | null },
+  searchRef: { current: HTMLInputElement | null }
+) {
+  setOpenSubKey(current => (open ? key : current === key ? null : current))
+
+  const claim = keyboardSubRef.current
+
+  if (open || claim?.key !== key) {
+    return
+  }
+
+  keyboardSubRef.current = null
+
+  // Deferred one frame because Radix restores focus to the trigger straight
+  // AFTER this callback. Finish the round trip only if the trigger really is holding focus.
+  requestAnimationFrame(() => {
+    if (document.activeElement === claim.trigger) {
+      searchRef.current?.focus()
+    }
+  })
+}
+
 export function ModelCatalogMenu({
   controller,
   footer,
@@ -397,6 +424,7 @@ export function ModelCatalogMenu({
   const copyPicker = t.modelPicker
   const portal = usePortalShell()
   const [search, setSearch] = useState<string>('')
+  const [openSubKey, setOpenSubKey] = useState<string | null>(null)
   const closeMenu = useContext(ModelMenuCloseContext)
   // "Add custom model…" turns the search box into slug entry: the catalog
   // steps aside until something is typed, and the placeholder says what to
@@ -618,6 +646,13 @@ export function ModelCatalogMenu({
 
   useModelPickerSearchTelemetry({ pickerOpenId, portal, resultCount: kbRows.length, search })
 
+  // A hidden row (search, filter, collapse) must not keep its submenu selected to reopen later.
+  useEffect(() => {
+    if (openSubKey && !kbRows.some(row => row.kind === 'family' && row.key === openSubKey)) {
+      setOpenSubKey(null)
+    }
+  }, [kbRows, openSubKey])
+
   const [kbOverride, setKbOverride] = useState<null | string>(null)
 
   // A refresh can reorder matches before the first arrow press. Never let Enter pick a replacement.
@@ -739,29 +774,12 @@ export function ModelCatalogMenu({
     return true
   }
 
-  // Only the sub THIS row opened from the keyboard owes focus back to the
-  // search field; during mouse use focus never left it, and hover open/close
-  // fires constantly.
-  const handleSubOpenChange = (open: boolean, key: string) => {
-    const claim = keyboardSubRef.current
+  const handleSubOpenChange = (open: boolean, key: string) =>
+    applyCatalogSubOpenChange(open, key, setOpenSubKey, keyboardSubRef, searchRef)
 
-    if (open || claim?.key !== key) {
-      return
-    }
-
+  const resetSubmenu = () => {
+    setOpenSubKey(null)
     keyboardSubRef.current = null
-
-    // Deferred one frame because Radix restores focus to the trigger straight
-    // AFTER this callback — and that restore is the signal we need. Radix does
-    // it only for a keyboard close (ArrowLeft); a sub closed because the
-    // pointer moved to another row leaves focus where it fell, and grabbing it
-    // then would fight the mouse. So finish the round trip only if the trigger
-    // really is holding focus.
-    requestAnimationFrame(() => {
-      if (document.activeElement === claim.trigger) {
-        searchRef.current?.focus()
-      }
-    })
   }
 
   // Keep the selected row in view while arrowing through the scrollable list. Recovery rows and window plans open at
@@ -789,6 +807,7 @@ export function ModelCatalogMenu({
   }
 
   const addCustomModelEntry = () => {
+    resetSubmenu()
     setSearch('')
     setKbOverride(null)
     setSlugEntry(true)
@@ -826,8 +845,12 @@ export function ModelCatalogMenu({
       {header}
       <ModelPickerHeaderControls
         copy={pickerCopy}
-        onFilterStateChange={changeFilterState}
+        onFilterStateChange={(next, inputMethod) => {
+          changeFilterState(next, inputMethod)
+          resetSubmenu()
+        }}
         onSearchChange={value => {
+          resetSubmenu()
           setSearch(value)
           setKbOverride(null)
         }}
@@ -902,6 +925,7 @@ export function ModelCatalogMenu({
                     loadingModels={loadingModels}
                     onSelect={selectFamily}
                     onSubOpenChange={handleSubOpenChange}
+                    openSubKey={openSubKey}
                     provider={provider}
                     search={search}
                   />
@@ -920,7 +944,10 @@ export function ModelCatalogMenu({
               <DropdownMenuGroup className="py-0.5" key={slug}>
                 <CatalogGroupHeading
                   collapsed={collapsed}
-                  onToggle={() => toggleCollapsedProvider(slug)}
+                  onToggle={() => {
+                    toggleCollapsedProvider(slug)
+                    resetSubmenu()
+                  }}
                   provider={group.provider}
                   search={search}
                 />
@@ -950,6 +977,7 @@ export function ModelCatalogMenu({
                         loadingModels={loadingModels}
                         onSelect={selectFamily}
                         onSubOpenChange={handleSubOpenChange}
+                        openSubKey={openSubKey}
                         provider={group.provider}
                         search={search}
                       />
@@ -1082,8 +1110,10 @@ interface ModelFamilyRowProps {
   loadingModels: Record<string, LocalModelLoadProgress>
   /** Commit this family — what a click means belongs to the host that owns it. */
   onSelect: (family: ModelFamily, provider: ModelOptionProvider) => Promise<boolean | void> | void
-  /** Keyboard-focus round trip for the sub this row opens (#86966). */
+  /** Keyboard-focus round trip and single-open owner for the sub this row opens (#86966). */
   onSubOpenChange?: (open: boolean, key: string) => void
+  /** Key of the one row whose options submenu is open, or null. */
+  openSubKey: string | null
   provider: ModelOptionProvider
   search: string
 }
@@ -1114,7 +1144,7 @@ function rowSpeedSetting(
 }
 
 /** One model family row: the favorite star, the trigger that commits the
- *  model, plus the hover-revealed options submenu. Shared by the Favorites
+ *  model, plus the click-opened options submenu. Shared by the Favorites
  *  section and the provider groups, so the two can never paint a model
  *  differently. */
 // health: allow CC -- usage-window plans: the multiplier/Free chip rides beside the optional price on window rows; this row was over target on main
@@ -1128,6 +1158,7 @@ function ModelFamilyRow({
   loadingModels,
   onSelect,
   onSubOpenChange,
+  openSubKey,
   provider,
   search
 }: ModelFamilyRowProps): ReactElement {
@@ -1138,6 +1169,7 @@ function ModelFamilyRow({
   const showPricing = useStore($showModelPricing)
 
   const rowKey = `${provider.slug}:${family.id}`
+  const optionsOpen = openSubKey === rowKey
 
   // The active id may be the base or its -fast / -900k sibling; either way this
   // one family row represents them all.
@@ -1217,11 +1249,10 @@ function ModelFamilyRow({
   const hasSecondaryFacts =
     limit.reset !== null || Boolean(loadProgress) || priceShown || Boolean(windowPlan && chip) || settings.length > 0
 
-  // Clicking the row commits the model and closes; the edit submenu
-  // (reasoning/fast) is reached by HOVER, so you can tweak those without
-  // the click dismissing everything. The trailing caret is what advertises
-  // that submenu — without it the row's effort badge reads as a fixed
-  // model+effort combo rather than an editable setting (#86966).
+  // Clicking the row commits the model and closes; the trailing options caret
+  // opens the edit submenu (reasoning/fast) on an explicit click, so those can
+  // be tweaked without the row click dismissing everything, and ArrowRight
+  // opens it from the keyboard (#86966).
   const activate = () => {
     if (!isCurrent) {
       void onSelect(family, provider)
@@ -1237,12 +1268,14 @@ function ModelFamilyRow({
 
   const favoriteLabel = favorite ? copy.removeFavorite : copy.addFavorite
 
-  // Clicking the row commits the model and closes; the edit submenu is hover
-  // (and ArrowRight) only. Drill-in on a compact viewport would steal that
-  // click, including on a narrow fine-pointer window, so this submenu stays sideways.
+  // Clicking the row commits the model and closes; only the trailing options
+  // caret (or ArrowRight from the keyboard) opens the edit submenu. Drill-in
+  // on a compact viewport would steal that click, including on a narrow
+  // fine-pointer window, so this submenu stays sideways.
   return (
-    <DropdownMenuSub onOpenChange={open => onSubOpenChange?.(open, rowKey)} submenuBehavior="side">
+    <DropdownMenuSub onOpenChange={open => onSubOpenChange?.(open, rowKey)} open={optionsOpen} submenuBehavior="side">
       <DropdownMenuSubTrigger
+        hideChevron
         onClick={event => {
           // Shift-click stars, the same gesture that pins a chat row in the
           // sidebar. Nothing is picked and the menu stays open, so a second
@@ -1254,10 +1287,13 @@ function ModelFamilyRow({
             return
           }
 
+          event.preventDefault()
           activate()
         }}
         onKeyDown={event => {
           if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            event.stopPropagation()
             activate()
           }
         }}
@@ -1334,6 +1370,30 @@ function ModelFamilyRow({
           </span>
         ) : null}
         {isCurrent ? <Codicon className="text-foreground" name="check" size="0.75rem" /> : null}
+        <Button
+          aria-expanded={optionsOpen}
+          aria-label={`${t.shell.modelOptions.options}: ${name}`}
+          className="ml-auto"
+          onClick={event => {
+            event.preventDefault()
+            event.stopPropagation()
+            onSubOpenChange?.(!optionsOpen, rowKey)
+          }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.stopPropagation()
+            }
+          }}
+          // Keep focus in an open submenu item so the click toggles it closed instead of the
+          // submenu's focus-outside close winning the race and the click reopening it.
+          onMouseDown={event => event.preventDefault()}
+          size="icon-xs"
+          tabIndex={-1}
+          type="button"
+          variant="ghost"
+        >
+          <Codicon name="chevron-right" size="1rem" />
+        </Button>
       </DropdownMenuSubTrigger>
       <ModelEditSubmenu
         canDisableReasoning={caps?.can_disable_reasoning ?? undefined}

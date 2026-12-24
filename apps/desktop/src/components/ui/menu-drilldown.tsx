@@ -400,9 +400,10 @@ export function useDrillSubSync(id: string, drills: boolean, open: boolean, setO
   return drill
 }
 
-export function useRememberSubTrigger(id: string | undefined) {
+export function useRememberSubTrigger(id: string | undefined, providedRef?: React.RefObject<HTMLDivElement | null>) {
   const drill = React.useContext(DrillContext)
-  const triggerRef = React.useRef<HTMLDivElement>(null)
+  const ownRef = React.useRef<HTMLDivElement>(null)
+  const triggerRef = providedRef ?? ownRef
 
   React.useLayoutEffect(() => {
     if (!id) {
@@ -411,7 +412,7 @@ export function useRememberSubTrigger(id: string | undefined) {
 
     drill?.setTrigger(id, triggerRef.current)
     drill?.setLabel(id, triggerLabel(triggerRef.current))
-  }, [drill, id])
+  }, [drill, id, triggerRef])
 
   return triggerRef
 }

@@ -33,6 +33,8 @@ describe('FanMenu hub tooltip', () => {
 
     expect(hub.closest('[data-tip-side]')?.getAttribute('data-tip-side')).toBe('top')
     fireEvent.pointerEnter(hub)
+    expect(screen.queryByRole('button', { name: 'Option' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Fan' }))
     expect(hub.closest('[data-tip-side]')?.getAttribute('data-tip-side')).toBe(side)
   })
 
@@ -49,7 +51,7 @@ describe('FanMenu hub tooltip', () => {
 
     const hub = screen.getByRole('button', { name: 'Hub' })
 
-    fireEvent.pointerEnter(hub)
+    fireEvent.click(screen.getByRole('button', { name: 'Fan' }))
     expect(hub.closest('[data-tip-side]')?.getAttribute('data-tip-side')).toBe('right')
   })
 
@@ -67,11 +69,11 @@ describe('FanMenu hub tooltip', () => {
         />
       )
 
-      const anchor = window.document.querySelector('[data-slot="fan-menu-anchor"]') as HTMLElement
-      Object.defineProperty(anchor, 'currentCSSZoom', { configurable: true, value: 1.25 })
-      vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(1000, 700, 40, 40))
+      const hub = screen.getByRole('button', { name: 'Hub' })
+      Object.defineProperty(hub, 'currentCSSZoom', { configurable: true, value: 1.25 })
+      vi.spyOn(hub, 'getBoundingClientRect').mockReturnValue(new DOMRect(1000, 700, 40, 40))
 
-      fireEvent.pointerEnter(anchor)
+      fireEvent.click(screen.getByRole('button', { name: 'Fan' }))
 
       const cluster = window.document.querySelector('[data-slot="fan-menu"]') as HTMLElement
       expect(cluster.style.left).toBe('800px')

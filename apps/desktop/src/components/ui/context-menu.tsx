@@ -25,6 +25,9 @@ import {
   useMenuDrill,
   useRememberSubTrigger
 } from './menu-drilldown'
+import { useClickOnlySubmenuHover } from './use-click-only-submenu-hover'
+
+const SubOpenContext = React.createContext<{ open: boolean; setOpen: (open: boolean) => void } | null>(null)
 
 function ContextMenu({ onOpenChange, ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Root>) {
   const [closeSession, noteClose] = useMenuCloseSession()
@@ -103,7 +106,10 @@ function ContextMenuContent({
         {...props}
       >
         <DrillContext.Provider value={drill.api}>
-          <MenuDrillBody chrome={<MenuDrillBack Item={ContextMenuItem} Separator={ContextMenuSeparator} />} enabled={drillEnabled}>
+          <MenuDrillBody
+            chrome={<MenuDrillBack Item={ContextMenuItem} Separator={ContextMenuSeparator} />}
+            enabled={drillEnabled}
+          >
             {children}
           </MenuDrillBody>
         </DrillContext.Provider>
@@ -214,23 +220,29 @@ function ContextMenuSub({
     onOpenChangeRef.current = onOpenChange
   })
 
-  const setOpen = React.useCallback((next: boolean) => {
-    setOpenState(current => (current === next && openProp === undefined ? current : next))
+  const setOpen = React.useCallback(
+    (next: boolean) => {
+      setOpenState(current => (current === next && openProp === undefined ? current : next))
 
-    if ((openProp ?? openState) === next) {
-      return
-    }
+      if ((openProp ?? openState) === next) {
+        return
+      }
 
-    onOpenChangeRef.current?.(next)
-  }, [openProp, openState])
+      onOpenChangeRef.current?.(next)
+    },
+    [openProp, openState]
+  )
 
   useDrillSubSync(id, drills, open, setOpen)
 
   const drillSub = React.useMemo(() => ({ drills, id }), [drills, id])
+  const sub = React.useMemo(() => ({ open, setOpen }), [open, setOpen])
 
   return (
     <DrillSubContext.Provider value={drillSub}>
-      <ContextMenuPrimitive.Sub data-slot="context-menu-sub" onOpenChange={setOpen} open={open} {...props} />
+      <SubOpenContext.Provider value={sub}>
+        <ContextMenuPrimitive.Sub data-slot="context-menu-sub" onOpenChange={setOpen} open={open} {...props} />
+      </SubOpenContext.Provider>
     </DrillSubContext.Provider>
   )
 }
@@ -240,24 +252,46 @@ function ContextMenuSubTrigger({
   disabled,
   inset,
   children,
+  onClick,
   ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.SubTrigger> & {
   inset?: boolean
 }) {
   const drillSub = React.useContext(DrillSubContext)
+  const sub = React.useContext(SubOpenContext)
   const triggerRef = useRememberSubTrigger(drillSub?.id)
   const itemDisabled = useDrillItemDisabled(disabled)
+  const subOpen = sub?.open ?? false
+  const setSubOpen = sub?.setOpen
+  const hoverProps = useClickOnlySubmenuHover(props, {
+    disabled: itemDisabled,
+    drills: Boolean(drillSub?.drills),
+    open: subOpen
+  })
 
   return (
     <ContextMenuPrimitive.SubTrigger
       className={cn(
-        "flex cursor-default items-center gap-2 rounded-md px-2 py-1 text-xs focus-visible:outline-hidden select-none focus:bg-(--ui-control-active-background) focus:text-foreground data-[inset]:pl-7 data-[state=open]:bg-(--ui-control-active-background) data-[state=open]:text-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 [&_svg:not([class*='text-'])]:text-(--ui-text-tertiary)",
+        "flex cursor-default items-center gap-2 rounded-md px-2 py-1 text-xs focus-visible:outline-hidden select-none focus:bg-(--ui-control-active-background) focus:text-foreground data-[highlighted]:bg-(--ui-control-active-background) data-[highlighted]:text-foreground data-[inset]:pl-7 data-[state=open]:bg-(--ui-control-active-background) data-[state=open]:text-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 [&_svg:not([class*='text-'])]:text-(--ui-text-tertiary)",
         className
       )}
       data-inset={inset}
       data-slot="context-menu-sub-trigger"
       disabled={itemDisabled}
       {...props}
+      {...hoverProps}
+      onClick={event => {
+        onClick?.(event)
+
+        if (event.defaultPrevented) {
+          return
+        }
+
+        if (subOpen && !drillSub?.drills && setSubOpen) {
+          event.preventDefault()
+          setSubOpen(false)
+        }
+      }}
       ref={triggerRef}
     >
       {children}

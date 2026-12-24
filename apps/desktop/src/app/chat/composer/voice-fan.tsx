@@ -22,9 +22,10 @@ export interface VoiceFanProps {
 }
 
 /**
- * The voice toggles behind one hub. The mic is the button in the row; hovering
- * it fans the other two — spoken replies and the wake word — out of it.
- * Starting a conversation stays on the primary button beside it.
+ * The voice toggles behind one hub. The mic is the button in the row; its
+ * caret opens the other two — spoken replies and the wake word — on an
+ * explicit click, staying open until an item is picked, Escape, or an
+ * outside press. Starting a conversation stays on the primary button beside it.
  *
  * The hub is the mic and reports dictation only (recording, transcribing);
  * each disc carries its own on-state.

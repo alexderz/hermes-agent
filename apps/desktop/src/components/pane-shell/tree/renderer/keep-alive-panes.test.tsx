@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { registry } from '@/contrib/registry'
+import { setEdgeHoverReveal } from '@/store/edge-hover-reveal'
 import { stubMenuDomApis } from '@/test/jsdom'
 
 import { PANE_TOGGLE_REVEAL_EVENT } from '../..'
@@ -480,6 +481,7 @@ it('uses the same live guest when a collapsible pane moves into the narrow overl
   // one hover boundary, re-entering cancels the grace delay, and leaving BOTH
   // dismisses it once the grace delay elapses.
   vi.useFakeTimers()
+  act(() => setEdgeHoverReveal(true))
   fireEvent.mouseEnter(globalThis.document.querySelector('.absolute.inset-y-0.z-30')!)
   const chrome = globalThis.document.querySelector('[data-narrow-overlay]')!
   const host = page.closest('[data-pane-host]')!

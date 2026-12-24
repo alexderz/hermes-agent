@@ -9,6 +9,7 @@ import {
   memo,
   type MouseEvent,
   type PointerEvent,
+  type RefObject,
   useCallback,
   useLayoutEffect,
   useMemo,
@@ -99,11 +100,9 @@ import { buildRowStatusSegments, rowRunningStatusText, useTitleRevealMask } from
 import {
   $subagentPopoverTarget,
   isSubagentPopoverEligible,
-  noteSubagentPopoverPointer,
   releaseSubagentPopoverAnchor,
-  scheduleSubagentPopoverHide,
-  scheduleSubagentPopoverOpen,
-  subagentPopoverIdFor
+  subagentPopoverIdFor,
+  toggleSubagentPopover
 } from './portal/portal-subagent-popover'
 import { PortalTypeLabel } from './portal/portal-type-label'
 import { deleteProvisionalChat, NEW_SESSION_DRAFT_ID } from './provisional-chats'
@@ -496,6 +495,59 @@ function SessionRowMark({ color, row, state }: { color: null | string; row: Sess
       sessionId={sessionPinId(row)}
       statusLabel={sessionDotLabel(state, t.sidebar.row)}
     />
+  )
+}
+
+/** A row's leading mark: a plain glyph, or — for a chat with live subagent tasks — the explicit
+ *  click target for its task card. The mark inside keeps its exact size and paint. */
+function RowStatusMark({
+  anchorRef,
+  color,
+  dotState,
+  eligible,
+  expanded,
+  popoverId,
+  row,
+  stateLabel
+}: {
+  anchorRef: RefObject<HTMLDivElement | null>
+  color: null | string
+  dotState: SessionDotState
+  eligible: boolean
+  expanded: boolean
+  popoverId: string
+  row: SessionInfo
+  stateLabel?: string
+}) {
+  const mark = <SessionRowMark color={color} row={row} state={dotState} />
+
+  if (!eligible) {
+    return mark
+  }
+
+  return (
+    <button
+      aria-controls={expanded ? popoverId : undefined}
+      aria-expanded={expanded}
+      aria-haspopup="dialog"
+      aria-label={stateLabel}
+      className="portal-session-mark-trigger"
+      data-slot="subagent-popover-trigger"
+      onClick={event => {
+        event.preventDefault()
+        event.stopPropagation()
+
+        const anchorEl = anchorRef.current
+
+        if (anchorEl) {
+          toggleSubagentPopover({ anchorEl, popoverId, sessionId: row.id })
+        }
+      }}
+      onPointerDown={event => event.stopPropagation()}
+      type="button"
+    >
+      {mark}
+    </button>
   )
 }
 
@@ -945,20 +997,6 @@ function StoredSessionRow({
           }
         })
       }
-      onMouseEnter={event => {
-        noteSubagentPopoverPointer(event.currentTarget)
-
-        if (popoverEligible) {
-          scheduleSubagentPopoverOpen({ anchorEl: event.currentTarget, popoverId, sessionId: row.id }, false)
-        }
-      }}
-      onMouseLeave={event => {
-        noteSubagentPopoverPointer(null)
-
-        if (popoverEligible) {
-          scheduleSubagentPopoverHide()
-        }
-      }}
       // The row is the drag handle for both gestures at once, as the classic row is
       // (session-row.tsx): the list's own reorder (dnd-kit), and the shared session drag that
       // carries a chat into a pane — or, the other way, lands it back in a list as a pin · unpin.
@@ -990,7 +1028,16 @@ function StoredSessionRow({
       ref={attachRow}
       style={rowIdentityStyle}
     >
-      <SessionRowMark color={markColor} row={row} state={dotState} />
+      <RowStatusMark
+        anchorRef={rowRef}
+        color={markColor}
+        dotState={dotState}
+        eligible={popoverEligible}
+        expanded={popoverOpenHere}
+        popoverId={popoverId}
+        row={row}
+        stateLabel={stateLabel}
+      />
       {/* Wrappers with no box: a row no plugin decorates (or one it declines) keeps its geometry. */}
       <span className="contents" data-slot="session-row-leading">
         <SessionRowSlot area={SESSION_ROW_AREAS.leading} sessionId={sessionPinId(row)} />
@@ -1005,20 +1052,12 @@ function StoredSessionRow({
           className="portal-session-open"
           onBlur={() => {
             setBranchTipOpen(false)
-
-            if (popoverOpenHere) {
-              scheduleSubagentPopoverHide()
-            }
           }}
           onFocus={event => {
             // The branch pill is a visual duplicate of the row's accessible name, so it is not its
             // own tab stop. Keyboard focus on the row reveals its worktree tip instead.
             if (branchTag && isKeyboardFocusVisible(event.currentTarget)) {
               setBranchTipOpen(true)
-            }
-
-            if (popoverEligible && rowRef.current) {
-              scheduleSubagentPopoverOpen({ anchorEl: rowRef.current, popoverId, sessionId: row.id }, true)
             }
           }}
         >

@@ -46,6 +46,7 @@ export const NOT_SHOWN: Readonly<Record<string, string>> = {
     'The setup dialog for a connector or channel, driven by its live schema and save path; its fields are SetupFieldList.',
   sidebar: "The classic shell's sidebar frame; it needs the shell's provider and layout.",
   'tooltip-placement': 'The placement table Tip reads; no UI of its own.',
+  'use-click-only-submenu-hover': 'Hook: blocks Radix submenu hover-open while highlighting the row; no UI of its own.',
   'use-zoom-pan': 'The hook behind Zoomable; no UI of its own.',
   zoomable: 'Zoom and pan over live media (an image, a diagram) in a preview pane.'
 }

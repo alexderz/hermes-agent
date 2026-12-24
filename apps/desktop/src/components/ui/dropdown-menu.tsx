@@ -33,6 +33,7 @@ import {
   useMenuDrill,
   useRememberSubTrigger
 } from './menu-drilldown'
+import { useClickOnlySubmenuHover } from './use-click-only-submenu-hover'
 
 // Shared class tokens for edge-to-edge menus (use with `p-0` content): rows go
 // full-width, square, and compact so the highlight spans the whole surface.
@@ -106,95 +107,14 @@ function useSearchSafeHover(
   }
 }
 
-// Cancelling the pointermove also skips Radix's submenu hover-open, and Radix
-// closes an open submenu only when focus moves to another row, which no longer
-// happens. The menu re-creates both with Radix's delay as the travel grace:
-// one hover-opened submenu at a time, closed when another row is hovered
-// unless the pointer reaches the submenu first.
-const SUBMENU_HOVER_DELAY_MS = 100
-
-type SetSubOpen = (open: boolean) => void
-
-function createHoverSubmenus() {
-  let current: SetSubOpen | null = null
-  let pending: SetSubOpen | null = null
-  let openTimer = 0
-  let closeTimer = 0
-
-  const cancelOpen = () => {
-    window.clearTimeout(openTimer)
-    pending = null
-  }
-
-  const keep = () => {
-    window.clearTimeout(closeTimer)
-    closeTimer = 0
-  }
-
-  return {
-    cancelOpen,
-    cancelOpenOf: (setOpen: SetSubOpen) => {
-      if (pending === setOpen) {
-        cancelOpen()
-      }
-    },
-    dispose: () => {
-      cancelOpen()
-      keep()
-    },
-    enterSub: (setOpen: SetSubOpen, open: boolean) => {
-      keep()
-
-      if (open) {
-        cancelOpen()
-        current = setOpen
-
-        return
-      }
-
-      if (pending === setOpen) {
-        return
-      }
-
-      cancelOpen()
-      pending = setOpen
-      openTimer = window.setTimeout(() => {
-        pending = null
-
-        if (current !== setOpen) {
-          current?.(false)
-        }
-
-        current = setOpen
-        setOpen(true)
-      }, SUBMENU_HOVER_DELAY_MS)
-    },
-    enterRow: () => {
-      cancelOpen()
-
-      if (current && !closeTimer) {
-        closeTimer = window.setTimeout(() => {
-          closeTimer = 0
-          current?.(false)
-          current = null
-        }, SUBMENU_HOVER_DELAY_MS)
-      }
-    },
-    keep
-  }
-}
-
-const HoverSubmenusContext = React.createContext<ReturnType<typeof createHoverSubmenus> | null>(null)
-const SubOpenContext = React.createContext<{ open: boolean; setOpen: SetSubOpen } | null>(null)
+const SubOpenContext = React.createContext<{
+  open: boolean
+  setOpen: (open: boolean) => void
+  triggerRef: React.RefObject<HTMLDivElement | null>
+} | null>(null)
 // The parent Content's resolved portal target (dialog content or an explicit
 // portalContainer), so its submenus portal into the same node.
 const MenuPortalContainerContext = React.createContext<HTMLElement | undefined>(undefined)
-
-function useRowSearchHover(props: RowPointerHandlers) {
-  const hoverSubmenus = React.useContext(HoverSubmenusContext)
-
-  return useSearchSafeHover(props, { enter: () => hoverSubmenus?.enterRow() })
-}
 
 function DropdownMenu({ onOpenChange, ...props }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
   const [closeSession, noteClose] = useMenuCloseSession()
@@ -235,8 +155,6 @@ function DropdownMenuSearch({
 }: Omit<React.ComponentProps<'input'>, 'type'> & {
   onValueChange?: (value: string) => void
 }) {
-  const hoverSubmenus = React.useContext(HoverSubmenusContext)
-
   return (
     <div
       className="px-2.5 py-1.5 focus-within:shadow-[inset_0_-1px_0_var(--color-ring)]"
@@ -256,10 +174,6 @@ function DropdownMenuSearch({
           if (!DROPDOWN_NAV_KEYS.has(event.key)) {
             event.stopPropagation()
           }
-
-          // Radix focuses a submenu that opens after a keypress; a hover-open
-          // still pending while the user types would take the caret with it.
-          hoverSubmenus?.cancelOpen()
 
           onKeyDown?.(event)
         }}
@@ -523,7 +437,6 @@ function DropdownMenuContent({
   // lives outside the dialog's React context. Nested menus still inherit the
   // enclosing dialog; everything else falls back to document.body.
   const container = usePopoverPortalContainer(portalContainer)
-  const [hoverSubmenus] = React.useState(createHoverSubmenus)
   const compact = useStore($widthClass) === 'compact'
   const drillEnabled = compact && submenuBehavior !== 'side'
   const drill = useMenuDrill(drillEnabled)
@@ -531,84 +444,81 @@ function DropdownMenuContent({
   const attachRef = useComposedElementRef(ref, setContentNode)
   const padding = useWindowChromeCollisionPadding(collisionPadding, contentNode)
 
-  React.useEffect(() => hoverSubmenus.dispose, [hoverSubmenus])
   useViewportHorizontalClamp(contentNode, collisionPadding, avoidCollisions !== false, style?.left)
 
   return (
     <DropdownMenuPrimitive.Portal container={container}>
       <MenuPortalContainerContext.Provider value={container}>
-        <HoverSubmenusContext.Provider value={hoverSubmenus}>
-          <DropdownMenuPrimitive.Content
-            avoidCollisions={avoidCollisions}
-            className={cn(
-              menuSurfaceClass,
-              menuMotionClass,
-              'relative z-50 max-h-(--radix-dropdown-menu-content-available-height) max-w-[calc(100vw/var(--browser-ui-scale,1)-1rem)] min-w-36 origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto [-webkit-app-region:no-drag]',
-              className
-            )}
-            // Keep the menu inside the viewport: Radix flips/shifts away from edges
-            // (avoidCollisions defaults on); the padding stops it kissing the edge,
-            // and its top stays below the window controls (macOS traffic lights).
-            collisionPadding={padding}
-            data-menu-drill={drillEnabled ? (drill.drilled ? 'sub' : 'root') : undefined}
-            data-slot="dropdown-menu-content"
-            onFocusOutside={event => {
-              if (isModelPickerPortal(event.target)) {
-                event.preventDefault()
+        <DropdownMenuPrimitive.Content
+          avoidCollisions={avoidCollisions}
+          className={cn(
+            menuSurfaceClass,
+            menuMotionClass,
+            'relative z-50 max-h-(--radix-dropdown-menu-content-available-height) max-w-[calc(100vw/var(--browser-ui-scale,1)-1rem)] min-w-36 origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto [-webkit-app-region:no-drag]',
+            className
+          )}
+          // Keep the menu inside the viewport: Radix flips/shifts away from edges
+          // (avoidCollisions defaults on); the padding stops it kissing the edge,
+          // and its top stays below the window controls (macOS traffic lights).
+          collisionPadding={padding}
+          data-menu-drill={drillEnabled ? (drill.drilled ? 'sub' : 'root') : undefined}
+          data-slot="dropdown-menu-content"
+          onFocusOutside={event => {
+            if (isModelPickerPortal(event.target)) {
+              event.preventDefault()
 
-                return
-              }
-
-              onFocusOutside?.(event)
-            }}
-            onInteractOutside={event => {
-              if (isModelPickerPortal(event.target)) {
-                event.preventDefault()
-
-                return
-              }
-
-              onInteractOutside?.(event)
-            }}
-            onKeyDown={event => {
-              onKeyDown?.(event)
-              drill.onArrowLeft(event)
-            }}
-            onPointerDownOutside={event => {
-              if (isModelPickerPortal(event.target)) {
-                event.preventDefault()
-
-                return
-              }
-
-              onPointerDownOutside?.(event)
-            }}
-            ref={attachRef}
-            sideOffset={sideOffset}
-            sticky={sticky}
-            style={
-              drill.drilled
-                ? { maxWidth: 'calc(100vw / var(--browser-ui-scale, 1) - 1rem)', width: 'max-content', ...style }
-                : style
+              return
             }
-            {...props}
-          >
-            <DrillContext.Provider value={drill.api}>
-              <MenuDrillBody
-                chrome={
-                  <MenuDrillBack
-                    Item={DropdownMenuItem}
-                    rowClassName={dropdownMenuRow}
-                    Separator={DropdownMenuSeparator}
-                  />
-                }
-                enabled={drillEnabled}
-              >
-                {children}
-              </MenuDrillBody>
-            </DrillContext.Provider>
-          </DropdownMenuPrimitive.Content>
-        </HoverSubmenusContext.Provider>
+
+            onFocusOutside?.(event)
+          }}
+          onInteractOutside={event => {
+            if (isModelPickerPortal(event.target)) {
+              event.preventDefault()
+
+              return
+            }
+
+            onInteractOutside?.(event)
+          }}
+          onKeyDown={event => {
+            onKeyDown?.(event)
+            drill.onArrowLeft(event)
+          }}
+          onPointerDownOutside={event => {
+            if (isModelPickerPortal(event.target)) {
+              event.preventDefault()
+
+              return
+            }
+
+            onPointerDownOutside?.(event)
+          }}
+          ref={attachRef}
+          sideOffset={sideOffset}
+          sticky={sticky}
+          style={
+            drill.drilled
+              ? { maxWidth: 'calc(100vw / var(--browser-ui-scale, 1) - 1rem)', width: 'max-content', ...style }
+              : style
+          }
+          {...props}
+        >
+          <DrillContext.Provider value={drill.api}>
+            <MenuDrillBody
+              chrome={
+                <MenuDrillBack
+                  Item={DropdownMenuItem}
+                  rowClassName={dropdownMenuRow}
+                  Separator={DropdownMenuSeparator}
+                />
+              }
+              enabled={drillEnabled}
+            >
+              {children}
+            </MenuDrillBody>
+          </DrillContext.Provider>
+        </DropdownMenuPrimitive.Content>
       </MenuPortalContainerContext.Provider>
     </DropdownMenuPrimitive.Portal>
   )
@@ -628,7 +538,7 @@ function DropdownMenuItem({
   inset?: boolean
   variant?: 'default' | 'destructive'
 }) {
-  const hoverProps = useRowSearchHover(props)
+  const hoverProps = useSearchSafeHover(props)
   const itemDisabled = useDrillItemDisabled(disabled)
 
   return (
@@ -657,7 +567,7 @@ function DropdownMenuCheckboxItem({
   disabled,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.CheckboxItem>) {
-  const hoverProps = useRowSearchHover(props)
+  const hoverProps = useSearchSafeHover(props)
   const itemDisabled = useDrillItemDisabled(disabled)
 
   return (
@@ -693,7 +603,7 @@ function DropdownMenuRadioItem({
   disabled,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.RadioItem>) {
-  const hoverProps = useRowSearchHover(props)
+  const hoverProps = useSearchSafeHover(props)
   const itemDisabled = useDrillItemDisabled(disabled)
 
   return (
@@ -765,8 +675,9 @@ function DropdownMenuSub({
   submenuBehavior?: SubmenuBehavior
 }) {
   // Owned here (still honouring a controlled `open`) so a sub trigger can
-  // hover-open it while a menu search keeps focus; see createHoverSubmenus.
+  // open it by click or keyboard while a menu search keeps focus.
   const [openState, setOpenState] = React.useState(defaultOpen)
+  const triggerRef = React.useRef<HTMLDivElement | null>(null)
   const open = openProp ?? openState
   const onOpenChangeRef = React.useRef(onOpenChange)
   const id = React.useId()
@@ -798,7 +709,7 @@ function DropdownMenuSub({
 
   useDrillSubSync(id, drills, open, setOpen)
 
-  const sub = React.useMemo(() => ({ open, setOpen }), [open, setOpen])
+  const sub = React.useMemo(() => ({ open, setOpen, triggerRef }), [open, setOpen])
   const drillSub = React.useMemo(() => ({ drills, id }), [drills, id])
 
   return (
@@ -816,6 +727,7 @@ function DropdownMenuSubTrigger({
   hideChevron = false,
   children,
   disabled,
+  onClick,
   ...props
 }: Omit<React.ComponentProps<typeof DropdownMenuPrimitive.SubTrigger>, 'ref'> & {
   inset?: boolean
@@ -824,8 +736,7 @@ function DropdownMenuSubTrigger({
 }) {
   const sub = React.useContext(SubOpenContext)
   const drillSub = React.useContext(DrillSubContext)
-  const hoverSubmenus = React.useContext(HoverSubmenusContext)
-  const triggerRef = useRememberSubTrigger(drillSub?.id)
+  const triggerRef = useRememberSubTrigger(drillSub?.id, sub?.triggerRef)
   const subOpen = sub?.open ?? false
   const setSubOpen = sub?.setOpen
   const itemDisabled = useDrillItemDisabled(disabled)
@@ -833,8 +744,7 @@ function DropdownMenuSubTrigger({
   // The submenu tracks its trigger every frame (see SubContent), so when the
   // parent list scrolls it would ride the row up and float detached over the
   // window once the row leaves the list (#158986). Close it on any scroll that
-  // moves this trigger, and drop a hover-open still pending on it so the
-  // submenu cannot open after the row has scrolled away. Scrolls inside the
+  // moves this trigger so the submenu cannot stay detached. Scrolls inside the
   // portaled submenu or other menus never contain the trigger, so they leave
   // it alone. An in-place drill lives inside this menu, so scrolling it must
   // not close the pane.
@@ -852,8 +762,6 @@ function DropdownMenuSubTrigger({
 
       if (subOpen) {
         setSubOpen(false)
-      } else {
-        hoverSubmenus?.cancelOpenOf(setSubOpen)
       }
     }
 
@@ -861,11 +769,12 @@ function DropdownMenuSubTrigger({
     doc.addEventListener('scroll', closeOnAncestorScroll, true)
 
     return () => doc.removeEventListener('scroll', closeOnAncestorScroll, true)
-  }, [drillSub?.drills, hoverSubmenus, setSubOpen, subOpen, triggerRef])
+  }, [drillSub?.drills, setSubOpen, subOpen, triggerRef])
 
-  const hoverProps = useSearchSafeHover(props, {
-    enter: () => sub && hoverSubmenus?.enterSub(sub.setOpen, sub.open),
-    leave: () => hoverSubmenus?.cancelOpen()
+  const hoverProps = useClickOnlySubmenuHover(props, {
+    disabled: itemDisabled,
+    drills: Boolean(drillSub?.drills),
+    open: subOpen
   })
 
   return (
@@ -880,6 +789,19 @@ function DropdownMenuSubTrigger({
       disabled={itemDisabled}
       {...props}
       {...hoverProps}
+      onClick={event => {
+        onClick?.(event)
+
+        if (event.defaultPrevented) {
+          return
+        }
+
+        // A second click on an open submenu trigger closes it (compact drill-down owns its own back).
+        if (subOpen && !drillSub?.drills && setSubOpen) {
+          event.preventDefault()
+          setSubOpen(false)
+        }
+      }}
       ref={triggerRef}
     >
       {children}
@@ -893,15 +815,16 @@ function DropdownMenuSubContent({
   children,
   className,
   collisionPadding = 8,
+  onFocusOutside,
   onPointerMove,
   ref,
   sticky = 'always',
   style,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.SubContent>) {
-  const hoverSubmenus = React.useContext(HoverSubmenusContext)
   const drill = React.useContext(DrillContext)
   const drillSub = React.useContext(DrillSubContext)
+  const sub = React.useContext(SubOpenContext)
   // A body portal would sit under a dialog's modal overlay: blurred, and the
   // overlay eats its clicks (#80798).
   const container = React.useContext(MenuPortalContainerContext)
@@ -972,11 +895,20 @@ function DropdownMenuSubContent({
         // the submenu never gets clipped, nor slides under the window controls.
         collisionPadding={padding}
         data-slot="dropdown-menu-sub-content"
-        onPointerMove={event => {
-          // The pointer made it into the submenu: cancel a pending hover close.
-          hoverSubmenus?.keep()
-          onPointerMove?.(event)
+        onFocusOutside={event => {
+          // A focusable control inside THIS submenu's own trigger (the model row's options
+          // button) is still the trigger's region: don't let its focus close this submenu.
+          const trigger = sub?.triggerRef.current
+
+          if (trigger && event.target instanceof Node && trigger.contains(event.target)) {
+            event.preventDefault()
+
+            return
+          }
+
+          onFocusOutside?.(event)
         }}
+        onPointerMove={onPointerMove}
         ref={attachRef}
         sticky={sticky}
         // The modal parent menu disables pointer events on dismissable layers

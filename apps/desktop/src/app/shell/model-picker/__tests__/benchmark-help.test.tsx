@@ -39,10 +39,13 @@ afterEach(() => {
 })
 
 describe('the About task rankings help popover', () => {
-  it('reveals the full copy on hover without stealing focus, and never opens the Filter menu', () => {
+  it('ignores hover and reveals the full copy on click without stealing focus', () => {
     const { trigger } = renderHelp()
 
     fireEvent.pointerEnter(trigger)
+    expect(screen.queryByRole('dialog', { name: 'About task rankings' })).toBeNull()
+
+    fireEvent.click(trigger)
 
     const panel = screen.getByRole('dialog', { name: 'About task rankings' })
 
@@ -54,50 +57,42 @@ describe('the About task rankings help popover', () => {
     expect(trigger.getAttribute('aria-controls')).toBe(panel.id)
   })
 
-  it('stays open across the 8px hover bridge and closes only when pointer and focus leave together', () => {
+  it('toggles closed on a second click and stays open while clicking inside the panel', () => {
     const { trigger } = renderHelp()
-    const wrapper = trigger.parentElement!
 
-    fireEvent.pointerEnter(trigger)
+    fireEvent.click(trigger)
     const panel = screen.getByRole('dialog', { name: 'About task rankings' })
 
-    expect(panel.querySelector('.mp-help-bridge')).toBeTruthy()
-
-    // Crossing from the trigger into the panel (or its invisible bridge) is
-    // still the same help region.
-    fireEvent.pointerEnter(panel)
+    fireEvent.pointerDown(panel)
     expect(screen.getByRole('dialog', { name: 'About task rankings' })).toBeTruthy()
 
-    fireEvent.pointerLeave(wrapper)
+    fireEvent.click(trigger)
     expect(screen.queryByRole('dialog', { name: 'About task rankings' })).toBeNull()
   })
 
-  it('pins open on click, Enter, and Space until dismissed', () => {
+  it('toggles open on click, Enter, and Space, and closes on Escape or a second click', () => {
     const { trigger } = renderHelp()
-    const wrapper = trigger.parentElement!
 
     fireEvent.click(trigger)
-    fireEvent.pointerLeave(wrapper)
     expect(screen.getByRole('dialog', { name: 'About task rankings' })).toBeTruthy()
-
     fireEvent.keyDown(trigger, { key: 'Escape' })
     expect(screen.queryByRole('dialog', { name: 'About task rankings' })).toBeNull()
 
     fireEvent.keyDown(trigger, { key: 'Enter' })
     expect(screen.getByRole('dialog', { name: 'About task rankings' })).toBeTruthy()
-
     fireEvent.keyDown(trigger, { key: 'Escape' })
+
     fireEvent.keyDown(trigger, { key: ' ' })
     expect(screen.getByRole('dialog', { name: 'About task rankings' })).toBeTruthy()
+    fireEvent.click(trigger)
+    expect(screen.queryByRole('dialog', { name: 'About task rankings' })).toBeNull()
   })
 
-  it('pins open on a touch activation until dismissed', () => {
+  it('toggles open on a touch activation until dismissed', () => {
     const { trigger } = renderHelp()
-    const wrapper = trigger.parentElement!
 
     fireEvent.pointerDown(trigger, { pointerType: 'touch' })
     fireEvent.click(trigger)
-    fireEvent.pointerLeave(wrapper)
 
     expect(screen.getByRole('dialog', { name: 'About task rankings' })).toBeTruthy()
 
@@ -105,10 +100,13 @@ describe('the About task rankings help popover', () => {
     expect(screen.queryByRole('dialog', { name: 'About task rankings' })).toBeNull()
   })
 
-  it('opens on keyboard focus and lets Tab move from ⓘ into View Hermes Bench', () => {
+  it('does not open on keyboard focus alone, but opens on activation and lets Tab reach the link', () => {
     const { trigger } = renderHelp()
 
     fireEvent.focus(trigger)
+    expect(screen.queryByRole('dialog', { name: 'About task rankings' })).toBeNull()
+
+    fireEvent.keyDown(trigger, { key: 'Enter' })
     const link = screen.getByRole('link', { name: 'View Hermes Bench (opens in a new tab)' })
 
     expect(link.getAttribute('href')).toBe('https://portal.nousresearch.com/bench')
@@ -122,10 +120,10 @@ describe('the About task rankings help popover', () => {
     expect(screen.getByRole('dialog', { name: 'About task rankings' })).toBeTruthy()
   })
 
-  it('Escape closes ONLY help, restores focus to ⓘ, and suppresses an immediate reopen', () => {
+  it('Escape closes ONLY help and restores focus to ⓘ without reopening it', () => {
     const { onOuterKeyDown, trigger } = renderHelp()
 
-    fireEvent.focus(trigger)
+    fireEvent.click(trigger)
     expect(screen.getByRole('dialog', { name: 'About task rankings' })).toBeTruthy()
 
     fireEvent.keyDown(screen.getByRole('link', { name: 'View Hermes Bench (opens in a new tab)' }), { key: 'Escape' })
@@ -134,12 +132,11 @@ describe('the About task rankings help popover', () => {
     expect(trigger.ownerDocument.activeElement).toBe(trigger)
     expect(onOuterKeyDown).not.toHaveBeenCalled()
 
-    // Focus returning to ⓘ (the restore itself) must not reopen help.
+    // Focus returning to ⓘ must not reopen help; an explicit activation does.
     fireEvent.focus(trigger)
     expect(screen.queryByRole('dialog', { name: 'About task rankings' })).toBeNull()
 
-    // Re-entering with the pointer is a fresh, explicit reveal.
-    fireEvent.pointerEnter(trigger)
+    fireEvent.keyDown(trigger, { key: 'Enter' })
     expect(screen.getByRole('dialog', { name: 'About task rankings' })).toBeTruthy()
   })
 
@@ -167,9 +164,7 @@ describe('the About task rankings help popover', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 400 })
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 300 })
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      return this.classList.contains('mp-help-panel')
-        ? rect(300, 120, 350, 250)
-        : rect(16, 16, 394, 294)
+      return this.classList.contains('mp-help-panel') ? rect(300, 120, 350, 250) : rect(16, 16, 394, 294)
     })
 
     const { trigger } = renderHelp()

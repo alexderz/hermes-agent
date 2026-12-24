@@ -65,10 +65,10 @@ afterEach(() => {
 // The HUD is a Spotlight bar a few hundred pixels wide: the voice controls
 // fold into one menu there, and the way out of HUD mode joins the row instead
 // of floating above the bar in a reserved strip. The docked composer keeps the
-// mic inline, with the other voice toggles fanned out of it on hover, and
-// shows no exit.
+// mic inline, with the other voice toggles fanned out of its caret on click. The
+// docked composer shows no exit.
 describe('HUD mode', () => {
-  it('keeps the mic inline, fans the toggles on hover, and offers no exit in the docked composer', async () => {
+  it('keeps the mic inline, fans the toggles on click, and offers no exit in the docked composer', async () => {
     renderControls()
 
     const mic = screen.getByLabelText('Voice dictation')
@@ -77,13 +77,16 @@ describe('HUD mode', () => {
     expect(screen.queryByLabelText('Read replies aloud')).toBeNull()
 
     fireEvent.pointerEnter(mic.parentElement!)
+    expect(screen.queryByLabelText('Read replies aloud')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Voice' }))
 
     expect(await screen.findByLabelText('Read replies aloud')).toBeTruthy()
     expect(screen.getByLabelText('Wake word "hey hermes"')).toBeTruthy()
     expect(screen.queryByLabelText('Exit HUD mode')).toBeNull()
     expect(screen.queryByLabelText('Reset HUD size and position')).toBeNull()
-    // No folded menu trigger — the fan's group shares the "Voice" name.
-    expect(screen.queryByRole('button', { name: 'Voice' })).toBeNull()
+    // The fan's discs group is on screen; the folded HUD menu is not.
+    expect(screen.getByRole('group', { name: 'Voice' })).toBeTruthy()
   })
 
   it('folds them into one menu and offers the way out in the HUD', () => {
@@ -241,9 +244,9 @@ describe('wake-word ear visibility', () => {
     resetWakeWordState()
   })
 
-  // The ear lives in the mic's fan now: hover the mic to reach it.
+  // The ear lives in the mic's fan now: open the fan caret to reach it.
   const findEar = async () => {
-    fireEvent.pointerEnter(screen.getByLabelText('Voice dictation').parentElement!)
+    fireEvent.click(screen.getByRole('button', { name: 'Voice' }))
 
     return screen.findByLabelText('Wake word "hey hermes"')
   }

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useEffect, useState } from 'react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
@@ -57,7 +57,9 @@ function ownerDocument() {
 }
 
 function subPane() {
-  return ownerDocument().querySelector('[data-slot="dropdown-menu-sub-content"], [data-slot="context-menu-sub-content"]')
+  return ownerDocument().querySelector(
+    '[data-slot="dropdown-menu-sub-content"], [data-slot="context-menu-sub-content"]'
+  )
 }
 
 function menuContent(slot = 'dropdown-menu-content') {
@@ -355,7 +357,13 @@ describe('compact menu drill-down', () => {
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>Appearance</DropdownMenuSubTrigger>
             <DropdownMenuSubContent className="w-48 p-2.5">
-              <ProjectAppearancePicker color={null} icon={null} noColorLabel="No color" onColor={onColor} onIcon={onIcon} />
+              <ProjectAppearancePicker
+                color={null}
+                icon={null}
+                noColorLabel="No color"
+                onColor={onColor}
+                onIcon={onIcon}
+              />
             </DropdownMenuSubContent>
           </DropdownMenuSub>
         </DropdownMenuContent>
@@ -412,5 +420,36 @@ describe('compact menu drill-down', () => {
     expect(onToggle).toHaveBeenCalledTimes(1)
     expect(backButton()).not.toBeNull()
     expect(screen.getByRole('menuitemcheckbox', { name: 'Pin' })).toBeTruthy()
+  })
+})
+
+describe('compact drill-down highlight reset', () => {
+  it('clears a submenu trigger hover highlight when compact drill-down opens and returns', () => {
+    $widthClass.set('compact')
+    render(
+      <DropdownMenu open>
+        <DropdownMenuContent>
+          <DropdownMenuItem>Root row</DropdownMenuItem>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>Group by</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              <DropdownMenuItem>Status</DropdownMenuItem>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    )
+
+    const trigger = screen.getByRole('menuitem', { name: 'Group by' })
+    fireEvent.pointerMove(trigger, { pointerType: 'mouse' })
+    expect(trigger.hasAttribute('data-highlighted')).toBe(true)
+
+    drill('Group by')
+    expect(screen.getByRole('menuitem', { name: 'Status' })).toBeTruthy()
+    fireEvent.click(backButton()!)
+
+    const returned = screen.getByRole('menuitem', { name: 'Group by' })
+    act(() => (returned as HTMLElement).blur())
+    expect(returned.hasAttribute('data-highlighted')).toBe(false)
   })
 })

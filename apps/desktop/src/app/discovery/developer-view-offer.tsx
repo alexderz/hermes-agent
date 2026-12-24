@@ -61,8 +61,8 @@ function useEndPreviewWhenGone(): void {
  * "Want the developer view?" (Onboarding C6 18677:28595), floated above the composer of a chat about
  * code, for someone in Simple (store/developer-view-offer.ts). "About code" is the app's own signal:
  * an answer in this chat held a code block long enough to become a code artifact
- * (lib/artifact-detect.ts). Hovering or focusing "See the work as it happens" shows the developer view
- * while it lasts (a tap previews on touch); Turn on keeps it, Not now retires the offer.
+ * (lib/artifact-detect.ts). Clicking "See the work as it happens" previews the developer view and
+ * clicking it again ends the preview; Turn on keeps it, Not now retires the offer.
  */
 export function DeveloperViewOffer({ sessionId }: DeveloperViewOfferProps) {
   const open = useStore($developerViewOfferOpen)
@@ -94,8 +94,6 @@ export function DeveloperViewOffer({ sessionId }: DeveloperViewOfferProps) {
     return null
   }
 
-  const preview = (on: boolean) => () => previewDeveloperView(on)
-
   return (
     <section aria-labelledby={`${id}-title`} className="discovery-developer-offer" data-slot="developer-view-offer">
       <p className="discovery-welcome-eyebrow">{copy.eyebrow}</p>
@@ -108,12 +106,7 @@ export function DeveloperViewOffer({ sessionId }: DeveloperViewOfferProps) {
       <button
         aria-pressed={previewing}
         className="discovery-developer-preview"
-        onBlur={preview(false)}
-        // A tap previews too (touch has no hover); leaving the row, by pointer or focus, ends it.
-        onClick={preview(true)}
-        onFocus={preview(true)}
-        onPointerEnter={preview(true)}
-        onPointerLeave={preview(false)}
+        onClick={() => previewDeveloperView(!previewing)}
         type="button"
       >
         <Codicon aria-hidden className="discovery-welcome-glyph" name="terminal" />

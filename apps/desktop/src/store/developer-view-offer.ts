@@ -4,10 +4,9 @@
  * files and diffs, store/interface-mode.ts); the offer is for someone in Simple.
  *
  * - Offered once: until it is `accepted` (Advanced, for good) or `declined` (Not now).
- * - Previewed: while its preview row is hovered or focused the window shows Advanced, and goes back
- *   to Simple when the pointer or focus leaves, unless the person turned it on meanwhile; a tap (touch
- *   has no hover) starts the preview too. The preview is the interface mode's in-memory override:
- *   only Turn on stores Advanced.
+ * - Previewed: clicking the preview row toggles the window to Advanced, and clicking again ends the
+ *   preview unless the person turned it on meanwhile. The preview is the interface mode's in-memory
+ *   override: only Turn on stores Advanced.
  */
 
 import { atom, computed } from 'nanostores'

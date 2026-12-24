@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 
 import { setApiRequestConnection, setApiRequestLocalMode, setApiRequestProfile } from '@/api/client'
@@ -7,8 +7,9 @@ import { isTopEscapeLayer } from '@/lib/escape-layers'
 import { __resetGithubPrPreviewCache } from '@/lib/github-pr-links'
 import { $findInPage } from '@/store/find-in-page'
 import { wipeSessionListsForGatewaySwitch } from '@/store/gateway-switch'
+import { $previewTabs, closeRightRail } from '@/store/preview'
 
-import { closeGithubPrCard, placeGithubPrCard, PR_CARD_HIDE_GRACE_MS, PR_CARD_OPEN_DELAY_MS } from './github-pr-link'
+import { closeGithubPrCard, placeGithubPrCard } from './github-pr-link'
 import { MarkdownTextContent } from './markdown-text'
 
 const URL_164443 = 'https://github.com/NousResearch/hermes-agent/pull/164443'
@@ -130,6 +131,10 @@ function chipFor(number: number): HTMLElement {
   return anchor.closest('[data-slot="github-pr-link"]') as HTMLElement
 }
 
+function anchorFor(number: number): HTMLElement {
+  return chipFor(number).querySelector('a')!
+}
+
 function numbersAsked(): number[] {
   return api.mock.calls.map(([{ path }]) => Number(new URLSearchParams(path.split('?')[1]).get('number')))
 }
@@ -219,7 +224,7 @@ describe('GitHub PR inline links', () => {
     expect(screen.queryByRole('img', { name: 'Merged' })).toBeNull()
 
     // ⌘/Ctrl-click still hands the PR to the system browser (ExternalLink behavior is untouched).
-    fireEvent.click(anchor, { ctrlKey: true, metaKey: true })
+    fireEvent.click(anchor, { ctrlKey: true, detail: 1, metaKey: true })
     expect(window.hermesDesktop?.openExternal).toHaveBeenCalledWith(URL_164443)
   })
 
@@ -232,28 +237,28 @@ describe('GitHub PR inline links', () => {
   })
 })
 
-describe('GitHub PR hover card', () => {
+describe('GitHub PR detail card', () => {
   async function renderReady() {
     render(<MarkdownTextContent isRunning={false} text={`Threads on ${URL_164443} were resolved.`} />)
     await screen.findByRole('img', { name: 'Merged' })
-    vi.useFakeTimers()
 
-    return screen.getByRole('link').closest('[data-slot="github-pr-link"]') as HTMLElement
+    return {
+      anchor: screen.getByRole('link'),
+      chip: screen.getByRole('link').closest('[data-slot="github-pr-link"]') as HTMLElement
+    }
   }
 
-  it('opens after the hover delay, survives the move into the card, and hides after the grace', async () => {
-    const chip = await renderReady()
+  it('ignores hover and opens on an explicit click until Escape, an outside press, or a second click', async () => {
+    const { anchor, chip } = await renderReady()
 
     fireEvent.mouseEnter(chip)
-    act(() => {
-      vi.advanceTimersByTime(PR_CARD_OPEN_DELAY_MS - 20)
-    })
-    expect(screen.queryByRole('tooltip')).toBeNull()
-    act(() => {
-      vi.advanceTimersByTime(40)
-    })
+    fireEvent.pointerEnter(anchor)
+    expect(screen.queryByRole('dialog')).toBeNull()
 
-    const card = screen.getByRole('tooltip')
+    fireEvent.click(anchor, { detail: 1 })
+    expect(window.hermesDesktop?.openExternal).not.toHaveBeenCalled()
+    const card = screen.getByRole('dialog')
+    expect(card.getAttribute('role')).toBe('dialog')
     expect(card.textContent).toContain('NousResearch/hermes-agent')
     expect(card.textContent).toContain('#164443')
     expect(card.textContent).toContain('PR 164443 title')
@@ -263,43 +268,57 @@ describe('GitHub PR hover card', () => {
     expect(card.textContent).toContain('−45')
     expect(card.querySelector('.github-pr-card-state')?.textContent).toBe('Merged')
     expect(screen.getByRole('img', { name: 'Branch' })).toBeTruthy()
-    expect(screen.getByRole('link').getAttribute('aria-describedby')).toBe(card.id)
+    expect(anchor.getAttribute('aria-describedby')).toBe(card.id)
 
+    // Clicking inside or moving the pointer across the card keeps it up.
+    fireEvent.pointerDown(card)
     fireEvent.mouseLeave(chip)
-    fireEvent.mouseEnter(card)
-    act(() => {
-      vi.advanceTimersByTime(PR_CARD_HIDE_GRACE_MS * 2)
-    })
-    expect(screen.getByRole('tooltip')).toBeTruthy()
-
     fireEvent.mouseLeave(card)
-    act(() => {
-      vi.advanceTimersByTime(PR_CARD_HIDE_GRACE_MS + 10)
-    })
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(screen.getByRole('dialog')).toBeTruthy()
+
+    fireEvent.pointerDown(globalThis.document.body)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    fireEvent.click(anchor, { detail: 1 })
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    fireEvent.click(anchor, { detail: 1 })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(window.hermesDesktop?.openExternal).not.toHaveBeenCalled()
   })
 
-  it('never opens when the pointer leaves before the delay', async () => {
-    const chip = await renderReady()
+  it('keeps the card open when focus moves into its portaled content, and its title link opens the PR', async () => {
+    const { anchor } = await renderReady()
 
-    fireEvent.mouseEnter(chip)
-    act(() => {
-      vi.advanceTimersByTime(PR_CARD_OPEN_DELAY_MS / 2)
-    })
-    fireEvent.mouseLeave(chip)
-    act(() => {
-      vi.advanceTimersByTime(PR_CARD_OPEN_DELAY_MS * 2)
-    })
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    fireEvent.click(anchor, { detail: 1 })
+    const card = screen.getByRole('dialog')
+    const openLink = within(card).getByRole('link', { name: 'PR 164443 title' })
+
+    expect(openLink.getAttribute('href')).toBe(URL_164443)
+
+    // Clicking inside the portaled card moves focus out of the link wrapper; it must not dismiss it.
+    fireEvent.blur(anchor, { relatedTarget: openLink })
+    fireEvent.pointerDown(openLink)
+    expect(screen.getByRole('dialog')).toBeTruthy()
+
+    fireEvent.click(openLink, { ctrlKey: true, detail: 1, metaKey: true })
+    expect(window.hermesDesktop?.openExternal).toHaveBeenCalledWith(URL_164443)
+    expect(screen.getByRole('dialog')).toBeTruthy()
+  })
+
+  it('lets modifier clicks navigate directly without opening the card', async () => {
+    const { anchor } = await renderReady()
+
+    fireEvent.click(anchor, { ctrlKey: true, detail: 1, metaKey: true })
+    expect(window.hermesDesktop?.openExternal).toHaveBeenCalledWith(URL_164443)
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('opens on keyboard focus and Escape closes it as the top layer', async () => {
-    const chip = await renderReady()
-    const anchor = screen.getByRole('link')
+    const { anchor, chip } = await renderReady()
     const matches = vi.spyOn(anchor, 'matches').mockImplementation(selector => selector === ':focus-visible')
 
     act(() => anchor.focus())
-    expect(screen.getByRole('tooltip')).toBeTruthy()
+    expect(screen.getByRole('dialog')).toBeTruthy()
     expect(isTopEscapeLayer(40)).toBe(false)
 
     const composerEscape = vi.fn()
@@ -307,19 +326,18 @@ describe('GitHub PR hover card', () => {
     fireEvent.keyDown(chip, { key: 'Escape' })
     window.removeEventListener('keydown', composerEscape)
 
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
     expect(composerEscape).not.toHaveBeenCalled()
     expect(isTopEscapeLayer(40)).toBe(true)
     matches.mockRestore()
   })
 
   it('Escape yields to an open Find in Page bar instead of closing both', async () => {
-    const chip = await renderReady()
-    const anchor = screen.getByRole('link')
+    const { anchor, chip } = await renderReady()
     const matches = vi.spyOn(anchor, 'matches').mockImplementation(selector => selector === ':focus-visible')
 
     act(() => anchor.focus())
-    expect(screen.getByRole('tooltip')).toBeTruthy()
+    expect(screen.getByRole('dialog')).toBeTruthy()
 
     $findInPage.set({ ...$findInPage.get(), active: true })
 
@@ -330,13 +348,55 @@ describe('GitHub PR hover card', () => {
       window.removeEventListener('keydown', findBarEscape)
 
       // The bar's Escape is the one gesture: the card stays and the key reaches the bar unclaimed.
-      expect(screen.getByRole('tooltip')).toBeTruthy()
+      expect(screen.getByRole('dialog')).toBeTruthy()
       expect(findBarEscape).toHaveBeenCalledTimes(1)
       expect(findBarEscape.mock.results[0].value).toBe(false)
     } finally {
       $findInPage.set({ ...$findInPage.get(), active: false })
       matches.mockRestore()
     }
+  })
+
+  it('closes when Escape is pressed with focus inside the card', async () => {
+    const { anchor } = await renderReady()
+
+    fireEvent.click(anchor, { detail: 1 })
+    const card = screen.getByRole('dialog')
+    const openLink = within(card).getByRole('link', { name: 'PR 164443 title' })
+
+    openLink.focus()
+    fireEvent.keyDown(openLink, { key: 'Escape' })
+
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('navigates on keyboard Enter after focus opened the card', async () => {
+    const { anchor } = await renderReady()
+    const matches = vi.spyOn(anchor, 'matches').mockImplementation(selector => selector === ':focus-visible')
+
+    try {
+      act(() => anchor.focus())
+      expect(screen.getByRole('dialog')).toBeTruthy()
+
+      fireEvent.click(anchor, { detail: 0 })
+
+      expect(screen.queryByRole('dialog')).toBeNull()
+      await waitFor(() => expect($previewTabs.get().at(-1)?.target.url).toBe(URL_164443))
+    } finally {
+      closeRightRail()
+      matches.mockRestore()
+    }
+  })
+
+  it('uses the authored link href, including subpaths, for the card title link', async () => {
+    const subpath = `${URL_164443}/files`
+    render(<MarkdownTextContent isRunning={false} text={`[my fix](${subpath})`} />)
+    await screen.findByRole('img', { name: 'Merged' })
+
+    fireEvent.click(screen.getByRole('link'), { detail: 1 })
+    const openLink = within(screen.getByRole('dialog')).getByRole('link', { name: 'PR 164443 title' })
+
+    expect(openLink.getAttribute('href')).toBe(subpath)
   })
 
   it('shows a lock for a private repository', async () => {
@@ -347,12 +407,8 @@ describe('GitHub PR hover card', () => {
     })
     render(<MarkdownTextContent isRunning={false} text="See https://github.com/me/secret/pull/5" />)
     await screen.findByRole('img', { name: 'Open' })
-    vi.useFakeTimers()
 
-    act(() => {
-      fireEvent.mouseEnter(screen.getByRole('link').closest('[data-slot="github-pr-link"]')!)
-      vi.advanceTimersByTime(PR_CARD_OPEN_DELAY_MS + 1)
-    })
+    fireEvent.click(screen.getByRole('link'), { detail: 1 })
     expect(screen.getByRole('img', { name: 'Private repository' })).toBeTruthy()
   })
 
@@ -380,17 +436,14 @@ describe('GitHub PR hover card', () => {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1200 })
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
 
-      const chip = await renderReady()
+      const { anchor, chip } = await renderReady()
       Object.defineProperty(chip, 'currentCSSZoom', { configurable: true, value: 1.25 })
       let anchorRect = new DOMRect(500, 250, 125, 25)
       vi.spyOn(chip, 'getClientRects').mockImplementation(() => [anchorRect] as unknown as DOMRectList)
 
-      fireEvent.mouseEnter(chip)
-      act(() => {
-        vi.advanceTimersByTime(PR_CARD_OPEN_DELAY_MS + 1)
-      })
+      fireEvent.click(anchor, { detail: 1 })
 
-      const card = screen.getByRole('tooltip')
+      const card = screen.getByRole('dialog')
       // Layout position of (500, 250..275) at 1.25x zoom is left=400, bottom=220; +6px gap -> top=226.
       expect(card.style.left).toBe('400px')
       expect(card.style.top).toBe('226px')
@@ -446,52 +499,41 @@ describe('placeGithubPrCard', () => {
   })
 })
 
-describe('GitHub PR link: early hover and live refresh', () => {
+describe('GitHub PR link: click loading and live refresh', () => {
   async function flush() {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0)
     })
   }
 
-  it('opens the card when the preview arrives while the link is still hovered', async () => {
+  it('opens the card when the preview arrives after the link was clicked', async () => {
     const answer = Promise.withResolvers<unknown>()
     installApi(() => answer.promise)
     vi.useFakeTimers()
     render(<MarkdownTextContent isRunning={false} text={`See ${URL_164443}.`} />)
     await flush()
 
-    const chip = screen.getByRole('link').closest('[data-slot="github-pr-link"]') as HTMLElement
-    fireEvent.mouseEnter(chip)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(PR_CARD_OPEN_DELAY_MS + 20)
-    })
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    fireEvent.click(screen.getByRole('link'), { detail: 1 })
+    expect(screen.queryByRole('dialog')).toBeNull()
 
     answer.resolve(preview(164443, 'merged'))
     await flush()
-    expect(screen.getByRole('tooltip').textContent).toContain('PR 164443 title')
+    expect(screen.getByRole('dialog').textContent).toContain('PR 164443 title')
   })
 
-  it('does not open when the pointer left before the preview arrived', async () => {
+  it('does not open when the card was dismissed before the preview arrived', async () => {
     const answer = Promise.withResolvers<unknown>()
     installApi(() => answer.promise)
     vi.useFakeTimers()
     render(<MarkdownTextContent isRunning={false} text={`See ${URL_164443}.`} />)
     await flush()
 
-    const chip = screen.getByRole('link').closest('[data-slot="github-pr-link"]') as HTMLElement
-    fireEvent.mouseEnter(chip)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(PR_CARD_OPEN_DELAY_MS + 20)
-    })
-    fireEvent.mouseLeave(chip)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(PR_CARD_HIDE_GRACE_MS + 20)
-    })
+    fireEvent.click(screen.getByRole('link'), { detail: 1 })
+    fireEvent.pointerDown(globalThis.document.body)
 
     answer.resolve(preview(164443, 'merged'))
     await flush()
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('asks nothing in the background while a link sits idle: no TTL polling, focus or reconnect refetch', async () => {
@@ -512,7 +554,7 @@ describe('GitHub PR link: early hover and live refresh', () => {
     expect(api).toHaveBeenCalledTimes(1)
   })
 
-  it('refreshes an expired preview when hovered past the open delay, so a PR that merged changes its glyph', async () => {
+  it('refreshes an expired preview when clicked, so a PR that merged changes its glyph', async () => {
     let state = 'open'
     installApi(path => preview(Number(new URLSearchParams(path.split('?')[1]).get('number')), state))
     vi.useFakeTimers()
@@ -526,34 +568,24 @@ describe('GitHub PR link: early hover and live refresh', () => {
     })
     expect(api).toHaveBeenCalledTimes(1)
 
-    const chip = screen.getByRole('link').closest('[data-slot="github-pr-link"]') as HTMLElement
-    fireEvent.mouseEnter(chip)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(PR_CARD_OPEN_DELAY_MS - 20)
-    })
-    expect(api).toHaveBeenCalledTimes(1)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(40)
-    })
+    fireEvent.click(screen.getByRole('link'), { detail: 1 })
     await flush()
     expect(screen.getByRole('img', { name: 'Merged' })).toBeTruthy()
     expect(api).toHaveBeenCalledTimes(2)
   })
 
-  it('a fresh preview is not asked again on hover', async () => {
+  it('a fresh preview is not asked again on click', async () => {
     vi.useFakeTimers()
     render(<MarkdownTextContent isRunning={false} text={`See ${URL_164443}.`} />)
     await flush()
 
-    fireEvent.mouseEnter(screen.getByRole('link').closest('[data-slot="github-pr-link"]')!)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(PR_CARD_OPEN_DELAY_MS + 20)
-    })
-    expect(screen.getByRole('tooltip')).toBeTruthy()
+    fireEvent.click(screen.getByRole('link'), { detail: 1 })
+    await flush()
+    expect(screen.getByRole('dialog')).toBeTruthy()
     expect(api).toHaveBeenCalledTimes(1)
   })
 
-  it('sweeping the pointer across expired links asks nothing', async () => {
+  it('moving the pointer across expired links asks nothing', async () => {
     vi.useFakeTimers()
     render(
       <MarkdownTextContent
@@ -570,15 +602,10 @@ describe('GitHub PR link: early hover and live refresh', () => {
 
     for (const number of [1, 2, 3]) {
       fireEvent.mouseEnter(chipFor(number))
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(PR_CARD_OPEN_DELAY_MS / 3)
-      })
       fireEvent.mouseLeave(chipFor(number))
     }
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(PR_CARD_OPEN_DELAY_MS * 4)
-    })
+    await flush()
     expect(api).toHaveBeenCalledTimes(3)
   })
 
@@ -604,7 +631,7 @@ describe('GitHub PR link: early hover and live refresh', () => {
   })
 
   it.each([['502 GitHub is unavailable'], ['429: GitHub rate limit reached'], ['Failed to fetch']])(
-    'retries a transient failure (%s) on hover before its TTL',
+    'retries a transient failure (%s) on click before its TTL',
     async failure => {
       let fail = true
       installApi(path => {
@@ -625,17 +652,14 @@ describe('GitHub PR link: early hover and live refresh', () => {
       })
       expect(api).toHaveBeenCalledTimes(1)
 
-      fireEvent.mouseEnter(screen.getByRole('link').closest('[data-slot="github-pr-link"]')!)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(PR_CARD_OPEN_DELAY_MS + 20)
-      })
+      fireEvent.click(screen.getByRole('link'), { detail: 1 })
       await flush()
       expect(screen.getByRole('img', { name: 'Closed' })).toBeTruthy()
       expect(api).toHaveBeenCalledTimes(2)
     }
   )
 
-  it('does not re-ask a not-found answer on hover before its TTL', async () => {
+  it('does not re-ask a not-found answer on click before its TTL', async () => {
     installApi(() => {
       throw new Error('404: pull request not found or not accessible')
     })
@@ -643,10 +667,8 @@ describe('GitHub PR link: early hover and live refresh', () => {
     render(<MarkdownTextContent isRunning={false} text={`See ${URL_164443}.`} />)
     await flush()
 
-    fireEvent.mouseEnter(screen.getByRole('link').closest('[data-slot="github-pr-link"]')!)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(PR_CARD_OPEN_DELAY_MS + 20)
-    })
+    fireEvent.click(screen.getByRole('link'), { detail: 1 })
+    await flush()
     expect(api).toHaveBeenCalledTimes(1)
   })
 })
@@ -672,19 +694,16 @@ describe('GitHub PR link: near-viewport loading', () => {
     expect(observers[0].targets.size).toBe(2)
   })
 
-  it('hovering a link that has not neared the viewport still loads it and opens the card', async () => {
+  it('clicking a link that has not neared the viewport still loads it and opens the card', async () => {
     near = 'manual'
     render(<MarkdownTextContent isRunning={false} text={THREE} />)
     await settle()
 
-    fireEvent.mouseEnter(chipFor(3))
+    fireEvent.click(anchorFor(3), { detail: 1 })
     await settle()
     expect(numbersAsked()).toEqual([3])
 
-    await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, PR_CARD_OPEN_DELAY_MS + 20))
-    })
-    expect(screen.getByRole('tooltip').textContent).toContain('PR 3 title')
+    expect(screen.getByRole('dialog').textContent).toContain('PR 3 title')
     expect(api).toHaveBeenCalledTimes(1)
   })
 })

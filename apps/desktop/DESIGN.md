@@ -1948,10 +1948,11 @@ blurred backdrop.
   pill rows.
 - **`Switch`** (`size="xs"`) — bare, with `aria-label`. No bordered text wrapper.
 - **`FanMenu`** (`src/components/ui/fan-menu.tsx`) — one hub control that
-  fans sibling toggles out on hover: `direction` `vertical` | `horizontal`
-  (split around the hub) | `arc`. Discs are `Button` `floating` off /
-  `default` on; tips face outside the fan according to its geometry. Use it where a row of rarely
-  touched toggles is costing input width (the composer's voice controls).
+  fans sibling toggles out when its hint caret is clicked (or keyboard-activated):
+  `direction` `vertical` | `horizontal` (split around the hub) | `arc`. It stays open until an item
+  is picked, Escape, or an outside click. Discs are `Button` `floating` off / `default` on; tips
+  face outside the fan according to its geometry. Use it where a row of rarely touched toggles is
+  costing input width (the composer's voice controls).
 
 ## Layout
 
@@ -2087,9 +2088,8 @@ ink beside the brand pixel.
 - Bordered surfaces in the transcript (tables, fences, callouts, attachments)
   use `--ui-stroke-tertiary`. Not `border-border` — that's the app-wide
   default and reads too hot against the thread.
-- Interactive directive chips in the composer expose their action on hover.
-  The action stays visible for a 500ms grace period while the pointer crosses
-  from the chip to the floating pill; leaving both dismisses it.
+- Interactive directive chips in the composer expose their action on click.
+  The action stays visible until an item runs, Escape, or an outside click.
 - A tool result may expose an inline action that opens a preview. It must not
   open the rail automatically.
 - Tool rows reserve destructive red for explicit failures. Missing read paths and

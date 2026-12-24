@@ -12,6 +12,7 @@ import {
 import { atom } from 'nanostores'
 import {
   type ComponentProps,
+  type MouseEvent,
   type ReactNode,
   type RefObject,
   useCallback,
@@ -41,11 +42,6 @@ import { relativeTime } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { $findInPage } from '@/store/find-in-page'
 
-// Same rhythm as the sidebar's subagent popover (WCAG 1.4.13): a short hover delay so a pointer
-// crossing the transcript does not flash cards, and a grace period that lets the pointer travel
-// from the link into the card.
-export const PR_CARD_OPEN_DELAY_MS = 240
-export const PR_CARD_HIDE_GRACE_MS = 160
 const CARD_GAP_PX = 6
 const VIEWPORT_MARGIN_PX = 8
 // A link starts its lookup once within this distance of the visible transcript.
@@ -72,99 +68,30 @@ export function prStateLabel(copy: GithubPrLinkCopy, state: GithubPrState): stri
 interface CardTarget {
   anchorEl: HTMLElement
   cardId: string
-  /** Runs when the card actually opens (after the hover delay): re-asks a stale or failed preview. */
+  /** Runs when the card opens: re-asks a stale or failed preview. */
   onOpen?: () => void
 }
 
 export const $githubPrCardTarget = atom<CardTarget | null>(null)
 
-let openTimer: null | number = null
-let hideTimer: null | number = null
-// The link under the pointer, directly or through its card. It and keyboard focus inside the link each
-// hold the card open; a hide waits until both have left, and Escape dismisses it regardless.
-let pointerAnchor: HTMLElement | null = null
-
-function clearTimers() {
-  if (openTimer !== null) {
-    window.clearTimeout(openTimer)
-    openTimer = null
-  }
-
-  if (hideTimer !== null) {
-    window.clearTimeout(hideTimer)
-    hideTimer = null
-  }
-}
-
-function heldOpen({ anchorEl }: CardTarget): boolean {
-  return pointerAnchor === anchorEl || anchorEl.contains(document.activeElement)
-}
-
-function scheduleOpen(target: CardTarget, immediate = false) {
-  clearTimers()
-
-  if (immediate || $githubPrCardTarget.get()?.anchorEl === target.anchorEl) {
-    target.onOpen?.()
-    $githubPrCardTarget.set(target)
-
-    return
-  }
-
-  // A pointer sweeping across a paragraph of links asks nothing: only a link still held after the
-  // delay re-asks its preview.
-  openTimer = window.setTimeout(() => {
-    openTimer = null
-
-    if (target.anchorEl.isConnected && heldOpen(target)) {
-      target.onOpen?.()
-      $githubPrCardTarget.set(target)
-
-      return
-    }
-
-    const shown = $githubPrCardTarget.get()
-
-    if (shown && !heldOpen(shown)) {
-      $githubPrCardTarget.set(null)
-    }
-  }, PR_CARD_OPEN_DELAY_MS)
-}
-
-function cancelHide() {
-  if (hideTimer !== null) {
-    window.clearTimeout(hideTimer)
-    hideTimer = null
-  }
-}
-
-function scheduleHide(immediate = false) {
-  if (immediate) {
-    clearTimers()
-    $githubPrCardTarget.set(null)
-
-    return
-  }
-
-  if (openTimer !== null) {
-    // Leaving before the delay elapsed: nothing opens.
-    window.clearTimeout(openTimer)
-    openTimer = null
-  }
-
-  cancelHide()
-  hideTimer = window.setTimeout(() => {
-    hideTimer = null
-    const target = $githubPrCardTarget.get()
-
-    if (target && !heldOpen(target)) {
-      $githubPrCardTarget.set(null)
-    }
-  }, PR_CARD_HIDE_GRACE_MS)
+/** Opens a card, replacing any other open card: one card at a time across the chat. */
+function showGithubPrCard(target: CardTarget) {
+  target.onOpen?.()
+  $githubPrCardTarget.set(target)
 }
 
 export function closeGithubPrCard() {
-  pointerAnchor = null
-  scheduleHide(true)
+  $githubPrCardTarget.set(null)
+}
+
+function toggleGithubPrCard(target: CardTarget) {
+  if ($githubPrCardTarget.get()?.anchorEl === target.anchorEl) {
+    closeGithubPrCard()
+
+    return
+  }
+
+  showGithubPrCard(target)
 }
 
 /** Below the link when it fits, else above; clamped inside the window's 8px margins. */
@@ -197,11 +124,13 @@ export function placeGithubPrCard(
 export function GithubPrCardBody({
   copy,
   data,
+  href,
   locale,
   now = Date.now()
 }: {
   copy: GithubPrLinkCopy
   data: GithubPrPreview
+  href?: string
   locale?: string
   now?: number
 }) {
@@ -228,7 +157,11 @@ export function GithubPrCardBody({
         </span>
       </div>
       <div className="github-pr-card-body">
-        <div className="github-pr-card-title">{data.title}</div>
+        <div className="github-pr-card-title">
+          <ExternalLink className="github-pr-card-title-link" href={href ?? data.url}>
+            {data.title}
+          </ExternalLink>
+        </div>
         {data.bodyExcerpt && <p className="github-pr-card-excerpt">{data.bodyExcerpt}</p>}
       </div>
       <div className="github-pr-card-foot">
@@ -264,7 +197,17 @@ export function GithubPrCardBody({
   )
 }
 
-function GithubPrCard({ anchorEl, cardId, data }: { anchorEl: HTMLElement; cardId: string; data: GithubPrPreview }) {
+function GithubPrCard({
+  anchorEl,
+  cardId,
+  data,
+  href
+}: {
+  anchorEl: HTMLElement
+  cardId: string
+  data: GithubPrPreview
+  href: string
+}) {
   const { locale, t } = useI18n()
   const cardRef = useRef<HTMLDivElement | null>(null)
   const [coords, setCoords] = useState<{ left: number; placement: 'above' | 'below'; top: number } | null>(null)
@@ -277,12 +220,14 @@ function GithubPrCard({ anchorEl, cardId, data }: { anchorEl: HTMLElement; cardI
     const releaseLayer = pushEscapeLayer(ESCAPE_PRIORITY.linkCard)
 
     const onKeyDown = (event: KeyboardEvent) => {
+      const overlay = event.target instanceof Element ? event.target.closest(OVERLAY_SURFACE) : null
+
       if (
         event.key !== 'Escape' ||
         event.defaultPrevented ||
         $findInPage.get().active ||
         !isTopEscapeLayer(ESCAPE_PRIORITY.linkCard) ||
-        (event.target instanceof Element && event.target.closest(OVERLAY_SURFACE))
+        (overlay && overlay !== cardRef.current)
       ) {
         return
       }
@@ -330,25 +275,19 @@ function GithubPrCard({ anchorEl, cardId, data }: { anchorEl: HTMLElement; cardI
 
   return createPortal(
     <div
+      aria-label={data.title}
+      aria-modal="false"
       className="github-pr-card"
       data-placement={coords?.placement}
       data-positioned={coords ? 'true' : undefined}
       data-pr-state={data.state}
       data-slot="github-pr-card"
       id={cardId}
-      onMouseEnter={() => {
-        pointerAnchor = anchorEl
-        cancelHide()
-      }}
-      onMouseLeave={() => {
-        pointerAnchor = null
-        scheduleHide()
-      }}
       ref={cardRef}
-      role="tooltip"
+      role="dialog"
       style={coords ? { left: `${coords.left}px`, top: `${coords.top}px` } : undefined}
     >
-      <GithubPrCardBody copy={t.githubPrLink} data={data} locale={locale} />
+      <GithubPrCardBody copy={t.githubPrLink} data={data} href={href} locale={locale} />
     </div>,
     document.body
   )
@@ -393,7 +332,7 @@ function watchNearViewport(el: Element, onNear: () => void): () => void {
   return () => stopWatching(el)
 }
 
-/** True once the element has neared the viewport, or the user hovered / focused it (`latch`);
+/** True once the element has neared the viewport, or the user clicked / focused it (`latch`);
  *  stays true. Without `IntersectionObserver` every link counts as near. */
 function useNearViewport(ref: RefObject<HTMLElement | null>): [boolean, () => void] {
   const [near, setNear] = useState(() => typeof IntersectionObserver === 'undefined')
@@ -424,7 +363,7 @@ interface GithubPrLinkProps extends Omit<ComponentProps<'a'>, 'children' | 'href
 }
 
 /** A GitHub pull-request link: `PR #N` (or the authored label) led by a state-coloured PR glyph, the
- *  only visible state in prose, plus a hover / focus card with the PR's details. It reads and opens
+ *  only visible state in prose, plus a click / keyboard-focus card with the PR's details. It reads and opens
  *  like every other chat link. */
 export function GithubPrLink({ children, className, href, label, prRef, ...rest }: GithubPrLinkProps) {
   const { t } = useI18n()
@@ -452,10 +391,6 @@ export function GithubPrLink({ children, className, href, label, prRef, ...rest 
     () => () => {
       const el = wrapperRef.current
 
-      if (el && pointerAnchor === el) {
-        pointerAnchor = null
-      }
-
       if (el && $githubPrCardTarget.get()?.anchorEl === el) {
         $githubPrCardTarget.set(null)
       }
@@ -463,16 +398,86 @@ export function GithubPrLink({ children, className, href, label, prRef, ...rest 
     []
   )
 
-  // The hover / focus request stands while the preview loads: the card renders once data arrives if
-  // the link is still held (leaving or blurring clears the target first). Hovering or focusing a link
-  // that has not loaded yet loads it; stale or retryable data is re-asked only when the card opens.
-  const request = (immediate: boolean) => {
+  // A press outside the card or its link dismisses it, even while its preview is still loading.
+  useEffect(() => {
+    if (!target || target.anchorEl !== wrapperRef.current) {
+      return
+    }
+
+    const onPointerDown = (event: PointerEvent) => {
+      const node = event.target
+
+      if (!(node instanceof Node)) {
+        return
+      }
+
+      if (wrapperRef.current?.contains(node)) {
+        return
+      }
+
+      if (node instanceof Element && node.closest('[data-slot="github-pr-card"]')) {
+        return
+      }
+
+      closeGithubPrCard()
+    }
+
+    document.addEventListener('pointerdown', onPointerDown, true)
+
+    return () => document.removeEventListener('pointerdown', onPointerDown, true)
+  }, [target])
+
+  // An explicit click toggles the card; keyboard focus-visible opens it too. A preview still loading
+  // when the link is activated renders once data arrives; stale data is re-asked as the card opens.
+  const cardTarget = (): CardTarget | null => {
     const el = wrapperRef.current
 
+    return el ? { anchorEl: el, cardId, onOpen: recheck } : null
+  }
+
+  const openCard = () => {
+    const next = cardTarget()
+
+    if (!next) {
+      return
+    }
+
+    latchNear()
+    showGithubPrCard(next)
+  }
+
+  const toggleCard = (event: MouseEvent<HTMLAnchorElement>) => {
+    // Modifier clicks (open elsewhere/new tab) and links without a ready preview navigate normally.
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return
+    }
+
+    const next = cardTarget()
+
+    if (!next) {
+      return
+    }
+
+    // Keyboard activation of a link whose card is already open navigates instead of closing it.
+    if (event.detail === 0 && $githubPrCardTarget.get()?.anchorEl === next.anchorEl) {
+      closeGithubPrCard()
+
+      return
+    }
+
+    // A permanently unavailable preview stays a normal link; loading or retryable previews wait
+    // for the card (and still suppress the browser tab on this click).
+    if (entry?.status === 'error' && !entry.retryable) {
+      return
+    }
+
+    event.preventDefault()
     latchNear()
 
-    if (el) {
-      scheduleOpen({ anchorEl: el, cardId, onOpen: recheck }, immediate)
+    if (data) {
+      toggleGithubPrCard(next)
+    } else {
+      showGithubPrCard(next)
     }
   }
 
@@ -482,19 +487,24 @@ export function GithubPrLink({ children, className, href, label, prRef, ...rest 
       data-pr-state={state}
       data-shortened={shortened ? 'true' : undefined}
       data-slot="github-pr-link"
-      onBlur={() => scheduleHide()}
+      onBlur={event => {
+        const next = event.relatedTarget
+
+        if (!(next instanceof Node) || wrapperRef.current?.contains(next)) {
+          return
+        }
+
+        // The card is portaled to document.body: focus moving into it is not leaving the link.
+        if (wrapperRef.current?.ownerDocument.querySelector('[data-slot="github-pr-card"]')?.contains(next)) {
+          return
+        }
+
+        closeGithubPrCard()
+      }}
       onFocus={event => {
         if (event.target instanceof HTMLElement && event.target.matches(':focus-visible')) {
-          request(true)
+          openCard()
         }
-      }}
-      onMouseEnter={() => {
-        pointerAnchor = wrapperRef.current
-        request(false)
-      }}
-      onMouseLeave={() => {
-        pointerAnchor = null
-        scheduleHide()
       }}
       ref={wrapperRef}
     >
@@ -502,7 +512,7 @@ export function GithubPrLink({ children, className, href, label, prRef, ...rest 
         aria-describedby={open ? cardId : undefined}
         className="github-pr-link-anchor"
         href={href}
-        onClick={() => closeGithubPrCard()}
+        onClick={toggleCard}
         title={data ? undefined : href}
         {...rest}
       >
@@ -520,7 +530,9 @@ export function GithubPrLink({ children, className, href, label, prRef, ...rest 
         )}
         {shortened ? `PR #${prRef.number}` : children}
       </ExternalLink>
-      {open && data && wrapperRef.current && <GithubPrCard anchorEl={wrapperRef.current} cardId={cardId} data={data} />}
+      {open && data && wrapperRef.current && (
+        <GithubPrCard anchorEl={wrapperRef.current} cardId={cardId} data={data} href={href} />
+      )}
     </span>
   )
 }

@@ -160,7 +160,7 @@ interface ModelEditSubmenuProps {
 }
 
 export function ModelEditSubmenu(props: ModelEditSubmenuProps) {
-  // The panel mounts one of these per model row; only the hovered row's
+  // The panel mounts one of these per model row; only the active row's
   // submenu is ever open. Keep this wrapper hook-free and render the body as
   // a CHILD of SubContent so Radix's Presence gate leaves it unrendered until
   // the sub actually opens — eagerly running the body's hooks/JSX for every

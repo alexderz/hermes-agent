@@ -561,7 +561,7 @@ function Meter({ ctx }) {
   const hasData = Boolean(data)
   // Mark the statusbar slot wrapper that holds the meter (the bar's last
   // cluster) once the meter renders so the layout rule stays static instead of
-  // using a `:has()`.
+  // using a `:has` selector.
   useEffect(() => {
     if (!hasData) return
     const slots = [...document.querySelectorAll('[data-subscription-meter]')]

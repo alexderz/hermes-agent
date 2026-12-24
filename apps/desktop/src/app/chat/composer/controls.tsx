@@ -134,7 +134,7 @@ export function ComposerControls({
       voiceStatus={voiceStatus}
     />
   ) : (
-    // One mic in the row; hovering it fans the other voice toggles out of it.
+    // One mic in the row; its caret fans the other voice toggles out on click.
     <VoiceFan
       autoSpeak={autoSpeak}
       disabled={disabled}

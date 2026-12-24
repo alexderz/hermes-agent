@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 
 import { setApiRequestConnection, setApiRequestProfile } from '@/api/client'
@@ -9,14 +9,10 @@ import { __resetGithubPrPreviewCache } from '@/lib/github-pr-links'
 import { __resetLinearIssuePreviewCache, type LinearIssuePreview } from '@/lib/linear-issue-links'
 import { $findInPage } from '@/store/find-in-page'
 import { wipeSessionListsForGatewaySwitch } from '@/store/gateway-switch'
+import { $previewTabs, closeRightRail } from '@/store/preview'
 
-import { closeGithubPrCard, PR_CARD_OPEN_DELAY_MS } from './github-pr-link'
-import {
-  closeLinearIssueCard,
-  LINEAR_CARD_HIDE_GRACE_MS,
-  LINEAR_CARD_OPEN_DELAY_MS,
-  LinearIssueCardBody
-} from './linear-issue-link'
+import { closeGithubPrCard } from './github-pr-link'
+import { closeLinearIssueCard, LinearIssueCardBody } from './linear-issue-link'
 import { MarkdownTextContent } from './markdown-text'
 
 const URL_455 = 'https://linear.app/hermes/issue/HADESK-455/linear-issue-link-previews'
@@ -216,7 +212,7 @@ describe('Linear issue inline links', () => {
     expect(anchor.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true')
     expect(anchor.getAttribute('title')).toBe(URL_455)
 
-    fireEvent.click(anchor, { ctrlKey: true, metaKey: true })
+    fireEvent.click(anchor, { ctrlKey: true, detail: 1, metaKey: true })
     expect(window.hermesDesktop?.openExternal).toHaveBeenCalledWith(URL_455)
   })
 
@@ -240,28 +236,31 @@ describe('Linear issue inline links', () => {
   })
 })
 
-describe('Linear issue hover card', () => {
+describe('Linear issue detail card', () => {
   async function renderReady(text = `Tracking in ${URL_455} for now.`) {
     render(<MarkdownTextContent isRunning={false} text={text} />)
     await screen.findByRole('img', { name: 'In Progress' })
-    vi.useFakeTimers()
 
     return linkFor(URL_455)
   }
 
-  it('opens after the hover delay, survives the move into the card, and hides after the grace', async () => {
+  function anchorFor(href: string): HTMLElement {
+    return screen
+      .getAllByRole('link')
+      .find(link => link.getAttribute('href') === href && !link.closest('[data-slot$="-card"]'))!
+  }
+
+  it('ignores hover and opens on an explicit click until Escape, an outside press, or a second click', async () => {
     const link = await renderReady()
+    const anchor = anchorFor(URL_455)
 
     fireEvent.mouseEnter(link)
-    act(() => {
-      vi.advanceTimersByTime(LINEAR_CARD_OPEN_DELAY_MS - 20)
-    })
-    expect(screen.queryByRole('tooltip')).toBeNull()
-    act(() => {
-      vi.advanceTimersByTime(40)
-    })
+    fireEvent.pointerEnter(anchor)
+    expect(screen.queryByRole('dialog')).toBeNull()
 
-    const card = screen.getByRole('tooltip')
+    fireEvent.click(anchor, { detail: 1 })
+    expect(window.hermesDesktop?.openExternal).not.toHaveBeenCalled()
+    const card = screen.getByRole('dialog')
     expect(card.getAttribute('data-slot')).toBe('linear-issue-card')
     expect(card.getAttribute('data-linear-state')).toBe('started')
     expect(card.querySelector('.linear-issue-card-state')?.textContent).toBe('In Progress')
@@ -269,43 +268,58 @@ describe('Linear issue hover card', () => {
     expect(card.querySelector('.linear-issue-card-context')?.textContent).toBe('Desktop polish')
     expect(card.querySelector('.linear-issue-card-title')?.textContent).toBe('HADESK-455 title')
     expect(card.textContent).toContain('Shorten Linear issue links')
-    expect(screen.getByRole('link').getAttribute('aria-describedby')).toBe(card.id)
+    expect(anchor.getAttribute('aria-describedby')).toBe(card.id)
 
+    fireEvent.pointerDown(card)
     fireEvent.mouseLeave(link)
-    fireEvent.mouseEnter(card)
-    act(() => {
-      vi.advanceTimersByTime(LINEAR_CARD_HIDE_GRACE_MS * 2)
-    })
-    expect(screen.getByRole('tooltip')).toBeTruthy()
-
     fireEvent.mouseLeave(card)
-    act(() => {
-      vi.advanceTimersByTime(LINEAR_CARD_HIDE_GRACE_MS + 10)
-    })
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(screen.getByRole('dialog')).toBeTruthy()
+
+    fireEvent.pointerDown(globalThis.document.body)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    fireEvent.click(anchor, { detail: 1 })
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    fireEvent.click(anchor, { detail: 1 })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(window.hermesDesktop?.openExternal).not.toHaveBeenCalled()
   })
 
-  it('never opens when the pointer leaves before the delay', async () => {
-    const link = await renderReady()
+  it('keeps the card open when focus moves into its portaled content, and its title link opens the issue', async () => {
+    await renderReady()
+    const anchor = anchorFor(URL_455)
 
-    fireEvent.mouseEnter(link)
-    act(() => {
-      vi.advanceTimersByTime(LINEAR_CARD_OPEN_DELAY_MS / 2)
-    })
-    fireEvent.mouseLeave(link)
-    act(() => {
-      vi.advanceTimersByTime(LINEAR_CARD_OPEN_DELAY_MS * 2)
-    })
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    fireEvent.click(anchor, { detail: 1 })
+    const card = screen.getByRole('dialog')
+    const openLink = within(card).getByRole('link', { name: 'HADESK-455 title' })
+
+    expect(openLink.getAttribute('href')).toBe(URL_455)
+
+    fireEvent.blur(anchor, { relatedTarget: openLink })
+    fireEvent.pointerDown(openLink)
+    expect(screen.getByRole('dialog')).toBeTruthy()
+
+    fireEvent.click(openLink, { ctrlKey: true, detail: 1, metaKey: true })
+    expect(window.hermesDesktop?.openExternal).toHaveBeenCalledWith(URL_455)
+    expect(screen.getByRole('dialog')).toBeTruthy()
+  })
+
+  it('lets modifier clicks navigate directly without opening the card', async () => {
+    await renderReady()
+    const anchor = anchorFor(URL_455)
+
+    fireEvent.click(anchor, { ctrlKey: true, detail: 1, metaKey: true })
+    expect(window.hermesDesktop?.openExternal).toHaveBeenCalledWith(URL_455)
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('opens on keyboard focus and Escape closes it as the top layer', async () => {
     const link = await renderReady()
-    const anchor = screen.getByRole('link')
+    const anchor = anchorFor(URL_455)
     const matches = vi.spyOn(anchor, 'matches').mockImplementation(selector => selector === ':focus-visible')
 
     act(() => anchor.focus())
-    expect(screen.getByRole('tooltip')).toBeTruthy()
+    expect(screen.getByRole('dialog')).toBeTruthy()
     expect(isTopEscapeLayer(40)).toBe(false)
 
     const composerEscape = vi.fn()
@@ -313,7 +327,7 @@ describe('Linear issue hover card', () => {
     fireEvent.keyDown(link, { key: 'Escape' })
     window.removeEventListener('keydown', composerEscape)
 
-    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
     expect(composerEscape).not.toHaveBeenCalled()
     expect(isTopEscapeLayer(40)).toBe(true)
     matches.mockRestore()
@@ -321,7 +335,7 @@ describe('Linear issue hover card', () => {
 
   it('Escape yields to an open Find in Page bar', async () => {
     const link = await renderReady()
-    const anchor = screen.getByRole('link')
+    const anchor = anchorFor(URL_455)
     const matches = vi.spyOn(anchor, 'matches').mockImplementation(selector => selector === ':focus-visible')
 
     act(() => anchor.focus())
@@ -329,32 +343,29 @@ describe('Linear issue hover card', () => {
 
     try {
       fireEvent.keyDown(link, { key: 'Escape' })
-      expect(screen.getByRole('tooltip')).toBeTruthy()
+      expect(screen.getByRole('dialog')).toBeTruthy()
     } finally {
       $findInPage.set({ ...$findInPage.get(), active: false })
       matches.mockRestore()
     }
   })
 
-  it('shows one hover card at a time across Linear and GitHub PR links', async () => {
+  it('shows one card at a time across Linear and GitHub PR links', async () => {
     await renderReady(`See ${URL_455} and ${PR_URL}.`)
-    await flush()
-    const anchor = screen.getAllByRole('link').find(link => link.getAttribute('href') === URL_455)!
+    const anchor = anchorFor(URL_455)
+    const prAnchor = anchorFor(PR_URL)
     const matches = vi.spyOn(anchor, 'matches').mockImplementation(selector => selector === ':focus-visible')
-    const slots = () => screen.queryAllByRole('tooltip').map(card => card.getAttribute('data-slot'))
+    const slots = () => screen.queryAllByRole('dialog').map(card => card.getAttribute('data-slot'))
 
-    // Keyboard focus holds the Linear card open…
+    // Keyboard focus opens the Linear card…
     act(() => anchor.focus())
     expect(slots()).toEqual(['linear-issue-card'])
 
-    // …until a PR card opens under the pointer: it takes over.
-    fireEvent.mouseEnter(linkFor(PR_URL))
-    act(() => {
-      vi.advanceTimersByTime(PR_CARD_OPEN_DELAY_MS + 1)
-    })
+    // …clicking the PR link opens the PR card and closes the Linear one.
+    fireEvent.click(prAnchor, { detail: 1 })
     expect(slots()).toEqual(['github-pr-card'])
 
-    // And back: re-focusing the Linear link opens its card at once and closes the PR card.
+    // And back: focusing the Linear link opens its card again and closes the PR card.
     act(() => anchor.blur())
     act(() => anchor.focus())
     expect(slots()).toEqual(['linear-issue-card'])
@@ -372,60 +383,74 @@ describe('Linear issue hover card', () => {
     )
     render(<MarkdownTextContent isRunning={false} text={`See ${URL_455} and ${PR_URL}.`} />)
     await settle()
-    vi.useFakeTimers()
-    const anchor = screen.getAllByRole('link').find(link => link.getAttribute('href') === URL_455)!
+    const anchor = anchorFor(URL_455)
     const matches = vi.spyOn(anchor, 'matches').mockImplementation(selector => selector === ':focus-visible')
-    const slots = () => screen.queryAllByRole('tooltip').map(card => card.getAttribute('data-slot'))
+    const slots = () => screen.queryAllByRole('dialog').map(card => card.getAttribute('data-slot'))
 
     // Keyboard focus asks for the Linear card while its preview is still loading…
     act(() => anchor.focus())
     expect(slots()).toEqual([])
 
-    // …then a ready PR card opens under the pointer…
-    fireEvent.mouseEnter(linkFor(PR_URL))
-    act(() => {
-      vi.advanceTimersByTime(PR_CARD_OPEN_DELAY_MS + 1)
-    })
+    // …then clicking the ready PR link opens the PR card…
+    fireEvent.click(anchorFor(PR_URL), { detail: 1 })
     expect(slots()).toEqual(['github-pr-card'])
 
     // …and the Linear preview arriving afterwards stays a glyph, not a second card.
     await act(async () => {
       resolveLinear(preview('HADESK-455'))
-      await vi.advanceTimersByTimeAsync(0)
+      await new Promise(resolve => setTimeout(resolve, 0))
     })
-    await flush()
+    await settle()
     expect(screen.getByRole('img', { name: 'In Progress' })).toBeTruthy()
     expect(slots()).toEqual(['github-pr-card'])
     matches.mockRestore()
   })
 
-  it('a PR card cancels a Linear card still waiting out its open delay', async () => {
-    await renderReady(`See ${URL_455} and ${PR_URL}.`)
-    await flush()
-    const prAnchor = screen.getAllByRole('link').find(link => link.getAttribute('href') === PR_URL)!
-    const matches = vi.spyOn(prAnchor, 'matches').mockImplementation(selector => selector === ':focus-visible')
-    const slots = () => screen.queryAllByRole('tooltip').map(card => card.getAttribute('data-slot'))
+  it('closes when Escape is pressed with focus inside the card', async () => {
+    await renderReady()
+    const anchor = anchorFor(URL_455)
 
-    // The pointer rests on the Linear link, arming its open delay…
-    fireEvent.mouseEnter(linkFor(URL_455))
-    act(() => {
-      vi.advanceTimersByTime(LINEAR_CARD_OPEN_DELAY_MS / 2)
-    })
-    expect(slots()).toEqual([])
+    fireEvent.click(anchor, { detail: 1 })
+    const card = screen.getByRole('dialog')
+    const openLink = within(card).getByRole('link', { name: 'HADESK-455 title' })
 
-    // …keyboard focus opens the PR card at once…
-    act(() => prAnchor.focus())
-    expect(slots()).toEqual(['github-pr-card'])
+    openLink.focus()
+    fireEvent.keyDown(openLink, { key: 'Escape' })
 
-    // …and the Linear delay elapsing no longer opens a card over it.
-    act(() => {
-      vi.advanceTimersByTime(LINEAR_CARD_OPEN_DELAY_MS * 2)
-    })
-    expect(slots()).toEqual(['github-pr-card'])
-    matches.mockRestore()
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('refreshes an expired preview when hovered, so an issue that closed changes its glyph', async () => {
+  it('navigates on keyboard Enter after focus opened the card', async () => {
+    await renderReady()
+    const anchor = anchorFor(URL_455)
+    const matches = vi.spyOn(anchor, 'matches').mockImplementation(selector => selector === ':focus-visible')
+
+    try {
+      act(() => anchor.focus())
+      expect(screen.getByRole('dialog')).toBeTruthy()
+
+      fireEvent.click(anchor, { detail: 0 })
+
+      expect(screen.queryByRole('dialog')).toBeNull()
+      await waitFor(() => expect($previewTabs.get().at(-1)?.target.url).toBe(URL_455))
+    } finally {
+      closeRightRail()
+      matches.mockRestore()
+    }
+  })
+
+  it('uses the authored link href, including fragments, for the card title link', async () => {
+    const fragment = `${URL_455}#comment-3f2a`
+    render(<MarkdownTextContent isRunning={false} text={`[comment on HADESK-455](${fragment})`} />)
+    await screen.findByRole('img', { name: 'In Progress' })
+
+    fireEvent.click(screen.getByRole('link'), { detail: 1 })
+    const openLink = within(screen.getByRole('dialog')).getByRole('link', { name: 'HADESK-455 title' })
+
+    expect(openLink.getAttribute('href')).toBe(fragment)
+  })
+
+  it('refreshes an expired preview when clicked, so an issue that closed changes its glyph', async () => {
     let stateType: LinearIssuePreview['stateType'] = 'started'
     installApi(() => preview('HADESK-455', { stateName: '', stateType }))
     vi.useFakeTimers()
@@ -439,10 +464,7 @@ describe('Linear issue hover card', () => {
     })
     expect(api).toHaveBeenCalledTimes(1)
 
-    fireEvent.mouseEnter(linkFor(`${URL_455}`))
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(LINEAR_CARD_OPEN_DELAY_MS + 20)
-    })
+    fireEvent.click(anchorFor(URL_455), { detail: 1 })
     await flush()
     expect(screen.getByRole('img', { name: 'Done' })).toBeTruthy()
     expect(api).toHaveBeenCalledTimes(2)

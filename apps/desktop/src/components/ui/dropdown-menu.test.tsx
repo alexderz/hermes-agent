@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
@@ -80,7 +80,7 @@ describe('DropdownMenuSearch hover focus', () => {
     expect(row.hasAttribute('data-highlighted')).toBe(false)
   })
 
-  it('opens a hovered submenu and closes it when another row is hovered, without taking focus', () => {
+  it('does not open a submenu on hover, and opens it on an explicit click', () => {
     vi.useFakeTimers()
     render(<SearchableMenu />)
 
@@ -88,19 +88,17 @@ describe('DropdownMenuSearch hover focus', () => {
     search.focus()
 
     hover(screen.getByRole('menuitem', { name: 'Sub row' }))
-    act(() => vi.advanceTimersByTime(200))
-
-    expect(screen.queryByRole('menuitem', { name: 'Sub option' })).not.toBeNull()
-    expect(search.ownerDocument.activeElement).toBe(search)
-
-    hover(screen.getByRole('menuitem', { name: 'Plain row' }))
-    act(() => vi.advanceTimersByTime(500))
-
+    act(() => {
+      vi.advanceTimersByTime(500)
+    })
     expect(screen.queryByRole('menuitem', { name: 'Sub option' })).toBeNull()
     expect(search.ownerDocument.activeElement).toBe(search)
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Sub row' }))
+    expect(screen.queryByRole('menuitem', { name: 'Sub option' })).not.toBeNull()
   })
 
-  it('drops a pending submenu hover-open once the user types, so the submenu cannot take the caret', () => {
+  it('never opens a submenu when the pointer hovers and the user types', () => {
     vi.useFakeTimers()
     render(<SearchableMenu />)
 
@@ -109,7 +107,9 @@ describe('DropdownMenuSearch hover focus', () => {
 
     hover(screen.getByRole('menuitem', { name: 'Sub row' }))
     fireEvent.keyDown(search, { key: 'g' })
-    act(() => vi.advanceTimersByTime(200))
+    act(() => {
+      vi.advanceTimersByTime(500)
+    })
 
     expect(screen.queryByRole('menuitem', { name: 'Sub option' })).toBeNull()
     expect(search.ownerDocument.activeElement).toBe(search)
@@ -156,19 +156,20 @@ describe('DropdownMenuSub list scroll', () => {
     )
 
     screen.getByRole('textbox', { name: 'Search' }).focus()
-    hover(screen.getByRole('menuitem', { name: 'Model row' }))
-    act(() => vi.advanceTimersByTime(200))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Model row' }))
 
     const effort = screen.getByRole('menuitem', { name: 'Effort' })
     fireEvent.scroll(effort.closest('[data-slot="dropdown-menu-sub-content"]')!)
     expect(screen.queryByRole('menuitem', { name: 'Effort' })).not.toBeNull()
 
     fireEvent.scroll(screen.getByTestId('model-list'))
-    act(() => vi.advanceTimersByTime(500))
+    act(() => {
+      vi.advanceTimersByTime(500)
+    })
     expect(screen.queryByRole('menuitem', { name: 'Effort' })).toBeNull()
   })
 
-  it('drops a pending hover-open when the list holding its row scrolls before the delay (#158986)', () => {
+  it('does not open a hovered submenu when the list holding its row scrolls (#158986)', () => {
     vi.useFakeTimers()
     render(
       <DropdownMenu open>
@@ -189,9 +190,13 @@ describe('DropdownMenuSub list scroll', () => {
 
     screen.getByRole('textbox', { name: 'Search' }).focus()
     hover(screen.getByRole('menuitem', { name: 'Model row' }))
-    act(() => vi.advanceTimersByTime(50))
+    act(() => {
+      vi.advanceTimersByTime(50)
+    })
     fireEvent.scroll(screen.getByTestId('model-list'))
-    act(() => vi.advanceTimersByTime(500))
+    act(() => {
+      vi.advanceTimersByTime(500)
+    })
 
     expect(screen.queryByRole('menuitem', { name: 'Effort' })).toBeNull()
   })
@@ -608,5 +613,95 @@ describe('narrow-viewport horizontal clamping (#166427)', () => {
     } finally {
       Object.assign(window, { hermesDesktop: bridge })
     }
+  })
+})
+
+describe('click-only submenu hover feedback', () => {
+  it('does not highlight a disabled submenu trigger on hover', () => {
+    render(
+      <DropdownMenu open>
+        <DropdownMenuContent>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger disabled>Disabled sub</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              <DropdownMenuItem>Nested</DropdownMenuItem>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    )
+
+    const row = screen.getByText('Disabled sub').closest<HTMLElement>('[role="menuitem"]')!
+    hover(row)
+
+    expect(row.hasAttribute('data-highlighted')).toBe(false)
+    expect(screen.queryByRole('menuitem', { name: 'Nested' })).toBeNull()
+  })
+
+  it('clears a keyboard-highlighted sibling when a submenu trigger is hovered', () => {
+    render(<SearchableMenu withSearch={false} />)
+
+    const radio = screen.getByRole('menuitemradio', { name: 'Radio row' })
+    act(() => radio.focus())
+    expect(radio.hasAttribute('data-highlighted')).toBe(true)
+
+    const sub = screen.getByRole('menuitem', { name: 'Sub row' })
+    hover(sub)
+
+    expect(sub.hasAttribute('data-highlighted')).toBe(true)
+    expect(globalThis.document.querySelectorAll('[role^="menuitem"][data-highlighted]')).toHaveLength(1)
+  })
+})
+
+describe('click-only submenu sibling isolation', () => {
+  it('closes the first submenu when a sibling submenu trigger is clicked', async () => {
+    render(
+      <DropdownMenu open>
+        <DropdownMenuContent>
+          <DropdownMenuSearch aria-label="Search" />
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>Sub A</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              <DropdownMenuItem>A option</DropdownMenuItem>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>Sub B</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              <DropdownMenuItem>B option</DropdownMenuItem>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    )
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Sub A' }))
+    expect(await screen.findByRole('menuitem', { name: 'A option' })).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Sub B' }))
+    expect(await screen.findByRole('menuitem', { name: 'B option' })).toBeTruthy()
+    await waitFor(() => expect(screen.queryByRole('menuitem', { name: 'A option' })).toBeNull())
+  })
+
+  it('does not steal focus from a non-menuitem control when a submenu trigger is hovered', () => {
+    render(
+      <DropdownMenu open>
+        <DropdownMenuContent>
+          <button type="button">Filter control</button>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>Sub row</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              <DropdownMenuItem>Sub option</DropdownMenuItem>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    )
+
+    const control = screen.getByRole('button', { name: 'Filter control' })
+    act(() => control.focus())
+    hover(screen.getByRole('menuitem', { name: 'Sub row' }))
+
+    expect(control.ownerDocument.activeElement).toBe(control)
   })
 })

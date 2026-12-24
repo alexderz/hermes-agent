@@ -1076,6 +1076,45 @@ button.portal-section-title:hover {
   height: var(--portal-sidebar-dot);
 }
 
+/* A row with live subagent tasks turns its leading status mark into the explicit click target
+   for the task card; the mark inside keeps its exact size. */
+.portal-session-mark-trigger {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--portal-radius-control);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+/* Keep the 5px visual slot identical while giving the mark a comfortable click/tap target. */
+.portal-session-mark-trigger::before {
+  content: '';
+  position: absolute;
+  inset-block: -0.75rem;
+  inset-inline-start: -0.75rem;
+  inset-inline-end: -0.5rem;
+  border-radius: var(--portal-radius-control);
+}
+
+@media (hover: none), (pointer: coarse) {
+  .portal-session-mark-trigger::before {
+    inset-block: -0.75rem;
+    inset-inline-start: -1rem;
+    inset-inline-end: -0.5rem;
+  }
+}
+
+.portal-session-mark-trigger:focus-visible {
+  outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
+  outline-offset: var(--portal-focus-ring-offset);
+}
+
 .portal-row-mark > span:not(.portal-indicator-dot),
 .portal-row-mark > span:not(.portal-indicator-dot) > span {
   display: block;

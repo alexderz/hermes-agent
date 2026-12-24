@@ -4,6 +4,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState
@@ -29,7 +30,7 @@ export interface FanMenuItem {
 }
 
 export interface FanMenuProps {
-  /** The always-visible control. Hovering or focusing it fans `items` out. */
+  /** The always-visible control. Clicking it runs the hub action; its hint caret toggles the fan. */
   hub: FanMenuItem & { className?: string }
   items: readonly FanMenuItem[]
   direction?: FanDirection
@@ -40,7 +41,7 @@ export interface FanMenuProps {
   gap?: number
   /** Override the outward-facing tooltip side derived from the fan geometry. */
   tipAnchor?: 'top' | 'left' | 'right' | 'bottom'
-  /** The hairline caret on the hub that says "there is more". */
+  /** The caret on the hub that toggles the fan and says "there is more". */
   hint?: boolean
 }
 
@@ -54,8 +55,6 @@ const POP = 'cubic-bezier(0.2, 1.25, 0.4, 1)'
 const OPEN_MS = 160
 const CLOSE_MS = 100
 const STAGGER_MS = 20
-/** Grace while the pointer crosses the gap between the hub and a disc. */
-const HIDE_DELAY_MS = 150
 /** Widest an arc will spread before it grows its radius instead. */
 const ARC_MAX_SPAN_DEG = 150
 
@@ -132,16 +131,20 @@ function fanTipSide(direction: FanDirection, offset: Point): NonNullable<FanMenu
 }
 
 /**
- * One control that fans its siblings out on hover — a column, a row centred
- * on it, or an arc. The hub stays in the flow where the consumer puts it; the
- * discs portal to `body` so an `overflow-hidden` parent cannot clip them, and
- * are re-anchored on scroll and resize.
+ * One control that fans its siblings out on an explicit click — a column, a row
+ * centred on it, or an arc. The hub stays in the flow where the consumer puts
+ * it; the discs portal to `body` so an `overflow-hidden` parent cannot clip
+ * them, and are re-anchored on scroll and resize.
  *
- * Hover, geometry and open/close timing live here. The consumer only
+ * Open/close state, geometry and timing live here. The fan opens from the
+ * hub's hint caret (click or keyboard activation), stays open until an item is
+ * picked, Escape is pressed, or the user clicks outside. The consumer only
  * re-renders when its own items change; pointer traffic never reaches it.
  */
 export function FanMenu({ direction = 'vertical', gap = 4, hint = true, hub, items, label, tipAnchor }: FanMenuProps) {
   const anchorRef = useRef<HTMLSpanElement | null>(null)
+  const hubRef = useRef<HTMLButtonElement | null>(null)
+  const fanId = useId()
   const [rect, setRect] = useState<LayoutRect | null>(null)
   const [open, setOpen] = useState(false)
   const hideTimer = useRef<number | undefined>(undefined)
@@ -154,7 +157,7 @@ export function FanMenu({ direction = 'vertical', gap = 4, hint = true, hub, ite
   }, [])
 
   const measure = useCallback(() => {
-    const el = anchorRef.current
+    const el = hubRef.current
 
     if (el) {
       const next = layoutRect(el)
@@ -175,15 +178,13 @@ export function FanMenu({ direction = 'vertical', gap = 4, hint = true, hub, ite
     unmountTimer.current = window.setTimeout(() => setRect(null), CLOSE_MS + STAGGER_MS * items.length)
   }, [clearTimers, items.length])
 
-  const hideSoon = useCallback(() => {
-    window.clearTimeout(hideTimer.current)
-    hideTimer.current = window.setTimeout(hide, HIDE_DELAY_MS)
-  }, [hide])
-
-  const stayOpen = useCallback(() => {
-    window.clearTimeout(hideTimer.current)
-    hideTimer.current = undefined
-  }, [])
+  const toggle = useCallback(() => {
+    if (open) {
+      hide()
+    } else {
+      show()
+    }
+  }, [hide, open, show])
 
   useEffect(() => clearTimers, [clearTimers])
 
@@ -207,63 +208,58 @@ export function FanMenu({ direction = 'vertical', gap = 4, hint = true, hub, ite
     }
   }, [anchored, measure])
 
-  // Enter/leave alone can strand the fan open. A disc that goes `disabled`
-  // under the pointer (a toggle turning pending right after the click) stops
-  // receiving pointer events, so its `pointerleave` never fires; a fast
-  // flick can skip the leave the same way. Watch the document while open and
-  // close as soon as the pointer is over neither the hub nor a disc.
+  // An open fan dismisses on Escape or a press anywhere outside the anchor and its discs.
   useEffect(() => {
     if (!open) {
       return
     }
 
-    const onMove = (event: PointerEvent) => {
-      const target = event.target instanceof Element ? event.target : null
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.key !== 'Escape') {
+        return
+      }
+
+      event.preventDefault()
+      event.stopPropagation()
+      hide()
+    }
+
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target
+
+      if (!(target instanceof Node)) {
+        return
+      }
 
       const inside =
-        target !== null &&
-        (anchorRef.current?.contains(target) === true || target.closest('[data-slot="fan-menu"]') !== null)
+        anchorRef.current?.contains(target) === true ||
+        (target instanceof Element && target.closest('[data-slot="fan-menu"]') !== null)
 
-      if (inside) {
-        stayOpen()
-      } else if (hideTimer.current === undefined) {
-        hideSoon()
+      if (!inside) {
+        hide()
       }
     }
 
-    document.addEventListener('pointermove', onMove, true)
+    window.addEventListener('keydown', onKeyDown, true)
+    document.addEventListener('pointerdown', onPointerDown, true)
 
-    return () => document.removeEventListener('pointermove', onMove, true)
-  }, [hideSoon, open, stayOpen])
-
-  const leaveUnlessWithin = (event: React.FocusEvent<HTMLElement>, then: () => void) => {
-    if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
-      then()
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      document.removeEventListener('pointerdown', onPointerDown, true)
     }
-  }
+  }, [hide, open])
 
   return (
     <>
-      {/* The wrapper takes the hover, not the button: a disabled hub swallows
-          pointer events, and the fan must still open around it. */}
-      <span
-        className="relative inline-flex shrink-0"
-        data-slot="fan-menu-anchor"
-        onBlur={event => leaveUnlessWithin(event, hideSoon)}
-        onFocus={show}
-        onPointerEnter={show}
-        onPointerLeave={hideSoon}
-        ref={anchorRef}
-      >
+      <span className="relative inline-flex shrink-0 items-center" data-slot="fan-menu-anchor" ref={anchorRef}>
         <Tip label={hub.label} side={tipAnchor ?? (open ? OPEN_HUB_TIP_SIDE[direction] : 'top')}>
           <Button
-            aria-expanded={open}
-            aria-haspopup="true"
             aria-label={hub.label}
             aria-pressed={hub.active}
             className={hub.className}
             disabled={hub.disabled}
             onClick={hub.onSelect}
+            ref={hubRef}
             size="icon"
             type="button"
             variant="ghost"
@@ -271,26 +267,36 @@ export function FanMenu({ direction = 'vertical', gap = 4, hint = true, hub, ite
             {hub.icon}
           </Button>
         </Tip>
-        {hint ? (
-          <Codicon
-            className={cn(
-              'pointer-events-none absolute -top-px right-0 text-(--ui-text-quaternary) transition-opacity duration-100',
-              open && 'opacity-0'
-            )}
-            name="chevron-up"
-            size="0.5rem"
-          />
+        {items.length > 0 || hint ? (
+          <button
+            aria-controls={open ? fanId : undefined}
+            aria-expanded={open}
+            aria-label={label}
+            className="flex size-4 shrink-0 items-center justify-center rounded-full text-(--ui-text-quaternary) hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+            data-hint={hint ? 'true' : undefined}
+            onClick={event => {
+              event.preventDefault()
+              event.stopPropagation()
+              toggle()
+            }}
+            type="button"
+          >
+            <Codicon
+              className={cn('transition-transform duration-100', open && 'rotate-180')}
+              name="chevron-up"
+              size="0.5rem"
+            />
+          </button>
         ) : null}
       </span>
       {rect
         ? createPortal(
             <FanCluster
               direction={direction}
+              id={fanId}
               items={items}
               label={label}
               onClose={hide}
-              onPointerEnter={stayOpen}
-              onPointerLeave={hideSoon}
               open={open}
               rect={rect}
               step={rect.width + gap}
@@ -322,22 +328,20 @@ function discStyle(target: Point, index: number, entered: boolean): CSSPropertie
 
 const FanCluster = memo(function FanCluster({
   direction,
+  id,
   items,
   label,
   onClose,
-  onPointerEnter,
-  onPointerLeave,
   open,
   rect,
   step,
   tipAnchor
 }: {
   direction: FanDirection
+  id: string
   items: readonly FanMenuItem[]
   label: string
   onClose: () => void
-  onPointerEnter: () => void
-  onPointerLeave: () => void
   open: boolean
   rect: LayoutRect
   step: number
@@ -368,8 +372,9 @@ const FanCluster = memo(function FanCluster({
       data-direction={direction}
       data-slot="fan-menu"
       data-state={entered ? 'open' : 'closed'}
+      id={id}
       onKeyDown={event => {
-        if (event.key === 'Escape') {
+        if (!event.defaultPrevented && event.key === 'Escape') {
           event.stopPropagation()
           onClose()
         }
@@ -388,9 +393,10 @@ const FanCluster = memo(function FanCluster({
               entered ? 'pointer-events-auto' : 'pointer-events-none'
             )}
             disabled={item.disabled}
-            onClick={item.onSelect}
-            onPointerEnter={onPointerEnter}
-            onPointerLeave={onPointerLeave}
+            onClick={() => {
+              item.onSelect()
+              onClose()
+            }}
             size="inline"
             style={discStyle(offsets[index], index, entered)}
             type="button"

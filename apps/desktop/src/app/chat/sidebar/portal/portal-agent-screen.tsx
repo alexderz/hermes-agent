@@ -19,7 +19,6 @@ import type { RosterRow } from '@/plugins/hermes-bots/types'
 import { notifyError } from '@/store/notifications'
 
 import { useBotModeLoaded } from '../simplified-bot-chat-row'
-import { useRestingHover } from '../use-resting-hover'
 import type { SimplifiedAgent } from '../use-simplified-agents'
 interface AgentScreen {
   /** The roster row the screen's state is read for, and the one opening it opens. */
@@ -109,18 +108,18 @@ function LiveScreenRow({
 }) {
   const b = useBots()
   const { bot, says, holder, open } = screen
-  const preview = useRestingHover()
+  const [previewOpen, setPreviewOpen] = useState(false)
   const row = useRef<HTMLDivElement>(null)
   const card = useRef<HTMLDivElement>(null)
 
   return (
     <div className="portal-agent-sessions portal-agent-screen" data-has-list-after={hasListAfter ? '' : undefined}>
       <div className="portal-session-item">
-        {/* The row opens the Screen; resting on it, or reaching it by keyboard, shows the screen
-            itself beside it. The picture is mounted, and asked for, only while that card is up. */}
-        <Popover onOpenChange={next => !next && preview.close()} open={preview.open !== null}>
+        {/* The row opens the Screen on click; reaching it by keyboard shows the screen itself
+            beside it. The picture is mounted, and asked for, only while that card is up. */}
+        <Popover onOpenChange={next => !next && setPreviewOpen(false)} open={previewOpen}>
           <PopoverAnchor asChild>
-            <div className="portal-session-row" data-has-live-mark="" ref={row} {...preview.hoverHandlers}>
+            <div className="portal-session-row" data-has-live-mark="" ref={row}>
               <span aria-hidden className="portal-row-mark" data-state={mark}>
                 <span>
                   <span />
@@ -131,15 +130,15 @@ function LiveScreenRow({
                 aria-label={`${b.screen.portalTitle}: ${says}`}
                 className="portal-session-open"
                 // Focus going into the card (a press on its picture) is not leaving it.
-                onBlur={event => !card.current?.contains(event.relatedTarget) && preview.close()}
+                onBlur={event => !card.current?.contains(event.relatedTarget) && setPreviewOpen(false)}
                 onClick={() => {
-                  preview.close()
+                  setPreviewOpen(false)
                   void open()
                 }}
                 // Only focus the keyboard brought: a click, or the window coming back to the front,
                 // also focuses the row and is not a request to look.
-                onFocus={event => event.target.matches(':focus-visible') && preview.setOpen('click')}
-                onKeyDown={event => event.key === 'Escape' && preview.close()}
+                onFocus={event => event.target.matches(':focus-visible') && setPreviewOpen(true)}
+                onKeyDown={event => event.key === 'Escape' && setPreviewOpen(false)}
               >
                 <span className="portal-session-title">{b.screen.portalTitle}</span>
               </RowButton>
@@ -153,7 +152,7 @@ function LiveScreenRow({
             aria-label={`${b.screen.portalTitle}: ${says}`}
             className="portal-screen-preview"
             // A press on the picture opens the Screen: the look is over, however the card was opened.
-            onClick={preview.close}
+            onClick={() => setPreviewOpen(false)}
             // Looking is not moving: focus stays on the row, opening and closing.
             onCloseAutoFocus={event => event.preventDefault()}
             // The row is the card's own anchor, not somewhere else: it decides when the card goes.
@@ -161,7 +160,6 @@ function LiveScreenRow({
             onOpenAutoFocus={event => event.preventDefault()}
             ref={card}
             side="right"
-            {...preview.hoverHandlers}
           >
             <ScreenHero bot={bot} />
           </PopoverContent>

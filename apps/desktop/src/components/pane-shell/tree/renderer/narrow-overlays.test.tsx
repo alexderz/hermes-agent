@@ -60,7 +60,7 @@ const registerPane = (id: string, title: string, data: Record<string, unknown>, 
 
 beforeEach(() => {
   window.localStorage.clear()
-  setEdgeHoverReveal(true)
+  setEdgeHoverReveal(false)
   $hiddenTreePanes.set(new Set())
 
   registerPane(
@@ -78,7 +78,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
-  setEdgeHoverReveal(true)
+  setEdgeHoverReveal(false)
   $narrowViewport.set(false)
   $layoutTree.set(null)
   $connection.set(null)
@@ -168,7 +168,17 @@ describe('edge hover reveal setting', () => {
     render(<NarrowOverlays />)
   }
 
-  it('keeps the edge-hover reveal on by default for both sidebars', () => {
+  it('keeps the edge-hover reveal off by default for both sidebars', () => {
+    renderWithBothEdges()
+
+    expect(edgeStrip('left')).toBeNull()
+    expect(edgeStrip('right')).toBeNull()
+    expect(overlay('sessions')).toBeNull()
+    expect(overlay('files')).toBeNull()
+  })
+
+  it('reveals both sidebars on edge hover when the setting is on', () => {
+    setEdgeHoverReveal(true)
     renderWithBothEdges()
 
     expect(edgeStrip('left')).not.toBeNull()
@@ -698,6 +708,7 @@ describe('narrow overlay window-controls drag spacer', () => {
 describe('narrow overlay hover-leave close grace delay', () => {
   beforeEach(() => {
     vi.useFakeTimers()
+    setEdgeHoverReveal(true)
     _resetUserSessionOpenForTests()
   })
 
@@ -1166,6 +1177,7 @@ describe('narrow sheet dismiss stays in flow and off the Chats drawer', () => {
     fireEvent.click(close)
     expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
 
+    act(() => setEdgeHoverReveal(true))
     fireEvent.mouseEnter(rightEdgeStrip()!)
     const hovered = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="preview-tile:file"]')
     expect(hovered).not.toBeNull()

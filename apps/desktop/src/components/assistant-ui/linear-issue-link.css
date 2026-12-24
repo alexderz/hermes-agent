@@ -209,6 +209,16 @@
   font-weight: var(--lin-weight-medium);
 }
 
+.linear-issue-card-title-link {
+  color: inherit;
+  text-decoration: none;
+}
+
+.linear-issue-card-title-link:hover,
+.linear-issue-card-title-link:focus-visible {
+  text-decoration: underline;
+}
+
 .linear-issue-card-excerpt {
   margin: 0;
   color: var(--lin-text-secondary);
