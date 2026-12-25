@@ -2607,7 +2607,7 @@ body.guest-pointer-lock :is(webview, iframe) {
 
 /* Lift on hover or *keyboard* focus only. `:focus-within` also matches the
    focus a mouse click leaves on the disclosure toggle, which kept a row lit
-   after you clicked to collapse it; `:has(:focus-visible)` excludes that. */
+   after you clicked to collapse it; the focus-visible selector excludes that. */
 [data-slot='aui_assistant-message-content'] [data-conversation-scaffold]:is(:hover, [data-focus-visible]),
 [data-slot='aui_background-result'] [data-conversation-scaffold]:is(:hover, [data-focus-visible]),
 [data-slot='aui_turn-work-summary'][data-conversation-scaffold]:is(:hover, [data-focus-visible]),
@@ -2692,6 +2692,20 @@ body.guest-pointer-lock :is(webview, iframe) {
   > :is([data-slot='tool-block'], [data-slot='aui_thinking-disclosure'], [data-slot='aui_turn-activity'], .aui-md)
   + :is([data-slot='tool-block'], [data-slot='aui_thinking-disclosure'], [data-slot='aui_turn-activity'], .aui-md) {
   margin-top: var(--turn-block-gap);
+}
+
+/* A "Worked for" line heads what follows it (its opened rows, the answer) and stands clear of what
+   came before it, the same between two parts of a bubble and between two bubbles of a live turn. */
+[data-slot='aui_assistant-message-content'] > * + [data-slot='aui_turn-work-summary'] {
+  margin-top: var(--turn-block-gap);
+}
+
+[data-slot='aui_assistant-message-content'] > [data-slot='aui_turn-work-summary'] + * {
+  margin-top: var(--scaffold-block-gap);
+}
+
+[data-slot='aui_response-group'] > * + [data-slot='aui_turn-work-summary'] {
+  margin-top: calc(var(--turn-block-gap) - var(--scaffold-block-gap));
 }
 
 /* Except prose ↔ prose: one reading column that happens to arrive as several
