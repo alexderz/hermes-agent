@@ -171,8 +171,14 @@ const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epo
       aria-hidden={!placement.visible || undefined}
       // Local stacking contains guest chrome below tree sashes/edit/drop veils.
       className={cn(
-        'absolute overflow-auto',
-        placement.overlay ? 'z-40' : 'z-0',
+        // The anchor slot in a narrow overlay lives inside a fixed-position
+        // overlay, so an absolute host here (containing block: the layout tree)
+        // cannot resolve its anchor(): CSS Anchor Positioning only accepts an
+        // anchor whose containing-block chain reaches the host's own. A fixed
+        // host shares the viewport containing block with the overlay and sees
+        // the slot's anchor again (the drawer body otherwise collapses to the
+        // host's content width/height at the tree's corner).
+        placement.overlay ? 'fixed z-40 overflow-auto' : 'absolute z-0 overflow-auto',
         !placement.visible && 'pointer-events-none invisible'
       )}
       data-pane-host={pane.id}
@@ -195,7 +201,11 @@ const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epo
             : `var(--pane-kept-width, ${placement.unshown ? '1280px' : '0px'})`,
           height: placement.visible
             ? 'anchor-size(height)'
-            : `var(--pane-kept-height, ${placement.unshown ? '800px' : '0px'})`
+            : `var(--pane-kept-height, ${placement.unshown ? '800px' : '0px'})`,
+          // A narrow sheet sits at the portal sheet layer (45 in the redesign) while this host's
+          // class only reaches 40; without beating the sheet by one the body paints behind the
+          // empty surface (and its backdrop) even though its geometry is correct.
+          ...(placement.overlay ? { zIndex: 'calc(var(--portal-layer-sheet, 40) + 1)' } : {})
         } as CSSProperties
       }
     >
@@ -238,8 +248,7 @@ export function KeepAlivePaneSlot({
 
   // A route-collapsed zone is display:none while its slot stays mounted, so its anchor is gone: the
   // live body must hide here, or it falls back to the window's corner over the page.
-  const shown =
-    visible && !routeCollapsed.has(paneId) && (overlay || editing || side === null || !sides.has(side))
+  const shown = visible && !routeCollapsed.has(paneId) && (overlay || editing || side === null || !sides.has(side))
 
   const id = useId()
   const anchor = `--pane-${id.replace(/[^a-zA-Z0-9_-]/g, '-')}`

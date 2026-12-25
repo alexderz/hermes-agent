@@ -4,7 +4,13 @@ import { type RefObject, useCallback, useEffect, useMemo, useState } from 'react
 
 import { sessionFileOwnerScope } from '@/api/client'
 import type { Translations } from '@/i18n'
-import { desktopFsCacheKey, isDesktopFsRemoteMode, isReadFileErrorResult, readDesktopFileDataUrl, readDesktopFileText } from '@/lib/desktop-fs'
+import {
+  desktopFsCacheKey,
+  isDesktopFsRemoteMode,
+  isReadFileErrorResult,
+  readDesktopFileDataUrl,
+  readDesktopFileText
+} from '@/lib/desktop-fs'
 import { hostHas } from '@/lib/host-capabilities'
 import { composeRemotePreview, decodeRemoteHtml, validatedRemoteHtmlDataUrl } from '@/lib/local-preview'
 import type { PreviewTarget } from '@/store/preview'
@@ -181,6 +187,7 @@ export function useRemoteHtmlPreviewData(
 ): {
   dataUrl: string | undefined
   document: null | string
+  failed: boolean
   scripts: boolean
   fullRead: boolean
   reload: () => void
@@ -189,8 +196,6 @@ export function useRemoteHtmlPreviewData(
   const key = `${target.url}\0${target.dataUrl ?? ''}\0${sessionId ?? ''}\0${fsScopeKey}`
   const [reloadState, setReloadState] = useState<{ forKey: string; seq: number }>({ forKey: '', seq: 0 })
   const [refreshed, setRefreshed] = useState<{ dataUrl: string; forKey: string } | null>(null)
-
-  const full = useFullHtml(target, key, isRemoteHtml && !target.dataUrl, reloadState.seq, sessionId)
 
   const reload = useCallback(() => {
     setReloadState(prev => ({ forKey: key, seq: prev.seq + 1 }))
@@ -227,13 +232,41 @@ export function useRemoteHtmlPreviewData(
     return () => {
       active = false
     }
-  }, [isRemoteHtml, key, reloadState.forKey, reloadState.seq, sessionId, target.dataUrl, target.path, target.source, target.url])
+  }, [
+    isRemoteHtml,
+    key,
+    reloadState.forKey,
+    reloadState.seq,
+    sessionId,
+    target.dataUrl,
+    target.path,
+    target.source,
+    target.url
+  ])
 
   const dataUrl = refreshed?.forKey === key ? refreshed.dataUrl : target.dataUrl
-  const inline = useMemo(() => (isRemoteHtml && dataUrl ? composeRemotePreview(decodeRemoteHtml(dataUrl)) : null), [dataUrl, isRemoteHtml])
-  const preview = full?.preview ?? inline
+  const inline = useMemo(
+    () => (isRemoteHtml && dataUrl ? composeRemotePreview(decodeRemoteHtml(dataUrl)) : null),
+    [dataUrl, isRemoteHtml]
+  )
+  // A target with no preloaded data URL, or one whose data URL could not be
+  // decoded, reads the full markup through the authenticated file route.
+  const needsFullRead = isRemoteHtml && (!dataUrl || !inline)
+  const full = useFullHtml(target, key, needsFullRead, reloadState.seq, sessionId)
+  const preview = inline ?? full?.preview ?? null
+  // A settled full read that produced no document is a real failure (unavailable
+  // + retry), distinct from a read still in flight (loading). Without this a
+  // corrupt data URL left the pane on "Loading preview" forever.
+  const failed = isRemoteHtml && preview === null && full !== undefined
 
-  return { dataUrl, document: preview?.document ?? null, scripts: preview?.scripts ?? false, fullRead: Boolean(full), reload }
+  return {
+    dataUrl,
+    document: preview?.document ?? null,
+    failed,
+    scripts: preview?.scripts ?? false,
+    fullRead: Boolean(full),
+    reload
+  }
 }
 
 /** Handles watch-driven background refreshes for `LocalFilePreview`: while the
@@ -342,7 +375,16 @@ export function usePreviewReloads(
         // ahead, so there is nothing stale to reload.
       }
     },
-    [isRemoteHtml, isRemoteHtmlTarget, isWebPreview, navigationRef, reloadRemoteHtml, setLoadError, targetUrl, webviewRef]
+    [
+      isRemoteHtml,
+      isRemoteHtmlTarget,
+      isWebPreview,
+      navigationRef,
+      reloadRemoteHtml,
+      setLoadError,
+      targetUrl,
+      webviewRef
+    ]
   )
 
   const reloadPreview = useCallback(() => trigger(false), [trigger])

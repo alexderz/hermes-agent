@@ -795,6 +795,18 @@ describe('narrow overlay hover-leave close grace delay', () => {
     expect(chrome).not.toBeNull()
     expect(guestOverlay).not.toBeNull()
 
+    // The keep-alive body over a narrow sheet is position: fixed so its anchor
+    // shares the fixed overlay's containing block. An absolute host in the
+    // layout tree cannot resolve the sheet slot's anchor() (CSS Anchor
+    // Positioning rejects an anchor whose containing-block chain crosses a
+    // fixed ancestor), collapsing the host to content size at the tree corner
+    // and leaving the drawer body blank.
+    expect(guestOverlay.classList.contains('fixed')).toBe(true)
+    expect(guestOverlay.classList.contains('absolute')).toBe(false)
+    expect(guestOverlay.classList.contains('overflow-auto')).toBe(true)
+    // The sheet paints at the portal sheet layer (45), so the body must outrank it.
+    expect(guestOverlay.style.zIndex).toBe('calc(var(--portal-layer-sheet, 40) + 1)')
+
     // Crossing between the overlay chrome and the sibling keep-alive guest never dismisses.
     fireEvent.mouseLeave(chrome, { relatedTarget: guestOverlay })
     act(() => {

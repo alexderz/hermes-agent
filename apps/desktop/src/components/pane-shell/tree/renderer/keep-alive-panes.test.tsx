@@ -209,6 +209,8 @@ it('starts only the body asked for off screen, hidden and laid out, and shows th
   const host = page.closest<HTMLElement>('[data-pane-host]')!
   expect(page.dataset.visible).toBe('false')
   expect(host.hasAttribute('inert')).toBe(true)
+  expect(host.classList.contains('absolute')).toBe(true)
+  expect(host.classList.contains('fixed')).toBe(false)
   expect(host.style.width).toContain('1280px')
   // A restored tab parked before it was ever shown still waits to be shown.
   expect(guest('restored')).toBeNull()

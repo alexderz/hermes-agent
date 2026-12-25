@@ -46,6 +46,7 @@ import {
   noteBrowserPage,
   popOutBrowserTab,
   type PreviewRenderMode,
+  type PreviewServerRestart,
   previewTabOwnerProfile,
   type PreviewTarget,
   setPreviewRenderMode
@@ -326,11 +327,84 @@ export function PreviewLoadError({
   )
 }
 
-function RemoteHtmlBody({ html, title }: { html: ReturnType<typeof useRemoteHtmlPreviewData>; title: string }) {
+function isRemoteHtmlPreviewTarget(target: PreviewTarget, renderMode: PreviewRenderMode | undefined): boolean {
+  if (target.kind !== 'file' || target.previewKind !== 'html') {
+    return false
+  }
+
+  return Boolean(target.dataUrl || target.transient || (!hostHas('webviewPreview') && renderMode !== 'source'))
+}
+
+function handlePaneEscape(event: React.KeyboardEvent<HTMLElement>, goBack: () => boolean): void {
+  if (event.key !== 'Escape') {
+    return
+  }
+
+  const target = event.target as HTMLElement | null
+
+  if (target?.closest?.('input, textarea, [contenteditable="true"], [contenteditable=""]')) {
+    return
+  }
+
+  if (goBack()) {
+    event.preventDefault()
+  }
+}
+
+/** Hand the live address to storage when this guest is about to go away
+ *  (pop-out, dock-back, tab close). The other renderer builds from
+ *  `target.url`; without this it would reopen the tab's original page. */
+function usePersistBrowserTabLocation(
+  tabId: string | undefined,
+  kind: PreviewTarget['kind'],
+  liveUrlRef: { current: string }
+) {
+  useEffect(() => {
+    if (kind !== 'url' || !tabId) {
+      return
+    }
+
+    const persist = () => {
+      const page = $browserPages.get()[tabId]
+      commitBrowserTabLocation(tabId, page?.url || liveUrlRef.current, page?.title)
+    }
+
+    window.addEventListener('pagehide', persist)
+
+    return () => {
+      window.removeEventListener('pagehide', persist)
+      persist()
+    }
+  }, [tabId, kind, liveUrlRef])
+}
+
+function previewLabelFor(label: string, currentLabel: string): string {
+  return label && label.replace(/\/$/, '') !== currentLabel.replace(/\/$/, '') ? label : currentLabel
+}
+
+function restartingServerFor(restart: PreviewServerRestart | null, targetUrl: string, currentUrl: string): boolean {
+  return Boolean(restart?.status === 'running' && (restart.url === targetUrl || restart.url === currentUrl))
+}
+
+function RemoteHtmlBody({
+  html,
+  onRetry,
+  title
+}: {
+  html: ReturnType<typeof useRemoteHtmlPreviewData>
+  onRetry: () => void
+  title: string
+}) {
   const { t } = useI18n()
 
   if (!html.document) {
-    return <PreviewEmptyState body={title} title={html.fullRead ? t.preview.unavailable : t.preview.loading} />
+    return (
+      <PreviewEmptyState
+        body={title}
+        primaryAction={html.failed ? { label: t.preview.web.tryAgain, onClick: onRetry } : undefined}
+        title={html.failed ? t.preview.unavailable : t.preview.loading}
+      />
+    )
   }
 
   return (
@@ -457,7 +531,7 @@ export function PreviewPane({
   // the live address through this mirror instead of a stale closure.
   const targetUrlRef = useRef(target.url)
   targetUrlRef.current = target.url
-  const ownerSessionIdRef = useRef(sessionId)  // tab owner, read by the guest effect to resolve its partition
+  const ownerSessionIdRef = useRef(sessionId) // tab owner, read by the guest effect to resolve its partition
   ownerSessionIdRef.current = sessionId
   const [devtoolsOpen, setDevtoolsOpen] = useState(false)
   const [history, setHistory] = useState({ back: false, forward: false })
@@ -477,8 +551,7 @@ export function PreviewPane({
   const isWebPreview =
     target.kind !== 'artifact' && (target.kind === 'url' || (target.previewKind === 'html' && renderMode !== 'source'))
 
-  const isRemoteHtmlTarget =
-    target.kind === 'file' && target.previewKind === 'html' && Boolean(target.dataUrl || target.transient)
+  const isRemoteHtmlTarget = isRemoteHtmlPreviewTarget(target, renderMode)
 
   // Transient remote files have no inline data URL. The warning offers
   // Preview explicitly; selecting it must never navigate a native webview.
@@ -490,26 +563,7 @@ export function PreviewPane({
     }
   }
 
-  // Hand the live address to storage when this guest is about to go away
-  // (pop-out, dock-back, tab close). The other renderer builds from
-  // `target.url`; without this it would reopen the tab's original page.
-  useEffect(() => {
-    if (target.kind !== 'url' || !tabId) {
-      return
-    }
-
-    const persist = () => {
-      const page = $browserPages.get()[tabId]
-      commitBrowserTabLocation(tabId, page?.url || liveUrlRef.current, page?.title)
-    }
-
-    window.addEventListener('pagehide', persist)
-
-    return () => {
-      window.removeEventListener('pagehide', persist)
-      persist()
-    }
-  }, [tabId, target.kind])
+  usePersistBrowserTabLocation(tabId, target.kind, liveUrlRef)
 
   const isRemoteHtml = isRemoteHtmlTarget && renderMode !== 'source'
 
@@ -518,7 +572,16 @@ export function PreviewPane({
   const usesWebview = webSurface === 'webview'
 
   const remoteHtml = useRemoteHtmlPreviewData(target, isRemoteHtml, sessionId)
-  const reloads = usePreviewReloads(setLoadError, isRemoteHtml, isRemoteHtmlTarget, isWebPreview, navigationRef, remoteHtml.reload, target.url, webviewRef)
+  const reloads = usePreviewReloads(
+    setLoadError,
+    isRemoteHtml,
+    isRemoteHtmlTarget,
+    isWebPreview,
+    navigationRef,
+    remoteHtml.reload,
+    target.url,
+    webviewRef
+  )
   const reloadPreview = reloads.reloadPreview
 
   const currentLabel = compactUrl(currentUrl)
@@ -528,12 +591,8 @@ export function PreviewPane({
   // dark chrome, so the pane says what it is instead.
   const isBlankPage = isWebPreview && !isRemoteHtml && (!currentUrl || /^about:blank\/?$/i.test(currentUrl))
 
-  const previewLabel =
-    target.label && target.label.replace(/\/$/, '') !== currentLabel.replace(/\/$/, '') ? target.label : currentLabel
-
-  const restartingServer =
-    previewServerRestart?.status === 'running' &&
-    (previewServerRestart.url === target.url || previewServerRestart.url === currentUrl)
+  const previewLabel = previewLabelFor(target.label, currentLabel)
+  const restartingServer = restartingServerFor(previewServerRestart, target.url, currentUrl)
 
   const startConsoleResize = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -909,21 +968,10 @@ export function PreviewPane({
   // surface inside the pane (the browser bar's address input, an annotate
   // note), Escape keeps its native meaning for that control and does not
   // also navigate.
-  const onPaneKeyDown = useCallback((event: React.KeyboardEvent<HTMLElement>) => {
-    if (event.key !== 'Escape') {
-      return
-    }
-
-    const target = event.target as HTMLElement | null
-
-    if (target?.closest?.('input, textarea, [contenteditable="true"], [contenteditable=""]')) {
-      return
-    }
-
-    if (goBack()) {
-      event.preventDefault()
-    }
-  }, [goBack])
+  const onPaneKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLElement>) => handlePaneEscape(event, goBack),
+    [goBack]
+  )
 
   // Gestures that land on the app's chrome (⌘R from the address bar, a mouse
   // button over the frame). A gesture made INSIDE the page is answered by main
@@ -1531,7 +1579,9 @@ export function PreviewPane({
             )}
             ref={hostRef}
           />
-          {isRemoteHtml && <RemoteHtmlBody html={remoteHtml} title={target.label || copy.fallbackTitle} />}
+          {isRemoteHtml && (
+            <RemoteHtmlBody html={remoteHtml} onRetry={remoteHtml.reload} title={target.label || copy.fallbackTitle} />
+          )}
           {!isWebPreview && (
             <PreviewDocumentBody
               autoReloadKey={reloads.localAutoReloadKey}
@@ -1651,11 +1701,7 @@ function PreviewAnnotateAndConsoleOverlays({
         />
       ) : null}
       {portal && annotate.mode && isWebPreview && !loadError ? (
-        <PortalAnnotatePill
-          commentCount={annotate.stack.pins.length}
-          onAdd={onFlushComments}
-          onStop={onStopAnnotate}
-        />
+        <PortalAnnotatePill commentCount={annotate.stack.pins.length} onAdd={onFlushComments} onStop={onStopAnnotate} />
       ) : null}
       {usesWebview && consoleOpen && (!portal || advanced) && (
         <div
