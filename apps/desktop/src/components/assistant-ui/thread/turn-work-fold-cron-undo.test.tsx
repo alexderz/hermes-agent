@@ -35,4 +35,43 @@ describe("a bubble the turn's 'Worked for' line folds away", () => {
     const listed = JSON.stringify({ success: true, jobs: [] })
     expect(folded([{ type: 'tool-call', toolName: 'cronjob_manage', args: {}, result: listed }])).not.toBeNull()
   })
+
+  it('marks the assistant message root with data-work-folded while folded and clears it on unmount', () => {
+    content = [
+      {
+        type: 'tool-call',
+        toolName: 'cronjob_manage',
+        args: {},
+        result: JSON.stringify({ success: true, jobs: [] })
+      }
+    ]
+
+    const { container, unmount } = render(
+      <TurnWorkFoldContext value={{ cutoffs: { m1: ALL_PARTS }, folded: true, lateAfter: {}, summaryOwned: new Set() }}>
+        <div data-slot="aui_assistant-message-root">
+          <FoldedMessageMark />
+        </div>
+      </TurnWorkFoldContext>
+    )
+    const root = container.querySelector('[data-slot="aui_assistant-message-root"]')!
+    expect(root.hasAttribute('data-work-folded')).toBe(true)
+
+    unmount()
+    expect(root.hasAttribute('data-work-folded')).toBe(false)
+  })
+
+  it('leaves the assistant message root unmarked when the bubble keeps a saved job', () => {
+    content = [{ type: 'tool-call', toolName: 'cronjob_manage', args: {}, result: saved }]
+
+    const { container } = render(
+      <TurnWorkFoldContext value={{ cutoffs: { m1: ALL_PARTS }, folded: true, lateAfter: {}, summaryOwned: new Set() }}>
+        <div data-slot="aui_assistant-message-root">
+          <FoldedMessageMark />
+        </div>
+      </TurnWorkFoldContext>
+    )
+    expect(container.querySelector('[data-slot="aui_assistant-message-root"]')!.hasAttribute('data-work-folded')).toBe(
+      false
+    )
+  })
 })

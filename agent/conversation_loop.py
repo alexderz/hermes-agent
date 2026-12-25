@@ -1823,6 +1823,7 @@ def _run_conversation_turn(
     persist_user_display_kind: Optional[str] = None,
     persist_user_display_metadata: Optional[dict[str, Any]] = None,
     persist_user_platform_id: Optional[str] = None,
+    persist_user_message_uid: Optional[str] = None,
     turn_author: Optional[dict[str, Any]] = None,
     title_user_message: Optional[str] = None,
     prelude: Optional[Prelude] = None,
@@ -1864,6 +1865,7 @@ def _run_conversation_turn(
             persist_user_display_kind=persist_user_display_kind,
             persist_user_display_metadata=persist_user_display_metadata,
             persist_user_platform_id=persist_user_platform_id,
+            persist_user_message_uid=persist_user_message_uid,
             turn_author=turn_author,
             restore_or_build_system_prompt=_restore_or_build_system_prompt,
             install_safe_stdio=_install_safe_stdio,
@@ -1976,6 +1978,7 @@ def run_conversation(
     persist_user_display_kind: Optional[str] = None,
     persist_user_display_metadata: Optional[dict[str, Any]] = None,
     persist_user_platform_id: Optional[str] = None,
+    persist_user_message_uid: Optional[str] = None,
     turn_author: Optional[dict[str, Any]] = None,
     title_user_message: Optional[str] = None,
     prelude: Optional[Prelude] = None,
@@ -2019,6 +2022,7 @@ def run_conversation(
                 persist_user_display_kind=persist_user_display_kind,
                 persist_user_display_metadata=persist_user_display_metadata,
                 persist_user_platform_id=persist_user_platform_id,
+                persist_user_message_uid=persist_user_message_uid,
                 turn_author=turn_author,
                 title_user_message=title_user_message,
                 prelude=prelude,
@@ -2030,6 +2034,9 @@ def run_conversation(
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
             end_turn_prompt_cache_warming(agent)
+            # Clear an unconsumed one-shot output cap on turn exit so a boosted cap from a
+            # truncated tool-call retry never leaks into the next turn on a reused agent.
+            agent._ephemeral_max_output_tokens = None
         observation.result = result
     fence_result_reply(result)
     # Joined before settle_held_final so a held transform sees the lead, unless a collapsed partial already ran it.

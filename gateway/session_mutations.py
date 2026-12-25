@@ -455,6 +455,11 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
     owns_projection = current is not None and (
         current.runtime_generation == result.get('execution_generation', params.get('expected_generation')))
     delegated_compress = operation == 'compress' and isinstance(result, dict) and result.get('status') == 'delegated'
+    if operation == 'compress' and applied and owns_projection and not delegated_compress:
+        # No agent turn ran this compaction: the chat's prompt-cache miss ledger follows it here.
+        from agent.prompt_cache_lifecycle.miss import follow_published_compaction
+        follow_published_compaction(authority.profile_id, (result.get('previous_target_session_id'), ref.session_id),
+                                    result.get('target_session_id'))
     if delegated_compress and applied and live is not None:
         from gateway.session_mutation_compress import note_delegated_compress
         note_delegated_compress(authority, ref, live, result)

@@ -2,6 +2,8 @@ import { type ReactNode, type RefObject, useEffect } from 'react'
 
 import { publishThreadMessagesBelow } from '@/store/thread-scroll'
 
+import { requestScrollFrame, subscribeScrollFrame } from './scroll-frame-scheduler'
+
 const GROUP_ROOT = '[data-slot="aui_message-group"]'
 
 const MESSAGE_ROOTS =
@@ -88,8 +90,8 @@ export function createMessagesBelowReader(viewport: HTMLElement, content: HTMLEl
       return changed
     },
 
-    read(): { count: number; settled: boolean } {
-      const bottom = viewport.getBoundingClientRect().bottom
+    /** Count messages below *bottom* (the viewport's lower edge), read live when omitted. */
+    read(bottom = viewport.getBoundingClientRect().bottom): { count: number; settled: boolean } {
       const current = snapshot()
       const measured = new Map<number, DOMRect>()
 
@@ -191,8 +193,11 @@ export function useMessagesBelow({
       return
     }
 
-    let frame = 0
     let retried = false
+    let measured: number | null = null
+    let retry = false
+    // This reader's own trigger, so another subscriber's frame does not re-count.
+    let stale = true
     let published: number | null = null
     let lastPublishAt = 0
     let pendingCount: number | null = null
@@ -257,27 +262,51 @@ export function useMessagesBelow({
       }
     }
 
-    const measure = () => {
-      frame = 0
-      const { count, settled } = reader.read()
+    // Count in the shared frame's read phase, publish in its write phase: the
+    // store write re-renders the jump pill, which must not land between the
+    // transcript's geometry reads.
+    const unsubscribeFrame = subscribeScrollFrame(viewport, {
+      read: geometry => {
+        if (!stale) {
+          return
+        }
 
-      // One extra frame lets the skipped turn gain boxes; then publish what is
-      // there so an empty turn can never stall the count.
-      if (!settled && !retried) {
-        retried = true
-        schedule()
+        stale = false
+        const { count, settled } = reader.read(geometry.rect.bottom)
 
-        return
+        // One extra frame lets the skipped turn gain boxes; then publish what is
+        // there so an empty turn can never stall the count.
+        if (!settled && !retried) {
+          retried = true
+          retry = true
+
+          return
+        }
+
+        retried = false
+        measured = count
+      },
+      write: () => {
+        if (retry) {
+          retry = false
+          stale = true
+          requestScrollFrame(viewport)
+
+          return
+        }
+
+        const count = measured
+        measured = null
+
+        if (count !== null) {
+          publishCount(count)
+        }
       }
-
-      retried = false
-      publishCount(count)
-    }
+    })
 
     const schedule = () => {
-      if (!frame) {
-        frame = requestAnimationFrame(measure)
-      }
+      stale = true
+      requestScrollFrame(viewport)
     }
 
     const onScroll = () => {
@@ -313,7 +342,7 @@ export function useMessagesBelow({
     })
 
     return () => {
-      cancelAnimationFrame(frame)
+      unsubscribeFrame()
       clearThrottle()
 
       if (settleTimer) {

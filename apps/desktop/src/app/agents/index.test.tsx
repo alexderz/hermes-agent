@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { cleanup, render } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 
@@ -18,6 +19,7 @@ vi.stubGlobal(
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
 })
 
 function makeNode(overrides: Partial<SubagentNode> = {}): SubagentNode {
@@ -83,4 +85,32 @@ it('omits model label and dangling separator in SubagentRow when model is absent
   expect(
     Boolean(subtitleEl && goalEl && subtitleEl.compareDocumentPosition(goalEl) & Node.DOCUMENT_POSITION_FOLLOWING)
   ).toBe(true)
+})
+
+it('shows a parked child without a duration and starts its clock only on admission', () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }))
+  const now = Date.now()
+  const node: SubagentNode = {
+    id: 'waiting',
+    parentId: null,
+    goal: 'Check the change',
+    status: 'queued',
+    taskCount: 3,
+    taskIndex: 2,
+    startedAt: now - 9000,
+    updatedAt: now,
+    children: [],
+    stream: [],
+    filesRead: [],
+    filesWritten: []
+  }
+  const view = render(<SubagentRow node={node} nowMs={now} />)
+  const timer = () => view.container.querySelector('[data-slot="activity-timer"]')
+
+  expect(timer()).toBeNull()
+  expect(view.container.textContent).not.toContain('9.0s')
+  expect(view.getByRole('img', { name: 'Queued' })).toBeTruthy()
+  view.rerender(<SubagentRow node={{ ...node, startedAt: Date.now(), status: 'running' }} nowMs={now} />)
+  expect(timer()?.textContent).toBe('0s')
+  view.unmount()
 })

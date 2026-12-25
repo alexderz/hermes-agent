@@ -293,12 +293,16 @@ def _skill_directive(name, arg, route):
 
 def _runtime_or_skill_directive(authority, live, name, arg):
     """Built-ins and quick commands already ran. Skills win; then a validated runtime command."""
-    from agent.skill_commands import get_interactive_skill_commands, resolve_slash_key
+    from agent.skill_commands import (
+        get_interactive_skill_commands, resolve_slash_key, revoked_command_notice,
+    )
     if resolve_slash_key(name, get_interactive_skill_commands()) is not None:
         return _skill_directive(name, arg, live.route)
     sent = _runtime_command_send(authority, live, name, arg)
     if sent is not None:
         return sent
+    if notice := revoked_command_notice(name):  # typed, or what a quick alias points at
+        return {'type': 'exec', 'output': notice}
     raise AuthorityRefusal('unsupported_command')
 
 
