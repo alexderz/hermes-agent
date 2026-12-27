@@ -8,6 +8,7 @@ import {
   readDesktopFileText
 } from '@/lib/desktop-fs'
 import { isWindowsAbsolutePath } from '@/lib/path-compare'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { classifyLocalPreviewFile, fileBasename } from '@/lib/preview-file-target'
 import type { PreviewTarget } from '@/store/preview'
 
@@ -239,7 +240,10 @@ function matchRangeAtRuleEnd(css: string, index: number): number | null {
 
     const next = css[end]
 
-    if (next !== undefined && (CSS_WS_CHAR.test(next) || next === '(' || next === '/' || next === '"' || next === "'")) {
+    if (
+      next !== undefined &&
+      (CSS_WS_CHAR.test(next) || next === '(' || next === '/' || next === '"' || next === "'")
+    ) {
       return end
     }
   }
@@ -756,16 +760,22 @@ export function composeRemotePreview(html: string | null) {
     return { document: sanitizeRemoteHtml(html), scripts: false }
   }
 
-  // Apply policy in a trusted, opaque shell. Its frame-src also constrains
-  // navigation of the child itself, which sandbox alone would not block.
-  // Setting srcdoc as a DOM attribute keeps every byte of untrusted markup
-  // out of the shell's parser, even for malformed documents and end tags.
+  // The browser-hosted shell (/assets/webapp-preview.html) already enforces
+  // _GUEST_SOURCES and an opaque `sandbox="allow-scripts"` frame. Only inject
+  // the base so unqualified `#fragment` links never resolve to the parent app.
+  if (isBrowserHostedDesktop()) {
+    return { document: withSrcdocBase(html), scripts: true }
+  }
+
+  // Electron has no policy-bearing outer shell: keep the trusted, opaque wrapper
+  // whose CSP also constrains navigation of the child itself. Setting srcdoc as
+  // a DOM attribute keeps every byte of untrusted markup out of the shell's
+  // parser, even for malformed documents and end tags.
   const child = document.createElement('iframe')
   child.setAttribute('sandbox', 'allow-scripts')
   child.referrerPolicy = 'no-referrer'
   child.title = 'HTML'
   child.srcdoc = html
-  // An unqualified #fragment in srcdoc would otherwise resolve to the app URL.
   const policy = [
     "default-src 'none'; frame-src 'none'; base-uri about:; form-action 'none'",
     "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:"
@@ -780,6 +790,28 @@ export function composeRemotePreview(html: string | null) {
   return { document: shell, scripts: true }
 }
 
+const LEADING_DOCTYPE_RE = /^(?:\uFEFF)?\s*<!doctype[^>]*>/i
+
+function withSrcdocBase(html: string): string {
+  const base = '<base href="about:srcdoc">'
+
+  if (/<head[\s>]/i.test(html)) {
+    return html.replace(/<head([^>]*)>/i, `<head$1>${base}`)
+  }
+
+  if (/<html[\s>]/i.test(html)) {
+    return html.replace(/<html([^>]*)>/i, `<html$1><head>${base}</head>`)
+  }
+
+  const doctype = LEADING_DOCTYPE_RE.exec(html)
+
+  if (doctype) {
+    return `${doctype[0]}${base}${html.slice(doctype[0].length)}`
+  }
+
+  return `${base}${html}`
+}
+
 export function sanitizeRemoteHtml(html: string): string {
   const csp = `default-src 'none'; base-uri 'none'; form-action 'none'; img-src data:; media-src data:; font-src data:; style-src 'unsafe-inline'`
 
@@ -788,7 +820,7 @@ export function sanitizeRemoteHtml(html: string): string {
     WHOLE_DOCUMENT: true,
     RETURN_DOM: true,
     FORBID_TAGS: ['script', 'template', 'iframe', 'frame', 'object', 'embed'],
-    FORBID_ATTR: ['href', 'xlink:href', 'action', 'formaction', 'target']
+    FORBID_ATTR: ['action', 'formaction', 'target']
   }) as HTMLElement
 
   const owner = root.ownerDocument
@@ -799,7 +831,10 @@ export function sanitizeRemoteHtml(html: string): string {
   })
   root.querySelectorAll('*').forEach(element => {
     for (const attribute of Array.from(element.attributes)) {
-      if (attribute.localName === 'href' || attribute.localName === 'ping') {
+      const name = attribute.localName
+      const intraDocument = name === 'href' && attribute.value.trim().startsWith('#')
+
+      if ((name === 'href' && !intraDocument) || name === 'xlink:href' || name === 'ping') {
         element.removeAttributeNode(attribute)
       }
     }
@@ -904,7 +939,10 @@ export async function prepareRemoteHtmlTarget(
   }
 }
 
-async function enrichPreviewTarget(target: PreviewTarget | null, scope?: DesktopFsSessionScope): Promise<PreviewTarget | null> {
+async function enrichPreviewTarget(
+  target: PreviewTarget | null,
+  scope?: DesktopFsSessionScope
+): Promise<PreviewTarget | null> {
   if (
     !isDesktopFsRemoteMode() ||
     !target ||

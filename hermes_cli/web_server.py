@@ -26,6 +26,8 @@ from hermes_cli.install_identity import get_install_id as _shared_get_install_id
 from hermes_cli.process_identity import is_desktop_owned_backend
 from hermes_cli.pty_session import run_reaper
 from hermes_cli import web_server_file_tickets as _file_tickets
+from hermes_cli import browser_credential as _browser_credential
+from hermes_cli import preview_mounts as _preview_mounts
 from hermes_cli.web_server_session_token import resolve_session_token
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -693,6 +695,10 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
 # Without this, an OPTIONS preflight from a cross-origin SPA hits the auth
 # middlewares before CORS can answer, producing 401 instead of 204 + headers.
 app.add_middleware(_LocalOriginCORSMiddleware, allow_methods=["*"], allow_headers=["*"])
+# Isolated preview origin dispatch is outermost: preview hosts never reach CORS,
+# auth, host checks, the API or the SPA router.
+app.add_middleware(_preview_mounts.PreviewOriginHostGate)
+_browser_credential.on_rotate("preview mounts", _preview_mounts.revoke_replaced)
 
 
 # Authenticated-route self-test: one in-process request per minute against a
@@ -922,6 +928,7 @@ from hermes_cli.web_routers import (
     gateway_connections_reach as _gateway_connections_reach_routes,
     webapp_relay_proxy as _webapp_relay_proxy_routes,
     peer as _peer_routes,
+    preview_mounts as _preview_mounts_routes,
 )
 
 import hermes_cli.web_routers.desktop_plugins as _desktop_plugin_routes
@@ -933,6 +940,7 @@ app.include_router(_files_routes.router)
 app.include_router(_report_export_routes.router)
 # The Webapp's routes exist only on the surfaces whose policy names them (404 elsewhere).
 app.include_router(_upload_routes.router, dependencies=[_Depends(_route_on("browser_files"))])
+app.include_router(_preview_mounts_routes.router, dependencies=[_Depends(_route_on("browser_files"))])
 app.include_router(_desktop_plugin_routes.router, dependencies=[_Depends(_route_on("desktop_plugins"))])
 app.include_router(_git_routes.router)
 app.include_router(_linear_routes.router)
@@ -1128,6 +1136,12 @@ def _configure_auth_gate(
         _dashboard_public_hosts() if own_url is None else public_url_hosts(own_url))
     app.state.trusted_public_origins = (  # its exact loopback origin: a proxy on another local port
         _dashboard_public_origins() if own_url is None else public_url_origins(own_url))
+    # Preview origin config is resolved and strictly validated once at startup; a
+    # preview domain in trusted_public_hosts raises ValueError (fail closed).
+    app.state.preview_origin_config = _preview_mounts.resolve_preview_origin_config(
+        trusted_public_hosts=app.state.trusted_public_hosts,
+        public_url=own_url if own_url is not None else None,
+    )
     # auth_required drives middleware, SPA-token injection, WS auth, the
     # startup refusal, the gate-on banner and uvicorn proxy_headers.
     if own_url is None and _desktop_loopback_auth_exempt(host, ssh_session_token, ssh_owner_nonce):

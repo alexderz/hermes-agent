@@ -1,24 +1,14 @@
 import { fileUrlToNativePath } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import type * as React from 'react'
-import type {
-  ComponentProps,
-  CSSProperties,
-  DragEvent as ReactDragEvent,
-  MouseEvent as ReactMouseEvent,
-  ReactNode
-} from 'react'
-import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import type { ComponentProps, ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { defaultRehypePlugins, defaultRemarkPlugins, Streamdown } from 'streamdown'
 
 import { getApiRequestConnection } from '@/api/client'
-import { requestComposerFocus, requestComposerInsertRefs } from '@/app/chat/composer/focus'
-import { droppedFileInlineRef } from '@/app/chat/composer/inline-refs'
-import { HERMES_PATHS_MIME } from '@/app/chat/hooks/use-composer-actions'
 import { RichCodeBlock } from '@/components/assistant-ui/embeds'
 import { CodeEditor } from '@/components/chat/code-editor'
 import { FileDiffPanel } from '@/components/chat/diff-lines'
-import { chunkTextLines, useFixedRowWindow } from '@/components/chat/fixed-row-window'
 import { LazyShiki as ShikiHighlighter } from '@/components/chat/shiki-highlighter'
 import { PageLoader } from '@/components/page-loader'
 import { Tip } from '@/components/ui/tooltip'
@@ -28,6 +18,7 @@ import {
   DesktopFileMissingError,
   desktopFsCacheKey,
   desktopFsRequestRouteKey,
+  desktopFsSessionOwner,
   desktopGitRoot,
   isReadFileErrorResult,
   readDesktopFileText,
@@ -36,10 +27,10 @@ import {
 import { ExternalLink } from '@/lib/external-link'
 import { Check, Pencil, X } from '@/lib/icons'
 import { createMemoizedMathPlugin } from '@/lib/katex-memo'
-import { isComposerChord } from '@/lib/keybinds/chords'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { shikiLanguageForFilename } from '@/lib/markdown-code'
 import { normalizeFilePreviewMath } from '@/lib/markdown-preprocess'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import {
   decodeHashFragment,
   noteDirectory,
@@ -47,7 +38,9 @@ import {
   remarkPreviewFileLinks,
   scrollPreviewHeading
 } from '@/lib/preview-markdown-links'
+import { type PreviewMountActive, releasePreviewMount, requestPreviewMount } from '@/lib/preview-mounts'
 import { previewTargetFromMarkdownHref } from '@/lib/preview-targets'
+import { $touchPointer } from '@/lib/touch-interaction'
 import { cn } from '@/lib/utils'
 import { getFileRenameSeq, wasFilePathRenamedSince, withFileSaveLock } from '@/store/file-actions'
 import {
@@ -58,121 +51,42 @@ import {
   type PreviewTarget
 } from '@/store/preview'
 import { setPreviewDirty } from '@/store/preview-edit'
-import { $connection, $currentCwd } from '@/store/session'
+import { $connection } from '@/store/session'
 import { notifyWorkspaceChanged } from '@/store/workspace-events'
 
+import {
+  PreviewEmptyState,
+  previewModeOptions,
+  PreviewModeSwitcher,
+  type PreviewViewMode,
+  SourceView
+} from './preview-file-views'
+export {
+  PreviewEmptyState,
+  previewModeOptions,
+  PreviewModeSwitcher,
+  type PreviewViewMode,
+  SourceView
+} from './preview-file-views'
 import { resolveBinaryPreviewDataUrl, useLocalFileAutoRefresh } from './preview-file-watch'
+import { PreviewZoomPopover } from './preview-header'
+import {
+  type PreviewHeaderSlotModel,
+  usePreviewHeaderSlotsEnabled,
+  usePreviewHeaderZoom,
+  useReportPreviewHeaderSlots
+} from './preview-header-slots'
 import { usePreviewSelectAll } from './preview-select-all'
 import { ReportExportMenu } from './report-export-menu'
+import { usePreviewZoom } from './use-preview-zoom'
 
 const SHIKI_THEME = { dark: 'github-dark-default', light: 'github-light-default' } as const
 const TEXT_PREVIEW_MAX_BYTES = 8 * 1024 * 1024
-const SOURCE_CHUNK_LINES = 200
-const SOURCE_LINE_PX = 20
-const SOURCE_OVERSCAN_LINES = 400
 
 // Math plugin for the static file preview, configured once at module scope.
 // Mirrors the chat transcript's plugin (`markdown-text.tsx`) — same memoized
 // KaTeX wrapper, with `singleDollarTextMath: true` so `$x$` renders inline.
 const previewMathPlugin = createMemoizedMathPlugin({ singleDollarTextMath: true })
-
-type EmptyStateTone = 'neutral' | 'warning'
-
-const TONE_STYLES: Record<EmptyStateTone, { cube: string; primary: string }> = {
-  neutral: {
-    cube: 'text-muted-foreground/35',
-    primary: 'border-border bg-background text-foreground hover:bg-accent'
-  },
-  warning: {
-    cube: 'text-ds-warning/70',
-    primary:
-      'border-ds-warning/40 bg-ds-warning/10 text-ds-warning hover:bg-ds-warning/15'
-  }
-}
-
-function PreviewCubeIcon({ className }: { className?: string }) {
-  return (
-    <svg aria-hidden="true" className={cn('size-16', className)} viewBox="0 0 64 64">
-      <path
-        d="M32 5 56 18.5v27L32 59 8 45.5v-27L32 5Z"
-        fill="none"
-        stroke="currentColor"
-        strokeLinejoin="round"
-        strokeWidth="1.25"
-      />
-      <path
-        d="M8 18.5 32 32l24-13.5M32 32v27"
-        fill="none"
-        stroke="currentColor"
-        strokeLinejoin="round"
-        strokeWidth="1.25"
-      />
-      <path d="M20 11.75 44 25.25" fill="none" opacity="0.45" stroke="currentColor" strokeWidth="0.9" />
-    </svg>
-  )
-}
-
-interface PreviewEmptyStateProps {
-  body?: ReactNode
-  consoleHeight?: number
-  primaryAction?: { disabled?: boolean; label: string; onClick: () => void }
-  secondaryAction?: { disabled?: boolean; label: string; onClick: () => void }
-  title: string
-  tone?: EmptyStateTone
-}
-
-export function PreviewEmptyState({
-  body,
-  consoleHeight = 0,
-  primaryAction,
-  secondaryAction,
-  title,
-  tone = 'neutral'
-}: PreviewEmptyStateProps) {
-  const styles = TONE_STYLES[tone]
-
-  return (
-    <div
-      className="absolute inset-x-0 top-0 z-10 grid place-items-center bg-background px-8 py-10 text-center bottom-(--preview-error-bottom)"
-      style={{ '--preview-error-bottom': `${consoleHeight}px` } as CSSProperties}
-    >
-      <div className="grid max-w-sm justify-items-center gap-5">
-        <PreviewCubeIcon className={styles.cube} />
-        <div className="grid gap-2">
-          <div className="text-sm font-medium text-foreground">{title}</div>
-          {body && <div className="text-xs leading-relaxed text-muted-foreground">{body}</div>}
-        </div>
-        {(primaryAction || secondaryAction) && (
-          <div className="grid justify-items-center gap-2">
-            {primaryAction && (
-              <button
-                className={cn(
-                  'rounded-full border px-3.5 py-1.5 text-xs font-medium shadow-xs transition-colors disabled:cursor-default disabled:opacity-60',
-                  styles.primary
-                )}
-                disabled={primaryAction.disabled}
-                onClick={primaryAction.onClick}
-                type="button"
-              >
-                {primaryAction.label}
-              </button>
-            )}
-            {secondaryAction && (
-              <button
-                className="text-[0.6875rem] font-medium text-muted-foreground underline decoration-current/20 underline-offset-4 transition-colors hover:text-foreground disabled:cursor-default disabled:text-muted-foreground/55 disabled:no-underline"
-                disabled={secondaryAction.disabled}
-                onClick={secondaryAction.onClick}
-                type="button"
-              >
-                {secondaryAction.label}
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    </div>
-  )
-}
 
 interface LocalPreviewState {
   binary?: boolean
@@ -543,55 +457,6 @@ export function PreviewSelectAllScroller({
   )
 }
 
-export function PreviewModeSwitcher({
-  active,
-  modes,
-  onSelect,
-  trailing
-}: {
-  active: PreviewViewMode
-  modes: PreviewViewMode[]
-  onSelect: (mode: PreviewViewMode) => void
-  trailing?: ReactNode
-}) {
-  const { t } = useI18n()
-  const showModes = modes.length > 1
-
-  if (!showModes && !trailing) {
-    return null
-  }
-
-  const label: Record<PreviewViewMode, string> = {
-    diff: t.preview.diff,
-    rendered: t.preview.renderedPreview,
-    source: t.preview.source
-  }
-
-  return (
-    // Fixed height so the header is byte-identical between read and edit modes —
-    // swapping the trailing controls must never move the body below it.
-    <div className="flex h-7 shrink-0 items-center justify-end gap-3 border-b border-border/40 px-3">
-      {showModes &&
-        modes.map(mode => (
-          <button
-            className={cn(
-              'text-[0.625rem] font-bold underline-offset-4 transition-colors',
-              mode === active
-                ? 'text-foreground underline decoration-current/30'
-                : 'text-muted-foreground hover:text-foreground'
-            )}
-            key={mode}
-            onClick={() => onSelect(mode)}
-            type="button"
-          >
-            {label[mode]}
-          </button>
-        ))}
-      {trailing && <div className="flex items-center gap-1.5">{trailing}</div>}
-    </div>
-  )
-}
-
 // Cancel / Save controls rendered as the header's trailing slot (not a bar of
 // their own) so edit mode reuses the read-mode header row verbatim.
 function EditControls({
@@ -611,6 +476,7 @@ function EditControls({
     <>
       <button
         className="flex items-center gap-1 rounded-md px-1.5 text-[0.625rem] font-bold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        data-preview-mode-action=""
         onClick={onCancel}
         type="button"
       >
@@ -619,6 +485,7 @@ function EditControls({
       </button>
       <button
         className="flex items-center gap-1 rounded-md bg-primary px-2 py-0.5 text-[0.625rem] font-bold text-primary-foreground shadow-xs transition-opacity hover:opacity-90 disabled:opacity-50"
+        data-preview-mode-action=""
         disabled={!dirty || saving}
         onClick={onSave}
         type="button"
@@ -629,163 +496,6 @@ function EditControls({
     </>
   )
 }
-
-interface LineSelection {
-  end: number
-  start: number
-}
-
-function startLineDrag(event: ReactDragEvent<HTMLElement>, filePath: string, { end, start }: LineSelection) {
-  const lineEnd = end > start ? end : undefined
-  const label = lineEnd ? `${filePath}:${start}-${end}` : `${filePath}:${start}`
-
-  event.dataTransfer.setData(HERMES_PATHS_MIME, JSON.stringify([{ line: start, lineEnd, path: filePath }]))
-  event.dataTransfer.setData('text/plain', label)
-  event.dataTransfer.effectAllowed = 'copy'
-}
-
-/** Windowed, syntax-highlighted source. The gutter's line selection produces a
- *  `path:line` composer ref, so it is inert without a `filePath` (artifact
- *  content has no path to reference lines against). */
-export function SourceView({ filePath, language, text }: { filePath?: string; language: string; text: string }) {
-  const { t } = useI18n()
-  const { ref: selectAllRef, ...selectAllProps } = usePreviewSelectAll(text)
-  const chunks = useMemo(() => chunkTextLines(text, SOURCE_CHUNK_LINES), [text])
-  const lastChunk = chunks.at(-1)
-  const totalLines = lastChunk ? lastChunk.start + lastChunk.lines.length : 0
-  const findRows = useMemo(() => chunks.flatMap(chunk => chunk.lines), [chunks])
-
-  const { afterRows, beforeRows, endChunk, onScroll, scrollerRef, startChunk } = useFixedRowWindow({
-    findRows,
-    overscanRows: SOURCE_OVERSCAN_LINES,
-    rowPx: SOURCE_LINE_PX,
-    rowsPerChunk: SOURCE_CHUNK_LINES,
-    totalRows: totalLines
-  })
-
-  const visibleChunks = chunks.slice(startChunk, endChunk + 1)
-  const [selection, setSelection] = useState<LineSelection | null>(null)
-  const inSelection = (line: number) => selection != null && line >= selection.start && line <= selection.end
-
-  const handleLineClick = (event: ReactMouseEvent, line: number) => {
-    if (!filePath) {
-      return
-    }
-
-    if (event.shiftKey && selection) {
-      setSelection({ end: Math.max(selection.end, line), start: Math.min(selection.start, line) })
-
-      return
-    }
-
-    if (selection?.start === line && selection.end === line) {
-      setSelection(null)
-
-      return
-    }
-
-    setSelection({ end: line, start: line })
-  }
-
-  const handleDragStart = (event: ReactDragEvent<HTMLElement>, line: number) => {
-    if (!filePath) {
-      return
-    }
-
-    startLineDrag(event, filePath, inSelection(line) && selection ? selection : { end: line, start: line })
-  }
-
-  // ⌘/Ctrl+L with a line selection drops the same `@line:path:start-end` ref the
-  // gutter drag produces — so the keyboard path mirrors dragging the lines into
-  // the composer. Capture-phase + stopPropagation so it beats the terminal's
-  // global ⌘L handler (which would otherwise grab the native text selection).
-  useEffect(() => {
-    if (!selection || !filePath) {
-      return
-    }
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!isComposerChord(event)) {
-        return
-      }
-
-      const lineEnd = selection.end > selection.start ? selection.end : undefined
-      const ref = droppedFileInlineRef({ line: selection.start, lineEnd, path: filePath }, $currentCwd.get())
-
-      if (!ref) {
-        return
-      }
-
-      event.preventDefault()
-      event.stopPropagation()
-      // Insert into and focus the SAME composer — 'active' — so a tile that owns
-      // focus keeps it instead of the ref landing in a tile but main stealing focus.
-      requestComposerInsertRefs([ref])
-      requestComposerFocus('active')
-    }
-
-    window.addEventListener('keydown', onKeyDown, { capture: true })
-
-    return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
-  }, [filePath, selection])
-
-  return (
-    <div
-      className="h-full overflow-auto"
-      onScroll={onScroll}
-      ref={node => {
-        scrollerRef.current = node
-
-        return selectAllRef(node)
-      }}
-      {...selectAllProps}
-    >
-      <div className="grid min-w-max grid-cols-[auto_minmax(0,1fr)] font-mono text-[0.7rem] leading-relaxed">
-        {beforeRows > 0 && <div aria-hidden className="col-span-2" style={{ height: beforeRows * SOURCE_LINE_PX }} />}
-        {visibleChunks.map(chunk => (
-          <Fragment key={chunk.start}>
-            <div className="select-none text-right text-muted-foreground/55">
-              {chunk.lines.map((_lineText, offset) => {
-                const line = chunk.start + offset + 1
-                const selected = inSelection(line)
-
-                return (
-                  <div
-                    className={cn(
-                      'h-5 w-9 pr-2 leading-5 tabular-nums transition-colors',
-                      filePath && 'cursor-pointer',
-                      // A line-selection highlight, not a status: stays off the ds- status roles.
-                      selected
-                        ? 'bg-amber-200/45 text-amber-900 dark:bg-amber-300/20 dark:text-amber-100'
-                        : filePath && 'hover:text-foreground'
-                    )}
-                    draggable={Boolean(filePath)}
-                    key={line}
-                    onClick={event => handleLineClick(event, line)}
-                    onDragStart={event => handleDragStart(event, line)}
-                    title={filePath ? t.preview.sourceLineTitle : undefined}
-                  >
-                    {line}
-                  </div>
-                )
-              })}
-            </div>
-            <div
-              className="preview-source-code min-w-0 [&_pre]:m-0"
-              data-find-row-start={chunk.start}
-              data-selectable-text="true"
-            >
-              <ShikiHighlighter code={chunk.text} language={language || 'text'} theme={SHIKI_THEME} />
-            </div>
-          </Fragment>
-        ))}
-        {afterRows > 0 && <div aria-hidden className="col-span-2" style={{ height: afterRows * SOURCE_LINE_PX }} />}
-      </div>
-    </div>
-  )
-}
-
-export type PreviewViewMode = 'diff' | 'rendered' | 'source'
 
 class FileRenamedDuringSaveError extends Error {
   constructor() {
@@ -805,8 +515,17 @@ async function runCoordinatedFileSave(options: {
   saveTarget: PreviewTarget
   sessionId?: string
 }): Promise<{ kind: 'conflict' } | { kind: 'saved'; writtenDraft: string }> {
-  const { baseline, draftRef, filePath, filePathRef, force, saveScope, saveScopeChangedMessage, saveTarget, sessionId } =
-    options
+  const {
+    baseline,
+    draftRef,
+    filePath,
+    filePathRef,
+    force,
+    saveScope,
+    saveScopeChangedMessage,
+    saveTarget,
+    sessionId
+  } = options
   const saveRouteKey = desktopFsRequestRouteKey({ sessionScope: { sessionId } })
   const startFileRenameSeq = getFileRenameSeq()
 
@@ -848,7 +567,10 @@ async function runCoordinatedFileSave(options: {
           return { kind: 'conflict' }
         }
       } catch (error) {
-        if (error instanceof FileRenamedDuringSaveError || (error instanceof Error && error.message === saveScopeChangedMessage)) {
+        if (
+          error instanceof FileRenamedDuringSaveError ||
+          (error instanceof Error && error.message === saveScopeChangedMessage)
+        ) {
           throw error
         }
         // Couldn't re-read for the check — fall through after re-checking owner and rename state.
@@ -903,7 +625,16 @@ function useInPlaceRenameReset(
   }, [filePath, reloadKey])
 }
 
-function PreviewTrailingActions({ canEdit, filePath, isMarkdown, mode, onEdit, sessionId, text, truncated }: {
+function PreviewTrailingActions({
+  canEdit,
+  filePath,
+  isMarkdown,
+  mode,
+  onEdit,
+  sessionId,
+  text,
+  truncated
+}: {
   canEdit: boolean
   filePath: string
   isMarkdown: boolean
@@ -928,6 +659,7 @@ function PreviewTrailingActions({ canEdit, filePath, isMarkdown, mode, onEdit, s
         <Tip label={`${t.preview.edit} (e)`}>
           <button
             className="flex items-center gap-1 text-[0.625rem] font-bold text-muted-foreground underline-offset-4 transition-colors hover:text-foreground"
+            data-preview-mode-action=""
             onClick={onEdit}
             type="button"
           >
@@ -940,7 +672,12 @@ function PreviewTrailingActions({ canEdit, filePath, isMarkdown, mode, onEdit, s
   )
 }
 
-function FilePreviewWarning({ target, state, onSelectRendered, showSource }: {
+function FilePreviewWarning({
+  target,
+  state,
+  onSelectRendered,
+  showSource
+}: {
   target: PreviewTarget
   state: LocalPreviewState
   onSelectRendered?: () => void
@@ -974,7 +711,12 @@ function FilePreviewWarning({ target, state, onSelectRendered, showSource }: {
 
 // Editing is only offered for whole, readable text within the save cap (8 MB) —
 // never images, binaries, or files whose tail was truncated.
-function canEditTextPreview(isText: boolean, isImage: boolean, blockedByTarget: boolean | undefined, state: LocalPreviewState) {
+function canEditTextPreview(
+  isText: boolean,
+  isImage: boolean,
+  blockedByTarget: boolean | undefined,
+  state: LocalPreviewState
+) {
   return (
     isText &&
     !isImage &&
@@ -1016,7 +758,716 @@ async function loadOptionalFileDiff(filePath: string): Promise<string> {
   }
 }
 
-export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onClose, onSelectRendered, reloadKey, sessionId, target }: {
+function PreviewZoomTrigger({ zoom }: { zoom: ReturnType<typeof usePreviewZoom> }) {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const anchorRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) {
+      return
+    }
+
+    const onPointerDown = (event: PointerEvent) => {
+      const node = event.target
+
+      if (node instanceof Node && anchorRef.current?.contains(node)) {
+        return
+      }
+
+      setOpen(false)
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false)
+      }
+    }
+
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown, true)
+
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [open])
+
+  const label =
+    zoom.resolvedMode === 'fit'
+      ? t.preview.fitToWidth
+      : zoom.resolvedMode === 'actual'
+        ? t.preview.actualSize
+        : `${zoom.scalePercent}%`
+
+  return (
+    <div className="relative" ref={anchorRef}>
+      <button
+        aria-expanded={open}
+        aria-haspopup="menu"
+        className="flex min-h-11 items-center rounded-md px-2 text-[0.65rem] font-bold text-muted-foreground transition-colors hover:text-foreground"
+        data-preview-zoom-trigger=""
+        onClick={() => setOpen(current => !current)}
+        type="button"
+      >
+        {label}
+      </button>
+      {open && (
+        <div
+          aria-label={t.preview.zoomMenu}
+          className="absolute end-0 top-full z-30 mt-1 min-w-52 rounded-lg border border-(--ui-stroke-tertiary) bg-popover p-1 text-popover-foreground shadow-lg"
+          role="menu"
+        >
+          <PreviewZoomPopover
+            zoom={{
+              onActual: zoom.setActual,
+              onFit: zoom.setFit,
+              onZoomIn: zoom.zoomIn,
+              onZoomOut: zoom.zoomOut,
+              resolvedMode: zoom.resolvedMode,
+              scalePercent: zoom.scalePercent
+            }}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
+function PreviewImageStage({ alt, src }: { alt: string; src: string }) {
+  const unifiedHeader = usePreviewHeaderSlotsEnabled()
+  const [natural, setNatural] = useState<{ height: number; width: number } | null>(null)
+  const hints = useMemo(
+    () =>
+      natural
+        ? {
+            declared_canvas_height: natural.height,
+            declared_canvas_width: natural.width,
+            has_viewport_meta: true
+          }
+        : null,
+    [natural]
+  )
+  const zoom = usePreviewZoom({ entryHints: hints })
+  const headerZoom = usePreviewHeaderZoom(zoom)
+  const slotModel = useMemo<PreviewHeaderSlotModel>(() => ({ zoom: headerZoom }), [headerZoom])
+
+  useReportPreviewHeaderSlots('image', slotModel)
+
+  const { geometry } = zoom
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-transparent" data-preview-image-stage="">
+      {!unifiedHeader && (
+        <div className="flex h-10 shrink-0 items-center justify-end border-b border-(--ui-stroke-secondary) px-1.5">
+          <PreviewZoomTrigger zoom={zoom} />
+        </div>
+      )}
+      <div
+        className="min-h-0 flex-1"
+        data-preview-image-scroll=""
+        ref={zoom.containerCallbackRef}
+        style={{ overflow: 'auto', position: 'relative' }}
+      >
+        <div
+          data-preview-clip-wrapper=""
+          style={{
+            height: `${geometry.clipHeight}px`,
+            overflow: 'hidden',
+            position: 'relative',
+            width: `${geometry.clipWidth}px`
+          }}
+        >
+          <img
+            alt={alt}
+            className="max-w-none select-none"
+            draggable={false}
+            onLoad={event => {
+              const image = event.currentTarget
+
+              if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+                setNatural({ height: image.naturalHeight, width: image.naturalWidth })
+              }
+            }}
+            src={src}
+            style={{
+              display: 'block',
+              height: 'auto',
+              transform: geometry.transform,
+              transformOrigin: '0 0',
+              width: `${natural?.width ?? geometry.frameWidth}px`
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function PreviewSvgBody({
+  dataUrl,
+  filePath,
+  label,
+  text
+}: {
+  dataUrl: string
+  filePath: string
+  label: string
+  text?: string
+}) {
+  const { t } = useI18n()
+  const unifiedHeader = usePreviewHeaderSlotsEnabled()
+  const [mode, setMode] = useState<'rendered' | 'source'>('rendered')
+  const showSource = mode === 'source' && text !== undefined
+  const selectMode = useCallback((next: PreviewViewMode) => {
+    setMode(next === 'source' ? 'source' : 'rendered')
+  }, [])
+  const renderedLabel = t.preview.renderedPreview
+  const sourceLabel = t.preview.source
+  const slotModel = useMemo<PreviewHeaderSlotModel>(
+    () => ({
+      modes: previewModeOptions(['rendered', 'source'], mode, selectMode, {
+        diff: t.preview.diff,
+        rendered: renderedLabel,
+        source: sourceLabel
+      })
+    }),
+    [mode, renderedLabel, selectMode, sourceLabel, t.preview.diff]
+  )
+
+  useReportPreviewHeaderSlots('svg', slotModel)
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-transparent">
+      {!unifiedHeader && <PreviewModeSwitcher active={mode} modes={['rendered', 'source']} onSelect={selectMode} />}
+      {showSource ? (
+        <div className="min-h-0 flex-1 overflow-auto outline-none" data-find-scope="preview" tabIndex={-1}>
+          <SourceView filePath={filePath} language="xml" text={text ?? ''} />
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1">
+          <PreviewImageStage alt={label} src={dataUrl} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+function PreviewPdfBody({ label, showAction, source }: { label: string; showAction: boolean; source: string }) {
+  const { t } = useI18n()
+  const unifiedHeader = usePreviewHeaderSlotsEnabled()
+  const actionLabel = t.preview.openOrDownloadPdf
+  const slotModel = useMemo<PreviewHeaderSlotModel | null>(
+    () =>
+      showAction
+        ? {
+            actions: (
+              <ExternalLink
+                className="inline-flex min-h-11 items-center rounded-md border border-(--ui-stroke-tertiary) bg-background px-3 text-xs font-semibold text-foreground no-underline transition-colors hover:bg-accent/55"
+                data-preview-pdf-action=""
+                href={source}
+              >
+                {actionLabel}
+              </ExternalLink>
+            )
+          }
+        : null,
+    [actionLabel, showAction, source]
+  )
+
+  useReportPreviewHeaderSlots('local-pdf', slotModel)
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-transparent">
+      {showAction && !unifiedHeader && (
+        <div className="flex shrink-0 justify-end border-b border-(--ui-stroke-secondary) p-1.5">
+          <ExternalLink
+            className="inline-flex min-h-11 items-center rounded-md border border-(--ui-stroke-tertiary) bg-background px-3 text-xs font-semibold text-foreground no-underline transition-colors hover:bg-accent/55"
+            data-preview-pdf-action=""
+            href={source}
+          >
+            {actionLabel}
+          </ExternalLink>
+        </div>
+      )}
+      <div className="min-h-0 flex-1 overflow-hidden">
+        <iframe
+          aria-label={label}
+          className="h-full w-full border-0 bg-white"
+          data-preview-pdf-frame=""
+          src={source}
+          title={label}
+        />
+      </div>
+    </div>
+  )
+}
+
+function pdfBranch(
+  label: string,
+  dataUrl: string | undefined,
+  mount: PreviewMountActive | null,
+  pdfUrl: string | undefined,
+  showAction: boolean,
+  loadingLabel: string
+) {
+  const source = mount?.preview_url ?? pdfUrl
+
+  if (source) {
+    return <PreviewPdfBody label={label} showAction={Boolean(mount) || showAction} source={source} />
+  }
+
+  return dataUrl ? <PageLoader label={loadingLabel} /> : null
+}
+
+function imageBranch(dataUrl: string, isSvg: boolean, filePath: string, label: string, text: string | undefined) {
+  return isSvg ? (
+    <PreviewSvgBody dataUrl={dataUrl} filePath={filePath} label={label} text={text} />
+  ) : (
+    <PreviewImageStage alt={label} src={dataUrl} />
+  )
+}
+
+function usePdfPreviewMount(
+  filePath: string,
+  sessionId: string | undefined,
+  enabled: boolean
+): PreviewMountActive | null {
+  const [mount, setMount] = useState<PreviewMountActive | null>(null)
+
+  useEffect(() => {
+    if (!enabled) {
+      setMount(null)
+
+      return
+    }
+
+    const controller = new AbortController()
+    const owner = desktopFsSessionOwner({ sessionId })
+    let active = true
+    let mountId: string | null = null
+
+    void requestPreviewMount({
+      connectionId: owner.connectionId,
+      path: filePath,
+      profile: owner.profile,
+      sessionId,
+      signal: controller.signal
+    })
+      .then(result => {
+        if (!active) {
+          if (result.mode === 'mount') {
+            void releasePreviewMount(result.mount_id, owner)
+          }
+
+          return
+        }
+
+        if (result.mode !== 'mount') {
+          return
+        }
+
+        mountId = result.mount_id
+        setMount(result)
+      })
+      .catch(() => {
+        // Aborted or offline: the blob-backed PDF viewer stays.
+      })
+
+    return () => {
+      active = false
+      controller.abort()
+
+      if (mountId) {
+        void releasePreviewMount(mountId, owner)
+      }
+    }
+  }, [enabled, filePath, sessionId])
+
+  return mount
+}
+
+interface LoadLocalPreviewOptions {
+  blockedByTarget: boolean
+  filePath: string
+  forcePreview: boolean
+  forceReload: boolean
+  isActive: () => boolean
+  isImage: boolean
+  isPdf: boolean
+  isSvg: boolean
+  isText: boolean
+  sessionId?: string
+  setState: React.Dispatch<React.SetStateAction<LocalPreviewState>>
+  target: PreviewTarget
+}
+
+async function loadBinaryPreviewState({
+  filePath,
+  forceReload,
+  isActive,
+  isSvg,
+  sessionId,
+  target
+}: LoadLocalPreviewOptions): Promise<LocalPreviewState | null> {
+  const dataUrl = await resolveBinaryPreviewDataUrl(filePath, target.dataUrl, forceReload, sessionId)
+
+  if (!isActive()) {
+    return null
+  }
+
+  if (!isSvg) {
+    return { dataUrl, loading: false }
+  }
+
+  try {
+    const result = await readTextPreview(filePath, sessionId, true)
+
+    if (!isActive()) {
+      return null
+    }
+
+    return {
+      byteSize: result.byteSize,
+      dataUrl,
+      language: 'xml',
+      loading: false,
+      text: result.text,
+      truncated: result.truncated
+    }
+  } catch {
+    return isActive() ? { dataUrl, language: 'xml', loading: false } : null
+  }
+}
+
+async function loadTextPreviewState({
+  filePath,
+  forcePreview,
+  isActive,
+  sessionId,
+  target
+}: LoadLocalPreviewOptions): Promise<{ diff: string; state: LocalPreviewState } | null> {
+  const result = await readTextPreview(filePath, sessionId, forcePreview)
+
+  if (!isActive()) {
+    return null
+  }
+
+  const { shouldBlock, state } = buildTextPreviewState(result, target.language, forcePreview)
+  const diff = shouldBlock ? '' : await loadOptionalFileDiff(filePath)
+
+  return isActive() ? { diff, state } : null
+}
+
+async function loadLocalPreviewState(options: LoadLocalPreviewOptions): Promise<void> {
+  const { blockedByTarget, isActive, isImage, isPdf, isSvg, isText, setState, target } = options
+  const inlineText = target.inlineText
+
+  if (inlineText !== undefined) {
+    const byteSize = new TextEncoder().encode(inlineText).byteLength
+
+    if (isImage) {
+      setState({
+        byteSize,
+        dataUrl: target.dataUrl,
+        language: isSvg ? 'xml' : target.language,
+        loading: false,
+        text: isSvg ? inlineText : undefined,
+        truncated: false
+      })
+
+      return
+    }
+
+    setState({
+      byteSize,
+      language: target.language || 'text',
+      loading: false,
+      text: inlineText,
+      truncated: false
+    })
+
+    return
+  }
+
+  if (blockedByTarget || (!isImage && !isPdf && !isText)) {
+    setState({ loading: false })
+
+    return
+  }
+
+  setState({ loading: true })
+
+  try {
+    if (isImage || isPdf) {
+      const next = await loadBinaryPreviewState(options)
+
+      if (next) {
+        setState(next)
+      }
+
+      return
+    }
+
+    const loaded = await loadTextPreviewState(options)
+
+    if (!loaded) {
+      return
+    }
+
+    setState(loaded.diff.trim() ? { ...loaded.state, diff: loaded.diff } : loaded.state)
+  } catch (error) {
+    if (!isActive()) {
+      return
+    }
+
+    const missing = error instanceof DesktopFileMissingError
+
+    if (missing) {
+      markPreviewTabMissing(target.url)
+    }
+
+    setState({
+      error: error instanceof Error ? error.message : String(error),
+      loading: false,
+      missing
+    })
+  }
+}
+
+function useLocalFileHeaderSlots(input: {
+  beginEditAction: () => void
+  cancelEdit: () => void
+  canEdit: boolean
+  dirty: boolean
+  editing: boolean
+  filePath: string
+  isText: boolean
+  onSelectRendered?: () => void
+  saveEditAction: () => void
+  saving: boolean
+  sessionId?: string
+  setUserMode: (mode: PreviewViewMode) => void
+  state: LocalPreviewState
+  target: PreviewTarget
+  userMode: null | PreviewViewMode
+}): {
+  isMarkdown: boolean
+  mode: PreviewViewMode
+  selectMode: (next: PreviewViewMode) => void
+  textModes: PreviewViewMode[]
+} {
+  const { t } = useI18n()
+  const {
+    beginEditAction,
+    cancelEdit,
+    canEdit,
+    dirty,
+    editing,
+    filePath,
+    isText,
+    onSelectRendered,
+    saveEditAction,
+    saving,
+    sessionId,
+    setUserMode,
+    state,
+    target,
+    userMode
+  } = input
+  const textReady = isText && state.text !== undefined
+  const isMarkdown = (state.language || target.language) === 'markdown'
+  const hasDiff = Boolean(state.diff && state.diff.trim())
+  const textModes = useMemo<PreviewViewMode[]>(() => {
+    if (!textReady) {
+      return []
+    }
+
+    const modes: PreviewViewMode[] = []
+
+    if (isMarkdown || onSelectRendered) {
+      modes.push('rendered')
+    }
+
+    modes.push('source')
+
+    if (hasDiff) {
+      modes.push('diff')
+    }
+
+    return modes
+  }, [hasDiff, isMarkdown, onSelectRendered, textReady])
+  const autoMode: PreviewViewMode = hasDiff ? 'diff' : isMarkdown ? 'rendered' : 'source'
+  const mode = userMode && textModes.includes(userMode) ? userMode : onSelectRendered ? 'source' : autoMode
+  const selectMode = useCallback(
+    (next: PreviewViewMode) => {
+      if (next === 'rendered' && onSelectRendered) {
+        onSelectRendered()
+      } else {
+        setUserMode(next)
+      }
+    },
+    [onSelectRendered, setUserMode]
+  )
+  const renderedLabel = t.preview.renderedPreview
+  const sourceLabel = t.preview.source
+  const diffLabel = t.preview.diff
+  const textModeOptions = useMemo(
+    () =>
+      previewModeOptions(textModes, mode, selectMode, {
+        diff: diffLabel,
+        rendered: renderedLabel,
+        source: sourceLabel
+      }),
+    [diffLabel, mode, renderedLabel, selectMode, sourceLabel, textModes]
+  )
+  const editingActions = useMemo(
+    () => <EditControls dirty={dirty} onCancel={cancelEdit} onSave={saveEditAction} saving={saving} />,
+    [cancelEdit, dirty, saveEditAction, saving]
+  )
+  const textActions = useMemo(
+    () => (
+      <PreviewTrailingActions
+        canEdit={canEdit}
+        filePath={filePath}
+        isMarkdown={isMarkdown}
+        mode={mode}
+        onEdit={beginEditAction}
+        sessionId={sessionId}
+        text={state.text ?? ''}
+        truncated={state.truncated}
+      />
+    ),
+    [beginEditAction, canEdit, filePath, isMarkdown, mode, sessionId, state.text, state.truncated]
+  )
+  const editingModel = useMemo<PreviewHeaderSlotModel>(() => ({ actions: editingActions }), [editingActions])
+  const textModel = useMemo<PreviewHeaderSlotModel | null>(
+    () => (textReady ? { actions: textActions, modes: textModeOptions } : null),
+    [textActions, textModeOptions, textReady]
+  )
+
+  useReportPreviewHeaderSlots('local-file', editing ? editingModel : textModel)
+
+  return { isMarkdown, mode, selectMode, textModes }
+}
+
+function usePdfPreviewObjectUrl(
+  isPdf: boolean,
+  dataUrl: string | undefined,
+  setPdfUrl: (url: string | undefined) => void,
+  setPdfError: (message: string | undefined) => void
+): void {
+  useEffect(() => {
+    setPdfUrl(undefined)
+    setPdfError(undefined)
+
+    if (!isPdf || !dataUrl) {
+      return
+    }
+
+    // Chromium's PDF viewer is blank for large data: URLs in an iframe. Use a
+    // blob URL instead, and revoke it when the target or loaded bytes change.
+    if (typeof URL.createObjectURL !== 'function') {
+      setPdfError('PDF preview requires object URL support')
+
+      return
+    }
+
+    let objectUrl: string
+
+    try {
+      objectUrl = URL.createObjectURL(dataUrlToBlob(dataUrl))
+      setPdfUrl(objectUrl)
+    } catch (error) {
+      setPdfError(error instanceof Error ? error.message : String(error))
+
+      return
+    }
+
+    return () => URL.revokeObjectURL(objectUrl)
+  }, [dataUrl, isPdf, setPdfError, setPdfUrl])
+}
+
+// Publish the unsaved state to the rail so the tab can show a modified dot.
+// Keyed by url; cleared on unmount/tab-change so a stale dot never lingers.
+function usePreviewDirtyState(url: string, dirty: boolean): void {
+  useEffect(() => {
+    setPreviewDirty(url, dirty)
+
+    return () => setPreviewDirty(url, false)
+  }, [dirty, url])
+}
+
+function useEditorChangeTracker(
+  draftRef: { current: string },
+  baselineRef: { current: string },
+  setDirty: React.Dispatch<React.SetStateAction<boolean>>
+): (value: string) => void {
+  return useCallback(
+    (value: string) => {
+      draftRef.current = value
+      const next = value !== baselineRef.current
+      setDirty(prev => (prev === next ? prev : next))
+    },
+    [baselineRef, draftRef, setDirty]
+  )
+}
+
+function FileSaveNotices({
+  conflict,
+  onDiscard,
+  onOverwrite,
+  saveError
+}: {
+  conflict: boolean
+  onDiscard: () => void
+  onOverwrite: () => void
+  saveError: null | string
+}) {
+  const { t } = useI18n()
+
+  return (
+    <>
+      {conflict && (
+        <div className="shrink-0 border-b border-ds-warning/40 bg-ds-warning/10 px-3 py-2 text-[0.7rem] text-ds-warning">
+          <div className="font-semibold">{t.preview.diskChangedTitle}</div>
+          <div className="mt-0.5 leading-relaxed">{t.preview.diskChangedBody}</div>
+          <div className="mt-1.5 flex gap-3">
+            <button
+              className="font-bold underline underline-offset-4 transition-opacity hover:opacity-80"
+              onClick={onOverwrite}
+              type="button"
+            >
+              {t.preview.overwrite}
+            </button>
+            <button
+              className="font-bold underline underline-offset-4 transition-opacity hover:opacity-80"
+              onClick={onDiscard}
+              type="button"
+            >
+              {t.preview.discardReload}
+            </button>
+          </div>
+        </div>
+      )}
+      {saveError && (
+        <div className="shrink-0 border-b border-destructive/40 bg-destructive/10 px-3 py-1.5 text-[0.7rem] text-destructive">
+          {t.preview.saveFailed(saveError)}
+        </div>
+      )}
+    </>
+  )
+}
+
+export function LocalFilePreview({
+  autoReloadKey = 0,
+  initialSource = false,
+  onClose,
+  onSelectRendered,
+  reloadKey,
+  sessionId,
+  target
+}: {
   autoReloadKey?: number
   initialSource?: boolean
   onClose?: () => void
@@ -1026,6 +1477,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   target: PreviewTarget
 }) {
   const { t } = useI18n()
+  const unifiedHeader = usePreviewHeaderSlotsEnabled()
   const [state, setState] = useState<LocalPreviewState>({ loading: true })
   const [forcedPath, setForcedPath] = useState<string | null>(initialSource ? filePathForTarget(target) : null)
   const [pdfError, setPdfError] = useState<string>()
@@ -1056,16 +1508,29 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   const readViewRef = useRef<HTMLDivElement>(null)
   const hoverRef = useRef(false)
   const connection = useStore($connection)
+  const touchPointer = useStore($touchPointer)
   const fsCacheKey = desktopFsCacheKey(connection)
   const filePath = filePathForTarget(target)
   const forcePreview = forcedPath === filePath
   const filePathRef = useRef(filePath)
   filePathRef.current = filePath
   const renameAbortErrorRef = useRef(false)
-  const isImage = target.previewKind === 'image'
+  const isSvg = target.previewKind === 'svg'
+  const isImage = target.previewKind === 'image' || isSvg
   const isPdf = target.previewKind === 'pdf'
+  const mountablePdf = isPdf && isBrowserHostedDesktop()
+  const pdfMount = usePdfPreviewMount(filePath, sessionId, mountablePdf)
 
-  useLocalFileAutoRefresh(autoReloadKey, filePath, sessionId, editingRef, baselineRef, setConflict, setSelfReload, readTextPreview)
+  useLocalFileAutoRefresh(
+    autoReloadKey,
+    filePath,
+    sessionId,
+    editingRef,
+    baselineRef,
+    setConflict,
+    setSelfReload,
+    readTextPreview
+  )
 
   useInPlaceRenameReset(
     filePath,
@@ -1101,78 +1566,25 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   // when the file is forcibly previewed past the binary refusal screen.
   const isText = target.previewKind === 'text' || target.previewKind === 'binary' || target.previewKind === 'html'
 
-  const blockedByTarget = !isImage && !isPdf && !forcePreview && (target.binary || target.large)
+  const blockedByTarget = !isImage && !isPdf && !forcePreview && Boolean(target.binary || target.large)
 
   useEffect(() => {
     let active = true
 
-    async function load() {
-      if (blockedByTarget) {
-        setState({ loading: false })
-
-        return
-      }
-
-      if (!isImage && !isPdf && !isText) {
-        setState({ loading: false })
-
-        return
-      }
-
-      setState({ loading: true })
-
-      try {
-        if (isImage || isPdf) {
-          const dataUrl = await resolveBinaryPreviewDataUrl(
-            filePath,
-            target.dataUrl,
-            reloadKey > 0 || selfReload > 0,
-            sessionId
-          )
-
-          if (active) {
-            setState({ dataUrl, loading: false })
-          }
-
-          return
-        }
-
-        const result = await readTextPreview(filePath, sessionId, forcePreview)
-
-        if (!active) {
-          return
-        }
-
-        const { shouldBlock, state: nextState } = buildTextPreviewState(result, target.language, forcePreview)
-        setState(nextState)
-
-        if (!shouldBlock) {
-          const diff = await loadOptionalFileDiff(filePath)
-
-          if (active && diff.trim()) {
-            setState(prev => (prev.text === result.text ? { ...prev, diff } : prev))
-          }
-        }
-      } catch (error) {
-        if (!active) {
-          return
-        }
-
-        const missing = error instanceof DesktopFileMissingError
-
-        if (missing) {
-          markPreviewTabMissing(target.url)
-        }
-
-        setState({
-          error: error instanceof Error ? error.message : String(error),
-          loading: false,
-          missing
-        })
-      }
-    }
-
-    void load()
+    void loadLocalPreviewState({
+      blockedByTarget,
+      filePath,
+      forcePreview,
+      forceReload: reloadKey > 0 || selfReload > 0,
+      isActive: () => active,
+      isImage,
+      isPdf,
+      isSvg,
+      isText,
+      sessionId,
+      setState,
+      target
+    })
 
     return () => {
       active = false
@@ -1184,63 +1596,24 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     fsCacheKey,
     isImage,
     isPdf,
+    isSvg,
     isText,
     reloadKey,
     selfReload,
     sessionId,
-    target.dataUrl,
-    target.language,
-    target.url
+    target
   ])
 
-  useEffect(() => {
-    setPdfUrl(undefined)
-    setPdfError(undefined)
+  usePdfPreviewObjectUrl(isPdf, state.dataUrl, setPdfUrl, setPdfError)
 
-    if (!isPdf || !state.dataUrl) {
-      return
-    }
-
-    // Chromium's PDF viewer is blank for large data: URLs in an iframe. Use a
-    // blob URL instead, and revoke it when the target or loaded bytes change.
-    if (typeof URL.createObjectURL !== 'function') {
-      setPdfError('PDF preview requires object URL support')
-
-      return
-    }
-
-    let objectUrl: string
-
-    try {
-      objectUrl = URL.createObjectURL(dataUrlToBlob(state.dataUrl))
-      setPdfUrl(objectUrl)
-    } catch (error) {
-      setPdfError(error instanceof Error ? error.message : String(error))
-
-      return
-    }
-
-    return () => URL.revokeObjectURL(objectUrl)
-  }, [isPdf, state.dataUrl])
-
-  const canEdit = canEditTextPreview(isText, isImage, blockedByTarget, state)
+  const canEdit = target.inlineText === undefined && canEditTextPreview(isText, isImage, blockedByTarget, state)
 
   // Per-keystroke: update the draft ref (no render) and only set `dirty` when it
   // actually changes — React bails on an identical value, so a long typing run
   // triggers a single re-render at most.
-  const handleEditorChange = useCallback((value: string) => {
-    draftRef.current = value
-    const next = value !== baselineRef.current
-    setDirty(prev => (prev === next ? prev : next))
-  }, [])
+  const handleEditorChange = useEditorChangeTracker(draftRef, baselineRef, setDirty)
 
-  // Publish the unsaved state to the rail so the tab can show a modified dot.
-  // Keyed by url; cleared on unmount/tab-change so a stale dot never lingers.
-  useEffect(() => {
-    setPreviewDirty(target.url, editing && dirty)
-
-    return () => setPreviewDirty(target.url, false)
-  }, [target.url, editing, dirty])
+  usePreviewDirtyState(target.url, editing && dirty)
 
   const beginEdit = () => {
     editStartAutoKeyRef.current = autoReloadKey
@@ -1260,6 +1633,9 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   // subscribed across renders without recreating itself or going stale.
   const beginEditRef = useRef(beginEdit)
   beginEditRef.current = beginEdit
+  const beginEditAction = useCallback(() => beginEditRef.current(), [])
+  const saveEditActionRef = useRef<() => void>(() => undefined)
+  const saveEditAction = useCallback(() => saveEditActionRef.current(), [])
 
   // Bare `e` enters edit mode when the file pane is hovered or focused and no
   // typable field has focus — a fast, button-free path (double-click felt laggy
@@ -1294,14 +1670,14 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [canEdit, editing])
 
-  const cancelEdit = () => {
+  const cancelEdit = useCallback(() => {
     setEditing(false)
     setSaveError(null)
     setConflict(false)
     if (autoReloadKey !== editStartAutoKeyRef.current) {
       setSelfReload(n => n + 1)
     }
-  }
+  }, [autoReloadKey])
 
   const discardAndReload = () => {
     setEditing(false)
@@ -1364,6 +1740,26 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     }
   }
 
+  saveEditActionRef.current = () => void saveEdit()
+
+  const { isMarkdown, mode, selectMode, textModes } = useLocalFileHeaderSlots({
+    beginEditAction,
+    cancelEdit,
+    canEdit,
+    dirty,
+    editing,
+    filePath,
+    isText,
+    onSelectRendered,
+    saveEditAction,
+    saving,
+    sessionId,
+    setUserMode,
+    state,
+    target,
+    userMode
+  })
+
   // Rendered before the loading/error branches so a background re-read (file
   // watcher, workspace tick) can't unmount the editor and drop the draft. Uses
   // the SAME container + fixed-height header as the read view so entering edit
@@ -1371,39 +1767,20 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   if (editing) {
     return (
       <div className="flex h-full flex-col overflow-hidden bg-transparent">
-        <PreviewModeSwitcher
-          active="source"
-          modes={[]}
-          onSelect={() => {}}
-          trailing={<EditControls dirty={dirty} onCancel={cancelEdit} onSave={() => void saveEdit()} saving={saving} />}
+        {!unifiedHeader && (
+          <PreviewModeSwitcher
+            active="source"
+            modes={[]}
+            onSelect={() => {}}
+            trailing={<EditControls dirty={dirty} onCancel={cancelEdit} onSave={saveEditAction} saving={saving} />}
+          />
+        )}
+        <FileSaveNotices
+          conflict={conflict}
+          onDiscard={discardAndReload}
+          onOverwrite={() => void saveEdit(true)}
+          saveError={saveError}
         />
-        {conflict && (
-          <div className="shrink-0 border-b border-ds-warning/40 bg-ds-warning/10 px-3 py-2 text-[0.7rem] text-ds-warning">
-            <div className="font-semibold">{t.preview.diskChangedTitle}</div>
-            <div className="mt-0.5 leading-relaxed">{t.preview.diskChangedBody}</div>
-            <div className="mt-1.5 flex gap-3">
-              <button
-                className="font-bold underline underline-offset-4 transition-opacity hover:opacity-80"
-                onClick={() => void saveEdit(true)}
-                type="button"
-              >
-                {t.preview.overwrite}
-              </button>
-              <button
-                className="font-bold underline underline-offset-4 transition-opacity hover:opacity-80"
-                onClick={discardAndReload}
-                type="button"
-              >
-                {t.preview.discardReload}
-              </button>
-            </div>
-          </div>
-        )}
-        {saveError && (
-          <div className="shrink-0 border-b border-destructive/40 bg-destructive/10 px-3 py-1.5 text-[0.7rem] text-destructive">
-            {t.preview.saveFailed(saveError)}
-          </div>
-        )}
         <div className="min-h-0 flex-1 overflow-hidden">
           <CodeEditor
             filePath={filePath}
@@ -1457,63 +1834,14 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   }
 
   if (isImage && state.dataUrl) {
-    return (
-      <div className="flex h-full w-full items-center justify-center overflow-auto bg-transparent p-4">
-        <img
-          alt={target.label}
-          className="max-h-full max-w-full rounded-lg object-contain shadow-sm"
-          draggable={false}
-          src={state.dataUrl}
-        />
-      </div>
-    )
+    return imageBranch(state.dataUrl, isSvg, filePath, target.label, state.text)
   }
 
-  if (isPdf && state.dataUrl && pdfUrl) {
-    return (
-      <div className="h-full w-full overflow-hidden bg-transparent">
-        <iframe
-          aria-label={target.label}
-          className="h-full w-full border-0 bg-white"
-          src={pdfUrl}
-          title={target.label}
-        />
-      </div>
-    )
-  }
-
-  if (isPdf && state.dataUrl) {
-    return <PageLoader label={t.preview.loading} />
+  if (isPdf) {
+    return pdfBranch(target.label, state.dataUrl, pdfMount, pdfUrl, touchPointer, t.preview.loading)
   }
 
   if (isText && state.text !== undefined) {
-    const isMarkdown = (state.language || target.language) === 'markdown'
-    const hasDiff = Boolean(state.diff && state.diff.trim())
-    // Order the toggle reads left→right; default lands on the most useful view.
-    const modes: PreviewViewMode[] = []
-
-    if (isMarkdown || onSelectRendered) {
-      modes.push('rendered')
-    }
-
-    modes.push('source')
-
-    if (hasDiff) {
-      modes.push('diff')
-    }
-
-    const autoMode: PreviewViewMode = hasDiff ? 'diff' : isMarkdown ? 'rendered' : 'source'
-    // The pane hands an HTML file over only once Source was picked; that pick
-    // outranks the diff-first default.
-    const mode = userMode && modes.includes(userMode) ? userMode : onSelectRendered ? 'source' : autoMode
-    const selectMode = (next: PreviewViewMode) => {
-      if (next === 'rendered' && onSelectRendered) {
-        onSelectRendered()
-      } else {
-        setUserMode(next)
-      }
-    }
-
     return (
       <div
         className="flex h-full flex-col overflow-hidden bg-transparent"
@@ -1530,23 +1858,25 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
             {t.preview.truncated}
           </div>
         )}
-        <PreviewModeSwitcher
-          active={mode}
-          modes={modes}
-          onSelect={selectMode}
-          trailing={
-            <PreviewTrailingActions
-              canEdit={canEdit}
-              filePath={filePath}
-              isMarkdown={isMarkdown}
-              mode={mode}
-              onEdit={beginEdit}
-              sessionId={sessionId}
-              text={state.text}
-              truncated={state.truncated}
-            />
-          }
-        />
+        {!unifiedHeader && (
+          <PreviewModeSwitcher
+            active={mode}
+            modes={textModes}
+            onSelect={selectMode}
+            trailing={
+              <PreviewTrailingActions
+                canEdit={canEdit}
+                filePath={filePath}
+                isMarkdown={isMarkdown}
+                mode={mode}
+                onEdit={beginEditAction}
+                sessionId={sessionId}
+                text={state.text}
+                truncated={state.truncated}
+              />
+            }
+          />
+        )}
         {/* Find scope for ⌘F while this preview has focus (#174650). */}
         {mode === 'rendered' ? (
           <PreviewSelectAllScroller className="min-h-0 flex-1 overflow-auto outline-none" findScope="preview">

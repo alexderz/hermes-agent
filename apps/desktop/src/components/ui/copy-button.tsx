@@ -22,12 +22,17 @@ const COPIED_RESET_MS = 1_500
 const iconTipSide = (side: React.ComponentProps<typeof Tip>['side'], portal: boolean) =>
   side ?? (portal ? undefined : 'bottom')
 
+function modeActionAttribute(enabled: boolean): '' | undefined {
+  return enabled ? '' : undefined
+}
+
 export interface CopyButtonProps {
   appearance?: CopyButtonAppearance
   buttonSize?: React.ComponentProps<typeof Button>['size']
   buttonVariant?: React.ComponentProps<typeof Button>['variant']
   children?: React.ReactNode
   className?: string
+  dataPreviewModeAction?: boolean
   disabled?: boolean
   errorMessage?: string
   haptic?: boolean
@@ -49,6 +54,7 @@ export function CopyButton({
   buttonVariant = 'ghost',
   children,
   className,
+  dataPreviewModeAction = false,
   disabled = false,
   errorMessage,
   haptic = true,
@@ -178,6 +184,7 @@ export function CopyButton({
             'inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[0.75rem] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40',
             className
           )}
+          data-preview-mode-action={modeActionAttribute(dataPreviewModeAction)}
           disabled={disabled}
           onClick={event => void copy(event)}
           type="button"

@@ -25,6 +25,14 @@ vi.mock('./real-profile-consent-dialog', () => ({
   RealProfileConsentDialog: () => null
 }))
 
+beforeEach(() => {
+  $shellChoice.set(false)
+})
+
+afterEach(() => {
+  $shellChoice.set(false)
+})
+
 function stubPdfObjectUrls() {
   const NativeUrl = URL
   let objectUrlIndex = 0
@@ -60,7 +68,6 @@ describe('PreviewPane console state', () => {
     $shellChoice.set(false)
     vi.unstubAllGlobals()
   })
-
   it('does not watch backend-only remote filesystem previews locally', async () => {
     const watchPreviewFile = vi.fn(async () => ({ id: 'watch-1', path: '/remote/file.txt' }))
     const onPreviewFileChanged = vi.fn(() => vi.fn())
@@ -133,7 +140,6 @@ describe('PreviewPane console state', () => {
 
     forgetPreviewConsole(tabId)
   })
-
   it('scales console panel resize drag delta by Webapp CSS zoom', async () => {
     const tabId = 'url:http://localhost:5175'
     forgetPreviewConsole(tabId)
@@ -230,7 +236,6 @@ describe('PreviewPane console state', () => {
       url: 'https://example.com'
     })
   })
-
   it('reuses the browser iframe when a tab navigates to another target URL', () => {
     globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
 
@@ -260,7 +265,6 @@ describe('PreviewPane console state', () => {
     expect(frame.getAttribute('sandbox')).toBe(sandbox)
     expect(rendered.container.querySelector('webview')).toBeNull()
   })
-
   it('keeps native guest input available while hidden without focusing the guest', () => {
     const target = {
       kind: 'url' as const,
@@ -297,7 +301,6 @@ describe('PreviewPane console state', () => {
     input.focus()
     expect(focus).toHaveBeenCalledOnce()
   })
-
   it('keeps the original URL available outside an embedded browser preview after loading', () => {
     globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
     const openPreviewInBrowser = vi.fn(async () => undefined)
@@ -361,7 +364,6 @@ describe('PreviewPane console state', () => {
 
     expect(rendered.queryByRole('textbox', { name: 'Address' })).toBeNull()
   })
-
   it('does not offer the URL-only pop-out action for a local HTML file', async () => {
     vi.stubGlobal('window', {
       ...window,
@@ -391,7 +393,6 @@ describe('PreviewPane console state', () => {
     expect(rendered.getByRole('textbox', { name: 'Address' })).toBeTruthy()
     expect(rendered.queryByRole('button', { name: 'Pop out' })).toBeNull()
   })
-
   it('drives the webview from the bar and tracks its history', async () => {
     let rendered!: ReturnType<typeof render>
     await act(async () => {
@@ -440,7 +441,6 @@ describe('PreviewPane console state', () => {
     await waitFor(() => expect(loadURL).toHaveBeenCalledWith('http://localhost:4000/app'))
     expect(webview.getAttribute('src')).toBe('http://localhost:5174')
   })
-
   it('Escape goes back only when the webview has history', async () => {
     let rendered!: ReturnType<typeof render>
     await act(async () => {
@@ -468,7 +468,6 @@ describe('PreviewPane console state', () => {
     fireEvent.keyDown(pane, { key: 'Escape' })
     expect(goBack).toHaveBeenCalledOnce()
   })
-
   it('Escape keeps its native meaning for editable surfaces inside the pane', async () => {
     let rendered!: ReturnType<typeof render>
     await act(async () => {
@@ -566,8 +565,12 @@ describe('PreviewPane console state', () => {
         }
       })
 
-      await act(async () => rendered.rerender(<PreviewPane tabId="early-steer" target={at('https://example.com/two')} />))
-      await act(async () => rendered.rerender(<PreviewPane tabId="early-steer" target={at('https://example.com/three')} />))
+      await act(async () =>
+        rendered.rerender(<PreviewPane tabId="early-steer" target={at('https://example.com/two')} />)
+      )
+      await act(async () =>
+        rendered.rerender(<PreviewPane tabId="early-steer" target={at('https://example.com/three')} />)
+      )
       expect(loaded).toEqual([])
 
       attached = true
@@ -626,7 +629,12 @@ describe('PreviewPane console state', () => {
       const refuse = vi.fn(() => {
         throw UNATTACHED
       })
-      Object.assign(webview, { canGoBack: refuse, canGoForward: refuse, isDevToolsOpened: refuse, openDevTools: refuse })
+      Object.assign(webview, {
+        canGoBack: refuse,
+        canGoForward: refuse,
+        isDevToolsOpened: refuse,
+        openDevTools: refuse
+      })
 
       fireEvent.click(rendered.getByRole('button', { name: /DevTools/i }))
       expect(fireEvent.keyDown(webview, { key: 'Escape' })).toBe(true)
@@ -668,7 +676,6 @@ describe('PreviewPane console state', () => {
       expect(rendered.container.querySelector('webview')).not.toBeNull()
     })
   })
-
   it('continues comment numbering in one conversation and resets it when the conversation changes', async () => {
     $selectedStoredSessionId.set('session-one')
     const selectedCrop = 'data:image/png;base64,c2VsZWN0ZWQ='
@@ -778,7 +785,6 @@ describe('PreviewPane console state', () => {
 
     await waitFor(() => expect(rendered.container.textContent).toContain('machine running your agent'))
   })
-
   it('stays quiet about loopback when the gateway is local', async () => {
     $connection.set({ mode: 'local' } as never)
 
@@ -838,7 +844,6 @@ describe('PreviewPane console state', () => {
     await waitFor(() => expect(rendered.container.textContent).toContain('ERR_NAME_NOT_RESOLVED'))
     expect(rendered.container.textContent).not.toContain('machine running your agent')
   })
-
   it('ignores a failed subframe after the main page has loaded', async () => {
     const pageUrl = 'https://example.com'
 
@@ -866,7 +871,6 @@ describe('PreviewPane console state', () => {
     expect(rendered.container.textContent).not.toContain('Preview failed to load')
     expect(webview.parentElement?.className).not.toContain('opacity-0')
   })
-
   it('surfaces a rejected navigation as a load error', async () => {
     let rendered!: ReturnType<typeof render>
     await act(async () => {
@@ -916,7 +920,6 @@ describe('PreviewPane console state', () => {
     expect(rendered.container.textContent).not.toContain('Type an address above')
     expect(rendered.queryByRole('textbox', { name: 'Address' })).not.toBeNull()
   })
-
   it('workspace edits reload a loopback dev page, never a site the tab browsed to', async () => {
     const target = {
       kind: 'url',
@@ -1742,7 +1745,13 @@ describe('PreviewPane browser-hosted auto-refresh', () => {
       }
 
       if (req.path.startsWith('/api/fs/read-text')) {
-        return { binary: false, byteSize: 21, language: 'html', path: '/srv/report.html', text: '<h1>After Switch</h1>' }
+        return {
+          binary: false,
+          byteSize: 21,
+          language: 'html',
+          path: '/srv/report.html',
+          text: '<h1>After Switch</h1>'
+        }
       }
 
       return {}

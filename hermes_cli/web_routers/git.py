@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from hermes_cli import github_pr_preview as _github_pr_preview
 from hermes_cli import web_git as _web_git
+from hermes_cli import web_git_local_blob as _web_git_local_blob
 from hermes_cli._subprocess_compat import bounded_probe_run
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.web_deps import late
@@ -160,6 +161,34 @@ async def github_pr_preview_route(
             )
     except _github_pr_preview.PrPreviewError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+@router.get("/api/git/local-blob")
+async def git_local_blob_route(
+    owner: str = "",
+    repo: str = "",
+    blob_path: str = "",
+    ref: Optional[str] = None,
+    path: Optional[str] = None,
+    cwd: Optional[str] = None,
+    profile: Optional[str] = None,
+    session_id: Optional[str] = None,
+):
+    """Resolve a GitHub blob link against a local checkout (read-only, zero remote fetches)."""
+    from hermes_cli.web_routers.files import _fs_owned_session
+
+    session = await _fs_owned_session(session_id, profile) if session_id is not None else None
+    session_cwd = (session or {}).get("cwd") or cwd
+    try:
+        return await config_scoped_to_thread(
+            profile,
+            lambda: _web_git_local_blob.resolve_local_github_blob(
+                owner=owner, repo=repo, blob_path=blob_path or None, ref=ref, path=path,
+                cwd=session_cwd, profile=profile,
+            ),
+        )
+    except _web_git_local_blob.LocalBlobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
 @router.get("/api/git/worktrees")

@@ -97,6 +97,10 @@ interface PaneChrome extends PaneSizing {
    *  cache fills. Reserved for stateful resources whose lifetime must not track
    *  tab visibility (for example terminal PTYs). */
   lifecycleKeepAlive?: boolean
+  /** Pane draws its own narrow-overlay header bar (dismiss, tab switcher, actions).
+   *  NarrowOverlays suppresses SheetDismissBar and PaneTabStrip for this pane only,
+   *  publishing narrow sheet controls via $narrowPreviewSheetBridge. */
+  ownsNarrowHeader?: boolean
   /** No Close in the tab menu — the one surface the app can't lose (the
    *  main workspace). Session tiles share `placement: 'main'` but close. */
   uncloseable?: boolean

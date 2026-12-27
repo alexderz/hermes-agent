@@ -1,15 +1,29 @@
 import { type IframeHTMLAttributes, type RefObject, useCallback, useEffect, useRef } from 'react'
 
+import { type HermesPreviewMetrics, parsePreviewMetricsMessage } from '@/app/chat/right-rail/use-preview-zoom'
 import { browserBootstrap, endpointUrl } from '@/lib/browser-transport'
 import { isBrowserHostedDesktop } from '@/lib/platform'
 
 interface PreviewDocumentFrameProps extends IframeHTMLAttributes<HTMLIFrameElement> {
   frameRef?: RefObject<HTMLIFrameElement | null>
+  /** Forwarded validated `hermes-preview-metrics` messages from the opaque shell. */
+  onMetrics?: (metrics: HermesPreviewMetrics) => void
   srcDoc: string
 }
 
+interface ShellMessage {
+  type?: unknown
+}
+
 /** A served preview gets its own CSP; srcdoc would inherit the renderer's. */
-export function PreviewDocumentFrame({ frameRef, srcDoc, sandbox, ...props }: PreviewDocumentFrameProps) {
+export function PreviewDocumentFrame({
+  frameRef,
+  onLoad,
+  onMetrics,
+  srcDoc,
+  sandbox,
+  ...props
+}: PreviewDocumentFrameProps) {
   const localFrame = useRef<HTMLIFrameElement>(null)
   const frame = frameRef ?? localFrame
   const browser = isBrowserHostedDesktop()
@@ -24,10 +38,71 @@ export function PreviewDocumentFrame({ frameRef, srcDoc, sandbox, ...props }: Pr
 
   useEffect(send, [send])
 
+  // The shell announces its own readiness and may report layout metrics. Replay
+  // the document on every readiness beat (covers the shell load race) and keep a
+  // capture-phase load listener on the frame itself.
+  useEffect(() => {
+    if (!browser) {
+      return
+    }
+
+    const element = frame.current
+
+    const onMessage = (event: MessageEvent) => {
+      const expectedOrigin = typeof window === 'undefined' ? '' : window.location.origin
+
+      if (
+        !element?.contentWindow ||
+        event.source !== element.contentWindow ||
+        !expectedOrigin ||
+        (event.origin !== 'null' && event.origin !== expectedOrigin)
+      ) {
+        return
+      }
+
+      const message = (event.data ?? {}) as ShellMessage
+
+      if (message.type === 'hermes-preview-shell-ready') {
+        send()
+
+        return
+      }
+
+      if (message.type === 'hermes-preview-metrics') {
+        const parsed = parsePreviewMetricsMessage(event.data)
+
+        if (parsed) {
+          onMetrics?.(parsed)
+        }
+      }
+    }
+
+    const onFrameLoad = () => send()
+
+    window.addEventListener('message', onMessage)
+    element?.addEventListener('load', onFrameLoad, true)
+
+    return () => {
+      window.removeEventListener('message', onMessage)
+      element?.removeEventListener('load', onFrameLoad, true)
+    }
+  }, [browser, frame, onMetrics, send])
+
   if (!browser) {
-    return <iframe {...props} ref={frame} sandbox={sandbox} srcDoc={srcDoc} />
+    return <iframe {...props} onLoad={onLoad} ref={frame} sandbox={sandbox} srcDoc={srcDoc} />
   }
 
-  return <iframe {...props} onLoad={send} ref={frame}
-    referrerPolicy="no-referrer" sandbox="allow-scripts" src={src} />
+  return (
+    <iframe
+      {...props}
+      onLoad={event => {
+        send()
+        onLoad?.(event)
+      }}
+      ref={frame}
+      referrerPolicy="no-referrer"
+      sandbox="allow-scripts"
+      src={src}
+    />
+  )
 }

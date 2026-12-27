@@ -25,6 +25,7 @@ import types
 from typing import TYPE_CHECKING, Any
 
 from gateway.windows_proactor_accept import install_proactor_accept_guard
+from hermes_cli.preview_mounts import is_preview_origin_scope, resolve_preview_origin_config
 
 if TYPE_CHECKING:
     from gateway.listener.owner import ListenerOwner
@@ -112,6 +113,9 @@ class GatewayDashboardMount:
             from gateway.webapp_listener import use_own_sign_in
             self._undo_own_sign_in = use_own_sign_in(webapp)
         web._configure_auth_gate(self._state.bound_host, False, None, None)
+        pre_preview = getattr(self._state, "preview_origin_config", None)
+        if pre_preview is not None:
+            web.app.state.preview_origin_config = pre_preview
         web.app.state.gateway_runner = self.runner
         web.app.state.session_authority = getattr(self.runner, "session_authority", None)
         web.app.state.bound_host = self._state.bound_host
@@ -145,6 +149,8 @@ class GatewayDashboardMount:
             self.web.app.state.loopback_companion = None  # a listener mounted next has no loopback socket
             if hasattr(self.web.app.state, "listener_public_url"):
                 delattr(self.web.app.state, "listener_public_url")
+            if hasattr(self.web.app.state, "preview_origin_config"):
+                delattr(self.web.app.state, "preview_origin_config")
             if self._replaced_session_token is not None:
                 # Removed, not cleared: a listener mounted next (the private one the gateway falls back
                 # to) must find the app as main's listener does, with no surface, bundle or home set.
@@ -307,11 +313,15 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
         # What web_server._configure_auth_gate decides for a listener that declares its public URL.
         trusted = public_url_hosts(public_url)
         auth_required = should_require_auth(host) or public_hosts_engage_gate(trusted)
+    preview_config = await asyncio.to_thread(
+        resolve_preview_origin_config, None, public_url=public_url, trusted_public_hosts=trusted,
+    )
     state = types.SimpleNamespace(
         bound_host=host, bound_port=None, auth_required=auth_required,
         loopback_companion=loopback_companion(host) if webapp is not None else None,
         trusted_public_hosts=trusted, gateway_runner=runner,
-        session_authority=getattr(runner, "session_authority", None), webapp=webapp)
+        session_authority=getattr(runner, "session_authority", None), webapp=webapp,
+        preview_origin_config=preview_config)
     mount = GatewayDashboardMount(runner, state)
     # Lifespan off: the dashboard's own lifespan runs when it is mounted (GatewayDashboardMount).
     config, server = build_listener_server(mount, host, port, auth_required=state.auth_required,
@@ -556,7 +566,24 @@ class GatewayRuntimeAPI:
     def __init__(self, app, runner, web_app):
         self.app, self.runner, self.web_app = app, runner, web_app
 
+    def _is_preview_scope(self, scope) -> bool:
+        if scope.get('type') not in {'http', 'websocket'}:
+            return False
+        return is_preview_origin_scope(scope, getattr(self.web_app, 'state', None))
+
+    async def _serve_preview_scope(self, scope, receive, send) -> bool:
+        """Handle a preview-origin scope before any gateway runtime or WS accounting."""
+        if not self._is_preview_scope(scope):
+            return False
+        if scope['type'] == 'websocket':
+            await send({'type': 'websocket.close', 'code': 1008})
+            return True
+        await self.app(scope, receive, send)
+        return True
+
     async def __call__(self, scope, receive, send):
+        if await self._serve_preview_scope(scope, receive, send):
+            return
         if scope['type'] != 'websocket':
             return await self._serve(scope, receive, send)
         # Every WebSocket (a session, a terminal still resolving its argv, a console), counted from
@@ -594,6 +621,8 @@ class GatewayRuntimeAPI:
             raise
 
     async def _serve(self, scope, receive, send):
+        if await self._serve_preview_scope(scope, receive, send):
+            return
         descriptor = getattr(self.runner, 'session_runtime_descriptor', None)
         if scope['type'] not in {'http', 'websocket'} or descriptor is None:
             return await self.app(scope, receive, send)

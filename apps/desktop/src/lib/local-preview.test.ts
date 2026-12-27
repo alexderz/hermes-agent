@@ -12,6 +12,7 @@ vi.mock('@/lib/desktop-fs', () => ({
 }))
 
 import {
+  composeRemotePreview,
   decodeRemoteHtml,
   isLoopbackPreviewUrl,
   localPreviewTarget,
@@ -545,5 +546,53 @@ describe('PDF previews', () => {
       previewKind: 'pdf'
     })
     expect(readDesktopFileDataUrl).not.toHaveBeenCalled()
+  })
+})
+
+describe('composeRemotePreview', () => {
+  it('keeps the static DOMPurify branch and preserves intra-document #anchors', () => {
+    const preview = composeRemotePreview('<a href="#top">top</a><a href="https://example.test">out</a>')
+
+    expect(preview?.scripts).toBe(false)
+    expect(preview?.document).toContain('href="#top"')
+    expect(preview?.document).not.toContain('https://example.test')
+  })
+
+  it('injects the about:srcdoc base on browser-hosted scripted HTML without the redundant iframe shell', () => {
+    globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
+
+    try {
+      const preview = composeRemotePreview(
+        '<!doctype html><html><head><title>x</title></head><body><script>1</script></body></html>'
+      )
+
+      expect(preview?.scripts).toBe(true)
+      expect(preview?.document).toContain('<base href="about:srcdoc">')
+      expect(preview?.document).not.toContain('default-src')
+      expect(preview?.document).not.toContain('<iframe')
+    } finally {
+      globalThis.document.documentElement.removeAttribute('data-hermes-desktop-host')
+    }
+  })
+
+  it('inserts the srcdoc base after a leading doctype and keeps the Electron CSP shell', () => {
+    globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
+
+    try {
+      const browser = composeRemotePreview('<!doctype html><p>hello</p><script>1</script>')
+
+      expect(browser?.document.startsWith('<!doctype html>')).toBe(true)
+      expect(browser?.document).toContain('<!doctype html><base href="about:srcdoc">')
+    } finally {
+      globalThis.document.documentElement.removeAttribute('data-hermes-desktop-host')
+    }
+
+    const electron = composeRemotePreview(
+      '<!doctype html><html><head><title>x</title></head><body><script>1</script></body></html>'
+    )
+
+    expect(electron?.document).toContain('Content-Security-Policy')
+    expect(electron?.document).toContain("default-src 'none'")
+    expect(electron?.document).toContain('<iframe')
   })
 })

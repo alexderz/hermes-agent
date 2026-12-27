@@ -193,8 +193,7 @@
    keep the 6px end inset on both route overlays and workspace panes so scrollbars never sit
    inside Electron's 5px inside-resize band. */
 @media (max-width: 639.98px) {
-  :root[data-shell='portal'][data-window-controls-end]
-    [data-overlay-surface][data-page-surface]:not([data-in-tile]) {
+  :root[data-shell='portal'][data-window-controls-end] [data-overlay-surface][data-page-surface]:not([data-in-tile]) {
     padding-inline-end: var(--portal-workspace-inset-end);
   }
 
@@ -247,7 +246,8 @@
   width: var(--portal-chrome-glyph);
   height: var(--portal-chrome-glyph);
 }
-:root[data-shell='portal'] .portal-chrome-button:is(:hover, [data-state='open'], [aria-expanded='true']):not(:disabled) {
+:root[data-shell='portal']
+  .portal-chrome-button:is(:hover, [data-state='open'], [aria-expanded='true']):not(:disabled) {
   background-color: var(--portal-surface-chrome-hover);
   color: var(--ui-text-secondary);
 }
@@ -327,7 +327,8 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'].portal-rail {
   min-inline-size: var(--window-native-start, 0px);
 }
-html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'].portal-rail {
+html[data-hermes-desktop-host='browser']:root[data-shell='portal']
+  [data-slot='global-nav'][data-collapsed='true'].portal-rail {
   min-inline-size: 0;
   padding-block-start: 1.25rem;
 }
@@ -759,7 +760,6 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   color: var(--portal-rail-ink-selected);
 }
 
-
 /* A destination that needs the user (Routines with a failed routine, Figma 1081:29422): the error
    ink's dot at the glyph's top end, ringed by the rail so it reads on the brand selection too. */
 :root[data-shell='portal'] [data-slot='global-nav'] .portal-chrome-button[data-has-rail-alert] {
@@ -927,7 +927,10 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 :root[data-shell='portal'] .portal-panel-reveal {
   position: fixed;
   z-index: var(--portal-layer-stage-overlay);
-  inset-block-start: max(calc(var(--titlebar-band-height) + var(--portal-chat-bar-height) + var(--portal-panel-reveal-inset)), var(--window-native-top, 0px));
+  inset-block-start: max(
+    calc(var(--titlebar-band-height) + var(--portal-chat-bar-height) + var(--portal-panel-reveal-inset)),
+    var(--window-native-top, 0px)
+  );
   inset-inline-start: calc(var(--global-nav-width) + var(--portal-panel-reveal-inset));
   inline-size: var(--portal-panel-reveal-width);
   block-size: var(--portal-panel-reveal-height);
@@ -1086,15 +1089,21 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 }
 
 /* Feather overflowing tab edges smoothly into the scroll buttons instead of hard-clipping text. */
-:root[data-shell='portal'] [data-zone-tabstrip] [role='tablist'][data-overflow-left='true']:not([data-overflow-right='true']) {
+:root[data-shell='portal']
+  [data-zone-tabstrip]
+  [role='tablist'][data-overflow-left='true']:not([data-overflow-right='true']) {
   mask-image: linear-gradient(to right, transparent, var(--portal-raw-black) 1.25rem);
 }
 
-:root[data-shell='portal'] [data-zone-tabstrip] [role='tablist'][data-overflow-right='true']:not([data-overflow-left='true']) {
+:root[data-shell='portal']
+  [data-zone-tabstrip]
+  [role='tablist'][data-overflow-right='true']:not([data-overflow-left='true']) {
   mask-image: linear-gradient(to left, transparent, var(--portal-raw-black) 1.25rem);
 }
 
-:root[data-shell='portal'] [data-zone-tabstrip] [role='tablist'][data-overflow-left='true'][data-overflow-right='true'] {
+:root[data-shell='portal']
+  [data-zone-tabstrip]
+  [role='tablist'][data-overflow-left='true'][data-overflow-right='true'] {
   mask-image: linear-gradient(
     to right,
     transparent,
@@ -1131,10 +1140,7 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 
 /* A label that FOLLOWS a leading tool icon (side panel tabs) keeps its 8px lead: that padding is its
    gap to the icon — paired with the icon span's -4px end margin — not a tab inset. */
-:root[data-shell='portal']
-  [data-zone-tabstrip]
-  [role='tab']
-  [data-slot='pane-tab-label']:not(:first-child) {
+:root[data-shell='portal'] [data-zone-tabstrip] [role='tab'] [data-slot='pane-tab-label']:not(:first-child) {
   padding-inline-start: 0.5rem;
 }
 
@@ -1147,11 +1153,7 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 
 /* The leading tool icon keeps its 16px inset from the tab's edge (12px padding + 4px) so the wider
    padding leaves the icon lane — and the × the side-panel strip swaps over it — where it was. */
-:root[data-shell='portal']
-  [data-zone-tabstrip]
-  [role='tab']
-  > .pane-tab-content
-  > span:first-child:not(:last-child) {
+:root[data-shell='portal'] [data-zone-tabstrip] [role='tab'] > .pane-tab-content > span:first-child:not(:last-child) {
   margin-left: 0.25rem;
 }
 
@@ -1222,7 +1224,9 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   background-color: var(--portal-nav-fill-selected);
 }
 
-:root[data-shell='portal'] [data-zone-tabstrip] :is([data-slot='pane-tab-scroll-left'], [data-slot='pane-tab-scroll-right']) {
+:root[data-shell='portal']
+  [data-zone-tabstrip]
+  :is([data-slot='pane-tab-scroll-left'], [data-slot='pane-tab-scroll-right']) {
   inline-size: 1.5rem;
   block-size: 1.625rem;
   border: 1px solid transparent;
@@ -1288,7 +1292,10 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   }
 
   /* The icon is the first of TWO children; a tab without one has only its label. */
-  & [data-slot='pane-tab'][data-closeable]:not([data-tree-tab^='preview-tile:']):is(:hover, :focus-visible) > .pane-tab-content > span:first-child:not(:last-child) {
+  &
+    [data-slot='pane-tab'][data-closeable]:not([data-tree-tab^='preview-tile:']):is(:hover, :focus-visible)
+    > .pane-tab-content
+    > span:first-child:not(:last-child) {
     opacity: 0;
   }
 
@@ -1324,10 +1331,7 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 :root[data-shell='portal']
   [data-tree-group]
   > [data-panel-header]
-  [data-slot='pane-tab'][data-closeable][data-tree-tab^='preview-tile:']:not([data-vertical]):is(
-    :hover,
-    :focus-visible
-  )
+  [data-slot='pane-tab'][data-closeable][data-tree-tab^='preview-tile:']:not([data-vertical]):is(:hover, :focus-visible)
   > .pane-tab-content
   > span:first-child {
   opacity: 1;
@@ -1339,7 +1343,10 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   min-inline-size: 5rem;
   max-inline-size: 11rem;
 }
-:root[data-shell='portal'] [data-zone-tabstrip] [role='tab'][data-closeable]:focus-visible [data-slot='pane-tab-close'] {
+:root[data-shell='portal']
+  [data-zone-tabstrip]
+  [role='tab'][data-closeable]:focus-visible
+  [data-slot='pane-tab-close'] {
   opacity: 1;
   pointer-events: auto;
 }
@@ -1812,6 +1819,41 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   }
 }
 
+/* Preview sheet full-bleed (ownsNarrowHeader): phones, short touch landscape, or the unfolded
+   remembered Full screen toggle. Placed after the right-sheet rules above so it overrides the
+   end inset and max-width cleanly; width divides by the Webapp UI scale. Attribute-gated only. */
+:root[data-shell='portal'] [data-narrow-overlay-side='right'][data-narrow-overlay-fullscreen],
+:root[data-shell='portal'][data-developer-rail] [data-narrow-overlay-side='right'][data-narrow-overlay-fullscreen] {
+  inset-inline-end: 0;
+  width: calc(100vw / var(--browser-ui-scale, 1));
+  max-width: 100%;
+}
+
+/* Coarse-pointer preview inner header keeps the 44px touch target; fine-pointer desktop keeps
+   its 40px bar with compact 32px Close and More actions. */
+@media (hover: none), (pointer: coarse) {
+  [data-preview-mode-switcher] {
+    min-height: 2.75rem;
+  }
+}
+
+@media (min-width: 1024px) and (pointer: fine) {
+  [data-preview-header-variant='desktop'] [data-preview-dismiss],
+  [data-preview-header-variant='desktop'] [data-preview-more-trigger] {
+    block-size: 2rem;
+    inline-size: 2rem;
+    min-block-size: 2rem;
+    min-inline-size: 2rem;
+  }
+
+  [data-preview-header-variant='desktop'] [data-preview-zoom-trigger],
+  [data-preview-header-variant='desktop'] [data-preview-pdf-action] {
+    block-size: 2rem;
+    min-block-size: 2rem;
+    min-inline-size: 2rem;
+  }
+}
+
 :root[data-shell='portal'] :is([data-narrow-overlay-backdrop], .portal-sheet-scrim) {
   position: fixed;
   z-index: var(--portal-layer-sheet-scrim);
@@ -1896,8 +1938,13 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 
   /* Brand and Search stay mounted at progress 0 (opacity 0 only). The brand's flex:1 still eats
      the free space and shoves the 20px wing badge off the rail centre. Take both out of flow. */
-  :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-header > :not(.portal-nav-wing-badge),
-  :root[data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] :is(.portal-nav-brand, .portal-nav-search-btn) {
+  :root[data-shell='portal']
+    [data-slot='global-nav'][data-collapsed='true']
+    .portal-nav-header
+    > :not(.portal-nav-wing-badge),
+  :root[data-shell='portal']
+    [data-slot='global-nav'][data-collapsed='true']
+    :is(.portal-nav-brand, .portal-nav-search-btn) {
     display: none;
   }
 
@@ -1978,8 +2025,13 @@ html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][dat
   padding-inline: 0;
 }
 
-html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-header > :not(.portal-nav-wing-badge),
-html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] :is(.portal-nav-brand, .portal-nav-search-btn) {
+html[data-portal-touch-drawer][data-shell='portal']
+  [data-slot='global-nav'][data-collapsed='true']
+  .portal-nav-header
+  > :not(.portal-nav-wing-badge),
+html[data-portal-touch-drawer][data-shell='portal']
+  [data-slot='global-nav'][data-collapsed='true']
+  :is(.portal-nav-brand, .portal-nav-search-btn) {
   display: none;
 }
 
@@ -1995,18 +2047,27 @@ html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][dat
   padding-inline: 0;
 }
 
-html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-rail-plugins .portal-nav-row {
+html[data-portal-touch-drawer][data-shell='portal']
+  [data-slot='global-nav'][data-collapsed='true']
+  .portal-rail-plugins
+  .portal-nav-row {
   align-self: center;
   inline-size: 100%;
 }
 
-html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-row-label,
-html[data-portal-touch-drawer][data-shell='portal'] [data-slot='global-nav'][data-collapsed='true'] .portal-nav-row-count {
+html[data-portal-touch-drawer][data-shell='portal']
+  [data-slot='global-nav'][data-collapsed='true']
+  .portal-nav-row-label,
+html[data-portal-touch-drawer][data-shell='portal']
+  [data-slot='global-nav'][data-collapsed='true']
+  .portal-nav-row-count {
   display: none;
 }
 
-html[data-portal-touch-drawer][data-shell='portal']:is([data-portal-sheet='page'], [data-portal-sheet='nav']) [data-slot='global-nav'],
-html[data-portal-touch-drawer][data-shell='portal'][data-compact-rail-lights][data-portal-sheet='sessions'] [data-slot='global-nav'] {
+html[data-portal-touch-drawer][data-shell='portal']:is([data-portal-sheet='page'], [data-portal-sheet='nav'])
+  [data-slot='global-nav'],
+html[data-portal-touch-drawer][data-shell='portal'][data-compact-rail-lights][data-portal-sheet='sessions']
+  [data-slot='global-nav'] {
   position: fixed;
   z-index: var(--portal-layer-sheet-rail);
   inset-block: 0;
@@ -2022,10 +2083,7 @@ html[data-portal-touch-drawer][data-shell='portal'] [data-narrow-overlay-side='l
 }
 
 html[data-portal-touch-drawer][data-shell='portal']:not([data-compact-rail-lights])[data-portal-sheet='sessions'] {
-  --portal-sheet-panel-width: min(
-    var(--sessions-pane-max-width),
-    calc((100vw - 2.5rem) / var(--browser-ui-scale, 1))
-  );
+  --portal-sheet-panel-width: min(var(--sessions-pane-max-width), calc((100vw - 2.5rem) / var(--browser-ui-scale, 1)));
 }
 
 html[data-portal-touch-drawer][data-shell='portal']:not([data-compact-rail-lights])[data-portal-sheet='sessions']

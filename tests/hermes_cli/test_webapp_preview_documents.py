@@ -30,6 +30,7 @@ def test_preview_assets_expose_only_a_sandboxed_empty_shell(client):
     assert response.headers["referrer-policy"] == "no-referrer"
     assert "private-content" not in response.text
     assert server._SESSION_TOKEN not in response.text
+    assert "hermes-preview-shell-ready" in response.text
     loader = client.get("/assets/webapp-preview.js")
     assert loader.status_code == 200
     assert loader.headers["content-type"].startswith("text/javascript")

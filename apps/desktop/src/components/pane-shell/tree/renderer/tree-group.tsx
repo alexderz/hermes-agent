@@ -42,10 +42,12 @@ import {
 import { usePaneTabKeyboard } from '@/components/ui/pane-tab-keyboard'
 import { ContribBoundary, ContribRender } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
-import { useI18n } from '@/i18n'
+import type { Contribution } from '@/contrib/types'
+import { translateNow, useI18n } from '@/i18n'
 import { useKeybindHint } from '@/lib/keybinds/use-keybind-hint'
 import { isBrowserOwnedTouch } from '@/lib/touch-interaction'
 import { cn } from '@/lib/utils'
+import { $previewTheaterPaneId } from '@/store/preview-shell'
 import { closeAllOpenSessionTiles, setZoneParkedTiles } from '@/store/session-states'
 import { usePortalShell } from '@/store/shell-variant'
 
@@ -775,6 +777,50 @@ function headerDoubleClick(enabled: boolean, toggleCollapse: () => void) {
   }
 }
 
+interface ZoneNewTabAction {
+  label: string
+  onSelect: () => void
+}
+
+function resolveZoneNewTabAction(input: {
+  activeId: string
+  newSessionTabAction: (() => void) | null
+  paneFor: (id: string) => Contribution | undefined
+  shown: readonly string[]
+}): ZoneNewTabAction | null {
+  const { activeId, newSessionTabAction, paneFor, shown } = input
+  const ownNewTab = (id: string): ZoneNewTabAction | null => {
+    const mint = paneChrome(paneFor(id)).newTab
+
+    return mint ? { label: translateNow('zones.newTab'), onSelect: mint } : null
+  }
+
+  const activeAction = ownNewTab(activeId)
+
+  if (activeAction) {
+    return activeAction
+  }
+
+  if (newSessionTabAction && shown.some(isSessionStripPane)) {
+    return { label: translateNow('zones.newSessionTab'), onSelect: newSessionTabAction }
+  }
+
+  return shown.map(ownNewTab).find(Boolean) ?? null
+}
+
+const INLINE_PREVIEW_THEATER_STYLE: CSSProperties = {
+  border: '1px solid var(--ui-stroke-secondary)',
+  borderRadius: 'var(--radius-xl)',
+  boxShadow: '0 24px 64px rgb(0 0 0 / 0.45)',
+  height: '90vh',
+  left: '50%',
+  position: 'fixed',
+  top: '50%',
+  transform: 'translate(-50%, -50%)',
+  width: 'min(88vw, 1440px)',
+  zIndex: 55
+}
+
 export function TreeGroup({
   node,
   parentAxis,
@@ -831,6 +877,7 @@ export function TreeGroup({
   const edges = { bottom: bottomEdge, left: leftEdge, right: rightEdge, top: topEdge }
   const hiddenPanes = useStore($hiddenTreePanes)
   const narrow = useStore($narrowViewport)
+  const theaterPaneId = useStore($previewTheaterPaneId)
   const workspaceMode = useStore($workspaceMode)
   const workspaceOwnerKey = useStore($workspaceOwnerKey)
   const newSessionTabAction = useStore($newSessionTabAction)
@@ -879,19 +926,7 @@ export function TreeGroup({
   // the chat "+" for any zone holding session tabs, then any other tenant that
   // can mint its own kind — that last rung is what keeps the button from
   // blinking out when you click a file tab sitting beside a Browser.
-  const ownNewTab = (id: string) => {
-    const mint = paneChrome(paneFor(id)).newTab
-
-    return mint ? { label: t.zones.newTab, onSelect: mint } : null
-  }
-
-  const newTab =
-    ownNewTab(activeId) ??
-    (shown.some(isSessionStripPane) && newSessionTabAction
-      ? { label: t.zones.newSessionTab, onSelect: newSessionTabAction }
-      : null) ??
-    shown.map(ownNewTab).find(Boolean) ??
-    null
+  const newTab = resolveZoneNewTabAction({ activeId, newSessionTabAction, paneFor, shown })
 
   useEffect(() => {
     if (activeId) {
@@ -1384,16 +1419,20 @@ export function TreeGroup({
             inlinePanes.map(paneId => {
               const pane = paneFor(paneId)
               const isActive = paneId === activeId && !node.minimized
+              const inTheater = isActive && theaterPaneId === paneId
 
               return (
                 <div
                   aria-hidden={!isActive || undefined}
                   className={cn(
                     'absolute inset-0 overflow-auto',
-                    !isActive && 'pointer-events-none invisible opacity-0'
+                    !isActive && 'pointer-events-none invisible opacity-0',
+                    inTheater && 'bg-(--ui-editor-surface-background)'
                   )}
+                  data-preview-theater={inTheater ? '' : undefined}
                   inert={!isActive || undefined}
                   key={paneId}
+                  style={inTheater ? INLINE_PREVIEW_THEATER_STYLE : undefined}
                   {...hiddenPaneProps(!isActive)}
                 >
                   {pane?.render ? (

@@ -211,4 +211,152 @@ describe('PreviewPane browser-hosted HTML files', () => {
     expect(iframe.getAttribute('src')).toBe(`${window.location.origin}/assets/webapp-preview.html`)
     rendered.unmount()
   })
+
+  it('renders an isolated preview-origin mount when the mount API is active and revokes it on unmount', async () => {
+    const mountId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+    const origin = `https://${mountId}.preview.example.test`
+    const requests: { method?: string; path: string }[] = []
+    const api = vi.fn(async (req: { method?: string; path: string }) => {
+      requests.push(req)
+
+      if (req.path === '/api/preview/mounts') {
+        return {
+          entry_hints: { declared_canvas_height: 500, declared_canvas_width: 900, has_viewport_meta: false },
+          entry_rel_path: 'demos/canvas.html',
+          idle_ttl_seconds: 86_400,
+          mime_type: 'text/html',
+          mode: 'mount',
+          mount_id: mountId,
+          preview_origin: origin,
+          preview_url: `${origin}/demos/canvas.html`,
+          single_file_only: false
+        }
+      }
+
+      if (req.path === `/api/preview/mounts/${mountId}`) {
+        return { revoked: true }
+      }
+
+      if (req.path.startsWith('/api/fs/read-text')) {
+        return { binary: false, byteSize: 20, mimeType: 'text/html', path: '/srv/canvas.html', text: '<h1>c</h1>' }
+      }
+
+      return {}
+    })
+
+    desktopWindow.hermesDesktop = { api } as unknown as Window['hermesDesktop']
+
+    let rendered!: ReturnType<typeof render>
+
+    await act(async () => {
+      rendered = render(
+        <PreviewPane
+          tabId="file:/srv/canvas.html"
+          target={{
+            kind: 'file',
+            label: 'canvas.html',
+            path: '/srv/canvas.html',
+            previewKind: 'html',
+            renderMode: 'preview',
+            source: '/srv/canvas.html',
+            url: 'file:///srv/canvas.html'
+          }}
+        />
+      )
+    })
+
+    await waitFor(() => expect(rendered.container.querySelector('[data-preview-mount-frame]')).not.toBeNull())
+    const frame = rendered.container.querySelector('iframe[data-preview-mount-iframe]') as HTMLIFrameElement
+
+    expect(frame.getAttribute('src')).toBe(`${origin}/demos/canvas.html`)
+    expect(frame.getAttribute('sandbox')).toBe(
+      'allow-scripts allow-same-origin allow-forms allow-downloads allow-popups allow-modals'
+    )
+    expect(requests.some(req => req.method === 'POST' && req.path === '/api/preview/mounts')).toBe(true)
+
+    rendered.unmount()
+    await waitFor(() =>
+      expect(requests.some(req => req.method === 'DELETE' && req.path === `/api/preview/mounts/${mountId}`)).toBe(true)
+    )
+  })
+
+  it('binds stage geometry after an async mount resolves so Fit is not a 1x1 collapse', async () => {
+    const mountId = 'b1c2d3e4f5a60718293a4b5c6d7e8f90'
+    const origin = `https://${mountId}.preview.example.test`
+    const api = vi.fn(async (req: { method?: string; path: string }) => {
+      if (req.path === '/api/preview/mounts') {
+        return {
+          entry_hints: { declared_canvas_height: 500, declared_canvas_width: 900, has_viewport_meta: false },
+          entry_rel_path: 'demos/canvas.html',
+          idle_ttl_seconds: 86_400,
+          mime_type: 'text/html',
+          mode: 'mount',
+          mount_id: mountId,
+          preview_origin: origin,
+          preview_url: `${origin}/demos/canvas.html`,
+          single_file_only: false
+        }
+      }
+
+      if (req.path === `/api/preview/mounts/${mountId}`) {
+        return { revoked: true }
+      }
+
+      return {}
+    })
+
+    desktopWindow.hermesDesktop = { api } as unknown as Window['hermesDesktop']
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () =>
+        ({
+          bottom: 680,
+          height: 680,
+          left: 0,
+          right: 360,
+          toJSON: () => ({}),
+          top: 0,
+          width: 360,
+          x: 0,
+          y: 0
+        }) as DOMRect
+    )
+
+    let rendered!: ReturnType<typeof render>
+
+    try {
+      await act(async () => {
+        rendered = render(
+          <PreviewPane
+            tabId="file:/srv/canvas.html"
+            target={{
+              kind: 'file',
+              label: 'canvas.html',
+              path: '/srv/canvas.html',
+              previewKind: 'html',
+              renderMode: 'preview',
+              source: '/srv/canvas.html',
+              url: 'file:///srv/canvas.html'
+            }}
+          />
+        )
+      })
+
+      await waitFor(() => expect(rendered.container.querySelector('[data-preview-mount-stage]')).not.toBeNull())
+      const stage = rendered.container.querySelector<HTMLElement>('[data-preview-mount-stage]')!
+      const clip = rendered.container.querySelector<HTMLElement>('[data-preview-clip-wrapper]')!
+      const frame = rendered.container.querySelector<HTMLIFrameElement>('iframe[data-preview-mount-iframe]')!
+
+      expect(parseFloat(stage.style.width)).toBeGreaterThan(0)
+      expect(parseFloat(clip.style.width)).toBeGreaterThan(0)
+      expect(parseFloat(clip.style.height)).toBeGreaterThan(0)
+      expect(clip.style.width).not.toBe('1px')
+      expect(clip.style.height).not.toBe('1px')
+      expect(frame.style.transform).toMatch(/^scale\(/)
+      expect(frame.style.transform).not.toBe('scale(1)')
+
+      rendered.unmount()
+    } finally {
+      rectSpy.mockRestore()
+    }
+  })
 })

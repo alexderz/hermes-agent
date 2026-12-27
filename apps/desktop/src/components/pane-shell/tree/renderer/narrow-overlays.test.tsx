@@ -8,6 +8,7 @@ import type { HermesConnection } from '@/global'
 import { setEdgeHoverReveal } from '@/store/edge-hover-reveal'
 import { $chatOnboardingSolo } from '@/store/onboarding-intro'
 import { $paneStates, setPaneWidthOverride } from '@/store/panes'
+import { $narrowPreviewSheetBridge } from '@/store/preview-shell'
 import { $connection } from '@/store/session'
 import { _resetUserSessionOpenForTests, noteUserSessionOpen } from '@/store/session-open-intent'
 import { $shellChoice } from '@/store/shell-variant'
@@ -30,6 +31,7 @@ import {
   isSessionsDrawer,
   NarrowOverlays,
   narrowOverlayWidth,
+  previewSheetSizing,
   revealsOnHover,
   showsNarrowSheetDismiss
 } from './narrow-overlays'
@@ -1246,6 +1248,121 @@ describe('narrow sheet dismiss stays in flow and off the Chats drawer', () => {
     revealPane('review')
     expect(globalThis.document.querySelector('[data-narrow-overlay="review"]')).not.toBeNull()
     expect(globalThis.document.querySelector('[data-narrow-overlay-close-slot="tabstrip"]')).not.toBeNull()
+  })
+
+  it('sizes Variant C preview sheets responsively', () => {
+    expect(previewSheetSizing({ fullScreen: false, touch: true, viewport: { height: 680, width: 360 } })).toEqual({
+      fullScreen: true,
+      width: 'calc(100vw / var(--browser-ui-scale, 1))'
+    })
+    expect(previewSheetSizing({ fullScreen: false, touch: true, viewport: { height: 360, width: 680 } })).toEqual({
+      fullScreen: true,
+      width: 'calc(100vw / var(--browser-ui-scale, 1))'
+    })
+    expect(previewSheetSizing({ fullScreen: false, touch: true, viewport: { height: 840, width: 800 } })).toEqual({
+      fullScreen: false,
+      width: 'calc(82vw / var(--browser-ui-scale, 1))'
+    })
+    expect(previewSheetSizing({ fullScreen: true, touch: true, viewport: { height: 840, width: 800 } })).toEqual({
+      fullScreen: true,
+      width: 'calc(100vw / var(--browser-ui-scale, 1))'
+    })
+    expect(previewSheetSizing({ fullScreen: false, touch: false, viewport: { height: 840, width: 800 } })).toEqual({
+      fullScreen: false,
+      width: 'min(calc(82vw / var(--browser-ui-scale, 1)), 680px)'
+    })
+  })
+
+  it('renders a preview sheet full-bleed with its own header bridge and no tab strip or dismiss bar', () => {
+    act(() => {
+      $shellChoice.set(true)
+      $narrowViewport.set(true)
+    })
+    const priorWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 360 })
+    onTestFinished(() => {
+      $shellChoice.set(null)
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: priorWidth })
+    })
+    registerPane(
+      'preview-tile:a',
+      'canvas.html',
+      { collapsible: true, ownsNarrowHeader: true, placement: 'main' },
+      'canvas'
+    )
+    registerPane(
+      'preview-tile:b',
+      'report.md',
+      { collapsible: true, ownsNarrowHeader: true, placement: 'main' },
+      'report'
+    )
+    $layoutTree.set(
+      split('row', [
+        group(['workspace'], { id: 'grp-main' }),
+        group(['preview-tile:a', 'preview-tile:b'], { id: 'preview-zone' })
+      ])
+    )
+
+    render(<NarrowOverlays />)
+    revealPane('preview-tile:a')
+
+    const overlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay="preview-tile:a"]')!
+
+    expect(overlay.getAttribute('data-narrow-overlay-fullscreen')).toBe('')
+    expect(overlay.style.width).toContain('100vw')
+    expect(overlay.querySelector('[role="tablist"]')).toBeNull()
+    expect(overlay.querySelector('[data-narrow-overlay-close-bar]')).toBeNull()
+    expect(overlay.querySelector('[data-narrow-overlay-close]')).toBeNull()
+
+    const bridge = $narrowPreviewSheetBridge.get()!
+
+    expect(bridge.paneId).toBe('preview-tile:a')
+    expect(bridge.tabs.map(tab => tab.title)).toEqual(['canvas.html', 'report.md'])
+    act(() => bridge.selectTab('preview-tile:b'))
+    expect(globalThis.document.querySelector('[data-narrow-overlay="preview-tile:b"]')).not.toBeNull()
+    act(() => bridge.dismiss())
+    expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
+    expect($narrowPreviewSheetBridge.get()).toBeNull()
+  })
+
+  it('closes only preview tabs when the sheet bridge closes all tabs in a mixed zone', () => {
+    act(() => {
+      $shellChoice.set(true)
+      $narrowViewport.set(true)
+    })
+    onTestFinished(() => {
+      $shellChoice.set(null)
+    })
+    registerPane(
+      'preview-tile:a',
+      'canvas.html',
+      { collapsible: true, ownsNarrowHeader: true, placement: 'main' },
+      'canvas'
+    )
+    registerPane(
+      'preview-tile:b',
+      'report.md',
+      { collapsible: true, ownsNarrowHeader: true, placement: 'main' },
+      'report'
+    )
+    registerPane('notes', 'Notes', { placement: 'main' }, 'side notes')
+    $layoutTree.set(
+      split('row', [
+        group(['workspace'], { id: 'grp-main' }),
+        group(['preview-tile:a', 'preview-tile:b', 'notes'], { id: 'preview-zone' })
+      ])
+    )
+
+    render(<NarrowOverlays />)
+    revealPane('preview-tile:a')
+
+    const bridge = $narrowPreviewSheetBridge.get()!
+    act(() => bridge.closeAllTabs())
+
+    const tree = $layoutTree.get()!
+    expect(findGroupOfPane(tree, 'preview-tile:a')).toBeNull()
+    expect(findGroupOfPane(tree, 'preview-tile:b')).toBeNull()
+    expect(findGroupOfPane(tree, 'notes')).not.toBeNull()
   })
 
   it('shrinks a non-keep-alive sheet body into the space under the dismiss bar', () => {

@@ -48,6 +48,8 @@ export interface PaneMirror<T> {
   /** Chrome flag: the tile leaves the grid on a narrow viewport and is revealed as an edge
    *  overlay instead (see NarrowOverlays). Read on every sync like `width`. */
   collapsible?: (tile: T) => boolean | undefined
+  /** Pane draws its own narrow-overlay header bar (see PaneChrome.ownsNarrowHeader). */
+  ownsNarrowHeader?: (tile: T) => boolean | undefined
   /** Sash-fold chrome (see PaneChrome.dragCollapseBelow): the length under which a deep drag
    *  of the tile's zone seam folds it away. Static per mirror — folded into every pane's data. */
   dragCollapseBelow?: string
@@ -111,6 +113,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
     {
       collapsible?: boolean
       dispose: () => void
+      ownsNarrowHeader?: boolean
       dock: DockHint
       /** The component identity handed to the registry. Kept across
        *  chrome-only re-registers: `ContribRender` mounts it with
@@ -165,6 +168,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
     const title = cfg.title(key)
     const width = cfg.width?.()
     const collapsible = cfg.collapsible?.(tile)
+    const ownsNarrowHeader = cfg.ownsNarrowHeader?.(tile)
     const current = registered.get(key)
     const dock = dockFor(tile)
 
@@ -175,6 +179,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
       current.title === title &&
       current.width === width &&
       current.collapsible === collapsible &&
+      current.ownsNarrowHeader === ownsNarrowHeader &&
       sameDock(current.dock, dock)
     ) {
       return
@@ -199,6 +204,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
         width,
         newTab: cfg.newTab?.(key),
         onDragCollapse: cfg.onDragCollapse?.bind(undefined, key),
+        ownsNarrowHeader,
         // Every mirrored tile is a full workspace surface docked beside main —
         // and closeable, which is what keeps its tab when it lands in a zone of
         // its own (see strip-visibility.ts).
@@ -208,7 +214,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
       render
     })
 
-    registered.set(key, { collapsible, dispose: disposeRegistration, dock, render, title, width })
+    registered.set(key, { collapsible, dispose: disposeRegistration, dock, ownsNarrowHeader, render, title, width })
 
     if (!current) {
       registerPaneCloser(paneId(key), () => cfg.close(key))

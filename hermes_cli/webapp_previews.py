@@ -96,6 +96,7 @@ addEventListener('message', event => {
     relay(parent, event);
   }
 });
+parent.postMessage({type: 'hermes-preview-shell-ready'}, '*');
 </script></body></html>"""
 
 # An external same-origin loader can run under the blob wrapper's inherited app CSP.

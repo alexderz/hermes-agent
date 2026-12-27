@@ -390,6 +390,7 @@ function PortalBrowserTrailingControls({
       <BrowserMoreMenu
         consoleOpen={consoleOpen}
         devToolsOpen={devToolsOpen}
+        nativeControls={nativeControls}
         onOpenExternal={onOpenExternal}
         onPopIn={onPopIn}
         onPopOut={onPopOut}
@@ -531,6 +532,7 @@ const NON_EXTERNAL_ADDRESS = /^(about|blob|chrome|data|devtools|javascript):/i
 function BrowserMoreMenu({
   consoleOpen,
   devToolsOpen,
+  nativeControls,
   onOpenExternal,
   onPopIn,
   onPopOut,
@@ -541,6 +543,7 @@ function BrowserMoreMenu({
   PreviewBrowserBarProps,
   | 'consoleOpen'
   | 'devToolsOpen'
+  | 'nativeControls'
   | 'onOpenExternal'
   | 'onPopIn'
   | 'onPopOut'
@@ -550,14 +553,14 @@ function BrowserMoreMenu({
 >) {
   const { t } = useI18n()
   const copy = t.preview.web
-  const advanced = useStore($showsAdvancedChrome)
+  const advanced = useStore($showsAdvancedChrome) && Boolean(nativeControls)
   const canOpenExternal = Boolean(url) && !NON_EXTERNAL_ADDRESS.test(url)
   const openExternal = canOpenExternal ? (onOpenExternal ?? (() => openExternalLink(url))) : undefined
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <PortalBarButton aria-label="More actions">
+        <PortalBarButton aria-label={t.preview.moreActions}>
           <Codicon name="ellipsis" size="0.8125rem" />
         </PortalBarButton>
       </DropdownMenuTrigger>

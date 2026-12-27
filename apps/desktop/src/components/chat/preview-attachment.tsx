@@ -53,6 +53,20 @@ async function classifyLocalTarget(rawTarget: string, cwd?: string | null): Prom
   return null
 }
 
+function isWorkspaceRelativeTarget(target: string): boolean {
+  const raw = target.trim()
+
+  if (!raw || /^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('#') || raw.startsWith('//')) {
+    return false
+  }
+
+  if (raw.startsWith('/') || raw.startsWith('~') || raw.startsWith('\\') || /^[a-z]:[\\/]/i.test(raw)) {
+    return false
+  }
+
+  return raw.startsWith('./') || raw.startsWith('../') || raw.includes('/') || /\.[a-z0-9]{1,8}$/i.test(raw)
+}
+
 export function PreviewAttachment({ target }: { target: string }) {
   const { t } = useI18n()
   // This link lives in one session's transcript; resolve it against THAT
@@ -73,6 +87,7 @@ export function PreviewAttachment({ target }: { target: string }) {
   const targetRef = useRef(target)
   const name = previewName(target)
   const isActive = openSources.includes(target)
+  const relativeNeedsCwd = isWorkspaceRelativeTarget(target) && !cwd?.trim()
 
   cwdRef.current = cwd
   targetRef.current = target
@@ -149,6 +164,12 @@ export function PreviewAttachment({ target }: { target: string }) {
 
     if (isActive) {
       closePreviewForSource(target)
+
+      return
+    }
+
+    if (relativeNeedsCwd) {
+      notifyError(new Error(t.preview.relativePathNeedsCwd), t.preview.unavailable)
 
       return
     }
@@ -254,6 +275,7 @@ export function PreviewAttachment({ target }: { target: string }) {
         </span>
         <button
           className="flex shrink-0 items-center gap-1 rounded-md border border-(--ui-stroke-tertiary) bg-background/40 px-2 py-1 text-[0.7rem] font-medium text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground disabled:opacity-50"
+          data-preview-attachment-action=""
           disabled={opening}
           onClick={() => void openInFileManager(localTarget.path, true)}
           type="button"
@@ -266,18 +288,24 @@ export function PreviewAttachment({ target }: { target: string }) {
   }
 
   return (
-    <div className="flex w-full max-w-160 items-center gap-2 rounded-lg border border-(--ui-stroke-tertiary) bg-card/55 px-2.5 py-1.5 text-sm">
+    <div className="flex w-full max-w-160 flex-wrap items-center gap-2 rounded-lg border border-(--ui-stroke-tertiary) bg-card/55 px-2.5 py-1.5 text-sm">
       <span className="grid size-6 shrink-0 place-items-center rounded-md bg-muted/55 text-muted-foreground/85">
         <MonitorPlay className="size-3.5" />
       </span>
       <span className="min-w-0 flex-1 truncate text-[0.78rem] font-medium text-foreground/90" title={target}>
         {name}
       </span>
+      {relativeNeedsCwd ? (
+        <span className="basis-full text-[0.65rem] text-muted-foreground" data-preview-relative-cwd-notice="">
+          {t.preview.relativePathNeedsCwd}
+        </span>
+      ) : null}
       {localTarget?.type === 'file' ? (
         // The file already exists on this machine: reveal it in the OS file
         // manager instead of offering to download it again (#101683).
         <button
           className="flex shrink-0 items-center gap-1 rounded-md border border-(--ui-stroke-tertiary) bg-background/40 px-2 py-1 text-[0.7rem] font-medium text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground disabled:opacity-50"
+          data-preview-attachment-action=""
           disabled={opening}
           onClick={() => void openInFileManager(localTarget.path, false)}
           type="button"
@@ -289,6 +317,7 @@ export function PreviewAttachment({ target }: { target: string }) {
         <button
           aria-label={t.fileMenu.download}
           className="flex shrink-0 items-center gap-1 rounded-md border border-(--ui-stroke-tertiary) bg-background/40 px-2 py-1 text-[0.7rem] font-medium text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground disabled:opacity-50"
+          data-preview-attachment-action=""
           disabled={downloading}
           onClick={() => void downloadFile()}
           type="button"
@@ -299,6 +328,7 @@ export function PreviewAttachment({ target }: { target: string }) {
       )}
       <button
         className="shrink-0 rounded-md border border-(--ui-stroke-tertiary) bg-background/40 px-2 py-1 text-[0.7rem] font-medium text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground disabled:opacity-50"
+        data-preview-attachment-action=""
         disabled={opening}
         onClick={() => void togglePreview()}
         type="button"

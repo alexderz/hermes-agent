@@ -38,6 +38,7 @@ import { FileTypeIcon } from '@/components/ui/file-type-icon'
 import { ToolIcon } from '@/components/ui/tool-icon'
 import { translateNow } from '@/i18n'
 import { openExternalLink } from '@/lib/external-link'
+import { releasePreviewMountForTab } from '@/lib/preview-mounts'
 import { $rightRailActiveTabId, type RightRailTabId, selectRightRailTab } from '@/store/layout'
 import { openOverviewPane, OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import {
@@ -62,6 +63,7 @@ import {
   setPreviewTabPinned
 } from '@/store/preview'
 import { explicitOpenBlocksZone, PREVIEW_TILE_PREFIX } from '@/store/preview-explicit'
+import { $previewTheaterPaneId, clearPreviewTheater } from '@/store/preview-shell'
 import { $focusedTreePaneId } from '@/store/session-focus'
 import { $portalShell } from '@/store/shell-variant'
 import { canOpenBrowserWindow } from '@/store/windows'
@@ -331,17 +333,20 @@ export function watchPreviewTiles(): void {
 
       // One open for opener tracking: fronting the Overview on the way must not
       // make it the preview's opener (closing the preview returns to its opener).
-      holdTabOpeners(() => {
-        openOverviewPane()
-        revealTreePane(OVERVIEW_PANE_ID)
-        prepareDeveloperToolPanel(paneId)
+      holdTabOpeners(
+        () => {
+          openOverviewPane()
+          revealTreePane(OVERVIEW_PANE_ID)
+          prepareDeveloperToolPanel(paneId)
 
-        if (chatPane && chatPane !== paneId) {
-          revealTreePane(chatPane)
-        }
+          if (chatPane && chatPane !== paneId) {
+            revealTreePane(chatPane)
+          }
 
-        revealTreePane(paneId)
-      }, () => $layoutTree.get())
+          revealTreePane(paneId)
+        },
+        () => $layoutTree.get()
+      )
 
       return
     }
@@ -491,6 +496,9 @@ const watchPreviewTileMirror = paneMirror<{ id: string }>({
   // session that opened it (#73890).
   tabMenuPrefix: previewTabMenuPrefix,
   lifecycleKeepAlive: keepsLiveBody,
+  // Preview sheets draw their own Variant C narrow header (dismiss, tabs, zoom, more);
+  // URL tabs keep the pane shell's own sheet dismiss + tab strip.
+  ownsNarrowHeader: tile => targetFor(tile.id)?.kind !== 'url',
   // The body's own Close (an error state's way out) is the tab's ✕, verbatim.
   render: tabId => <PreviewTilePane onClose={() => closeTabPane(previewPaneId(tabId))} tabId={tabId} />,
   close: tabId => {
@@ -500,7 +508,12 @@ const watchPreviewTileMirror = paneMirror<{ id: string }>({
 
     forgetBrowserPage(tabId)
     forgetPreviewConsole(tabId)
+    void releasePreviewMountForTab(tabId)
     closeRightRailTab(tabId)
+
+    if ($previewTheaterPaneId.get() === paneId) {
+      clearPreviewTheater()
+    }
 
     // A page opened into the side panel must leave a usable panel behind:
     // closing its last page fronts the pinned Overview rather than an empty

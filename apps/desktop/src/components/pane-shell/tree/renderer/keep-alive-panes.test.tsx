@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { registry } from '@/contrib/registry'
 import { setEdgeHoverReveal } from '@/store/edge-hover-reveal'
+import { $previewTheaterPaneId } from '@/store/preview-shell'
 import { stubMenuDomApis } from '@/test/jsdom'
 
 import { PANE_TOGGLE_REVEAL_EVENT } from '../..'
@@ -518,4 +519,75 @@ it('uses the same live guest when a collapsible pane moves into the narrow overl
   expect(guest()).toBe(page)
   expect(page.dataset.visible).toBe('true')
   expect(disconnected).not.toContain(page)
+})
+
+it('switches the player stage into a CSS-only desktop theater without remounting the live guest', () => {
+  registerPane('live')
+  setTree(group(['live'], { id: 'zone' }))
+  render(<LayoutTreeRoot />)
+  const page = guest()!
+  const host = page.closest<HTMLElement>('[data-pane-host]')!
+  act(() => resize(host, 379, 800))
+  expect(host.style.getPropertyValue('--pane-kept-width')).toBe('379px')
+
+  act(() => $previewTheaterPaneId.set('live'))
+
+  expect(guest()).toBe(page)
+  expect(host.getAttribute('data-preview-theater')).toBe('')
+  expect(host.style.position).toBe('fixed')
+  expect(host.style.zIndex).toBe('55')
+  expect((host.style as CSSStyleDeclaration & { positionAnchor?: string }).positionAnchor).toBe('none')
+  expect(host.getAttribute('style')).toContain('height: 90vh')
+  expect(host.style.left).toBe('50%')
+  expect(host.style.top).toBe('50%')
+  expect(globalThis.document.querySelector('[data-preview-theater-backdrop]')).not.toBeNull()
+
+  // Theater sizing is never remembered as the docked pane size.
+  act(() => resize(host, 1100, 810))
+  expect(host.style.getPropertyValue('--pane-kept-width')).toBe('379px')
+
+  act(() => {
+    fireEvent.keyDown(window, { key: 'Escape' })
+  })
+  expect($previewTheaterPaneId.get()).toBeNull()
+  expect(host.getAttribute('data-preview-theater')).toBeNull()
+  expect(host.style.position).not.toBe('fixed')
+  expect(globalThis.document.querySelector('[data-preview-theater-backdrop]')).toBeNull()
+  expect(guest()).toBe(page)
+})
+
+it('keeps Theater on an inline (non-keep-alive) pane and clears it only when the pane is removed', () => {
+  const remove = registerPane('inline-preview', false, { placement: 'main' })
+  registerPane('plain', false)
+  setTree(group(['plain', 'inline-preview'], { id: 'zone', active: 'inline-preview' }))
+  render(<LayoutTreeRoot />)
+
+  act(() => $previewTheaterPaneId.set('inline-preview'))
+  expect($previewTheaterPaneId.get()).toBe('inline-preview')
+
+  // Unrelated placement churn must not clear the stage of an inline pane.
+  setTree(group(['plain', 'inline-preview'], { id: 'zone', active: 'inline-preview', minimized: false }))
+  expect($previewTheaterPaneId.get()).toBe('inline-preview')
+
+  act(remove)
+  expect($previewTheaterPaneId.get()).toBeNull()
+})
+
+it('dismisses the theater backdrop on click and auto-clears it when the viewport goes narrow', () => {
+  registerPane('live')
+  setTree(group(['live'], { id: 'zone' }))
+  render(<LayoutTreeRoot />)
+  const page = guest()!
+
+  act(() => $previewTheaterPaneId.set('live'))
+  act(() => {
+    fireEvent.click(globalThis.document.querySelector('[data-preview-theater-backdrop]')!)
+  })
+  expect($previewTheaterPaneId.get()).toBeNull()
+
+  act(() => $previewTheaterPaneId.set('live'))
+  act(() => $narrowViewport.set(true))
+  expect($previewTheaterPaneId.get()).toBeNull()
+  expect(guest()).toBe(page)
+  act(() => $narrowViewport.set(false))
 })

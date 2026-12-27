@@ -39,6 +39,7 @@ import { detectArtifact } from '@/lib/artifact-detect'
 import { renderMediaTags } from '@/lib/chat-messages/parts'
 import { ExternalLink, normalizeExternalUrl, PrettyLink } from '@/lib/external-link'
 import { handleExternalAnchorAuxClick, handleExternalAnchorClick } from '@/lib/external-open'
+import { parseGithubBlobUrl } from '@/lib/github-blob-links'
 import { parseGithubPrUrl } from '@/lib/github-pr-links'
 import { createMemoizedMathPlugin } from '@/lib/katex-memo'
 import { parseLinearIssueUrl } from '@/lib/linear-issue-links'
@@ -66,6 +67,7 @@ import { useForcedTextDirection } from '@/store/text-direction'
 import { ArtifactCard } from './artifact-card'
 import { SessionRefLink } from './directive-text'
 import { detectEmbed, extractAlert, MarkdownAlert, RichCodeBlock, UrlEmbed } from './embeds'
+import { GithubBlobLink } from './github-blob-link'
 import { GithubPrLink } from './github-pr-link'
 import { LinearIssueLink } from './linear-issue-link'
 import { ResizableMarkdownTable, ResizableMarkdownTh } from './markdown-table'
@@ -106,7 +108,7 @@ const REHYPE_PLUGINS = Object.values({
   sanitize: (([plugin, schema]) => [plugin, appLinkSanitizeSchema(schema)])(
     defaultRehypePlugins.sanitize as unknown as [unknown, { protocols?: Record<string, readonly string[]> }]
   )
-}) as unknown as typeof defaultRehypePlugins[string][]
+}) as unknown as (typeof defaultRehypePlugins)[string][]
 
 // Replaces Streamdown's `parseIncompleteMarkdown` (full-text remend per
 // flush) with a tail-bounded repair. Must stay module-scope so the prop
@@ -236,6 +238,16 @@ function trackedLinkPreview({ children, className, props, target, text }: Tracke
       <GithubPrLink className={className} href={target} label={text} prRef={prRef} {...props}>
         {children}
       </GithubPrLink>
+    )
+  }
+
+  const blobRef = parseGithubBlobUrl(target)
+
+  if (blobRef) {
+    return (
+      <GithubBlobLink className={className} href={target} {...props}>
+        {children}
+      </GithubBlobLink>
     )
   }
 

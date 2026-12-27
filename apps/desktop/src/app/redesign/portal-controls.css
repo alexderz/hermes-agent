@@ -946,6 +946,17 @@
   }
 }
 
+/* Touch: the preview unified header buttons and chat file-card actions take the 44px target. */
+@media (hover: none), (pointer: coarse) {
+  :root[data-shell='portal'] [data-preview-header] button,
+  :root[data-shell='portal'] [data-preview-attachment-action],
+  :root[data-shell='portal'] [data-preview-mode-action],
+  :root[data-shell='portal'] [data-preview-pdf-action] {
+    min-height: var(--portal-touch-target);
+    min-width: var(--portal-touch-target);
+  }
+}
+
 /* ── Status dots ──
    One status family in the redesign (tokens/color.css: online, pending, error): every StatusDot reads
    it, whatever classic tint its caller passed, so "connected" is the same green on the sidebar chip,

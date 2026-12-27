@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PreviewAttachment } from '@/components/chat/preview-attachment'
 import type * as PreviewStore from '@/store/preview'
+import { $currentCwd } from '@/store/session'
 
 // #101683 regression coverage: the delivered-file card must branch on the
 // target's LOCAL filesystem state — an existing directory opens natively with
@@ -67,10 +68,12 @@ describe('PreviewAttachment local target classification (#101683)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     isDesktopFsRemoteMode.mockReturnValue(false)
+    $currentCwd.set('')
   })
 
   afterEach(() => {
     cleanup()
+    $currentCwd.set('')
     window.hermesDesktop = previousDesktop
   })
 
@@ -124,7 +127,8 @@ describe('PreviewAttachment local target classification (#101683)', () => {
     expect(revealPath).not.toHaveBeenCalled()
   })
 
-  it('retries an unclassified relative path on a deliberate click', async () => {
+  it('retries an unclassified relative path on a deliberate click once the session has a folder', async () => {
+    $currentCwd.set('/work/project')
     const target = fileTarget('//nas/share/notes.txt')
     mountDesktopStub(vi.fn().mockResolvedValueOnce(null).mockResolvedValue(target))
     await act(async () => {
@@ -134,6 +138,22 @@ describe('PreviewAttachment local target classification (#101683)', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Open preview' }))
     })
     expect(openPreview).toHaveBeenCalledWith(expect.objectContaining({ path: target.path }))
+  })
+
+  it('asks for a session folder when a relative link has no cwd', async () => {
+    mountDesktopStub(() => null)
+    await act(async () => {
+      render(<PreviewAttachment target="./canvas-app.html" />)
+    })
+    expect(screen.getByText('Open a session folder to preview relative file paths.')).toBeTruthy()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Open preview' }))
+    })
+    expect(openPreview).not.toHaveBeenCalled()
+    expect(notifyError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'Open a session folder to preview relative file paths.' }),
+      'Preview unavailable'
+    )
   })
 
   it('opens a deferred share directory natively on click', async () => {

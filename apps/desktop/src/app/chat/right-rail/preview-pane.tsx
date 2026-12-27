@@ -4,12 +4,11 @@ import './preview-mind'
 
 import { useStore } from '@nanostores/react'
 import type { ComponentProps, PointerEvent as ReactPointerEvent } from 'react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { requestComposerAttachImages, requestComposerFocus, requestComposerInsert } from '@/app/chat/composer/focus'
 import { openGuestContextMenu } from '@/app/context-menu/store'
 import { PanelEmpty } from '@/app/overlays/panel'
-import { PreviewDocumentFrame } from '@/components/ui/preview-document-frame'
 import { Tip } from '@/components/ui/tooltip'
 import { type Translations, useI18n } from '@/i18n'
 import { browserUiScale } from '@/lib/browser-zoom'
@@ -48,8 +47,7 @@ import {
   type PreviewRenderMode,
   type PreviewServerRestart,
   previewTabOwnerProfile,
-  type PreviewTarget,
-  setPreviewRenderMode
+  type PreviewTarget
 } from '@/store/preview'
 import { currentSessionId } from '@/store/preview-ownership'
 import { $selectedStoredSessionId, knownSessionProfile, ownerLookupSessionRows } from '@/store/session'
@@ -85,7 +83,9 @@ import { runPreviewGuestScript, usePreviewDriveChannels, withPreviewDeadline } f
 import { LocalFilePreview, PreviewEmptyState, PreviewModeSwitcher } from './preview-file'
 import { usePreviewFileWatch, usePreviewReloads, useRemoteHtmlPreviewData } from './preview-file-watch'
 import { usePreviewGuestOffscreen } from './preview-guest-offscreen'
+import { type PreviewHeaderSlotModel, PreviewHeaderSlotsProvider } from './preview-header-slots'
 import { type PreviewInputEvent } from './preview-input'
+import { PreviewRemoteHtmlSlot, usePreviewRuntime } from './preview-mount-frame'
 import { PREVIEW_BROWSER_ATTR, registerPreviewNav } from './preview-nav'
 import { registerPreviewPageReader } from './preview-reader'
 import { watchPreviewDocumentLifecycle } from './preview-script-runner'
@@ -386,39 +386,6 @@ function restartingServerFor(restart: PreviewServerRestart | null, targetUrl: st
   return Boolean(restart?.status === 'running' && (restart.url === targetUrl || restart.url === currentUrl))
 }
 
-function RemoteHtmlBody({
-  html,
-  onRetry,
-  title
-}: {
-  html: ReturnType<typeof useRemoteHtmlPreviewData>
-  onRetry: () => void
-  title: string
-}) {
-  const { t } = useI18n()
-
-  if (!html.document) {
-    return (
-      <PreviewEmptyState
-        body={title}
-        primaryAction={html.failed ? { label: t.preview.web.tryAgain, onClick: onRetry } : undefined}
-        title={html.failed ? t.preview.unavailable : t.preview.loading}
-      />
-    )
-  }
-
-  return (
-    <PreviewDocumentFrame
-      className="absolute inset-0 size-full border-0 bg-white"
-      key={html.scripts ? 'interactive' : 'static'}
-      referrerPolicy="no-referrer"
-      sandbox={html.scripts ? 'allow-scripts' : ''}
-      srcDoc={html.document}
-      title={title}
-    />
-  )
-}
-
 /** The body of a tab that is not a web page: a generated artifact or a file. */
 function PreviewDocumentBody(props: ComponentProps<typeof LocalFilePreview>) {
   return props.target.kind === 'artifact' ? (
@@ -426,6 +393,104 @@ function PreviewDocumentBody(props: ComponentProps<typeof LocalFilePreview>) {
   ) : (
     <LocalFilePreview {...props} />
   )
+}
+
+async function restartPreviewServer(input: {
+  appendConsoleEntry: (entry: Omit<ConsoleEntry, 'id'>) => void
+  consoleState: ReturnType<typeof previewConsoleState>
+  copy: Translations['preview']['web']
+  currentUrl: string
+  onRestartServer?: (url: string, context?: string) => Promise<string>
+}): Promise<void> {
+  const { appendConsoleEntry, consoleState, copy, currentUrl, onRestartServer } = input
+
+  if (!onRestartServer) {
+    return
+  }
+
+  // Auto-open the preview console so the user can see progress events
+  // streaming back from the background agent. Without this, clicking
+  // "Ask Hermes to restart the server" looked like it did nothing — the work
+  // was happening, but in a collapsed pane.
+  consoleState.setOpen(true)
+
+  try {
+    const context = consoleState.$logs.get().slice(-12).map(formatLogLine).join('\n')
+    const taskId = await onRestartServer(currentUrl, context || undefined)
+
+    appendConsoleEntry({ level: 1, message: copy.lookingRestart(taskId) })
+    notify({
+      durationMs: 4000,
+      kind: 'info',
+      message: copy.restartingMessage,
+      title: copy.restartingTitle
+    })
+  } catch (error) {
+    appendConsoleEntry({
+      level: 2,
+      message: copy.startRestartFailed(error instanceof Error ? error.message : String(error))
+    })
+    notifyError(error, copy.restartFailed)
+  }
+}
+
+function startPreviewConsoleResize(
+  event: ReactPointerEvent<HTMLDivElement>,
+  consoleState: ReturnType<typeof previewConsoleState>
+) {
+  event.preventDefault()
+
+  const handle = event.currentTarget
+  const pointerId = event.pointerId
+  const scale = browserUiScale(handle)
+  const startY = event.clientY
+  const startHeight = consoleState.$height.get()
+  const previousCursor = document.body.style.cursor
+  const previousUserSelect = document.body.style.userSelect
+  let active = true
+
+  handle.setPointerCapture?.(pointerId)
+
+  document.body.style.cursor = 'row-resize'
+  document.body.style.userSelect = 'none'
+  // The webview above the console must not swallow the gesture.
+  const releaseGuests = guardGuestPointers()
+
+  // pointermove outpaces 60fps and each setHeight reflows the webview +
+  // console split, so coalesce to one apply per frame (commits on cleanup).
+  const resize = rafCoalesce((height: number) => consoleState.setHeight(height))
+
+  const handleMove = (moveEvent: PointerEvent) => {
+    if (!active) {
+      return
+    }
+
+    resize.push(clampConsoleHeight(startHeight + (startY - moveEvent.clientY) / scale))
+  }
+
+  const cleanup = () => {
+    if (!active) {
+      return
+    }
+
+    active = false
+    resize.finish()
+    releaseGuests()
+    document.body.style.cursor = previousCursor
+    document.body.style.userSelect = previousUserSelect
+    handle.releasePointerCapture?.(pointerId)
+    window.removeEventListener('pointermove', handleMove, true)
+    window.removeEventListener('pointerup', cleanup, true)
+    window.removeEventListener('pointercancel', cleanup, true)
+    window.removeEventListener('blur', cleanup)
+    handle.removeEventListener('lostpointercapture', cleanup)
+  }
+
+  window.addEventListener('pointermove', handleMove, true)
+  window.addEventListener('pointerup', cleanup, true)
+  window.addEventListener('pointercancel', cleanup, true)
+  window.addEventListener('blur', cleanup)
+  handle.addEventListener('lostpointercapture', cleanup)
 }
 
 /** The in-app browser cookie jar for the tab owned by `sessionId`: its owning profile's partition,
@@ -494,6 +559,233 @@ function PortalAnnotatePill({
   )
 }
 
+function usePreviewReloadDispatch(
+  reloads: ReturnType<typeof usePreviewReloads>,
+  mountActive: boolean,
+  bumpMountReload: () => void
+): { autoRefreshPreview: () => void; reloadPreview: () => void } {
+  const { autoRefreshPreview: fallbackAutoRefresh, reloadPreview: fallbackReload } = reloads
+  const reloadPreview = useCallback(() => {
+    if (mountActive) {
+      bumpMountReload()
+
+      return
+    }
+
+    fallbackReload()
+  }, [bumpMountReload, fallbackReload, mountActive])
+  const autoRefreshPreview = useCallback(() => {
+    if (mountActive) {
+      bumpMountReload()
+
+      return
+    }
+
+    fallbackAutoRefresh()
+  }, [bumpMountReload, fallbackAutoRefresh, mountActive])
+
+  return { autoRefreshPreview, reloadPreview }
+}
+
+function usePreviewHeaderSlotRegistry(): {
+  headerSlots: PreviewHeaderSlotModel | null
+  reportHeaderSlot: (owner: string, model: PreviewHeaderSlotModel | null) => void
+} {
+  const [slots, setSlots] = useState<Record<string, PreviewHeaderSlotModel>>({})
+  const reportHeaderSlot = useCallback((owner: string, model: PreviewHeaderSlotModel | null) => {
+    setSlots(previous => {
+      if (model === null) {
+        if (!(owner in previous)) {
+          return previous
+        }
+
+        const next = { ...previous }
+        delete next[owner]
+
+        return next
+      }
+
+      if (previous[owner] === model) {
+        return previous
+      }
+
+      return { ...previous, [owner]: model }
+    })
+  }, [])
+  const mergedHeaderSlots = useMemo<PreviewHeaderSlotModel | null>(() => {
+    const entries = Object.values(slots)
+
+    if (entries.length === 0) {
+      return null
+    }
+
+    const merged: PreviewHeaderSlotModel = {}
+
+    for (const entry of entries) {
+      if (entry.actions) {
+        merged.actions = entry.actions
+      }
+
+      if (entry.modes?.length) {
+        merged.modes = entry.modes
+      }
+
+      if (entry.zoom) {
+        merged.zoom = entry.zoom
+      }
+    }
+
+    return merged
+  }, [slots])
+
+  return { headerSlots: mergedHeaderSlots, reportHeaderSlot }
+}
+
+function usePreviewPaneRuntimeWiring(input: {
+  isRemoteHtml: boolean
+  isRemoteHtmlTarget: boolean
+  isWebPreview: boolean
+  navigationRef: { current: PreviewNavigationSurface | null }
+  onClose?: () => void
+  portal: boolean
+  renderMode: PreviewRenderMode | undefined
+  sessionId?: string
+  setLoadError: (error: null) => void
+  tabId?: string
+  target: PreviewTarget
+  webviewRef: { current: PreviewWebview | null }
+}) {
+  const {
+    isRemoteHtml,
+    isRemoteHtmlTarget,
+    isWebPreview,
+    navigationRef,
+    onClose,
+    portal,
+    renderMode,
+    sessionId,
+    setLoadError,
+    tabId,
+    target,
+    webviewRef
+  } = input
+  const { headerSlots: mergedHeaderSlots, reportHeaderSlot } = usePreviewHeaderSlotRegistry()
+  const fallbackReloadRef = useRef<() => void>(() => undefined)
+  const runtimeReload = useCallback(() => fallbackReloadRef.current(), [])
+  const rt = usePreviewRuntime({
+    headerSlots: mergedHeaderSlots,
+    onClose,
+    portal,
+    reload: runtimeReload,
+    renderMode,
+    sessionId,
+    tabId,
+    target
+  })
+  const remoteHtml = useRemoteHtmlPreviewData(target, isRemoteHtml && !rt.mount && !rt.mountPending, sessionId)
+  const reloads = usePreviewReloads(
+    setLoadError,
+    isRemoteHtml,
+    isRemoteHtmlTarget,
+    isWebPreview,
+    navigationRef,
+    remoteHtml.reload,
+    target.url,
+    webviewRef
+  )
+  const mountActive = rt.mount !== null
+  const { bumpReload: bumpMountReload } = rt.mountZoom
+  const { autoRefreshPreview, reloadPreview } = usePreviewReloadDispatch(reloads, mountActive, bumpMountReload)
+  fallbackReloadRef.current = reloadPreview
+  const { selectRenderMode } = rt
+  const selectRenderedForFile = useCallback(() => selectRenderMode('preview'), [selectRenderMode])
+
+  return { autoRefreshPreview, reloadPreview, remoteHtml, reloads, reportHeaderSlot, rt, selectRenderedForFile }
+}
+
+function previewPanelLabels(input: {
+  currentUrl: string
+  isRemoteHtml: boolean
+  isWebPreview: boolean
+  previewServerRestart: PreviewServerRestart | null
+  target: PreviewTarget
+  targetUrl: string
+}) {
+  const currentLabel = compactUrl(input.currentUrl)
+  // Nothing loaded: no address yet, or the blank page itself. A webview on
+  // `about:blank` paints a white void that reads as broken next to the app's
+  // dark chrome, so the pane says what it is instead.
+  const isBlankPage =
+    input.isWebPreview && !input.isRemoteHtml && (!input.currentUrl || /^about:blank\/?$/i.test(input.currentUrl))
+
+  return {
+    isBlankPage,
+    previewLabel: previewLabelFor(input.target.label, currentLabel),
+    restartingServer: restartingServerFor(input.previewServerRestart, input.targetUrl, input.currentUrl)
+  }
+}
+
+function togglePreviewDevTools(webview: PreviewWebview | null): void {
+  try {
+    if (webview?.isDevToolsOpened?.()) {
+      webview.closeDevTools?.()
+    } else {
+      webview?.openDevTools?.()
+    }
+  } catch {
+    // No DevTools to toggle until the guest attaches.
+  }
+}
+
+function PreviewPaneTitlebar({
+  currentUrl,
+  isRemoteHtmlTarget,
+  previewLabel,
+  remoteDataUrl,
+  target
+}: {
+  currentUrl: string
+  isRemoteHtmlTarget: boolean
+  previewLabel: string
+  remoteDataUrl: string | undefined
+  target: PreviewTarget
+}) {
+  const { t } = useI18n()
+  const copy = t.preview.web
+
+  return (
+    <div className="pointer-events-none flex min-h-(--titlebar-height) items-center gap-1.5 border-b border-border/60 bg-background px-2 py-1">
+      <div className="min-w-0 flex-1">
+        <Tip label={copy.openTarget(currentUrl)}>
+          <a
+            className="pointer-events-auto inline max-w-full truncate text-left text-xs font-medium text-foreground underline-offset-4 decoration-current/20 transition-colors hover:text-primary hover:underline"
+            href={isRemoteHtmlTarget ? undefined : currentUrl}
+            onAuxClick={event => {
+              if (!isRemoteHtmlTarget) {
+                handleExternalAnchorAuxClick(event, currentUrl)
+              }
+            }}
+            onClick={event => {
+              if (isRemoteHtmlTarget) {
+                event.preventDefault()
+                void openPreviewTargetInBrowser(remoteDataUrl ? { ...target, dataUrl: remoteDataUrl } : target).catch(
+                  error => notifyError(error, t.preview.unavailable)
+                )
+              } else {
+                handleExternalAnchorClick(event, currentUrl)
+              }
+            }}
+            rel="noreferrer"
+            target={isRemoteHtmlTarget ? undefined : '_blank'}
+          >
+            {previewLabel || copy.fallbackTitle}
+          </a>
+        </Tip>
+      </div>
+    </div>
+  )
+}
+
 export function PreviewPane({
   embedded = false,
   onClose,
@@ -553,16 +845,6 @@ export function PreviewPane({
 
   const isRemoteHtmlTarget = isRemoteHtmlPreviewTarget(target, renderMode)
 
-  // Transient remote files have no inline data URL. The warning offers
-  // Preview explicitly; selecting it must never navigate a native webview.
-  const canRenderHtmlFile = Boolean(tabId) && target.kind === 'file' && target.previewKind === 'html'
-
-  const selectRenderMode = (next: PreviewRenderMode) => {
-    if (tabId) {
-      setPreviewRenderMode(tabId, next)
-    }
-  }
-
   usePersistBrowserTabLocation(tabId, target.kind, liveUrlRef)
 
   const isRemoteHtml = isRemoteHtmlTarget && renderMode !== 'source'
@@ -571,85 +853,33 @@ export function PreviewPane({
   const usesBrowserIframe = webSurface === 'iframe'
   const usesWebview = webSurface === 'webview'
 
-  const remoteHtml = useRemoteHtmlPreviewData(target, isRemoteHtml, sessionId)
-  const reloads = usePreviewReloads(
-    setLoadError,
+  const { autoRefreshPreview, reloadPreview, remoteHtml, reloads, reportHeaderSlot, rt, selectRenderedForFile } =
+    usePreviewPaneRuntimeWiring({
+      isRemoteHtml,
+      isRemoteHtmlTarget,
+      isWebPreview,
+      navigationRef,
+      onClose,
+      portal,
+      renderMode,
+      sessionId,
+      setLoadError,
+      tabId,
+      target,
+      webviewRef
+    })
+
+  const { isBlankPage, previewLabel, restartingServer } = previewPanelLabels({
+    currentUrl,
     isRemoteHtml,
-    isRemoteHtmlTarget,
     isWebPreview,
-    navigationRef,
-    remoteHtml.reload,
-    target.url,
-    webviewRef
-  )
-  const reloadPreview = reloads.reloadPreview
-
-  const currentLabel = compactUrl(currentUrl)
-
-  // Nothing loaded: no address yet, or the blank page itself. A webview on
-  // `about:blank` paints a white void that reads as broken next to the app's
-  // dark chrome, so the pane says what it is instead.
-  const isBlankPage = isWebPreview && !isRemoteHtml && (!currentUrl || /^about:blank\/?$/i.test(currentUrl))
-
-  const previewLabel = previewLabelFor(target.label, currentLabel)
-  const restartingServer = restartingServerFor(previewServerRestart, target.url, currentUrl)
+    previewServerRestart,
+    target,
+    targetUrl: target.url
+  })
 
   const startConsoleResize = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      event.preventDefault()
-
-      const handle = event.currentTarget
-      const pointerId = event.pointerId
-      const scale = browserUiScale(handle)
-      const startY = event.clientY
-      const startHeight = consoleState.$height.get()
-      const previousCursor = document.body.style.cursor
-      const previousUserSelect = document.body.style.userSelect
-      let active = true
-
-      handle.setPointerCapture?.(pointerId)
-
-      document.body.style.cursor = 'row-resize'
-      document.body.style.userSelect = 'none'
-      // The webview above the console must not swallow the gesture.
-      const releaseGuests = guardGuestPointers()
-
-      // pointermove outpaces 60fps and each setHeight reflows the webview +
-      // console split, so coalesce to one apply per frame (commits on cleanup).
-      const resize = rafCoalesce((height: number) => consoleState.setHeight(height))
-
-      const handleMove = (moveEvent: PointerEvent) => {
-        if (!active) {
-          return
-        }
-
-        resize.push(clampConsoleHeight(startHeight + (startY - moveEvent.clientY) / scale))
-      }
-
-      const cleanup = () => {
-        if (!active) {
-          return
-        }
-
-        active = false
-        resize.finish()
-        releaseGuests()
-        document.body.style.cursor = previousCursor
-        document.body.style.userSelect = previousUserSelect
-        handle.releasePointerCapture?.(pointerId)
-        window.removeEventListener('pointermove', handleMove, true)
-        window.removeEventListener('pointerup', cleanup, true)
-        window.removeEventListener('pointercancel', cleanup, true)
-        window.removeEventListener('blur', cleanup)
-        handle.removeEventListener('lostpointercapture', cleanup)
-      }
-
-      window.addEventListener('pointermove', handleMove, true)
-      window.addEventListener('pointerup', cleanup, true)
-      window.addEventListener('pointercancel', cleanup, true)
-      window.addEventListener('blur', cleanup)
-      handle.addEventListener('lostpointercapture', cleanup)
-    },
+    (event: ReactPointerEvent<HTMLDivElement>) => startPreviewConsoleResize(event, consoleState),
     [consoleState]
   )
 
@@ -873,54 +1103,12 @@ export function PreviewPane({
     [consoleState]
   )
 
-  const restartServer = useCallback(async () => {
-    if (!onRestartServer) {
-      return
-    }
+  const restartServer = useCallback(
+    () => restartPreviewServer({ appendConsoleEntry, consoleState, copy, currentUrl, onRestartServer }),
+    [appendConsoleEntry, consoleState, copy, currentUrl, onRestartServer]
+  )
 
-    // Auto-open the preview console so the user can see progress events
-    // streaming back from the background agent. Without this, clicking
-    // "Ask Hermes to restart the server" looked like it did nothing —
-    // the work was happening, but in a collapsed pane.
-    consoleState.setOpen(true)
-
-    try {
-      const context = consoleState.$logs.get().slice(-12).map(formatLogLine).join('\n')
-      const taskId = await onRestartServer(currentUrl, context || undefined)
-
-      appendConsoleEntry({
-        level: 1,
-        message: copy.lookingRestart(taskId)
-      })
-
-      notify({
-        kind: 'info',
-        title: copy.restartingTitle,
-        message: copy.restartingMessage,
-        durationMs: 4000
-      })
-    } catch (error) {
-      appendConsoleEntry({
-        level: 2,
-        message: copy.startRestartFailed(error instanceof Error ? error.message : String(error))
-      })
-      notifyError(error, copy.restartFailed)
-    }
-  }, [appendConsoleEntry, consoleState, copy, currentUrl, onRestartServer])
-
-  const toggleDevTools = useCallback(() => {
-    const webview = webviewRef.current
-
-    try {
-      if (webview?.isDevToolsOpened?.()) {
-        webview.closeDevTools?.()
-      } else {
-        webview?.openDevTools?.()
-      }
-    } catch {
-      // No DevTools to toggle until the guest attaches.
-    }
-  }, [])
+  const toggleDevTools = useCallback(() => togglePreviewDevTools(webviewRef.current), [])
 
   const navigateTo = useCallback(
     (url: string, source: 'address' | 'target' = 'address') => {
@@ -1117,7 +1305,7 @@ export function PreviewPane({
     reloadPreview()
   }, [appendConsoleEntry, copy.workspaceReloading, currentUrl, reloadPreview, reloadRequest, target.kind])
 
-  usePreviewFileWatch(target, sessionId, copy, appendConsoleEntry, reloads.autoRefreshPreview)
+  usePreviewFileWatch(target, sessionId, copy, appendConsoleEntry, autoRefreshPreview)
 
   // The guest is created ONCE per preview kind and reused across URL changes
   // within the session (#120265): an external target.url change steers the
@@ -1493,42 +1681,22 @@ export function PreviewPane({
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {!embedded && (
-          <div className="pointer-events-none flex min-h-(--titlebar-height) items-center gap-1.5 border-b border-border/60 bg-background px-2 py-1">
-            <div className="min-w-0 flex-1">
-              <Tip label={copy.openTarget(currentUrl)}>
-                <a
-                  className="pointer-events-auto inline max-w-full truncate text-left text-xs font-medium text-foreground underline-offset-4 decoration-current/20 transition-colors hover:text-primary hover:underline"
-                  href={isRemoteHtmlTarget ? undefined : currentUrl}
-                  onAuxClick={event => {
-                    if (!isRemoteHtmlTarget) {
-                      handleExternalAnchorAuxClick(event, currentUrl)
-                    }
-                  }}
-                  onClick={event => {
-                    if (isRemoteHtmlTarget) {
-                      event.preventDefault()
-                      void openPreviewTargetInBrowser(
-                        remoteHtml.dataUrl ? { ...target, dataUrl: remoteHtml.dataUrl } : target
-                      ).catch(error => notifyError(error, t.preview.unavailable))
-                    } else {
-                      handleExternalAnchorClick(event, currentUrl)
-                    }
-                  }}
-                  rel="noreferrer"
-                  target={isRemoteHtmlTarget ? undefined : '_blank'}
-                >
-                  {previewLabel || copy.fallbackTitle}
-                </a>
-              </Tip>
-            </div>
-          </div>
+          <PreviewPaneTitlebar
+            currentUrl={currentUrl}
+            isRemoteHtmlTarget={isRemoteHtmlTarget}
+            previewLabel={previewLabel}
+            remoteDataUrl={remoteHtml.dataUrl}
+            target={target}
+          />
         )}
 
-        {canRenderHtmlFile && renderMode !== 'source' && (
+        {rt.headerBar}
+
+        {rt.showLegacyModeSwitcher && (
           <PreviewModeSwitcher
             active="rendered"
             modes={['rendered', 'source']}
-            onSelect={mode => selectRenderMode(mode === 'source' ? 'source' : 'preview')}
+            onSelect={mode => rt.selectRenderMode(mode === 'source' ? 'source' : 'preview')}
           />
         )}
 
@@ -1568,69 +1736,72 @@ export function PreviewPane({
             vessels the user browses with), never file/HTML previews. */}
         {target.kind === 'url' && tabId && <RealProfileConsentDialog tabId={tabId} />}
 
-        <div
-          className="pointer-events-auto relative min-h-0 flex-1 overflow-hidden bg-transparent"
-          ref={previewContentRef}
-        >
+        <PreviewHeaderSlotsProvider enabled={rt.showUnifiedHeader} report={reportHeaderSlot}>
           <div
-            className={cn(
-              'absolute inset-0 flex bg-transparent',
-              (isRemoteHtml || !isWebPreview || loadError) && 'pointer-events-none opacity-0'
+            className="pointer-events-auto relative min-h-0 flex-1 overflow-hidden bg-transparent"
+            ref={previewContentRef}
+          >
+            {rt.headerOverlay}
+            <div
+              className={cn(
+                'absolute inset-0 flex bg-transparent',
+                (isRemoteHtml || !isWebPreview || loadError) && 'pointer-events-none opacity-0'
+              )}
+              ref={hostRef}
+            />
+            {isRemoteHtml && (
+              <PreviewRemoteHtmlSlot chrome={rt} html={remoteHtml} title={target.label || copy.fallbackTitle} />
             )}
-            ref={hostRef}
-          />
-          {isRemoteHtml && (
-            <RemoteHtmlBody html={remoteHtml} onRetry={remoteHtml.reload} title={target.label || copy.fallbackTitle} />
-          )}
-          {!isWebPreview && (
-            <PreviewDocumentBody
-              autoReloadKey={reloads.localAutoReloadKey}
-              initialSource={remoteHtml.fullRead}
-              onClose={onClose}
-              onSelectRendered={canRenderHtmlFile ? () => selectRenderMode('preview') : undefined}
-              reloadKey={reloads.localReloadKey}
-              sessionId={sessionId}
-              target={target}
-            />
-          )}
-          {isBlankPage && (
-            <div className="absolute inset-0 grid bg-background">
-              <PanelEmpty description={copy.blankPageBody} icon="globe" />
-            </div>
-          )}
-          {isWebPreview && loadError && (
-            <PreviewLoadError
-              consoleOpen={consoleOpen}
-              consoleState={consoleState}
-              error={loadError}
-              onRestartServer={target.kind === 'url' && onRestartServer ? () => void restartServer() : undefined}
-              onRetry={reloadPreview}
-              restarting={restartingServer}
-            />
-          )}
+            {!isWebPreview && (
+              <PreviewDocumentBody
+                autoReloadKey={reloads.localAutoReloadKey}
+                initialSource={remoteHtml.fullRead}
+                onClose={onClose}
+                onSelectRendered={rt.canRenderHtmlFile ? selectRenderedForFile : undefined}
+                reloadKey={reloads.localReloadKey}
+                sessionId={sessionId}
+                target={target}
+              />
+            )}
+            {isBlankPage && (
+              <div className="absolute inset-0 grid bg-background">
+                <PanelEmpty description={copy.blankPageBody} icon="globe" />
+              </div>
+            )}
+            {isWebPreview && loadError && (
+              <PreviewLoadError
+                consoleOpen={consoleOpen}
+                consoleState={consoleState}
+                error={loadError}
+                onRestartServer={target.kind === 'url' && onRestartServer ? () => void restartServer() : undefined}
+                onRetry={reloadPreview}
+                restarting={restartingServer}
+              />
+            )}
 
-          <PreviewAnnotateAndConsoleOverlays
-            advanced={advanced}
-            annotate={annotate}
-            consoleBodyRef={consoleBodyRef}
-            consoleOpen={consoleOpen}
-            consoleShouldStickRef={consoleShouldStickRef}
-            consoleState={consoleState}
-            copy={copy}
-            draftNote={draftNote}
-            isWebPreview={isWebPreview}
-            loadError={loadError}
-            onCancelDraft={() => void cancelAnnotateDraft()}
-            onChangeDraft={setDraftNote}
-            onFlushComments={() => void flushComments()}
-            onSaveDraft={() => void saveAnnotateDraft()}
-            onStopAnnotate={stopAnnotate}
-            portal={portal}
-            previewContentRef={previewContentRef}
-            startConsoleResize={startConsoleResize}
-            usesWebview={usesWebview}
-          />
-        </div>
+            <PreviewAnnotateAndConsoleOverlays
+              advanced={advanced}
+              annotate={annotate}
+              consoleBodyRef={consoleBodyRef}
+              consoleOpen={consoleOpen}
+              consoleShouldStickRef={consoleShouldStickRef}
+              consoleState={consoleState}
+              copy={copy}
+              draftNote={draftNote}
+              isWebPreview={isWebPreview}
+              loadError={loadError}
+              onCancelDraft={() => void cancelAnnotateDraft()}
+              onChangeDraft={setDraftNote}
+              onFlushComments={() => void flushComments()}
+              onSaveDraft={() => void saveAnnotateDraft()}
+              onStopAnnotate={stopAnnotate}
+              portal={portal}
+              previewContentRef={previewContentRef}
+              startConsoleResize={startConsoleResize}
+              usesWebview={usesWebview}
+            />
+          </div>
+        </PreviewHeaderSlotsProvider>
       </div>
     </aside>
   )

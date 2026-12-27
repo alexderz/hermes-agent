@@ -7,6 +7,7 @@ import {
   type ReactNode,
   useCallback,
   useContext,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -17,7 +18,9 @@ import { ContribBoundary, ContribRender } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
 import type { Contribution } from '@/contrib/types'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
+import { ESCAPE_PRIORITY, isTopEscapeLayer, pushEscapeLayer } from '@/lib/escape-layers'
 import { cn } from '@/lib/utils'
+import { $previewTheaterPaneId, clearPreviewTheater } from '@/store/preview-shell'
 
 import { $layoutEditMode } from '../../edit-mode'
 import {
@@ -28,7 +31,7 @@ import {
   usePaneVisible
 } from '../../pane-visibility'
 import { $offscreenStartPanes } from '../parked-panes'
-import { $collapsedTreeSides, $treePaneEpochs, paneRootSide } from '../store'
+import { $collapsedTreeSides, $narrowViewport, $treePaneEpochs, paneRootSide } from '../store'
 import { $routeCollapsedPanes } from '../store-route-collapse'
 
 import { paneChrome } from './track-model'
@@ -63,7 +66,55 @@ export function KeepAlivePanes({ children }: { children: ReactNode }) {
   const panes = useContributions('panes')
   const epochs = useStore($treePaneEpochs)
   const offscreenStarts = useStore($offscreenStartPanes)
+  const theaterPaneId = useStore($previewTheaterPaneId)
+  const narrow = useStore($narrowViewport)
   const [placements, setPlacements] = useState<Placements>(() => new Map())
+
+  // Crossing into narrow mode must never leave a fixed Theater stage behind the sheet.
+  useEffect(() => {
+    if (narrow && $previewTheaterPaneId.get() !== null) {
+      clearPreviewTheater()
+    }
+  }, [narrow])
+
+  useEffect(() => {
+    if (theaterPaneId === null) {
+      return
+    }
+
+    // Inline (non-keep-alive) preview panes have no placement here; Theater is
+    // their own CSS stage and must survive this cleanup too.
+    const pane = panes.find(candidate => candidate.id === theaterPaneId && candidate.render)
+    const placement = placements.get(theaterPaneId)
+
+    if (!pane || (paneChrome(pane).lifecycleKeepAlive && placement && !placement.visible)) {
+      clearPreviewTheater()
+    }
+  }, [panes, placements, theaterPaneId])
+
+  useEffect(() => {
+    if (theaterPaneId === null) {
+      return
+    }
+
+    const releaseLayer = pushEscapeLayer(ESCAPE_PRIORITY.narrowOverlay + 1)
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || !isTopEscapeLayer(ESCAPE_PRIORITY.narrowOverlay + 1)) {
+        return
+      }
+
+      event.preventDefault()
+      event.stopPropagation()
+      clearPreviewTheater()
+    }
+
+    window.addEventListener('keydown', onKeyDown, true)
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      releaseLayer()
+    }
+  }, [theaterPaneId])
 
   const place = useCallback<PlacePane>((id, placement) => {
     setPlacements(previous => {
@@ -111,6 +162,15 @@ export function KeepAlivePanes({ children }: { children: ReactNode }) {
   return (
     <PlacementContext value={place}>
       {children}
+      {theaterPaneId !== null && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0"
+          data-preview-theater-backdrop=""
+          onClick={() => clearPreviewTheater()}
+          style={{ background: 'var(--portal-surface-scrim, rgb(0 0 0 / 0.4))', zIndex: 54 }}
+        />
+      )}
       {/* Map insertion order never follows tree order: React must not move a
           surviving guest host when panes or groups are rearranged. */}
       {[...placements].map(([id, placement]) => {
@@ -135,20 +195,22 @@ interface KeepAlivePaneHostProps {
 const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epoch }: KeepAlivePaneHostProps) {
   const ref = useRef<HTMLDivElement>(null)
   const visible = usePaneVisible() && placement.visible
+  const inTheater = useStore($previewTheaterPaneId) === pane.id && placement.visible
 
   // Retain native guest coordinates while its placement is absent/minimized.
   // CSS follows the slot during resize; recording dimensions never re-renders
-  // a guest or moves its connected host.
+  // a guest or moves its connected host. Theater sizing is never remembered so
+  // restoring keeps the docked dimensions.
   const rememberSize = useCallback(
     (entries: readonly ResizeObserverEntry[]) => {
       const rect = entries[0]?.contentRect
 
-      if (placement.visible && rect && rect.width > 0 && rect.height > 0 && ref.current) {
+      if (!inTheater && placement.visible && rect && rect.width > 0 && rect.height > 0 && ref.current) {
         ref.current.style.setProperty('--pane-kept-width', `${rect.width}px`)
         ref.current.style.setProperty('--pane-kept-height', `${rect.height}px`)
       }
     },
-    [placement.visible]
+    [inTheater, placement.visible]
   )
 
   useResizeObserver(rememberSize, ref)
@@ -183,6 +245,7 @@ const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epo
       )}
       data-pane-host={pane.id}
       data-pane-overlay={placement.overlay || undefined}
+      data-preview-theater={inTheater ? '' : undefined}
       data-tree-group={placement.groupId}
       data-window-end={placement.windowEnd || undefined}
       data-window-start={placement.windowStart || undefined}
@@ -205,7 +268,25 @@ const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epo
           // A narrow sheet sits at the portal sheet layer (45 in the redesign) while this host's
           // class only reaches 40; without beating the sheet by one the body paints behind the
           // empty surface (and its backdrop) even though its geometry is correct.
-          ...(placement.overlay ? { zIndex: 'calc(var(--portal-layer-sheet, 40) + 1)' } : {})
+          ...(placement.overlay ? { zIndex: 'calc(var(--portal-layer-sheet, 40) + 1)' } : {}),
+          // Desktop Theater: CSS-only fixed stage over the shared z-54 backdrop. Same key,
+          // same DOM parent — zero webview/iframe remounts.
+          ...(inTheater
+            ? {
+                background: 'var(--ui-editor-surface-background, var(--background))',
+                borderRadius: 'var(--radius-xl)',
+                boxShadow: '0 24px 64px rgb(0 0 0 / 0.45)',
+                height: '90vh',
+                left: '50%',
+                overflow: 'hidden',
+                position: 'fixed',
+                positionAnchor: 'none',
+                top: '50%',
+                transform: 'translate(-50%, -50%)',
+                width: 'min(88vw, 1440px)',
+                zIndex: 55
+              }
+            : {})
         } as CSSProperties
       }
     >

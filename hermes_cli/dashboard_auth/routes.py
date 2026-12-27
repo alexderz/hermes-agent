@@ -658,6 +658,12 @@ async def auth_logout(request: Request):
                 provider.revoke_access_session(access_token=at)
         except Exception as e:
             _log.warning("dashboard-auth: revoke on %r failed: %s", name, e)
+    if at or rt:
+        # Authenticated browser sign-out ends cookie-authenticated preview mounts at once.
+        # Strictly inside this guard: a cookie-less POST /auth/logout must revoke nothing.
+        from hermes_cli import preview_mounts as _preview_mounts
+        store = getattr(request.app.state, "preview_mount_store", None) or _preview_mounts.PREVIEW_MOUNTS
+        store.revoke_all_cookie_mounts()
     if rt:
         # After the revoke: a refresh that starts later is refused by the provider, an earlier one
         # in flight is barred from caching, and a cached rotation of this login is dropped.

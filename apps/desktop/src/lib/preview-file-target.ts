@@ -1,8 +1,9 @@
 import { isWindowsAbsolutePath } from '@/lib/path-compare'
 
 const HTML_EXTENSIONS = new Set(['.htm', '.html'])
-const IMAGE_EXTENSIONS = new Set(['.bmp', '.gif', '.jpeg', '.jpg', '.png', '.svg', '.webp'])
+const IMAGE_EXTENSIONS = new Set(['.bmp', '.gif', '.jpeg', '.jpg', '.png', '.webp'])
 const PDF_EXTENSIONS = new Set(['.pdf'])
+const SVG_EXTENSIONS = new Set(['.svg'])
 
 const LANGUAGE_BY_EXT: Record<string, string> = {
   '.c': 'c',
@@ -59,16 +60,18 @@ export function fileExtension(value: string): string {
 export function classifyLocalPreviewFile(path: string): {
   label: string
   language: string
-  previewKind: 'html' | 'image' | 'pdf' | 'text'
+  previewKind: 'html' | 'image' | 'pdf' | 'svg' | 'text'
 } {
   const ext = fileExtension(path)
   const previewKind = HTML_EXTENSIONS.has(ext)
     ? 'html'
-    : IMAGE_EXTENSIONS.has(ext)
-      ? 'image'
-      : PDF_EXTENSIONS.has(ext)
-        ? 'pdf'
-        : 'text'
+    : SVG_EXTENSIONS.has(ext)
+      ? 'svg'
+      : IMAGE_EXTENSIONS.has(ext)
+        ? 'image'
+        : PDF_EXTENSIONS.has(ext)
+          ? 'pdf'
+          : 'text'
 
   return {
     label: fileBasename(path),

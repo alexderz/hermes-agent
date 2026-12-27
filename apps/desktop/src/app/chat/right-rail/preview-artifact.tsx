@@ -1,7 +1,7 @@
 import { pathToFileUrl } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import DOMPurify from 'dompurify'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { CopyButton } from '@/components/ui/copy-button'
 import { PreviewDocumentFrame } from '@/components/ui/preview-document-frame'
@@ -14,7 +14,18 @@ import { $artifactRegistry, $artifactVersionSelection, findArtifact, selectArtif
 import { notifyError } from '@/store/notifications'
 import type { PreviewTarget } from '@/store/preview'
 
-import { PreviewEmptyState, PreviewModeSwitcher, type PreviewViewMode, SourceView } from './preview-file'
+import {
+  PreviewEmptyState,
+  previewModeOptions,
+  PreviewModeSwitcher,
+  type PreviewViewMode,
+  SourceView
+} from './preview-file'
+import {
+  type PreviewHeaderSlotModel,
+  usePreviewHeaderSlotsEnabled,
+  useReportPreviewHeaderSlots
+} from './preview-header-slots'
 
 const MIME_BY_KIND = { code: 'text/plain', html: 'text/html', svg: 'image/svg+xml' } as const
 
@@ -131,6 +142,7 @@ function VersionStepper({
         <button
           aria-label={copy.olderVersion}
           className={HEADER_BUTTON_CLASS}
+          data-preview-mode-action=""
           disabled={current === 0}
           onClick={() => onSelect(current - 1)}
           type="button"
@@ -145,6 +157,7 @@ function VersionStepper({
         <button
           aria-label={copy.newerVersion}
           className={HEADER_BUTTON_CLASS}
+          data-preview-mode-action=""
           disabled={current === total - 1}
           onClick={() => onSelect(current + 1)}
           type="button"
@@ -155,6 +168,7 @@ function VersionStepper({
       {current < total - 1 && (
         <button
           className="text-[0.625rem] font-bold text-muted-foreground underline decoration-current/25 underline-offset-4 transition-colors hover:text-foreground"
+          data-preview-mode-action=""
           onClick={() => onSelect(total - 1)}
           type="button"
         >
@@ -177,6 +191,7 @@ function VersionStepper({
 export function ArtifactPreview({ onClose, target }: { onClose?: () => void; target: PreviewTarget }) {
   const { t } = useI18n()
   const copy = t.artifactPreview
+  const unifiedHeader = usePreviewHeaderSlotsEnabled()
   const artifactId = target.url
   const registry = useStore($artifactRegistry)
   const versionSelection = useStore($artifactVersionSelection)
@@ -188,8 +203,99 @@ export function ArtifactPreview({ onClose, target }: { onClose?: () => void; tar
   }, [artifactId])
 
   const record = useMemo(() => findArtifact(registry, artifactId), [artifactId, registry])
+  const renderable = record ? record.kind === 'html' || record.kind === 'svg' : false
+  const modes = useMemo<PreviewViewMode[]>(
+    () => (!record ? [] : renderable ? ['rendered', 'source'] : ['source']),
+    [record, renderable]
+  )
+  const mode = userMode && modes.includes(userMode) ? userMode : (modes[0] ?? 'source')
+  const versions = record?.versions ?? []
+  const versionIndex = record ? Math.min(versionSelection[artifactId] ?? versions.length - 1, versions.length - 1) : -1
+  const version = record && versionIndex >= 0 ? versions[versionIndex] : undefined
+  const selectMode = useCallback((next: PreviewViewMode) => setUserMode(next), [])
+  const selectVersion = useCallback((index: number) => selectArtifactVersion(artifactId, index), [artifactId])
+  const renderedLabel = t.preview.renderedPreview
+  const sourceLabel = t.preview.source
+  const diffLabel = t.preview.diff
+  const headerModes = useMemo(
+    () =>
+      previewModeOptions(modes, mode, selectMode, {
+        diff: diffLabel,
+        rendered: renderedLabel,
+        source: sourceLabel
+      }),
+    [diffLabel, mode, modes, renderedLabel, selectMode, sourceLabel]
+  )
+  const actions = useMemo(() => {
+    if (!record || !version) {
+      return undefined
+    }
 
-  if (!record) {
+    const kind = record.kind
+    const content = version.content
+    const total = versions.length
+
+    return (
+      <>
+        <VersionStepper current={versionIndex} onSelect={selectVersion} total={total} />
+        <CopyButton
+          appearance="inline"
+          className="h-5 px-1 opacity-70 hover:opacity-100"
+          dataPreviewModeAction
+          iconClassName="size-3"
+          label={copy.copyContent}
+          showLabel={false}
+          text={content}
+        />
+        <Tip label={copy.download}>
+          <button
+            aria-label={copy.download}
+            className={HEADER_BUTTON_CLASS}
+            data-preview-mode-action=""
+            onClick={() =>
+              downloadTextFile(artifactDownloadName(kind, record.language, record.title), content, MIME_BY_KIND[kind])
+            }
+            type="button"
+          >
+            <Download className="size-3" />
+          </button>
+        </Tip>
+        {kind === 'html' && window.hermesDesktop && (
+          <Tip label={copy.openInBrowser}>
+            <button
+              aria-label={copy.openInBrowser}
+              className={HEADER_BUTTON_CLASS}
+              data-preview-mode-action=""
+              onClick={() =>
+                void openHtmlInBrowser(content).catch(error => notifyError(error, copy.openInBrowserFailed))
+              }
+              type="button"
+            >
+              <ExternalLink className="size-3" />
+            </button>
+          </Tip>
+        )}
+      </>
+    )
+  }, [
+    copy.copyContent,
+    copy.download,
+    copy.openInBrowser,
+    copy.openInBrowserFailed,
+    record,
+    selectVersion,
+    version,
+    versionIndex,
+    versions.length
+  ])
+  const headerModel = useMemo<PreviewHeaderSlotModel | null>(
+    () => (record ? { actions, modes: headerModes } : null),
+    [actions, headerModes, record]
+  )
+
+  useReportPreviewHeaderSlots('artifact', headerModel)
+
+  if (!record || !version) {
     return (
       <PreviewEmptyState
         body={copy.missingBody}
@@ -199,66 +305,9 @@ export function ArtifactPreview({ onClose, target }: { onClose?: () => void; tar
     )
   }
 
-  const renderable = record.kind === 'html' || record.kind === 'svg'
-  const modes: PreviewViewMode[] = renderable ? ['rendered', 'source'] : ['source']
-  const mode = userMode && modes.includes(userMode) ? userMode : modes[0]!
-  const versionIndex = Math.min(versionSelection[artifactId] ?? record.versions.length - 1, record.versions.length - 1)
-  const version = record.versions[versionIndex]!
-
   return (
     <div className="flex h-full flex-col overflow-hidden bg-transparent">
-      <PreviewModeSwitcher
-        active={mode}
-        modes={modes}
-        onSelect={setUserMode}
-        trailing={
-          <>
-            <VersionStepper
-              current={versionIndex}
-              onSelect={index => selectArtifactVersion(artifactId, index)}
-              total={record.versions.length}
-            />
-            <CopyButton
-              appearance="inline"
-              className="h-5 px-1 opacity-70 hover:opacity-100"
-              iconClassName="size-3"
-              label={copy.copyContent}
-              showLabel={false}
-              text={version.content}
-            />
-            <Tip label={copy.download}>
-              <button
-                aria-label={copy.download}
-                className={HEADER_BUTTON_CLASS}
-                onClick={() =>
-                  downloadTextFile(
-                    artifactDownloadName(record.kind, record.language, record.title),
-                    version.content,
-                    MIME_BY_KIND[record.kind]
-                  )
-                }
-                type="button"
-              >
-                <Download className="size-3" />
-              </button>
-            </Tip>
-            {record.kind === 'html' && window.hermesDesktop && (
-              <Tip label={copy.openInBrowser}>
-                <button
-                  aria-label={copy.openInBrowser}
-                  className={HEADER_BUTTON_CLASS}
-                  onClick={() =>
-                    void openHtmlInBrowser(version.content).catch(error => notifyError(error, copy.openInBrowserFailed))
-                  }
-                  type="button"
-                >
-                  <ExternalLink className="size-3" />
-                </button>
-              </Tip>
-            )}
-          </>
-        }
-      />
+      {!unifiedHeader && <PreviewModeSwitcher active={mode} modes={modes} onSelect={selectMode} trailing={actions} />}
       <div className="min-h-0 flex-1 overflow-hidden">
         {mode === 'rendered' && renderable ? (
           <ArtifactLiveView content={version.content} kind={record.kind} title={record.title} />

@@ -745,16 +745,67 @@ function escapeUnknownHtmlLikeTags(text: string): string {
 // which resolve the path at VIEW time against the session's backend — local
 // reads the file directly, remote fetches it over the authenticated /api/fs
 // bridge — so the same transcript works from every machine that opens it.
+const MARKDOWN_LINK_RE = /(?<!!)\[(?<label>[^\]\n]+)\]\((?<target>[^)\s]+)\)/g
+const EXPLICIT_RELATIVE_RE = /^\.{1,2}\//
+const BARE_DOMAIN_RE =
+  /^(?:www\.)?[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.(?:com|org|net|edu|gov|mil|int|io|ai|dev|app|co|me|tv|info|biz|xyz|site|online|store|club|pro|local|test|uk|de|fr|jp|ru|cn|es|it|nl|ca|au|in|br|ch|se|no|fi|pl|eu|cloud|tech|page)(?:\/[^)\s]*)?$/i
+const PREVIEWABLE_EXT_RE =
+  /\.(?:html?|xhtml|md|markdown|txt|log|json|ya?ml|toml|ini|conf|csv|tsv|svg|png|jpe?g|gif|webp|bmp|ico|pdf|mp4|webm|mp3|wav|ogg|jsx?|mjs|cjs|tsx?|py|rb|go|rs|java|c|h|cpp|hpp|cs|php|sh|zsh|bash|sql|xml|css|scss|less|lua|vue|svelte|diff|patch)$/i
+
+/** Workspace-relative chat link: explicit `./`/`../`, a path with `/`, or a
+ *  known previewable extension. Excludes schemes, `#`, `//`, and bare domains. */
+export function isRelativePreviewLinkTarget(value: string): boolean {
+  const target = value.trim()
+
+  if (!target || target.startsWith('<') || target.endsWith('>')) {
+    return false
+  }
+
+  const hashIndex = target.indexOf('#')
+  const path = hashIndex >= 0 ? target.slice(0, hashIndex) : target
+
+  if (!path) {
+    return false
+  }
+
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path) || path.startsWith('#') || path.startsWith('//')) {
+    return false
+  }
+
+  if (path.startsWith('/') || path.startsWith('~') || path.startsWith('\\')) {
+    return false
+  }
+
+  if (EXPLICIT_RELATIVE_RE.test(path)) {
+    return true
+  }
+
+  if (BARE_DOMAIN_RE.test(path)) {
+    return false
+  }
+
+  return path.includes('/') || PREVIEWABLE_EXT_RE.test(path)
+}
+
 function routeFileLinksToPreview(text: string): string {
   const withImages = rewriteFilesystemImages(text)
-
-  return withImages.replace(FILE_LINK_RE, (_match: string, ...args: unknown[]) => {
+  const withAbsolute = withImages.replace(FILE_LINK_RE, (_match: string, ...args: unknown[]) => {
     const groups = args.at(-1) as { label: string; target: string }
     const target = groups.target.replace(/^<|>$/g, '')
 
     const href = mediaKind(target) === 'file' ? previewMarkdownHref(target) : mediaMarkdownHref(target)
 
     return `[${groups.label}](${href})`
+  })
+
+  return withAbsolute.replace(MARKDOWN_LINK_RE, (match: string, ...args: unknown[]) => {
+    const groups = args.at(-1) as { label: string; target: string }
+
+    if (!isRelativePreviewLinkTarget(groups.target)) {
+      return match
+    }
+
+    return `[${groups.label}](${previewMarkdownHref(groups.target)})`
   })
 }
 

@@ -24,6 +24,7 @@ import { cn } from '@/lib/utils'
 import { $edgeHoverReveal } from '@/store/edge-hover-reveal'
 import { $chatOnboardingSolo } from '@/store/onboarding-intro'
 import { $paneStates } from '@/store/panes'
+import { $unfoldedPreviewFullScreen, setNarrowPreviewSheetBridge } from '@/store/preview-shell'
 import { $userSessionOpenRevision, LAUNCH_USER_SESSION_OPEN } from '@/store/session-open-intent'
 import { usePortalShell } from '@/store/shell-variant'
 
@@ -32,7 +33,7 @@ import { useWindowControlsOverlap, windowControlsDragOverlap } from '../../geome
 import { $narrowOverlayPaneIds } from '../../narrow-overlay-state'
 import { NO_PANE_GROUP } from '../../pane-visibility'
 import { allPaneIds, findGroupOfPane, type LayoutNode } from '../model'
-import { $hiddenTreePanes, $layoutTree, $narrowViewport } from '../store'
+import { $hiddenTreePanes, $layoutTree, $narrowViewport, closeTabPane } from '../store'
 import { $routeCollapsedPanes } from '../store-route-collapse'
 
 import { KeepAlivePaneSlot, useStablePaneHosts } from './keep-alive-panes'
@@ -138,9 +139,51 @@ export function narrowOverlayWidth(ctx: TrackContext, tree: LayoutNode | null, r
   return track ?? paneChrome(revealed).width ?? '18rem'
 }
 
+export interface PreviewSheetSizing {
+  fullScreen: boolean
+  width: string
+}
+
+/** Responsive preview sheet width (C4): full-bleed `100vw` on phones and short
+ *  touch landscape; `82vw` (remembered one-tap Full screen `100vw`) on unfolded
+ *  touch; capped `82vw`/680px on fine-pointer narrow windows. */
+export function previewSheetSizing(input: {
+  fullScreen: boolean
+  touch: boolean
+  viewport: { height: number; width: number }
+}): PreviewSheetSizing {
+  const { touch, viewport } = input
+  const height = viewport.height
+  const fullWidth = 'calc(100vw / var(--browser-ui-scale, 1))'
+  const compact = viewport.width < 640 || (touch && viewport.width < 1024 && height <= 520)
+
+  if (compact) {
+    return { fullScreen: true, width: fullWidth }
+  }
+
+  if (viewport.width < 1024) {
+    if (input.fullScreen) {
+      return { fullScreen: true, width: fullWidth }
+    }
+
+    return {
+      fullScreen: false,
+      width: touch ? 'calc(82vw / var(--browser-ui-scale, 1))' : 'min(calc(82vw / var(--browser-ui-scale, 1)), 680px)'
+    }
+  }
+
+  return { fullScreen: false, width: fullWidth }
+}
+
 interface OverlayStyleInput {
   /** The revealed zone is the chat sidebar's (it holds the core `sessions` pane). */
   chatSidebar: boolean
+  /** Revealed pane owns its own narrow preview header (Variant C). */
+  ownsPreviewHeader?: boolean
+  /** Remembered unfolded full-screen preference (`$unfoldedPreviewFullScreen`). */
+  previewFullScreen?: boolean
+  previewTouch?: boolean
+  previewViewport?: { height: number; width: number }
   overlayWidth: string | null
   portal: boolean
   side: 'left' | 'right'
@@ -158,7 +201,11 @@ interface OverlayStyleInput {
 export function overlayStyle({
   chatSidebar,
   overlayWidth,
+  ownsPreviewHeader = false,
   portal,
+  previewFullScreen = false,
+  previewTouch = false,
+  previewViewport = { height: 0, width: 0 },
   side,
   titlebarHeight,
   wcOverlap
@@ -180,6 +227,18 @@ export function overlayStyle({
   // global/developer rails take space outside this overlay's layout root. Its viewport cap is in
   // screen px, so Webapp zoom > 100% divides it by the UI scale like the left sheet's.
   if (portal) {
+    if (ownsPreviewHeader && side === 'right') {
+      const sizing = previewSheetSizing({
+        fullScreen: previewFullScreen,
+        touch: previewTouch,
+        viewport: previewViewport
+      })
+
+      return sizing.fullScreen
+        ? { maxWidth: '100%', width: sizing.width }
+        : { maxWidth: 'var(--portal-sheet-end-max-width, 100%)', width: sizing.width }
+    }
+
     return {
       maxWidth: 'var(--portal-sheet-end-max-width, 100%)',
       width: `min(${overlayWidth ?? '18rem'}, calc(85vw / var(--browser-ui-scale, 1)))`
@@ -211,6 +270,122 @@ function EdgeStrips({ onEnter, sides }: { onEnter: (side: string) => void; sides
   ))
 }
 
+interface PreviewOverlayFrame {
+  fullScreenAttr: '' | undefined
+  headerVisible: boolean
+  ownsNarrowHeader: boolean
+  showDismissBar: boolean
+  showTabStrip: boolean
+  sheetSizing: PreviewSheetSizing | null
+}
+
+function previewOverlayFrame(input: {
+  revealed: Contribution | undefined
+  touch: boolean
+  unfoldedFullScreen: boolean
+  viewport: { height: number; width: number }
+  zonePaneCount: number
+}): PreviewOverlayFrame {
+  const { revealed, touch, unfoldedFullScreen, viewport, zonePaneCount } = input
+  const ownsNarrowHeader = revealed ? paneChrome(revealed).ownsNarrowHeader === true : false
+  const sheetSizing = ownsNarrowHeader ? previewSheetSizing({ fullScreen: unfoldedFullScreen, touch, viewport }) : null
+  const showTabsDismiss = !ownsNarrowHeader
+
+  return {
+    fullScreenAttr: sheetSizing?.fullScreen ? '' : undefined,
+    headerVisible: showTabsDismiss && zonePaneCount > 1,
+    ownsNarrowHeader,
+    showDismissBar: showTabsDismiss && zonePaneCount === 1,
+    showTabStrip: showTabsDismiss && zonePaneCount > 1,
+    sheetSizing
+  }
+}
+
+function usePreviewSheetBridge(input: {
+  dismissSheet: () => void
+  narrow: boolean
+  revealed: Contribution | undefined
+  setReveal: (
+    next:
+      | { id: string; pinned: boolean }
+      | null
+      | ((current: { id: string; pinned: boolean } | null) => { id: string; pinned: boolean } | null)
+  ) => void
+  solo: boolean
+  zonePanes: readonly Contribution[]
+}): void {
+  const { dismissSheet, narrow, revealed, setReveal, solo, zonePanes } = input
+
+  useEffect(() => {
+    if (!narrow || solo || !revealed || paneChrome(revealed).ownsNarrowHeader !== true) {
+      setNarrowPreviewSheetBridge(null)
+
+      return
+    }
+
+    const closeable = (pane: Contribution) => {
+      const chrome = paneChrome(pane)
+
+      return chrome.uncloseable !== true && chrome.hideOnly !== true
+    }
+
+    setNarrowPreviewSheetBridge({
+      closeAllTabs: () => {
+        for (const pane of zonePanes) {
+          // A mixed zone keeps its non-preview tabs: "Close all tabs" here is
+          // the preview sheet's own action, never the whole strip's.
+          if (pane.id.startsWith('preview-tile:') && closeable(pane)) {
+            closeTabPane(pane.id)
+          }
+        }
+
+        dismissSheet()
+      },
+      closeTab: paneId => {
+        closeTabPane(paneId)
+
+        if (paneId === revealed.id) {
+          const next = zonePanes.find(pane => pane.id !== paneId)
+          setReveal(next ? current => ({ id: next.id, pinned: current?.pinned ?? false }) : null)
+        }
+      },
+      dismiss: dismissSheet,
+      paneId: revealed.id,
+      selectTab: paneId => setReveal(current => ({ id: paneId, pinned: current?.pinned ?? false })),
+      tabs: zonePanes.map(pane => ({
+        active: pane.id === revealed.id,
+        closeable: closeable(pane),
+        id: pane.id,
+        title: sheetTitleText(pane)
+      }))
+    })
+
+    return () => setNarrowPreviewSheetBridge(null)
+  }, [dismissSheet, narrow, revealed, setReveal, solo, zonePanes])
+}
+
+function useViewportSize(): { height: number; width: number } {
+  const read = () => ({
+    height: typeof window === 'undefined' ? 0 : window.innerHeight,
+    width: typeof window === 'undefined' ? 0 : window.innerWidth
+  })
+  const [size, setSize] = useState(read)
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return
+    }
+
+    const onResize = () => setSize(read())
+
+    window.addEventListener('resize', onResize)
+
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  return size
+}
+
 export function NarrowOverlays() {
   const titlebarHeight = useTitlebarHeight()
   // The redesign draws a revealed pane as a sheet on every host (app/shell/shell-sheet.ts): a visible
@@ -226,6 +401,8 @@ export function NarrowOverlays() {
   const stableHosts = useStablePaneHosts()
   const hiddenPanes = useStore($hiddenTreePanes)
   const routeCollapsed = useStore($routeCollapsedPanes)
+  const unfoldedFullScreen = useStore($unfoldedPreviewFullScreen)
+  const viewport = useViewportSize()
   const [reveal, setReveal] = useState<{ id: string; pinned: boolean } | null>(null)
   const leaveTimerRef = useRef<number | undefined>(undefined)
 
@@ -460,6 +637,16 @@ export function NarrowOverlays() {
     revealed != null &&
     showsNarrowSheetDismiss(revealedZone, { id: revealed.id, placement: paneChrome(revealed).placement })
 
+  const previewOverlay = previewOverlayFrame({
+    revealed,
+    touch: touchPointer,
+    unfoldedFullScreen,
+    viewport,
+    zonePaneCount: zonePanes.length
+  })
+
+  usePreviewSheetBridge({ dismissSheet, narrow, revealed, setReveal, solo, zonePanes })
+
   const tabKeyboardProps = usePaneTabKeyboard(
     zonePanes.map(pane => pane.id),
     revealed?.id ?? '',
@@ -536,6 +723,7 @@ export function NarrowOverlays() {
           // through text. Contract: `[data-glass-opaque]` in styles.css.
           data-glass-opaque=""
           data-narrow-overlay={revealed.id}
+          data-narrow-overlay-fullscreen={previewOverlay.fullScreenAttr}
           data-narrow-overlay-side={sideOf(revealed)}
           onMouseEnter={cancelHoverLeave}
           onMouseLeave={onMouseLeave}
@@ -543,7 +731,11 @@ export function NarrowOverlays() {
           style={overlayStyle({
             chatSidebar: zonePanes.some(pane => pane.id === 'sessions'),
             overlayWidth,
+            ownsPreviewHeader: previewOverlay.ownsNarrowHeader,
             portal,
+            previewFullScreen: unfoldedFullScreen,
+            previewTouch: touchPointer,
+            previewViewport: viewport,
             side: sideOf(revealed),
             titlebarHeight,
             wcOverlap
@@ -566,7 +758,7 @@ export function NarrowOverlays() {
               (SESSIONS | BOTS) — a lone pane keeps the stripless form. A right-side
               multi-tab sheet pins its dismiss control at the trailing end of that
               strip; the Chats drawer keeps the strip untouched. */}
-          {zonePanes.length > 1 && (
+          {previewOverlay.showTabStrip && (
             <PaneTabStrip
               className={showSheetDismiss ? 'h-10' : undefined}
               style={showSheetDismiss ? { height: '2.5rem' } : undefined}
@@ -594,14 +786,14 @@ export function NarrowOverlays() {
               ))}
             </PaneTabStrip>
           )}
-          {zonePanes.length === 1 && showSheetDismiss && revealed && (
+          {previewOverlay.showDismissBar && showSheetDismiss && revealed && (
             <SheetDismissBar onDismiss={dismissSheet} title={sheetTitleText(revealed)} />
           )}
           {stableHosts && paneChrome(revealed).lifecycleKeepAlive ? (
             <div className="relative min-h-0 min-w-0 flex-1">
               <KeepAlivePaneSlot
                 groupId={(tree && findGroupOfPane(tree, revealed.id)?.id) || NO_PANE_GROUP}
-                headerVisible={zonePanes.length > 1}
+                headerVisible={previewOverlay.headerVisible}
                 onMouseEnter={cancelHoverLeave}
                 onMouseLeave={onMouseLeave}
                 overlay

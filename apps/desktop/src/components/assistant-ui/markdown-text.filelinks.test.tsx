@@ -63,18 +63,27 @@ describe('MarkdownLink filesystem hrefs', () => {
     expect(container.querySelector('a[href="/tmp/demo.mp4"]')).toBeNull()
   })
 
-  it('leaves anchors and relative links out of the preview pipeline', () => {
+  it('routes workspace-relative links to preview cards and leaves anchors/bare domains alone', async () => {
     render(
       <MarkdownTextContent
         isRunning={false}
-        text={'[frag](#section-2) and [rel](docs/guide.md) and [site](https://example.com)'}
+        text={'[frag](#section-2) and [rel](docs/guide.md) and [site](https://example.com) and [domain](example.com)'}
       />
     )
 
-    // Fragment anchors survive untouched; relative links are NOT rewritten
-    // (they keep Streamdown's pre-existing handling) — neither gains a
-    // preview affordance.
-    expect(screen.queryByRole('button', { name: 'Open preview' })).toBeNull()
+    // Workspace-relative links with `/` or a known extension render as file
+    // cards; fragment anchors and bare domains stay plain links.
+    await screen.findByText('guide.md')
+    expect(screen.getAllByRole('button', { name: 'Open preview' })).toHaveLength(1)
     expect(document.querySelector('a[href="#section-2"]')).not.toBeNull()
+    const external = [...globalThis.document.querySelectorAll('a')].filter(anchor => anchor.textContent !== 'guide.md')
+    expect(external.some(anchor => (anchor.getAttribute('href') ?? '').includes('example.com'))).toBe(true)
+    expect(external.some(anchor => (anchor.getAttribute('href') ?? '').startsWith('#preview'))).toBe(false)
+  })
+
+  it('routes explicit ./ and ../ links through the preview attachment', async () => {
+    render(<MarkdownTextContent isRunning={false} text={'[demo](./canvas-app.html) and [notes](../notes/plan.md)'} />)
+
+    expect(await screen.findAllByRole('button', { name: 'Open preview' })).toHaveLength(2)
   })
 })
