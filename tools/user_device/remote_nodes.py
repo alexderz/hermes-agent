@@ -59,8 +59,9 @@ _TOOL_DESCRIPTIONS: dict[str, str] = {
         "absolute path and content; the write is atomic and guarded on the remote host."
     ),
     "remote_patch": (
-        "Edit a file on a saved SSH machine from remote_machines with a find-and-replace "
-        "(old_string/new_string) or a V4A patch (patch). Pass machine and path."
+        "Edit a file on a saved SSH machine from remote_machines with one of two shapes: "
+        "machine + path + old_string + new_string (find-and-replace), or machine + patch "
+        "alone (a V4A '*** Begin Patch' ... '*** End Patch' body). Do not mix the two shapes."
     ),
     "remote_search_files": (
         "Search file contents or list files on a saved SSH machine from remote_machines. Pass "
@@ -123,14 +124,14 @@ _REMOTE_PATCH_PARAMETERS: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "machine": {"type": "string"},
-        "path": {"type": "string"},
+        "path": {"type": "string", "description": "File path for find-and-replace; omit for a V4A patch."},
         "mode": {"type": "string", "enum": ["replace", "v4a"]},
         "old_string": {"type": "string"},
         "new_string": {"type": "string"},
         "replace_all": {"type": "boolean"},
         "patch": {"type": "string", "description": "V4A patch text (including Delete File / Move File entries)."},
     },
-    "required": ["machine", "path"],
+    "required": ["machine"],
 }
 
 _REMOTE_SEARCH_PARAMETERS: dict[str, Any] = {
@@ -302,12 +303,34 @@ def _prepare_write(args: Mapping[str, Any]) -> dict[str, Any]:
     return {"machine": machine, "path": path, "content": content}
 
 
+def _patch_shape_for_mode(shape_mode: Optional[str], path: Optional[str], old: Optional[str],
+                          patch: Optional[str]) -> Any:
+    """Resolve the patch shape; an explicit mode picks that shape and never falls back."""
+    from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape  # health: allow PLC0415 -- lazy import avoids a tool-discovery/import cycle
+
+    if shape_mode == "replace":
+        return PatchShape.REPLACE
+    if shape_mode == "patch":
+        return PatchShape.V4A
+    shape = patch_shape({"mode": shape_mode, "path": path, "old_string": old, "patch": patch})
+    if shape is None:
+        if isinstance(patch, str) and patch.strip() and ((path and path.strip()) or (old and old.strip())):
+            raise RemoteToolError(
+                "Ambiguous remote_patch arguments: a V4A patch cannot be combined with path or old_string "
+                "unless mode selects one shape. " + PATCH_SHAPE_ERROR)
+        raise RemoteToolError(PATCH_SHAPE_ERROR)
+    return shape
+
+
 def _prepare_patch(args: Mapping[str, Any]) -> dict[str, Any]:
+    from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape  # health: allow PLC0415 -- lazy import avoids a tool-discovery/import cycle
+
     machine = _normalize_machine(args.get("machine"))
-    path = _require_str(args, "path")
     mode = args.get("mode")
-    if mode is not None and mode not in ("replace", "v4a"):
+    if mode is not None and mode not in ("replace", "v4a", "patch"):
         raise RemoteToolError("Argument mode must be 'replace' or 'v4a'.")
+    shape_mode = "replace" if mode == "replace" else ("patch" if mode is not None else None)
+    path = _require_str(args, "path", required=False)
     for key in ("old_string", "new_string", "patch"):
         value = args.get(key)
         if value is not None and not isinstance(value, str):
@@ -315,13 +338,23 @@ def _prepare_patch(args: Mapping[str, Any]) -> dict[str, Any]:
     old = args.get("old_string")
     new = args.get("new_string")
     patch = args.get("patch")
-    if old is None and patch is None:
-        raise RemoteToolError("remote_patch needs old_string/new_string or patch.")
+    replace_all = _optional_bool(args, "replace_all", False)
+    shape = _patch_shape_for_mode(shape_mode, path, old, patch)
+    if shape is PatchShape.REPLACE:
+        if not path:
+            raise RemoteToolError("remote_patch find-and-replace requires a non-empty path.")
+        if old is None or new is None:
+            raise RemoteToolError("remote_patch find-and-replace requires old_string and new_string.")
+        return {
+            "machine": machine, "path": path, "old_string": old, "new_string": new,
+            "replace_all": replace_all,
+            "mode": "replace", "patch": None,
+        }
+    if not isinstance(patch, str) or not patch.strip():
+        raise RemoteToolError(PATCH_SHAPE_ERROR)
     return {
-        "machine": machine, "path": path, "mode": mode,
-        "old_string": old, "new_string": new,
-        "replace_all": _optional_bool(args, "replace_all", False),
-        "patch": patch,
+        "machine": machine, "path": None, "old_string": None, "new_string": None,
+        "replace_all": False, "mode": "v4a", "patch": patch,
     }
 
 
@@ -612,7 +645,8 @@ def _dispatch_patch(tool_name: str, args: Mapping[str, Any], env_task: str) -> t
     from tools.builtin.files.tool import patch_tool  # health: allow PLC0415 -- lazy import avoids a tool-discovery/import cycle
 
     result = patch_tool(
-        mode=args.get("mode"), path=args.get("path"), old_string=args.get("old_string"),
+        mode="patch" if args.get("mode") == "v4a" else args.get("mode"),
+        path=args.get("path"), old_string=args.get("old_string"),
         new_string=args.get("new_string"), replace_all=bool(args.get("replace_all")),
         patch=args.get("patch"), task_id=env_task,
     )
