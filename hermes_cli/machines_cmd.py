@@ -30,13 +30,9 @@ from hermes_cli.gateway_connections_ssh_transport import (
     validate_key_path,
     validate_ssh_target,
 )
-from hermes_cli.machine_facts import facts_probe_command, hardware_summary, parse_facts, split_probe_output
+from hermes_cli.machine_facts import (
+    facts_probe_command, hardware_summary, new_probe_nonce, parse_probe_output)
 from tools.user_device.machines import machine_target
-
-_PROBE_SCRIPT = (
-    "uname -s; uname -m; hostname; "
-    "command -v hermes 2>/dev/null || true; "
-) + facts_probe_command()
 
 
 def _validate_port(port: object) -> int:
@@ -121,7 +117,8 @@ def _probe_summary(res: dict[str, Any]) -> str:
     return f"[{res['error_kind']}] {res['error']}"
 
 
-def probe_ssh_machine(entry: dict[str, Any], *, timeout_s: float = 15.0) -> dict[str, Any]:
+def probe_ssh_machine(entry: dict[str, Any], *, timeout_s: float = 15.0,
+                      allow_tofu: bool = False) -> dict[str, Any]:
     """Non-interactive SSH reachability probe returning OS, arch, hostname, remote Hermes path and
     the machine's ``facts`` (saved by the caller)."""
     endpoint = SshEndpoint(
@@ -137,7 +134,9 @@ def probe_ssh_machine(entry: dict[str, Any], *, timeout_s: float = 15.0) -> dict
         ssh_binary = resolve_ssh_binary(require_mux=False)
     except SshReachError as exc:
         return {**base, "ok": False, "error_kind": exc.kind, "error": str(exc)}
-    args = build_exec_args(endpoint, _PROBE_SCRIPT, connect_timeout_s=timeout_s)
+    nonce = new_probe_nonce()
+    args = build_exec_args(endpoint, facts_probe_command(nonce), connect_timeout_s=timeout_s,
+                           allow_tofu=allow_tofu)
     try:
         result = run_ssh(ssh_binary, args, timeout_s=timeout_s + 5.0)
     except _SshTimeout as exc:
@@ -146,20 +145,16 @@ def probe_ssh_machine(entry: dict[str, Any], *, timeout_s: float = 15.0) -> dict
     if not result.ok:
         kind = classify_ssh_error(result.stderr)
         return {**base, "ok": False, "error_kind": kind, "error": ssh_error_message(kind, endpoint, result.stderr)}
-    lines, fact_lines = split_probe_output(result.stdout)
-    remote_os = lines[0] if len(lines) > 0 else ""
-    arch = lines[1] if len(lines) > 1 else ""
-    hostname = lines[2] if len(lines) > 2 else ""
-    hermes_path = lines[3] if len(lines) > 3 and lines[3] else None
+    parsed = parse_probe_output(result.stdout, nonce)
     return {
         **base,
         "ok": True,
-        "os": remote_os,
-        "arch": arch,
-        "hostname": hostname,
-        "hermes_installed": bool(hermes_path),
-        "hermes_path": hermes_path,
-        "facts": parse_facts(remote_os, arch, hostname, fact_lines),
+        "os": parsed["os"],
+        "arch": parsed["arch"],
+        "hostname": parsed["hostname"],
+        "hermes_installed": parsed["hermes_installed"],
+        "hermes_path": parsed["hermes_path"],
+        "facts": parsed["facts"],
     }
 
 
@@ -231,7 +226,12 @@ def _cmd_add(args) -> int:
     if args.remote_profile:
         payload["remoteProfile"] = args.remote_profile
     entry, _reg = store.save_connection(payload)
-    probe = None if args.no_test else probe_and_save_facts(entry)
+    if args.no_test:
+        probe = None
+    else:
+        probe = probe_ssh_machine(entry, allow_tofu=bool(getattr(args, "allow_tofu", False)))
+        if probe["ok"] and probe["os"]:
+            store.save_machine_facts(entry, probe["facts"])
     out = {"saved": entry, "probe": probe}
     lines = [
         f"Saved machine {entry['id']} ({entry['label']}) -> {_format_target(entry)} "
@@ -322,6 +322,8 @@ def register_cli(parser) -> None:
     p_add.add_argument("--remote-profile", dest="remote_profile", default="", help="Remote Hermes profile name")
     p_add.add_argument("--no-agent", action="store_true", help="Save without enabling agent tool access")
     p_add.add_argument("--no-test", action="store_true", help="Skip the SSH reachability probe after saving")
+    p_add.add_argument("--allow-tofu", dest="allow_tofu", action="store_true",
+                       help="Accept a first-seen host key for this add probe (TOFU)")
     add_json_flag(p_add, "Output JSON")
 
     p_rm = subs.add_parser("remove", aliases=["rm"], help="Remove a saved machine")

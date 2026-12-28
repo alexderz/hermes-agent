@@ -15,11 +15,13 @@ import contextvars
 import threading
 from typing import Callable, Iterator, Optional
 
+from agent.delegation_context import is_delegated_child_context
 from terminal_backends.environment import shell_state_scope
 from tools.terminal_tool import (
     _qualify_task_key, _resolve_container_alias, _shell_state_chain, get_session_cwd,
     record_session_cwd,
 )
+from tools.user_device.remote_policy import current_remote_node_scope
 from tools.user_device.routes import DeviceRoute, MachineShell, current_machine_shell, route_for_env_key, set_env_route
 
 _lock = threading.Lock()
@@ -70,11 +72,29 @@ def unbind_turn_route(token: Optional[tuple]) -> None:
             _turn_routes.pop(key, None)
 
 
+def _side_agent_caller() -> bool:
+    """True for delegated children / side agents, which must never alias into a parent route."""
+    if is_delegated_child_context():
+        return True
+    scope = current_remote_node_scope()
+    return scope.caller_kind in ("subagent", "fork") or (
+        scope.is_subagent and scope.caller_kind in ("cron", "oneshot"))
+
+
 def route_for_task(task_id: Optional[str]) -> Optional[DeviceRoute]:
-    """The route bound to *task_id*, else to the parent it is a delegated child of."""
+    """The route bound to *task_id*, else to the parent it is a delegated child of.
+
+    Side agents (delegated children, subagents, forks) without an explicit user-device binding
+    never inherit a parent's Desktop ``device="user"`` route through the container alias.
+    """
     if not task_id:
         return None
-    keys = [_qualify_task_key(key) for key in dict.fromkeys((task_id, _resolve_container_alias(task_id)))]
+    keys = [task_id]
+    if not _side_agent_caller():
+        alias = _resolve_container_alias(task_id)
+        if alias != task_id:
+            keys.append(alias)
+    keys = [_qualify_task_key(key) for key in dict.fromkeys(keys)]
     with _lock:
         return next((_turn_routes[key] for key in keys if key in _turn_routes), None)
 
@@ -86,8 +106,12 @@ def device_env_key(route: DeviceRoute, task_id: str) -> str:
 
 
 def ssh_machine_env_key(machine_id: str, task_id: str) -> str:
-    """Isolated terminal/file environment key for ``(machine, chat)``."""
-    return f"ssh-machine:{machine_id}:{_resolve_container_alias(task_id)}"
+    """Isolated terminal/file environment key for ``(machine, caller)``.
+
+    Deliberately no container-alias resolution: a granted subagent gets its own SSH environment
+    and cwd instead of aliasing into its parent's.
+    """
+    return f"ssh-machine:{machine_id}:{task_id}"
 
 
 def ssh_machine_shell_chain(env_task: str, owner: str, overrides: dict) -> tuple[str, ...]:

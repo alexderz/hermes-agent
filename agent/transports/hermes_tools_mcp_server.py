@@ -254,16 +254,35 @@ def _live_approval_wait_budget_s() -> float:
         return 0.0
 
 
-def _cronjob_manage_client_timeout_s(client: Any) -> float:
-    """Client wait for cronjob_manage: max(server advertised, live local budget) + margin."""
+def _session_tool_client_timeout_s(client: Any, tool_name: str) -> float:
+    """Client wait for a session tool, honoring hello_ok['tool_timeouts'] and the live budget."""
     advertised = 0.0
     timeouts = getattr(client, "tool_timeouts", None)
     if isinstance(timeouts, dict):
-        advertised = _finite_positive(timeouts.get("cronjob_manage"))
-    budget = max(advertised, _live_approval_wait_budget_s())
-    if budget <= 0:
-        budget = _APPROVAL_WAIT_FALLBACK_S
-    return min(_max_safe_timeout_s(), budget + 10.0)
+        advertised = _finite_positive(timeouts.get(tool_name))
+    if tool_name == "cronjob_manage":
+        budget = max(advertised, _live_approval_wait_budget_s())
+        if budget <= 0:
+            budget = _APPROVAL_WAIT_FALLBACK_S
+        return min(_max_safe_timeout_s(), budget + 10.0)
+    if tool_name == "remote_machines":
+        base = advertised if advertised > 0 else 120.0
+        return min(_max_safe_timeout_s(), base + 10.0)
+    if tool_name.startswith("remote_"):
+        grace = 300.0 if tool_name == "remote_exec" else 60.0
+        budget = max(advertised, _live_approval_wait_budget_s() + grace)
+        if budget <= 0:
+            budget = grace + _APPROVAL_WAIT_FALLBACK_S
+        return min(_max_safe_timeout_s(), budget + 10.0)
+    if advertised > 0:
+        return min(_max_safe_timeout_s(), advertised + 10.0)
+    import agent.transports.delegated_mcp_uds as uds
+    return uds.DEFAULT_CALL_TIMEOUT_S
+
+
+def _cronjob_manage_client_timeout_s(client: Any) -> float:
+    """Client wait for cronjob_manage: max(server advertised, live local budget) + margin."""
+    return _session_tool_client_timeout_s(client, "cronjob_manage")
 
 
 def _is_timeout_result(text: Any) -> bool:
@@ -439,6 +458,21 @@ def _attach_session_tools(server: Any) -> None:
             is_async=True,
             context_kwarg="ctx",
         )
+    if getattr(client, "remote_nodes_enabled", False) is True:
+        for name, description, parameters in delegated.remote_node_specs():
+            mcp_schema.register_passthrough_tool(
+                server,
+                name=name,
+                description=description,
+                parameters=parameters,
+                handler=_progress_session_handler(
+                    name,
+                    message="working on remote machine",
+                    timeout_for=lambda c, n=name: _session_tool_client_timeout_s(c, n),
+                ),
+                is_async=True,
+                context_kwarg="ctx",
+            )
     server._lowlevel_server.instructions = _session_instructions()
     server._session_tools_attached = True
 
@@ -460,12 +494,12 @@ def _build_server() -> Any:
 
     from agent.skill_utils import parse_config_string_list
     from agent.transports import mcp_schema
-    from agent.transports.delegated_mcp_tools import SESSION_TOOL_NAMES
+    from agent.transports.delegated_mcp_tools import OPT_IN_STDIO_SESSION_TOOLS, SESSION_TOOL_NAMES
     from hermes_cli.config import load_config_readonly
     from tools.schemas import get_tool_definitions
 
     mcp = MCPServer(HERMES_TOOLS_MCP_SERVER_NAME, instructions=_STATELESS_INSTRUCTIONS)
-    session_names = set(SESSION_TOOL_NAMES)
+    session_names = set(SESSION_TOOL_NAMES) | set(OPT_IN_STDIO_SESSION_TOOLS)
     _ensure_exposed_tools_discovered()
 
     # A tool in agent.disabled_toolsets is never registered, so it is neither listed nor callable

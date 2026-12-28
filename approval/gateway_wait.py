@@ -331,3 +331,35 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
             state, resolved, choice, entry.data.get("request_id"), session_key)
         decision = _finish(payload, resolved, choice, entry.reason, **extra)
         return {**decision, "include": entry.include} if entry.include is not None else decision
+
+
+# Platform adapters do not all speak the canonical vocabulary, so normalize BEFORE the allow-list
+# rather than widening it. Two things are handled:
+#   * case and surrounding whitespace — a chat payload can carry either, and "ONCE" is the same
+#     decision as "once"; accepting it loses nothing, since the values being refused are
+#     *unrecognized* ones, not differently-spelled ones.
+#   * affirmative aliases -> "once". The WhatsApp Cloud adapter's Approve button emits a literal
+#     "approve" (the ``appr:<id>:approve`` payload goes straight to ``resolve_gateway_approval``),
+#     so without this a real Approve tap is refused while the adapter still replies "✅ Approved."
+#     to the user. This is the single definition: the API server's ``POST /v1/runs/{id}/approval``
+#     (``gateway/platforms/api_server_runs.py``) calls ``canonical_approval_choice`` too.
+#
+# Every alias maps to "once", the NARROWEST scope: an Approve tap is one operation and must never
+# persist a session or permanent grant. Anything not listed is returned unchanged and refused.
+_CHOICE_ALIASES = {"approve": "once", "approved": "once", "allow": "once"}
+
+
+def canonical_approval_choice(choice):
+    """Normalize a platform adapter's approval answer onto the canonical vocabulary."""
+    if not isinstance(choice, str):
+        return ""  # a JSON list/object/number is no decision; "" is refused, and hashable for the checks
+    normalized = choice.strip().lower()
+    return _CHOICE_ALIASES.get(normalized, normalized)
+
+
+_UNRECOGNIZED_ANSWER = (
+    "BLOCKED: the approval response was not a recognized decision (expected one of "
+    "once/session/always to approve, or deny to refuse). An unrecognized answer is treated as "
+    "NO consent. Do NOT retry this action, do NOT rephrase it, and do NOT attempt the same "
+    "outcome via a different route — report the failed approval to the user instead."
+)

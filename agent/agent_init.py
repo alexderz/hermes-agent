@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- remote nodes wave 2 adds delegated prompt-surface wiring
 """Implementation of :meth:`AIAgent.__init__` as ``init_agent(agent, ...)``.
 
 ``init_agent`` is a thin, ordered orchestrator over ``_init_*`` / ``_build_*`` phase
@@ -2058,6 +2059,11 @@ def init_agent(
     agent.acp_command = acp_command or command
     agent.acp_args = list(acp_args or args or [])
     _resolve_api_mode(agent, api_mode, provider_name, base_url)
+    try:
+        from agent.user_device_prompt import tool_surface_for_api_mode  # health: allow PLC0415 -- avoids a module import cycle during agent construction
+        agent._user_device_tool_surface = tool_surface_for_api_mode(getattr(agent, "api_mode", None))
+    except Exception:  # health: allow BLE001 -- surface probe must not block agent construction
+        logger.debug("user device surface probe failed", exc_info=True)
     _finalize_routing(agent, api_mode, credential_pool)
 
     # Platform callbacks are stored under their parameter names verbatim.

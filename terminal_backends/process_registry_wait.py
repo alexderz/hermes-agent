@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Optional
 
-from tools.context import is_interrupted
+from tools.context import call_cancel_requested, is_interrupted
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -109,7 +109,7 @@ class ProcessLingerMixin:
         for group in groups:
             try:
                 while not any(s._completion_event.is_set() for s in group):
-                    if interrupted or is_interrupted():
+                    if interrupted or is_interrupted() or call_cancel_requested():
                         interrupted = True
                         break
                     remaining = deadline - time.monotonic()

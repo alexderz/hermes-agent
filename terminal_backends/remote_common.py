@@ -142,12 +142,33 @@ def bash_argv(cmd_string: str, login: bool = False) -> list[str]:
 # the marker. Whichever runs second sees the other's write, so either the kill finds the PID or the
 # shell exits before running the command. The command runs in a subshell so the record is removed
 # even when it sets its own EXIT trap or ``exec``s; a killed tree leaves the removal to the kill.
+def _remote_rt_dir_init() -> str:
+    """Create the private ``0700`` remote runtime dir, failing closed on symlink/foreign owner."""
+    return ('umask 077; d="${XDG_RUNTIME_DIR:-/tmp}/hermes-rt-$(id -u)"; '
+            'mkdir -m 0700 -p "$d" || exit 1; '
+            '[ -O "$d" ] && [ ! -L "$d" ] || { echo "hermes remote runtime dir is not private" >&2; exit 1; }')
+
+
+def _resolve_pidfile_snippet(pidfile: str) -> str:
+    """Shell snippet resolving ``q`` to the pidfile (bare names live inside the 0700 dir)."""
+    q_raw = shlex.quote(pidfile)
+    if pidfile.startswith("/"):
+        return f"q={q_raw};"
+    return f'q="$d/{pidfile.lstrip("/")}";'
+
+
 def record_exec_group(cmd_string: str, pidfile: str) -> str:
-    """``cmd_string`` wrapped to record its shell's PID in ``pidfile`` for :func:`exec_group_kill_script`."""
-    q = shlex.quote(pidfile)
-    return (f"{{ echo $$ > {q}; }} 2>/dev/null\n"
-            f"if [ -e {q}.stop ]; then rm -f {q} {q}.stop; exit 130; fi\n(\n{cmd_string}\n)\n"
-            f"__hermes_exec_rc=$?\nrm -f {q}\nexit $__hermes_exec_rc")
+    """``cmd_string`` wrapped to record its shell's PID in ``pidfile`` for :func:`exec_group_kill_script`.
+
+    A bare *pidfile* name lives inside the private ``0700`` remote runtime dir
+    (``${XDG_RUNTIME_DIR:-/tmp}/hermes-rt-$(id -u)``); the pidfile is written BEFORE the
+    user command starts so an immediate cancel can kill the remote process group."""
+    init = _remote_rt_dir_init()
+    resolve = _resolve_pidfile_snippet(pidfile)
+    return (f"{init}\n{resolve}\n"
+            f"{{ echo $$ > \"$q\"; }} 2>/dev/null\n"
+            f"if [ -e \"$q.stop\" ]; then rm -f \"$q\" \"$q.stop\"; exit 130; fi\n(\n{cmd_string}\n)\n"
+            f"__hermes_exec_rc=$?\nrm -f \"$q\"\nexit $__hermes_exec_rc")
 
 
 def exec_group_kill_script(pidfile: str) -> str:
@@ -158,8 +179,10 @@ def exec_group_kill_script(pidfile: str) -> str:
     MSYS2 / Git Bash host only TERM ends native grandchildren (``cmd.exe`` → ``ping.exe``): a SIGKILL
     removes the Cygwin stub that would stop them, and their Windows parent chain does not follow
     the MSYS tree, so ``taskkill /T`` from the shell cannot reach them either."""
-    q = shlex.quote(pidfile)
-    return (f': 2>/dev/null > {q}.stop; p=$(cat {q} 2>/dev/null); [ -n "$p" ] || exit 0; rm -f {q} {q}.stop; '
+    init = _remote_rt_dir_init()
+    resolve = _resolve_pidfile_snippet(pidfile)
+    return (f'{init}\n{resolve}\n'
+            ': 2>/dev/null > "$q.stop"; p=$(cat "$q" 2>/dev/null); [ -n "$p" ] || exit 0; rm -f "$q" "$q.stop"; '
             'g=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d " "); t=-${g:-$p}; '
             'kill -TERM -- "$t" 2>/dev/null || { t=$p; kill -TERM "$t" 2>/dev/null; } || exit 0; '
             'for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "$t" 2>/dev/null || exit 0; sleep 0.1; done; '

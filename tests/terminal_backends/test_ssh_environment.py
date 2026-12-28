@@ -62,10 +62,23 @@ class TestBuildSSHCommand:
         env = SSHEnvironment(host="h", user="u")
         cmd = " ".join(env._build_ssh_command())
         for flag in ("ControlMaster=auto", "ControlPersist=300",
-                      "BatchMode=yes", "StrictHostKeyChecking=accept-new",
+                      "BatchMode=yes", "StrictHostKeyChecking=yes",
                       # A silent peer drops the master instead of hanging every command.
                       "ServerAliveInterval=15", "ServerAliveCountMax=3"):
             assert flag in cmd
+
+    def test_detect_remote_home_ignores_motd_banner_lines(self, monkeypatch):
+        env = SSHEnvironment(host="h", user="u")
+
+        def _fake_run_ssh(command, timeout=10):
+            marker = command.split("echo ", 1)[1].split("$HOME", 1)[0]
+            return type("R", (), {
+                "returncode": 0,
+                "stdout": f"Welcome to the server\nLast login: Mon Jan 1\n{marker}/home/alice\n"})
+
+        env._run_ssh = _fake_run_ssh
+        assert env._detect_remote_home() == "/home/alice"
+        assert env._remote_home_detected is True
 
     def test_controlmaster_gated_off_on_windows(self, monkeypatch):
         """#73927: Windows OpenSSH has no Unix-domain ControlMaster, so the
@@ -80,7 +93,7 @@ class TestBuildSSHCommand:
         # Non-multiplex flags must still be present — the backend works,
         # just without connection pooling.
         assert "BatchMode=yes" in cmd
-        assert "StrictHostKeyChecking=accept-new" in cmd
+        assert "StrictHostKeyChecking=yes" in cmd
         assert "ServerAliveInterval=15" in cmd
         assert env._build_ssh_command()[-1] == "u@h"
 
@@ -124,7 +137,10 @@ class TestBuildSSHCommand:
         monkeypatch.setattr(env_passthrough, "get_all_passthrough", lambda: frozenset())
         captured = self._capture_run_bash(monkeypatch, SSHEnvironment(host="h", user="u"))
         assert not any(a.startswith("SendEnv=") for a in captured["cmd"])
-        assert captured["env"] is None
+        env = captured["env"]
+        assert isinstance(env, dict)
+        assert env["PATH"] == "/usr/bin:/bin"
+        assert "SSH_AUTH_SOCK" not in env and "COLORTERM" not in env
 
     def test_run_bash_skips_passthrough_when_disabled_under_multiplex(self, monkeypatch):
         """Regression for #166472: ``passthrough_env=False`` never touches secret_scope or SendEnv."""
@@ -140,7 +156,11 @@ class TestBuildSSHCommand:
             secret_scope.set_multiplex_active(False)
 
         assert not any(a.startswith("SendEnv=") for a in captured["cmd"])
-        assert captured["env"] is None
+        scrubbed = captured["env"]
+        assert isinstance(scrubbed, dict)
+        assert "SSH_AUTH_SOCK" not in scrubbed and "COLORTERM" not in scrubbed
+        assert "MY_SERVICE_KEY" not in scrubbed
+        assert scrubbed["PATH"] == "/usr/bin:/bin"
         assert env._snapshot_excluded_passthrough_names() == ()
 
 
@@ -290,7 +310,8 @@ class TestTerminalToolConfig:
 
 class TestSSHPreflight:
     def test_ensure_ssh_available_raises_clear_error_when_missing(self, monkeypatch):
-        monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(ssh_env.shutil, "which", lambda *_a, **_k: None)
+        monkeypatch.setattr(ssh_env.os.path, "isfile", lambda _p: False)
 
         with pytest.raises(RuntimeError, match="SSH is not installed or not in PATH"):
             ssh_env._ensure_ssh_available()

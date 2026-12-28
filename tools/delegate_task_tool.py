@@ -200,6 +200,12 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                 "message after its current tool calls. Be directive and specific. "
                 "For 'continue': the child's next instruction.",
             ),
+            "allowed_machines": _p(
+                "array",
+                "Optional remote SSH machine ids this subagent may use. Strictly intersected with the "
+                "parent's effective allowed set (never widens access); '*' is refused.",
+                items={"type": "string"},
+            ),
         },
         "required": [],
     },
@@ -277,6 +283,7 @@ registry.register(
         max_iterations=args.get("max_iterations"), role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
+        allowed_machines=args.get("allowed_machines"),
         parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,

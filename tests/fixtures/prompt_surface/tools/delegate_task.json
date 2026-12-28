@@ -15,6 +15,13 @@
         ],
         "type": "string"
       },
+      "allowed_machines": {
+        "description": "Optional remote SSH machine ids this subagent may use. Strictly intersected with the parent's effective allowed set (never widens access); '*' is refused.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
       "message": {
         "description": "Required for action='steer': the course correction, delivered to the child as a user message after its current tool calls. Be directive and specific. For 'continue': the child's next instruction.",
         "type": "string"

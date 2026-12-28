@@ -193,7 +193,7 @@ def _failure_hint(command: str, returncode: int, output: str, exit_note) -> Opti
     return None
 
 
-def _redact_spill_file(path, total_chars, hide, after="") -> tuple[list[tuple[str, Any]], bool]:
+def _redact_spill_file(path, total_chars, hide, after="", *, remote_host: bool = False) -> tuple[list[tuple[str, Any]], bool]:
     """``(result fields, whether the whole output holds no secret)``. The spill handle
     lets the model read the omitted middle instead of
     re-running. The collector wrote it raw; redact it with the same pass so no
@@ -221,7 +221,17 @@ def _redact_spill_file(path, total_chars, hide, after="") -> tuple[list[tuple[st
     note = ("Output exceeded the capture window (head+tail shown). "
             f"Full output ({total_chars:,} chars) saved to {path} — search it with "
             "search_files or page it with read_file instead of re-running the command.")
-    return [("output_total_chars", total_chars), ("full_output_path", path), ("truncation_note", note)], clean
+    fields: list[tuple[str, Any]] = [("output_total_chars", total_chars), ("full_output_path", path)]
+    if remote_host:
+        fields.append(("local_spill_path", path))
+        note = ("Output exceeded the capture window (head+tail shown). "
+                f"Full output ({total_chars:,} chars) was saved to the local spill file {path} "
+                "ON THE HERMES HOST (not on the remote node); read it with the local read_file "
+                "tool instead of re-running the remote command.")
+        fields.append(("truncation_note", note))
+    else:
+        fields.append(("truncation_note", note))
+    return fields, clean
 
 
 def _verification_evidence(command, cwd, session_id, returncode, output, pipeline_status=None) -> Optional[dict]:
@@ -264,8 +274,9 @@ def finalize_foreground_result(
     output = result.get("output", "")
     returncode = result.get("returncode", 0)
     # The capture window cut the raw output; what is left of a secret at a cut no longer looks like one.
-    spill_fields, no_secret = _redact_spill_file(result.get("full_output_path"), result.get("output_total_chars"), hide,
-                                                 result["cut"].after_spill if result.get("cut") else "")
+    spill_fields, no_secret = _redact_spill_file(
+        result.get("full_output_path"), result.get("output_total_chars"), hide,
+        result["cut"].after_spill if result.get("cut") else "", remote_host=(env_type == "ssh"))
     cut_length = 0
     if (cut := result.get("cut")) and not no_secret:
         output = cut.sealed(output, hide)

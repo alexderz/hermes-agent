@@ -7,7 +7,32 @@ and the retained-result loader so a process the caller can list is one it can ac
 
 from __future__ import annotations
 
+import re
 from contextlib import suppress
+
+from hermes_constants import hermes_home_key
+
+_PROCESS_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def valid_process_id(session_id: str) -> bool:
+    """Strict process-id shape: no traversal, no globs, bounded length."""
+    return isinstance(session_id, str) and bool(_PROCESS_ID_RE.fullmatch(session_id))
+
+
+def _profile_home_key() -> str:
+    try:
+        return hermes_home_key() or ""
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def _caller_machine_id() -> str:
+    try:
+        from tools.user_device.binding import current_machine_id  # health: allow PLC0415 -- tools.user_device pulls in tools.terminal_tool
+        return current_machine_id() or ""
+    except Exception:  # health: allow BLE001 -- an unresolvable caller machine never matches a machine-scoped session
+        return ""
 
 
 def caller_session_key() -> str:
@@ -30,6 +55,16 @@ def session_action_allowed(session, task_id: str, session_key: str) -> bool:
     identity (unowned/detached) has no owner to violate.
     """
     owner = session.owner_task_id or session.task_id
+    # Profile-qualified ownership: a same-named session or task in ANOTHER profile (or on
+    # another machine) is not this caller's process.
+    caller_profile = _profile_home_key()
+    session_profile = getattr(session, "owner_profile", "") or ""
+    if caller_profile and session_profile and caller_profile != session_profile:
+        return False
+    session_machine = getattr(session, "machine_id", "") or ""
+    caller_machine = _caller_machine_id()
+    if session_machine and caller_machine and session_machine != caller_machine:
+        return False
     if task_id and task_id == owner:
         return True
     if session_key and session_key == session.session_key:
@@ -48,6 +83,8 @@ def resolve_actionable(session_id: str, task_id) -> tuple[bool, str]:
     enumerable). An id that resolves to no session (missing, or an ambiguous prefix) is refused
     the same way, and an allowed session is acted on by its FULL id, so no prefix the check did
     not resolve can reach another conversation's process."""
+    if not valid_process_id(session_id):
+        return False, session_id
     from terminal_backends.process_registry import process_registry
     session = process_registry.get(session_id)
     if session is None:

@@ -12,6 +12,7 @@ use a public code and do not include the lease token, a bearer, or a raw secret.
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import contextvars
 import importlib
 import importlib.util
@@ -26,6 +27,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent.transports.mcp_schema import register_passthrough_tool
+from tools.user_device.remote_nodes import (
+    REMOTE_NODE_MCP_TOOLS,
+    tool_specs as remote_node_tool_specs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +62,17 @@ SESSION_TOOL_NAMES = (
     "tool_call",
 )
 
-# Opt-in stdio tool. Not part of SESSION_TOOL_NAMES, so remote HTTP never lists it.
-OPT_IN_STDIO_SESSION_TOOLS = ("secret_capture",)
+# Opt-in stdio tools. Not part of SESSION_TOOL_NAMES, so remote HTTP never lists them.
+OPT_IN_STDIO_SESSION_TOOLS = (
+    "secret_capture",
+    "remote_machines",
+    "remote_exec",
+    "remote_read_file",
+    "remote_write_file",
+    "remote_patch",
+    "remote_search_files",
+    "remote_process",
+)
 
 _SECRET_CAPTURE_DESCRIPTION = (
     "Ask the operator to type one masked secret. You never see the value. "
@@ -225,7 +239,7 @@ _ALLOWLISTS: dict[str, frozenset[str]] = {
     }),
     "delegate_task": frozenset({
         "tasks", "action", "subagent_id", "message", "goal", "context", "images",
-        "max_iterations", "output_schema", "role",
+        "max_iterations", "output_schema", "role", "allowed_machines",
     }),
     "session_role": frozenset({
         "action", "name", "content", "session_id", "title", "cwd", "model",
@@ -243,6 +257,17 @@ _ALLOWLISTS: dict[str, frozenset[str]] = {
     "tool_describe": frozenset({"names"}),
     "tool_call": frozenset({"calls"}),
     "secret_capture": frozenset({"kind", "name", "question", "path", "access", "group"}),
+    "remote_machines": frozenset(),
+    "remote_exec": frozenset({"machine", "shell_command", "cwd", "timeout", "background"}),
+    "remote_read_file": frozenset({"machine", "path", "offset", "limit"}),
+    "remote_write_file": frozenset({"machine", "path", "content"}),
+    "remote_patch": frozenset({
+        "machine", "path", "mode", "old_string", "new_string", "replace_all", "patch",
+    }),
+    "remote_search_files": frozenset({"machine", "pattern", "target", "path", "file_glob", "limit"}),
+    "remote_process": frozenset({
+        "action", "machine", "process_id", "timeout", "offset", "limit",
+    }),
 }
 
 _LEASE: contextvars.ContextVar[Any] = contextvars.ContextVar(
@@ -300,6 +325,18 @@ def _plugin(slug: str) -> Any:
 
 def _run(lease: Any, fn: Callable[[], Any]) -> Any:
     return lease.context.copy().run(fn)
+
+
+@contextlib.contextmanager
+def _lease_remote_scope(lease: Any):
+    from tools.user_device.remote_policy import CALLER_KINDS, remote_node_scope
+
+    kind = getattr(lease, "caller_kind", None)
+    if kind not in CALLER_KINDS:
+        kind = "unknown"
+    allowed = getattr(lease, "allowed_machines", None)
+    with remote_node_scope(caller_kind=kind, allowed_machines=frozenset(allowed or ())) as scope:
+        yield scope
 
 
 def _kept_identity(name: str, args: dict[str, Any]) -> set[str]:
@@ -747,6 +784,21 @@ def _search(lease: Any, args: dict[str, Any]) -> str:
     return _run(lease, _body)
 
 
+def _clamp_delegated_machines(lease: Any, args: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    raw = args.get("allowed_machines")
+    if raw is None:
+        return args, None
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        return None, tool_error("delegate_task", "invalid_arguments", key="allowed_machines")
+    if any(item.strip() == "*" for item in raw):
+        return None, tool_error("delegate_task", "invalid_arguments", key="allowed_machines")
+    parent = frozenset(getattr(lease, "allowed_machines", None) or ())
+    clamped = frozenset(item.strip() for item in raw if item.strip()) & parent
+    args = dict(args)
+    args["allowed_machines"] = sorted(clamped)
+    return args, None
+
+
 def _delegate(lease: Any, args: dict[str, Any]) -> str:
     tasks = args.get("tasks")
     if isinstance(tasks, list):
@@ -756,12 +808,16 @@ def _delegate(lease: Any, args: dict[str, Any]) -> str:
             if isinstance(task, dict) else task
             for task in tasks
         ]
+    args, err = _clamp_delegated_machines(lease, args)
+    if err is not None or args is None:
+        return err or tool_error("delegate_task", "invalid_arguments")
     agent = lease.agent_ref()
     if agent is None:
         return tool_error("delegate_task", "lease_rejected")
 
     def _body() -> str:
-        return agent._dispatch_delegate_task(args)
+        with _lease_remote_scope(lease):
+            return agent._dispatch_delegate_task(args)
 
     return _run(lease, _body)
 
@@ -1666,10 +1722,34 @@ def _invoke_secret_capture(arguments: Any, lease: Any, call_controls: Any = None
     return _run(lease, _body)
 
 
+def _invoke_remote(name: str, arguments: Any, lease: Any) -> str:
+    if lease is None:
+        return tool_error(name, "lease_required")
+    prepared, error = _prepare(name, arguments, lease=lease)
+    if error:
+        return error
+    assert prepared is not None
+
+    def _body() -> str:
+        from tools.user_device.remote_nodes import dispatch_remote_tool
+
+        with _lease_remote_scope(lease):
+            return dispatch_remote_tool(name, prepared, session_id=lease.session_id)
+
+    return _run(lease, _body)
+
+
+def remote_node_specs() -> list[tuple[str, str, dict[str, Any]]]:
+    """Schemas for the opt-in ``remote_*`` stdio MCP tools."""
+    return remote_node_tool_specs()
+
+
 def invoke_session_tool(name: str, arguments: Any, lease: Any, *, call_controls: Any = None) -> str:
     """Run one session tool against ``lease``. The client does not choose identity."""
     if name == "secret_capture":
         return _invoke_secret_capture(arguments, lease, call_controls)
+    if name in REMOTE_NODE_MCP_TOOLS:
+        return _invoke_remote(name, arguments, lease)
     if name not in _HANDLERS:
         label = name if isinstance(name, str) else "unknown"
         return tool_error(label, "invalid_arguments")

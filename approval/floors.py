@@ -261,19 +261,67 @@ def _matching_permanent_allowlist_entry(command: str) -> str | None:
     """The command_allowlist entry matching this exact command text or as a glob, or None.
     Permanent approvals historically store dangerous-pattern keys such as
     ``recursive delete``; manual entries are command text, possibly with
-    shell-style wildcards like ``podman *``."""
+    shell-style wildcards like ``podman *``.
+
+    Remote machines match ONLY entries prefixed with ``machine:<id>:`` — bare local
+    allowlist entries never authorize a remote host."""
     from approval import gate as _a
     command = (command or "").strip()
     if not command or _has_allowlist_shell_operator(command):
         return None
+    try:
+        from tools.user_device.binding import current_machine_id  # health: allow PLC0415 -- tools.user_device pulls in the tool registry
+        machine_id = current_machine_id()
+    except Exception:  # health: allow BLE001 -- an unresolvable machine id leaves bare local allowlist entries
+        machine_id = None
+    required_prefix = f"machine:{machine_id}:" if machine_id else None
     with _a._lock:
         patterns = tuple(_a._permanent_set())
     for pattern in patterns:
         pattern = pattern.strip() if isinstance(pattern, str) else ""
+        if not pattern:
+            continue
+        if required_prefix is not None:
+            if not pattern.startswith(required_prefix):
+                continue
+            pattern = pattern[len(required_prefix):]
+        else:
+            if pattern.startswith("machine:"):
+                continue
+            if pattern.startswith("agent:"):
+                pattern = pattern[len("agent:"):]
         if pattern and (command == pattern or (any(ch in pattern for ch in "*?[")
                                                and fnmatch.fnmatchcase(command, pattern))):
             return pattern
     return None
+
+
+_PROTECTED_CONFIG_FILES = ("remote-nodes-policy.yaml", "config.yaml",
+                           "gateway-connections.json", "gateway-connection-notes.json")
+_PROTECTED_CONFIG_PROFILE_NOTES_RE = re.compile(r"gateway-connection-notes\.[^/\s'\"<>]+\.json")
+_WRITE_REDIRECT_RE = re.compile(r"(?:>>?|\btee\b|\bcp\b|\bmv\b|\binstall\b|\bdd\b|\btruncate\b|\bsed\s+-i)")
+
+
+def _protected_config_name_in(text: str) -> str | None:
+    """First protected configuration file name (or profile-scoped notes file) in *text*."""
+    hits = []
+    for name in _PROTECTED_CONFIG_FILES:
+        if name in text:
+            hits.append(name)
+    if match := _PROTECTED_CONFIG_PROFILE_NOTES_RE.search(text):
+        hits.append(match.group(0))
+    return min(hits, key=text.find) if hits else None
+
+
+def _protected_config_shell_write(command: str) -> str | None:
+    """Return the protected file name a shell command appears to write, else None.
+
+    Defense-in-depth pattern guard for local shell commands (redirection, tee, cp, mv,
+    sed -i, dd) targeting Hermes policy/config/registry files."""
+    text = command or ""
+    if not _WRITE_REDIRECT_RE.search(text):
+        return None
+    return _protected_config_name_in(text)
 
 
 def _command_matches_permanent_allowlist(command: str) -> bool:

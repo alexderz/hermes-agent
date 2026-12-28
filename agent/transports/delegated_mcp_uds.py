@@ -41,6 +41,14 @@ DEFAULT_CALL_TIMEOUT_S = 60.0
 SECRET_CAPTURE_TIMEOUT_S = 600.0
 SECRET_CAPTURE_CLIENT_TIMEOUT_S = 610.0
 APPROVAL_WAIT_FALLBACK_S = 360.0
+REMOTE_EXEC_MAX_TIMEOUT_S = 300.0
+REMOTE_PROCESS_GRACE_S = 60.0
+REMOTE_MACHINES_TIMEOUT_S = 120.0
+CLIENT_MAX_FRAME_BYTES = 512 * 1024
+REMOTE_EXECUTOR_WORKERS = 4
+REMOTE_EXECUTOR_QUEUE_CAP = 4
+
+from tools.user_device.remote_nodes import REMOTE_NODE_MCP_TOOLS, REMOTE_NODE_TOOL_ORDER
 
 
 def _max_safe_timeout_s() -> float:
@@ -68,6 +76,11 @@ def _call_timeout_s(tool_name: Any) -> float:
         return SECRET_CAPTURE_TIMEOUT_S
     if tool_name == "cronjob_manage":
         return _approval_wait_budget_s()
+    if tool_name in REMOTE_NODE_MCP_TOOLS:
+        if tool_name == "remote_machines":
+            return min(_max_safe_timeout_s(), max(REMOTE_MACHINES_TIMEOUT_S, _approval_wait_budget_s()))
+        grace = REMOTE_EXEC_MAX_TIMEOUT_S if tool_name == "remote_exec" else REMOTE_PROCESS_GRACE_S
+        return min(_max_safe_timeout_s(), _approval_wait_budget_s() + grace)
     return DEFAULT_CALL_TIMEOUT_S
 
 
@@ -833,7 +846,7 @@ def _expected_home_key_for_conn(conn: _Conn, agent: Any) -> str | None:
 
 def _call_timeout_for_agent(agent: Any, profile_home: str | None, tool_name: Any) -> float:
     """Resolve a tool budget inside the agent's own profile (satellite approvals.timeout differ)."""
-    if tool_name != "cronjob_manage":
+    if tool_name != "cronjob_manage" and tool_name not in REMOTE_NODE_MCP_TOOLS:
         return _call_timeout_s(tool_name)
     home = _agent_profile_home(agent, profile_home)
     if home:
@@ -846,6 +859,57 @@ def _call_timeout_for_agent(agent: Any, profile_home: str | None, tool_name: Any
         except Exception:  # health: allow BLE001 -- budget lookup must not block hello or call setup
             logger.debug("delegated approval budget profile scope failed", exc_info=True)
     return _call_timeout_s(tool_name)
+
+
+def _agent_is_operator_session(agent: Any) -> bool:
+    """False for subagent/fork/delegated-child sessions, which never inherit the profile policy."""
+    try:
+        from agent.delegation_context import is_delegated_child_context
+        if is_delegated_child_context():
+            return False
+    except Exception:  # health: allow BLE001 -- a failed probe fails closed to subagent
+        return False
+    if getattr(agent, "_remote_caller_kind", None) in ("subagent", "fork"):
+        return False
+    if str(getattr(agent, "platform", "") or "") == "subagent":
+        return False
+    return not getattr(agent, "_branched_from", None)
+
+
+def _profile_remote_nodes_enabled(home: str) -> bool:
+    """Live profile policy check for an operator session at hello/reconnect time."""
+    from pathlib import Path  # health: allow PLC0415 -- lazy import keeps this module import-light
+
+    from tools.user_device.remote_policy import resolve_profile_policy  # health: allow PLC0415 -- lazy import
+
+    access = resolve_profile_policy(profile_home=Path(home))
+    return bool(access.enabled and access.allowed_machines)
+
+
+def _remote_nodes_enabled_for_agent(agent: Any, profile_home: str | None) -> bool:
+    """UX hint only: True when this agent's lease scope currently allows remote machines."""
+    try:
+        from tools.user_device.remote_policy import effective_access
+
+        def _check() -> bool:
+            access = effective_access()
+            return bool(access.enabled and access.allowed_machines)
+
+        lease = getattr(agent, "_delegated_mcp_lease", None)
+        ctx = getattr(lease, "context", None) if lease is not None else None
+        if isinstance(ctx, contextvars.Context):
+            return bool(ctx.copy().run(_check))
+        home = _agent_profile_home(agent, profile_home)
+        if home:
+            from tools.clarify_secret import profile_secret_scope
+            with profile_secret_scope(home):
+                if _agent_is_operator_session(agent):
+                    return bool(_profile_remote_nodes_enabled(home))
+                return bool(_check())
+        return bool(_check())
+    except Exception:  # health: allow BLE001 -- a probe failure keeps remote tools unregistered
+        logger.debug("delegated remote_nodes_enabled probe failed", exc_info=True)
+        return False
 
 
 def _hello(conn: _Conn, frame: dict) -> None:
@@ -863,8 +927,13 @@ def _hello(conn: _Conn, frame: dict) -> None:
         logger.debug("inline secret capture flag read failed", exc_info=True)
         enabled = False
     body["inline_secret_capture"] = enabled is True
+    body["remote_nodes_enabled"] = _remote_nodes_enabled_for_agent(agent, profile_home) is True
     body["tool_timeouts"] = {
         "cronjob_manage": _call_timeout_for_agent(agent, profile_home, "cronjob_manage"),
+        **{
+            name: _call_timeout_for_agent(agent, profile_home, name)
+            for name in REMOTE_NODE_TOOL_ORDER
+        },
     }
     lease = getattr(agent, "_delegated_mcp_lease", None)
     token = getattr(lease, "token", None) if lease is not None else None
@@ -909,6 +978,9 @@ def _enqueue_call(conn: _Conn, frame: dict) -> None:
     }
     if frame.get("name") == "secret_capture":
         _start_secret_capture(agent, item)
+        return
+    if frame.get("name") in REMOTE_NODE_MCP_TOOLS:
+        _enqueue_remote_call(agent, conn, item)
         return
     worker = _ensure_worker(agent)
     try:
@@ -1329,6 +1401,140 @@ def _clear_call_cancel(agent: Any, lease: Any, cancel: threading.Event) -> None:
             continue
 
 
+class _RemoteExecutor:
+    """Per-agent bounded executor for remote_* tools, off the dispatch lock."""
+
+    def __init__(self) -> None:
+        self.queue: queue.Queue[Any] = queue.Queue(maxsize=REMOTE_EXECUTOR_QUEUE_CAP)
+        self.stop = threading.Event()
+        self.workers = [
+            threading.Thread(
+                target=self._worker, daemon=True, name=f"delegated-remote-{i}",
+            )
+            for i in range(REMOTE_EXECUTOR_WORKERS)
+        ]
+        for worker in self.workers:
+            worker.start()
+
+    def submit(self, job: Any) -> bool:
+        if self.stop.is_set():
+            return False
+        try:
+            self.queue.put_nowait(job)
+            return True
+        except queue.Full:
+            return False
+
+    def _worker(self) -> None:
+        while not self.stop.is_set():
+            try:
+                job = self.queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if job is None:
+                return
+            try:
+                job()
+            except Exception:  # health: allow BLE001 -- one bad remote job must not kill the worker
+                logger.debug("delegated remote job failed", exc_info=True)
+
+
+_remote_executor_lock = threading.Lock()
+
+
+def _remote_executor_for(agent: Any) -> _RemoteExecutor:
+    executor = getattr(agent, "_delegated_mcp_remote_executor", None)
+    if isinstance(executor, _RemoteExecutor):
+        return executor
+    with _remote_executor_lock:
+        executor = getattr(agent, "_delegated_mcp_remote_executor", None)
+        if not isinstance(executor, _RemoteExecutor):
+            executor = _RemoteExecutor()
+            try:
+                agent._delegated_mcp_remote_executor = executor
+                import weakref
+                try:
+                    weakref.finalize(agent, executor.stop.set)
+                except TypeError:
+                    pass
+            except (AttributeError, TypeError):
+                pass
+        return executor
+
+
+def _enqueue_remote_call(agent: Any, conn: _Conn, item: dict) -> None:
+    """Validate, track, then run a remote tool off _dispatch_lock on the bounded executor."""
+    lease = _validated_secret_lease(agent, item)
+    if lease is None:
+        return
+    _track_call(conn, item)
+    executor = _remote_executor_for(agent)
+    if not executor.submit(lambda: _run_remote_call(agent, item, lease)):
+        _untrack_call(conn, item)
+        _result(conn, item["id"], ok=False, text="remote_busy")
+
+
+def _run_remote_call(agent: Any, item: dict, lease: Any) -> None:
+    conn = item["conn"]
+    call_id = item["id"]
+    cancel = item["cancel"]
+    commit_lock = item["commit_lock"]
+    box: dict[str, Any] = {}
+    done = threading.Event()
+    try:
+        def _invoke() -> None:
+            from tools.context import call_cancel_scope
+
+            try:
+                if cancel.is_set():
+                    return
+                with call_cancel_scope(cancel, commit_lock=commit_lock, state=item):
+                    box["text"] = _invoke_session_tool(lease, item["name"], item["arguments"])
+                if cancel.is_set():
+                    with commit_lock:
+                        committed = bool(item.get("committed"))
+                    if not committed:
+                        return
+            except Exception as exc:  # health: allow BLE001 -- public result never includes the exception text; worker still sets done
+                box["error"] = exc
+            finally:
+                done.set()
+
+        def _body() -> None:
+            lease.context.copy().run(_invoke)
+
+        threading.Thread(target=_body, daemon=True, name="delegated-remote-call").start()
+        deadline = item.get("deadline_monotonic")
+        if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+            deadline = time.monotonic() + _call_timeout_for_agent(
+                agent, conn.profile_home, item.get("name"),
+            )
+        while not done.is_set() and not cancel.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done.wait(timeout=min(0.05, remaining))
+        if cancel.is_set() or not done.is_set():
+            _abort_locked(item)
+            done.wait(5.0)
+            with commit_lock:
+                committed = bool(item.get("committed"))
+            if not committed:
+                _result(conn, call_id, ok=False, text="tool_timeout")
+                return
+            if not done.is_set():
+                done.wait(5.0)
+        if "error" in box:
+            _result(conn, call_id, ok=False, text="session_tool_unavailable")
+            return
+        text = box.get("text")
+        if text is None:
+            text = ""
+        _result(conn, call_id, ok=True, text=text if isinstance(text, str) else str(text))
+    finally:
+        _untrack_call(conn, item)
+
+
 def _worker_main(worker: _Worker) -> None:
     while not worker.stop.is_set():
         try:
@@ -1461,12 +1667,17 @@ def _notify_stdio_lease_clear(agent: Any, lease: Any) -> None:
     enqueue_lease_frame(agent, lease, clear=True)
 
 
+class _ClientFrameTooLarge(Exception):
+    """The serialized tool_call frame exceeds the client-side 512 KiB cap."""
+
+
 class StdioBridgeClient:
     """MCP child side. Connects out; never calls ``acquire_listener``."""
 
     def __init__(self) -> None:
         self.lease_token: str | None = None
         self.inline_secret_capture = False
+        self.remote_nodes_enabled = False
         self.tool_timeouts: dict[str, float] = {}
         # Recent frames only: this client outlives every individual call, and the
         # diagnostic history must not grow with the session.
@@ -1506,6 +1717,7 @@ class StdioBridgeClient:
             self.close()
             return False
         self.inline_secret_capture = frame.get("inline_secret_capture") is True
+        self.remote_nodes_enabled = frame.get("remote_nodes_enabled") is True
         self.tool_timeouts = _tool_timeouts_from_hello(frame)
         self._note_lease(frame)
         self._remember_frame(frame)
@@ -1551,6 +1763,8 @@ class StdioBridgeClient:
         try:
             try:
                 sent = self._transmit_tool_call(state, name, arguments)
+            except _ClientFrameTooLarge:
+                return json.dumps({"error": "invalid_arguments", "tool": name})
             except OSError:
                 return json.dumps({"error": "session_tool_unavailable", "tool": name})
             if not sent:
@@ -1612,6 +1826,8 @@ class StdioBridgeClient:
             "lease": self.lease_token,
         }
         data = (json.dumps(payload) + "\n").encode()
+        if len(data) > CLIENT_MAX_FRAME_BYTES:
+            raise _ClientFrameTooLarge()
         with self._send_lock:
             if state.get("cancelled"):
                 return False

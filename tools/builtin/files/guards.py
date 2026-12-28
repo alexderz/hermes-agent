@@ -10,6 +10,7 @@ deny), ``_check_binary_document_write``, ``_check_protected_instruction_write``
 whole-file overwrite of content this task never saw or that changed since.
 """
 
+import contextlib
 import difflib
 import fnmatch
 import hashlib
@@ -22,9 +23,13 @@ from functools import partial
 from pathlib import Path
 
 from approval import preapproved
-from agent.file_safety import deny_key, get_nt_namespace_error, is_pseudo_filesystem_write_path
+from approval.remote_posture import _remote_posture as _remote_write_posture
+from agent.file_safety import (
+    deny_key, get_nt_namespace_error, get_write_denied_error, is_pseudo_filesystem_write_path,
+    write_approval_key)
 from agent.redact import redact_approval_display
 from hermes_constants import get_hermes_home, named_profile_home
+from tools.builtin.files import remote_guards as _remote_guards
 from tools.builtin.files import state as file_state
 from tools.builtin.files.binary import (
     has_binary_extension,
@@ -136,11 +141,22 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
     nt_err = get_nt_namespace_error(filepath, verb="Write")
     if nt_err:
         return nt_err
+    remote_guard = None
+    if _remote_guards.is_ssh_task(task_id):
+        if err := _remote_guards.home_detection_error(filepath, task_id):
+            return err
+        try:
+            remote_guard = _remote_guards.resolve_remote_guard_path(filepath, task_id)
+        except _remote_guards.RemoteGuardError as exc:
+            return f"Refusing to write to {filepath}: {exc}"
     try:
         expanded = _expand_tilde(filepath, task_id)
     except ValueError as exc:  # a hosted ``~`` the sandbox gives no meaning to
         return f"Refusing to write to {filepath}: {exc}"
-    candidates = (_resolved_or_raw(filepath, task_id), os.path.normpath(expanded))
+    candidates = [_resolved_or_raw(filepath, task_id), os.path.normpath(expanded)]
+    if remote_guard is not None:
+        candidates.extend((remote_guard.canonical, remote_guard.lexical))
+    candidates = tuple(dict.fromkeys(candidates))
     if _ssh_path_escapes_home(candidates[0]) and _terminal_env_type_for_task(task_id) == "ssh":
         return (
             f"Refusing to write to {filepath}: it climbs above the SSH home and the remote "
@@ -153,6 +169,11 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
         return (
             f"Refusing to write to sensitive system path: {filepath}\n"
             "Use the terminal tool with sudo if you need to modify system files.")
+    if any(os.path.basename(c) == "remote-nodes-policy.yaml" for c in candidates):
+        return (
+            f"Refusing to write to remote nodes host policy file: {filepath}\n"
+            "The host-level remote-nodes-policy.yaml governs remote machine access and cannot be "
+            "modified with file tools.")
     # approvals.mode and other security settings live in config.yaml; a
     # prompt-injected agent could silently disable exec approval by editing it.
     hermes_config = _get_hermes_config_resolved()
@@ -523,7 +544,57 @@ _APPROVAL_WRITE_CLASSES = {
     "ssh_config_write": ("SSH client config file(s)",
                          "The SSH config can carry ProxyCommand / Match exec directives that run commands"),
     "shell_rc_write": ("shell startup file(s)", "Shell startup files run their commands in every new login shell"),
+    "hermes_registry_write": ("Hermes connections registry/notes file(s)",
+                              "The machine registry and notes steer which remote nodes the agent may reach"),
+    "remote_file_write": ("remote host file(s)",
+                          "The remote machine's approval policy requires confirmation for every write"),
 }
+_PROTECTED_REGISTRY_BASENAMES = frozenset({"gateway-connections.json", "gateway-connection-notes.json"})
+
+
+def _is_protected_registry_basename(name: str) -> bool:
+    """Registry/notes files plus profile-scoped notes (``gateway-connection-notes.<profile>.json``)."""
+    if name in _PROTECTED_REGISTRY_BASENAMES:
+        return True
+    return name.startswith("gateway-connection-notes.") and name.endswith(".json")
+
+
+def _approval_write_classes(paths: list[str], task_id: str, remote, ssh: bool):
+    """Resolve/verify a write's paths; ``(by_key, None)`` or ``(None, denial)``."""
+    resolved_paths = [_resolved_or_raw(p, task_id) for p in paths]
+    canonical_paths: list[str | None] = []
+    for p in paths:
+        if ssh:
+            try:
+                canonical_paths.append(_remote_guards.resolve_remote_guard_path(p, task_id).canonical)
+            except _remote_guards.RemoteGuardError as exc:
+                return None, f"Refusing to write to {p}: {exc}"
+        else:
+            canonical_paths.append(None)
+    by_key: dict[str, list[str]] = {}
+    scope = _remote_guards.remote_home_guard_scope(task_id) if ssh else contextlib.nullcontext()
+    with scope:
+        for p, resolved, canonical in zip(paths, resolved_paths, canonical_paths):
+            key = None
+            for candidate in (resolved, canonical):
+                if candidate and (key := write_approval_key(candidate)):
+                    break
+            if key is None and _is_protected_registry_basename(os.path.basename(resolved)):
+                key = "hermes_registry_write"
+            if key is not None:
+                by_key.setdefault(key, []).append(p)
+        # Refuse a denied path before prompting (~/.bashrc -> ~/.ssh/authorized_keys). On an SSH
+        # remote BOTH the lexical spelling and its canonical target are evaluated against the
+        # remote home; other backends keep the host-side spelling rule.
+        if ssh or by_key or _writes_host_filesystem(task_id):
+            for p, resolved, canonical in zip(paths, resolved_paths, canonical_paths):
+                candidates = (resolved, canonical) if ssh else (resolved,)
+                for candidate in candidates:
+                    if candidate and (denied := get_write_denied_error(candidate)):
+                        return None, denied
+        if remote is not None and remote[1] in ("ask_all", "ask_all_writes") and not by_key:
+            by_key["remote_file_write"] = list(dict.fromkeys(paths)) or ["<remote path>"]
+    return by_key, None
 
 
 def _check_approval_required_write(paths: list[str], task_id: str = "default",
@@ -531,26 +602,27 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default",
     """Gate a write/patch touching an approval-required path (``~/.ssh/config`` can steer
     execution via ``ProxyCommand``; shell rc files run at login). Routine gate: once/session/always,
     honors --yolo, fail-closed without an interactive/gateway channel. Each class is gated under
-    its own key, so a batch spanning both classes must pass both gates."""
-    try:
-        from agent.file_safety import get_write_denied_error, write_approval_key
-    except Exception:
-        return None
+    its own key, so a batch spanning both classes must pass both gates.
+
+    On a named SSH machine the per-host policy is decoupled from the local approvals mode:
+    ``off`` allows, ``deny`` refuses, ``ask_all``/``ask_all_writes`` prompt on every write,
+    and ``dangerous_only`` gates only sensitive classes. The remote ``$HOME`` is guarded as
+    an extra guard home for both lexical and canonical paths."""
+    remote = _remote_write_posture()
+    if remote is not None and remote[1] == "deny":
+        return (f"BLOCKED: remote machine '{remote[0]}' policy denies file writes. "
+                "Do not retry; ask the user to change remote-nodes-policy.yaml.")
+    ssh = _remote_guards.is_ssh_task(task_id)
+    if ssh:
+        for p in paths:
+            if err := _remote_guards.home_detection_error(p, task_id):
+                return err
 
     # Resolve against the task's cwd, not the process's: a gateway-hosted turn runs in a
     # process whose cwd is not the session workspace, so a relative path would miss the gate.
-    resolved_paths = [_resolved_or_raw(p, task_id) for p in paths]
-    by_key: dict[str, list[str]] = {}
-    for p, resolved in zip(paths, resolved_paths):
-        if key := write_approval_key(resolved):
-            by_key.setdefault(key, []).append(p)
-    # Refuse a denied path before prompting (~/.bashrc -> ~/.ssh/authorized_keys) or fingerprinting a
-    # local file. On another backend this host-side resolution is not the writer's spelling (a host
-    # path under a Docker mount becomes the container path), so without a prompt the writer decides.
-    if by_key or _writes_host_filesystem(task_id):
-        for resolved in resolved_paths:
-            if denied := get_write_denied_error(resolved):
-                return denied
+    by_key, denial = _approval_write_classes(paths, task_id, remote, ssh)
+    if denial is not None:
+        return denial
 
     for pattern_key, targets in by_key.items():
         noun, why_gated = _APPROVAL_WRITE_CLASSES[pattern_key]
@@ -566,6 +638,7 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default",
         except Exception:
             return blocked.format(why=_APPROVAL_UNAVAILABLE)
 
+        registry_protected = pattern_key == "hermes_registry_write"
         result = _approval._run_approval_gate(
             pattern_key=pattern_key,
             description=description,
@@ -584,7 +657,9 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default",
                     "approvals.unattended_mode: approve in config.yaml."),
             autoapprove_log_prefix=pattern_key,
             fail_closed_when_no_human=True,
-            no_human_block_message=blocked.format(why=_NO_HUMAN))
+            no_human_block_message=blocked.format(why=_NO_HUMAN),
+            require_human=registry_protected,
+            once_only=registry_protected)
         if not result.get("approved"):
             return result.get("message") or blocked.format(why="was denied.")
     return None

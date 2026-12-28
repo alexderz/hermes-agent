@@ -51,6 +51,17 @@ def _known_keys() -> frozenset[str]:
     return frozenset(d for _, d in DANGEROUS_PATTERNS) - SMART_MANUAL_ONLY_DESCRIPTIONS
 
 
+def _bare_pattern_key(key: str) -> str:
+    """Strip a ``machine:<id>:`` or ``agent:`` grant scope prefix for detector-key validation."""
+    if key.startswith("agent:"):
+        return key[len("agent:"):]
+    if key.startswith("machine:"):
+        _scope, _, rest = key.partition(":")
+        _mid, sep, pattern = rest.partition(":")
+        return pattern if sep else key
+    return key
+
+
 def rule_proposal(pattern_keys: list[str], *, allow_permanent: bool) -> dict | None:
     """The rule an ``always`` answer would save, or None when no narrow saved rule is safe.
 
@@ -58,7 +69,7 @@ def rule_proposal(pattern_keys: list[str], *, allow_permanent: bool) -> dict | N
     scan-incomplete finding, a manual-only class, a plugin action) means no proposal at all,
     because saving the others would not cover the next identical request anyway."""
     keys = [k for k in dict.fromkeys(pattern_keys or []) if isinstance(k, str)]
-    if not allow_permanent or not keys or not set(keys) <= _known_keys():
+    if not allow_permanent or not keys or not {_bare_pattern_key(k) for k in keys} <= _known_keys():
         return None
     return {"kind": "command_patterns", "scope": "profile", "pattern_keys": keys}
 

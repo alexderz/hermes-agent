@@ -2,6 +2,7 @@
 
 import logging
 import os
+import shlex
 import signal
 import subprocess
 import time
@@ -130,6 +131,162 @@ class ProcessTerminationMixin:
                     logger.info("Escalated to SIGKILL for pid %d (ignored SIGTERM within %.1fs grace)", proc.pid, grace)
 
     @staticmethod
+    def _remote_session_identity(session: "ProcessSession") -> str:
+        """Verify a remote (sandbox) PID's identity before signalling.
+
+        Returns ``running`` (exit marker absent, boot_id/start-time/pgid match, pid alive),
+        ``gone`` (exited or identity mismatch — never signal), or ``unreachable``."""
+        env = getattr(session, "env_ref", None)
+        pid = getattr(session, "remote_pid", None) or getattr(session, "pid", None)
+        if env is None or not pid:
+            return "unknown"
+        try:
+            pid_int = int(pid)
+            pgid_raw = getattr(session, "remote_pgid", None)
+            pgid = int(pgid_raw) if pgid_raw else None
+        except (TypeError, ValueError):
+            return "gone"
+        if pid_int <= 0 or (pgid is not None and pgid <= 0):
+            return "gone"
+        q = shlex.quote
+        checks = []
+        exit_path = getattr(session, "exit_path", "") or ""
+        if exit_path:
+            checks.append(f"if [ -e {q(exit_path)} ]; then exit 3; fi;")
+        boot = getattr(session, "remote_boot_id", "") or ""
+        if boot:
+            checks.append("b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true);")
+            checks.append("[ -n \"$b\" ] || exit 4;")
+            checks.append(f"[ \"$b\" = {q(boot)} ] || exit 4;")
+        start = getattr(session, "remote_start_time", "") or ""
+        if start:
+            # Field 22 is untouched by spaces in ``comm``: strip through the LAST ") " then take field 20.
+            checks.append(
+                f"st=\"$(awk '{{s=$0; sub(/^.*\\) /, \"\", s); split(s, a, \" \"); print a[20]}}' "
+                f"/proc/{pid_int}/stat 2>/dev/null || ps -o lstart= -p {pid_int} 2>/dev/null | tr -d '\\n')\";")
+            checks.append("[ -n \"$st\" ] || exit 5;")
+            checks.append(f"[ \"$st\" = {q(start)} ] || exit 5;")
+        if pgid:
+            checks.append(f"pg=$(ps -o pgid= -p {pid_int} 2>/dev/null | tr -d ' ');")
+            checks.append("[ -n \"$pg\" ] || exit 6;")
+            checks.append(f"[ \"$pg\" = {q(str(pgid))} ] || exit 6;")
+        checks.append(f"kill -0 {pid_int} 2>/dev/null || exit 7; exit 0")
+        script = " ".join(checks)
+        try:
+            res = env.execute(script, cwd="/", timeout=5)
+        except Exception:  # health: allow BLE001 -- an unreachable backend is reported, never signalled
+            return "unreachable"
+        rc = res.get("returncode", res.get("exit_code")) if isinstance(res, dict) else getattr(res, "returncode", None)
+        if rc == 0:
+            return "running"
+        if rc in (3, 4, 5, 6, 7):
+            return "gone"
+        return "unreachable"
+
+    @staticmethod
+    def _owner_profile_home(owner_profile_key: str):
+        """Resolve a checkpointed ``owner_profile`` home key back to its profile directory."""
+        from pathlib import Path  # health: allow PLC0415 -- lazy import avoids a tool-discovery/import cycle
+
+        from hermes_constants import get_hermes_home, hermes_home_key  # health: allow PLC0415 -- lazy import avoids a tool-discovery/import cycle
+
+        if not owner_profile_key:
+            return None
+        candidates = [Path(get_hermes_home())]
+        try:
+            from hermes_cli.profiles import _iter_named_profile_dirs  # health: allow PLC0415 -- lazy import avoids a tool-discovery/import cycle
+            candidates.extend(_iter_named_profile_dirs())
+        except Exception:  # health: allow BLE001 -- only widens the search; a miss fails closed
+            logger.debug("named profile scan for remote kill failed", exc_info=True)
+        for candidate in candidates:
+            try:
+                if hermes_home_key(candidate) == owner_profile_key:
+                    return Path(candidate)
+            except Exception:  # health: allow BLE001 -- an unresolvable candidate is skipped
+                continue
+        return None
+
+    def _reconnect_remote_env(self, session: "ProcessSession"):
+        """Authorize and build a temporary SSHEnvironment for a recovered remote process.
+
+        Returns ``(env, None)`` when authorized, or ``(None, error_result)`` when the owner
+        profile's live policy denies the machine, ``ssh -G`` drift is detected, or the pinned
+        target cannot be constructed. Never signals anything.
+        """
+        from tools.user_device.remote_policy import (  # health: allow PLC0415 -- lazy import avoids a tool-discovery/import cycle
+            RemoteNodePolicyError, RemoteNodeScope, resolve_machine, resolve_profile_policy,
+            verify_ssh_drift)
+
+        def _refused(reason: str) -> tuple[None, dict]:
+            return None, {
+                "status": "error",
+                "error": f"remote kill refused: {reason}",
+                "session_id": session.id,
+                "process_running": True,
+            }
+
+        home = self._owner_profile_home(session.owner_profile)
+        if home is None:
+            return _refused("owning profile could not be resolved")
+        try:
+            from hermes_constants import profile_name_for_home  # health: allow PLC0415 -- lazy import avoids a tool-discovery/import cycle
+            profile_name = profile_name_for_home(home) or "default"
+            access = resolve_profile_policy(profile_name, home)
+        except Exception as exc:  # health: allow BLE001 -- fail closed on any policy read error
+            return _refused(f"owner policy unavailable ({type(exc).__name__})")
+        if not access.enabled or session.machine_id not in access.allowed_machines:
+            return _refused(f"machine {session.machine_id!r} is not allowed for its owning profile")
+        scope = RemoteNodeScope(
+            caller_kind="operator", profile_home=home,
+            allowed_machines=frozenset(access.allowed_machines), is_subagent=False)
+        try:
+            policy = resolve_machine(
+                session.machine_id, scope=scope, profile_name=profile_name, profile_home=home)
+            verify_ssh_drift(policy.as_mapping())
+        except RemoteNodePolicyError as exc:
+            return _refused(str(exc))
+        except Exception as exc:  # health: allow BLE001 -- verification drift/errors fail closed
+            return _refused(f"policy or drift verification failed ({type(exc).__name__})")
+        try:
+            from terminal_backends.ssh import SSHEnvironment  # health: allow PLC0415 -- lazy import avoids a tool-discovery/import cycle
+            env = SSHEnvironment(
+                host=policy.host, user=policy.user, port=policy.port, key_path=policy.identity_file,
+                cwd="~", timeout=15, sync_files=False, persistent=False, passthrough_env=False,
+                host_key_policy=policy.host_key_policy, allow_tofu=policy.allow_tofu,
+                known_hosts_file=policy.known_hosts_file,
+            )
+        except Exception as exc:  # health: allow BLE001 -- connection/setup failure is unreachable, not a kill
+            return _refused(f"remote reconnect failed ({type(exc).__name__})")
+        return env, None
+
+    def _remote_kill_group(self, session: "ProcessSession") -> str:
+        """SIGTERM -> grace -> SIGKILL the remote group; verify exit. ``exited``/``survivor``/``unreachable``."""
+        env = getattr(session, "env_ref", None)
+        pid = getattr(session, "remote_pid", None) or getattr(session, "pid", None)
+        if env is None or not pid:
+            return "unreachable"
+        pgid = getattr(session, "remote_pgid", None)
+        target = f"-{pgid}" if pgid else str(pid)
+        grace = max(1, int(self._daemon_term_grace_seconds() or 2))
+        q = shlex.quote
+        script = (
+            f"t={q(target)}; kill -TERM -- \"$t\" 2>/dev/null || kill -TERM {pid} 2>/dev/null; "
+            f"i=0; while [ $i -lt {grace * 10} ]; do kill -0 {pid} 2>/dev/null || exit 0; sleep 0.1; i=$((i+1)); done; "
+            f"kill -KILL -- \"$t\" 2>/dev/null || kill -KILL {pid} 2>/dev/null; "
+            f"sleep 0.2; kill -0 {pid} 2>/dev/null && exit 44; exit 0"
+        )
+        try:
+            res = env.execute(script, cwd="/", timeout=grace + 10)
+        except Exception:  # health: allow BLE001 -- an unreachable backend is reported, never signalled
+            return "unreachable"
+        rc = res.get("returncode", res.get("exit_code")) if isinstance(res, dict) else getattr(res, "returncode", None)
+        if rc == 0:
+            return "exited"
+        if rc == 44:
+            return "survivor"
+        return "unreachable"
+
+    @staticmethod
     def _live_descendants(pid: int) -> list[int]:
         """PIDs of living non-zombie descendants of host PID ``pid`` (best-effort)."""
         try:
@@ -188,4 +345,14 @@ class ProcessTerminationMixin:
             # A dead/recycled root has no PID-scope descendants left to find:
             # reparented orphans are outside PID scope (systemd scope stop,
             # issued before this check, covers the cgroup case).
+        if getattr(session, "env_ref", None) is not None and (getattr(session, "remote_pid", None) or session.pid):
+            # A sandbox/remote process can only be proven dead by asking the far side. An
+            # unreachable host is unverifiable: count it as a survivor so a kill never
+            # reports a false "killed".
+            if not session.exited:
+                fate = self._remote_session_identity(session)
+                if fate != "gone":
+                    pid = getattr(session, "remote_pid", None) or session.pid
+                    if pid not in survivors:
+                        survivors.append(pid)
         return [pid for pid in survivors if pid]

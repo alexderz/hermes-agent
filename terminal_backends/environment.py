@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable
 from agent.terminal_env_provider import ShellPolicy
 from hermes_constants import get_hermes_home
 from terminal_backends.teardown_scope import finalizer_must_hand_off, owner_scope, start_finalizer_worker
-from tools.context import consume_yield, is_interrupted, is_thread_interrupted
+from tools.context import call_cancel_requested, consume_yield, is_interrupted, is_thread_interrupted
 from terminal_backends.environment_foreground import (
     _enter_foreground_spawn, _leave_foreground_spawn, _quiet_kill, _unregister_foreground_spawn,
 )
@@ -580,7 +580,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             _fast_until = time.monotonic() + 0.05
             while proc.poll() is None:
                 trace.iterations += 1
-                if is_interrupted() or is_thread_interrupted(watch_interrupt_tid):
+                if is_interrupted() or call_cancel_requested() or is_thread_interrupted(watch_interrupt_tid):
                     trace.interrupted()
                     _kill_and_join()
                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),

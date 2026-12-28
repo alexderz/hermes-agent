@@ -46,6 +46,7 @@ class _TerminalSlot:
         self.tids = []
         self.preparing = False
         self.args = None
+        self.machine_id = None
         self.decision = None
         self.guard_key = None
         self.claimed = False
@@ -65,6 +66,8 @@ class _TerminalSlot:
             # Mirror device_dispatch before preparing consent. A user-device call uses
             # its own terminal environment, not the agent's backend or bind mounts.
             config = {"env_type": "device"} if ref.args.get("device") == "user" else tt._get_env_config()
+            raw_device = ref.args.get("device")
+            machine_id = raw_device.strip() if isinstance(raw_device, str) and raw_device.strip() not in ("", "agent") else None
             if isinstance(ref.args.get("command"), str):
                 from approval.context import set_current_observability_context, reset_current_observability_context
                 tokens = set_current_observability_context(
@@ -76,11 +79,12 @@ class _TerminalSlot:
                     command = ref.args["command"]
                     if not ref.args.get("background"):
                         command = tt.trailing_amp_background_command(command) or command
-                    self.guard_key = (command, config["env_type"], tt._docker_has_host_access(config))
+                    self.machine_id = machine_id
+                    self.guard_key = (command, config["env_type"], tt._docker_has_host_access(config), machine_id)
                     # Consent is prepared before device_dispatch checks the route, so check it here:
                     # the card says the computer is unavailable instead of implying it will run there.
                     with boundary_availability(_device_availability(self.batch.task_id, config)):
-                        self.decision = tt._check_all_guards(*self.guard_key)
+                        self.decision = tt._check_all_guards(*self.guard_key[:3])
                 finally:
                     reset_current_observability_context(tokens)
         finally:
@@ -264,8 +268,10 @@ def consume_prepared_guard(command, env_type, has_host_access):
         slot.decision = None
         return None
     from approval.context import _approval_tool_call_id
+    from tools.user_device.binding import current_machine_id
     if (_approval_tool_call_id.get() != slot.parsed.ref(slot.batch.task_id).call_id
-            or slot.guard_key != (command, env_type, has_host_access)):
+            or slot.guard_key != (command, env_type, has_host_access, current_machine_id())
+            or slot.machine_id != current_machine_id()):
         return None
     decision, slot.decision = slot.decision, None  # single-use, even for identical calls
     # Batching exists to publish the human asks together. An approval nobody answered (/yolo,

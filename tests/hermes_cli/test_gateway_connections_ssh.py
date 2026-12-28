@@ -76,13 +76,24 @@ def _opts(args: list[str]) -> list[str]:
     lambda e: build_master_args(e),
     lambda e: build_control_args(e, "check"),
 ])
-def test_every_invocation_is_batch_mode_tofu_and_target_follows_double_dash(build):
+def test_every_invocation_is_batch_mode_strict_and_target_follows_double_dash(build):
     args = build(_endpoint(port=2222, key_path="/k/id"))
     opts = _opts(args)
-    assert "BatchMode=yes" in opts and "StrictHostKeyChecking=accept-new" in opts
+    assert "BatchMode=yes" in opts and "StrictHostKeyChecking=yes" in opts
+    assert "StrictHostKeyChecking=accept-new" not in opts
     assert "ControlMaster=auto" in opts and "ControlPath=/c/s.sock" in opts
     assert args[args.index("-p") + 1] == "2222" and args[args.index("-i") + 1] == "/k/id"
     assert args[args.index("--") + 1] == "me@box.example"
+
+
+@pytest.mark.parametrize("build", [
+    lambda e: build_exec_args(e, "true", allow_tofu=True),
+    lambda e: build_master_args(e, allow_tofu=True),
+    lambda e: build_control_args(e, "check", allow_tofu=True),
+])
+def test_explicit_tofu_opt_in_allows_accept_new(build):
+    opts = _opts(build(_endpoint()))
+    assert "StrictHostKeyChecking=accept-new" in opts
 
 
 def test_default_port_and_no_key_add_no_host_flags():

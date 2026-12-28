@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- remote nodes wave 2 sets delegated prompt surface before restore
 """The agent conversation loop — extracted from ``run_agent.AIAgent``.
 
 ``run_conversation(agent, ...)`` drives one user turn (model call, tool dispatch,
@@ -8,12 +9,14 @@ retries, fallbacks, compression, post-turn hooks). Symbols that callers patch on
 from __future__ import annotations
 
 import inspect
+import contextlib
 import json
 import logging
 import re
 import time
 from dataclasses import dataclass, field, fields
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
 
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.codex_responses_adapter import _summarize_user_message_for_log, extract_developer_prompt
@@ -813,6 +816,11 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
     stored_prompt = None
     stored_state = "missing"
     session_row = None
+    try:
+        from agent.user_device_prompt import tool_surface_for_api_mode
+        agent._user_device_tool_surface = tool_surface_for_api_mode(getattr(agent, "api_mode", None))
+    except Exception:
+        logger.debug("user device tool surface probe failed", exc_info=True)
     if conversation_history and agent._session_db:
         try:
             from agent.agent_init_session import agent_interface
@@ -1970,6 +1978,44 @@ def _run_conversation_turn(
     return result
 
 
+@contextlib.contextmanager
+def _turn_remote_node_scope(agent) -> Iterator[None]:
+    """Bind the turn's :class:`RemoteNodeScope`: operator gets profile policy machines;
+    subagent/fork/cron/oneshot carry real caller kinds and parent-intersected sets."""
+    from agent.delegation_context import is_delegated_child_context
+    from hermes_constants import get_hermes_home
+    from tools.user_device.remote_policy import (
+        load_host_policy, remote_node_scope, resolve_profile_policy)
+
+    home = Path(get_hermes_home())
+    platform = str(getattr(agent, "platform", "") or "")
+    explicit = getattr(agent, "_remote_allowed_machines", None)
+    delegated = is_delegated_child_context() or platform == "subagent"
+    if explicit is not None or delegated:
+        kind = getattr(agent, "_remote_caller_kind", None) or "subagent"
+        allowed = explicit if explicit is not None else frozenset()
+        with remote_node_scope(caller_kind=kind, profile_home=home,
+                               allowed_machines=frozenset(allowed or ())):
+            yield
+        return
+    if platform == "cron" or getattr(agent, "_oneshot_session", None) is True:
+        kind = "cron" if platform == "cron" else "oneshot"
+        profile = resolve_profile_policy(profile_home=home)
+        host = load_host_policy()
+        unattended = frozenset(
+            mid for mid in profile.allowed_machines
+            if (m := host.machines.get(mid)) is not None and m.allow_unattended)
+        with remote_node_scope(caller_kind=kind, profile_home=home, allowed_machines=unattended):
+            yield
+        return
+    if getattr(agent, "_branched_from", None):
+        with remote_node_scope(caller_kind="fork", profile_home=home, allowed_machines=frozenset()):
+            yield
+        return
+    with remote_node_scope(caller_kind="operator", profile_home=home):
+        yield
+
+
 @turn_retry_receipt.turn_scoped
 def run_conversation(
     agent,
@@ -2014,7 +2060,7 @@ def run_conversation(
     agent._voice_review_reasoning = None
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
-    with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope(), turn_job_proposals(agent) as job_turn:
+    with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope(), turn_job_proposals(agent) as job_turn, _turn_remote_node_scope(agent):
         try:
             result = job_turn.result = _run_conversation_turn(
                 agent, user_message,

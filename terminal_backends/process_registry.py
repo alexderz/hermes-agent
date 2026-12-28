@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- remote nodes wave 2 adds post-restart remote kill reconnection
 """Process Registry -- in-memory registry for background processes spawned via
 terminal(background=true): rolling 200KB output buffer, poll/log/wait/kill, JSON
 checkpoint for crash recovery, session-scoped tracking for gateway reset protection.
@@ -19,6 +20,8 @@ import uuid
 from pathlib import Path
 
 _IS_WINDOWS = platform.system() == "Windows"
+from hermes_constants import hermes_home_key
+from tools.context import call_cancel_requested, consume_yield as _consume_yield, is_interrupted as _is_interrupted
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import agent_job_prefix, windows_hide_flags
@@ -140,6 +143,14 @@ class ProcessSession:
     max_output_chars: int = MAX_OUTPUT_CHARS
     detached: bool = False                      # Recovered from checkpoint (no pipe)
     pid_scope: str = "host"                     # "host" for local/PTY PIDs, "sandbox" for env-local PIDs
+    remote_pid: Optional[int] = None            # in-sandbox PID (identity verified before signalling)
+    remote_pgid: Optional[int] = None           # in-sandbox process group id
+    remote_start_time: str = ""                 # /proc/<pid>/stat f22 or ps lstart
+    remote_boot_id: str = ""                    # /proc/sys/kernel/random/boot_id when present
+    state_dir: str = ""                         # private 0700 remote runtime dir
+    exit_path: str = ""                         # remote exit-status marker file
+    machine_id: str = ""                        # named SSH machine the process runs on
+    owner_profile: str = ""                     # profile home key that spawned the process
     systemd_unit: str = ""                      # transient scope unit name when spawned under systemd-run
     wsl_chain: bool = False                     # spawned via wsl[.exe]: the host PID is the short-lived
                                                 # launcher; Linux-side workers outlive it (#120546)
@@ -250,7 +261,9 @@ _CHECKPOINT_FIELDS = (
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
     "heartbeat_seconds", "persist_on_release", "output_log",
     "service_unit", "service_invocation_id", "service_boot_id", "service_mode",
-    "tool_call_id", "service_stop_intent")
+    "tool_call_id", "service_stop_intent",
+    "remote_pid", "remote_pgid", "remote_start_time", "remote_boot_id",
+    "state_dir", "exit_path", "machine_id", "owner_profile")
 _CHECKPOINT_DEFAULTS = {
     f.name: ([] if f.name == "watch_patterns" else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
@@ -878,22 +891,56 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         agent-lifecycle kill sweeps (#41225). ``allow_cwd_fallback`` is ``execute``'s; a fallback sets ``session.cwd``."""
         if refusal := getattr(env, "background_refusal", ""):  # HostSandbox.supports_background is False
             raise RuntimeError(refusal)
+        from tools.user_device.binding import current_machine_id  # health: allow PLC0415 -- tools.user_device imports tools.terminal_tool, which imports this registry
+        try:
+            owner_profile = hermes_home_key() or ""
+        except (OSError, ValueError, RuntimeError):
+            owner_profile = ""
+        try:
+            machine_id = current_machine_id() or ""
+        except Exception:  # health: allow BLE001 -- a sandbox spawn with no resolvable machine id is a local-scope process
+            machine_id = ""
         session = self._new_session(command, task_id, owner_task_id, session_key, cwd, env_ref=env, pid_scope="sandbox",
-                                    persist_on_release=persist_on_release)
+                                    persist_on_release=persist_on_release, machine_id=machine_id,
+                                    owner_profile=owner_profile)
         temp_dir, q = self._env_temp_dir(env), shlex.quote
-        log_path, pid_path, exit_path = (f"{temp_dir}/hermes_bg_{session.id}.{ext}" for ext in ("log", "pid", "exit"))
+        base = f"bg_{session.id}"
         bg_command = (
-            f"mkdir -p {q(temp_dir)} && {{ set -m; ( nohup bash -lc {q(command)} > {q(log_path)} 2>&1; "  # own group
-            f"rc=$?; printf '%s\\n' \"$rc\" > {q(exit_path)} ) </dev/null >/dev/null 2>&1 & "  # never holds exec's pipes
-            f"echo $! > {q(pid_path)} && cat {q(pid_path)}; }}")
+            'umask 077; d="${XDG_RUNTIME_DIR:-/tmp}/hermes-rt-$(id -u)"; '
+            'mkdir -m 0700 -p "$d" || exit 1; '
+            '[ -O "$d" ] && [ ! -L "$d" ] || { echo "hermes runtime dir is not private" >&2; exit 1; }; '
+            f'log="$d/{base}.log"; pidf="$d/{base}.pid"; exitf="$d/{base}.exit"; '
+            f'{{ set -m; ( nohup bash -lc {q(command)} > "$log" 2>&1; '
+            'rc=$?; printf "%s\\n" "$rc" > "$exitf" ) </dev/null >/dev/null 2>&1 & '
+            'pid=$!; echo "$pid" > "$pidf"; cat "$pidf"; '
+            'echo "HERMES_DIR:$d"; echo "HERMES_LOG:$log"; '
+            'pg="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d " ")"; '
+            "st=\"$(awk '{print $22}' /proc/$pid/stat 2>/dev/null || ps -o lstart= -p \"$pid\" 2>/dev/null | tr -d '\\n')\"; "
+            'bo="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"; '
+            'echo "HERMES_PG:$pg"; echo "HERMES_ST:$st"; echo "HERMES_BOOT:$bo"; }')
         result = env.execute(bg_command, cwd=cwd or "", timeout=timeout, rewrite_compound_background=False, allow_cwd_fallback=allow_cwd_fallback)
         session.cwd = (result.get("cwd_fallback") or {}).get("used") or session.cwd
         output = result.get("output", "").strip()
-        session.pid = next((int(ln) for ln in map(str.strip, output.splitlines()) if ln.isdigit()), None)
+        lines = [ln.strip() for ln in output.splitlines()]
+
+        def _marker(prefix: str) -> str:
+            return next((ln[len(prefix):].strip() for ln in lines if ln.startswith(prefix)), "")
+
+        session.pid = next((int(ln) for ln in lines if ln.isdigit()), None)
         # No PID from the wrapper (no bash in the image, sandbox gone, broken redirect): the
         # command never started, so raise like a failed Popen instead of returning a session.
         if session.pid is None:
             raise RuntimeError(f"launch wrapper exited {result.get('returncode')} without a PID: {output or '(no output)'}")
+        state_dir = _marker("HERMES_DIR:") or temp_dir
+        log_path = _marker("HERMES_LOG:") or f"{state_dir}/{base}.log"
+        pid_path = f"{state_dir}/{base}.pid"
+        exit_path = f"{state_dir}/{base}.exit"
+        pg_raw = _marker("HERMES_PG:")
+        session.remote_pid = session.pid
+        session.remote_pgid = int(pg_raw) if pg_raw.isdigit() else None
+        session.remote_start_time = _marker("HERMES_ST:")
+        session.remote_boot_id = _marker("HERMES_BOOT:")
+        session.state_dir, session.exit_path = state_dir, exit_path
         self._track_started(
             session, self._env_poller_loop, f"proc-poller-{session.id}", (env, log_path, pid_path, exit_path))
         return session
@@ -1534,7 +1581,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         mid-turn user message (steer/redirect → ``request_yield``) releases the wait.
         ``timeout`` defaults to (and is clamped by) TERMINAL_TIMEOUT. Returns a dict
         with status exited|timeout|interrupted|not_found|error and an output snapshot."""
-        from tools.context import consume_yield as _consume_yield, is_interrupted as _is_interrupted
         from tools.process_registry_service import await_unresolved_result, finish_await_wait, refresh_wait_session
 
         max_timeout = max_wait_timeout()
@@ -1564,7 +1610,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 _is_interrupted() or _consume_yield(threading.current_thread().ident)
             ):
                 result = await_unresolved_result(self, session)
-            elif _is_interrupted():
+            elif _is_interrupted() or call_cancel_requested():
                 result = {
                     "status": "interrupted", "command": session.command, "output": output_tail(session, 1000),
                     "note": "User sent a new message -- wait interrupted"}
@@ -1644,6 +1690,18 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session.service_unit:
             from tools.process_registry_service import stop_owned_service
             return stop_owned_service(self, session, source=source, consume_output=consume_output)
+        reconnected_env = None
+        if (
+            session.env_ref is None
+            and session.pid_scope == "sandbox"
+            and session.machine_id
+            and session.owner_profile
+            and (session.remote_pid or session.pid)
+        ):
+            reconnected_env, reconnect_error = self._reconnect_remote_env(session)
+            if reconnect_error is not None:
+                return reconnect_error
+            session.env_ref = reconnected_env
         try:
             early = self._signal_kill(session, consume_output)
             if early is not None:
@@ -1709,6 +1767,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 "termination_source": session.termination_source, **output}
         except Exception as e:
             return {"status": "error", "error": str(e)}
+        finally:
+            if reconnected_env is not None:
+                if session.env_ref is reconnected_env:
+                    session.env_ref = None
+                try:
+                    reconnected_env.cleanup()
+                except Exception:  # health: allow BLE001 -- temp env cleanup must not mask the kill result
+                    logger.debug("temporary remote reconnection cleanup failed", exc_info=True)
 
     @staticmethod
     def _stop_scope(session: ProcessSession) -> bool:
@@ -1735,7 +1801,28 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # leaves Git Bash descendants behind.
             self._terminate_host_pid(session.process.pid, session.host_start_time)
         elif session.env_ref and session.pid:
-            session.env_ref.execute(f"kill -- -{session.pid} 2>/dev/null || kill {session.pid} 2>/dev/null", cwd="/", timeout=5)
+            if session.remote_start_time or session.remote_boot_id or session.exit_path:
+                fate = self._remote_session_identity(session)
+                if fate == "unreachable":
+                    return {"status": "error", "error": "remote host unreachable; process state unknown",
+                            "session_id": session.id, "process_running": True}
+                if fate == "gone":
+                    with session._lock:
+                        output = _completion_output(session)
+                    if consume_output:
+                        self._completion_consumed.add(session.id)
+                    # Identity mismatch or already exited: never signal a possibly recycled PID.
+                    self._close_reused_detached(session)
+                    return {"status": "already_exited", "exit_code": session.exit_code,
+                            "session_id": session.id, **output}
+            kill_stage = self._remote_kill_group(session)
+            if kill_stage == "unreachable":
+                return {"status": "error", "error": "remote kill could not reach the remote host",
+                        "session_id": session.id, "process_running": True}
+            if kill_stage == "survivor":
+                return {"status": "error",
+                        "error": "remote process survived SIGTERM and SIGKILL",
+                        "session_id": session.id, "process_running": True}
         elif session.detached and session.pid_scope == "host" and session.pid:
             # Same fate as poll/list: a gone or reused PID means our process is
             # gone — never tree-kill the stranger — but a live PID with an

@@ -21,8 +21,11 @@ from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional
 
+from approval import gate as _approval_gate
 from agent.file_safety import (
-    get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_blocked_device_path, write_approval_key)
+    get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_blocked_device_path,
+    remote_guard_homes, write_approval_key)
+from tools.builtin.files import remote_guards as _rg
 from tools.results import GUARDRAIL_REFUSAL_KEY, current_archive_path
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.fuzzy import fuzzy_find_and_replace
@@ -206,11 +209,12 @@ def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_t
     ``path_to_entry``: they act on a symlink itself, never on its target.
 
     In a hosted scope only a ``~`` header changes, to the sandbox's home; every other header is the
-    sandbox's to anchor and is sent as written.
+    sandbox's to anchor and is sent as written. An SSH task rewrites Update/Add to the canonical
+    remote path and keeps entry paths for Delete/Move.
     """
     from terminal_backends.hosted_scope import hosted_scope
     hosted = hosted_scope() is not None
-    if not _file_ops_uses_host_paths(file_ops) and not hosted:
+    if not _file_ops_uses_host_paths(file_ops) and not hosted and not _rg.is_ssh_task(task_id):
         return patch
 
     def _res(raw: str, entry: bool = False) -> str:
@@ -700,6 +704,63 @@ def _read_page(file_ops, resolved, path, task_id, offset, limit, tail):
     return offset, result, before, data, key
 
 
+def _remote_read_posture_error(posture, verb: str) -> str | None:
+    """Deny or unattended-refusal for reads/searches on a named machine, else None."""
+    if posture is None:
+        return None
+    if posture[1] == "deny":
+        return (f"BLOCKED: remote machine '{posture[0]}' policy denies {verb}. "
+                "Do not retry; ask the user to change remote-nodes-policy.yaml.")
+    interactive = any(_approval_gate._presence(None)[1:])
+    if (not interactive or _approval_gate._unattended_contexts()) and not posture[3]:
+        return (f"BLOCKED: remote machine '{posture[0]}' refuses unattended {verb} "
+                "(allow_unattended is false).")
+    return None
+
+
+def _remote_read_guard(path: str, task_id: str, *, unanchored: bool = False) -> str | None:
+    """Refuse or ask for a remote (SSH) read under the active machine's approval policy."""
+    if unanchored or not _rg.is_ssh_task(task_id):
+        return None
+    try:
+        guard = _rg.resolve_remote_guard_path(path, task_id)
+    except _rg.RemoteGuardError as exc:
+        return str(exc)
+    if block := _rg.remote_read_block_error(guard):
+        return block
+    posture = _approval_gate._remote_posture()
+    if posture is not None:
+        if err := _remote_read_posture_error(posture, "reads"):
+            return err
+        if posture[1] != "ask_all":
+            return None
+    else:
+        return None
+    gate = _approval_gate._run_approval_gate(
+        pattern_key="remote_read",
+        description=f"Read remote file {path} on machine {posture[0]}",
+        display_target=f"<read {path}>",
+        fail_closed_when_no_human=True,
+        no_human_block_message=(
+            f"BLOCKED: reading {path} on remote machine {posture[0]} requires "
+            "approval but no human is present."),
+        autoapprove_log_prefix="remote_read")
+    if gate.get("approved"):
+        return None
+    return gate.get("message") or f"Remote read of {path} was denied."
+
+
+def _read_end_line(result_dict: dict, offset: int, limit: int) -> tuple[int | None, int | None]:
+    """``(end_line, total_lines)`` for _record_successful_read's coverage bookkeeping."""
+    total_lines = result_dict.get("total_lines")
+    if result_dict.get("truncated_by") == "bytes":
+        return (result_dict["next_offset"] - 1 if "next_offset" in result_dict else total_lines), total_lines
+    end_line = offset + limit - 1
+    if isinstance(total_lines, int) and total_lines > 0:
+        end_line = min(end_line, total_lines)
+    return end_line, total_lines
+
+
 def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
     """Read a file with pagination and line numbers.
 
@@ -729,6 +790,9 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                 "block or produce infinite output.")
 
         _resolved = PurePosixPath(path) if unanchored else _resolve_path_for_task(path, task_id)
+
+        if err := _remote_read_guard(path, task_id, unanchored=unanchored):
+            return tool_error(err)
 
         # A read on a FIFO/socket blocks until the exec timeout: a self-shipped DoS.
         if _file_ops_uses_host_paths(_get_file_ops(task_id)):
@@ -818,13 +882,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                 "Consider reading only the section you need with offset and limit "
                 "to keep context usage efficient."))
 
-        total_lines = result_dict.get("total_lines")
-        if result_dict.get("truncated_by") == "bytes":
-            end_line = result_dict["next_offset"] - 1 if "next_offset" in result_dict else total_lines
-        else:
-            end_line = offset + limit - 1
-            if isinstance(total_lines, int) and total_lines > 0:
-                end_line = min(end_line, total_lines)
+        end_line, total_lines = _read_end_line(result_dict, offset, limit)
         count = _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
                                         dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
                                         redacted=redacted or bool(result_dict.get("truncated_lines")),
@@ -1107,6 +1165,14 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
         # Resolution failure falls back to the legacy unlocked path (the write
         # still proceeds; the per-task staleness check still runs).
         _resolved = _resolve_or_none(path, task_id)
+        _parent_fingerprint = None
+        if _resolved and _rg.is_ssh_task(task_id):
+            try:
+                _rgp = _rg.resolve_remote_guard_path(path, task_id)
+                _resolved = _rgp.canonical
+                _parent_fingerprint = _rgp.parent_dev_ino or None
+            except _rg.RemoteGuardError as exc:
+                return tool_error(f"Refusing to write to {path}: {exc}")
         path_to_resolved = {path: _resolved}
         with ExitStack() as _lock:
             if _resolved:
@@ -1123,7 +1189,8 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                 current_versions={_resolved: current_ver} if _resolved else None,
             )
             rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
-            result = file_ops.write_file(_resolved or path, content)
+            result = file_ops.write_file(_resolved or path, content,
+                                         parent_fingerprint=_parent_fingerprint)
             result_dict = result.to_dict()
             if warnings:
                 result_dict["_warning"] = warnings[0]
@@ -1186,6 +1253,19 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
     return paths, content_paths, entry_paths
 
 
+def _remote_patch_paths(path_map: dict[str, Optional[str]], task_id: str) -> str | None:
+    """Canonicalize every resolvable patch target on an SSH task; return a refusal or None."""
+    if not _rg.is_ssh_task(task_id):
+        return None
+    for p, resolved in list(path_map.items()):
+        if resolved:
+            try:
+                path_map[p] = _rg.resolve_remote_guard_path(p, task_id).canonical
+            except _rg.RemoteGuardError as exc:
+                return f"Refusing to patch {p}: {exc}"
+    return None
+
+
 def patch_tool(mode: str | None = None, path: str | None = None, old_string: str | None = None,
                new_string: str | None = None, replace_all: bool = False, patch: str | None = None,
                task_id: str = "default", cross_profile: bool = False,
@@ -1223,6 +1303,8 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         # overlapping multi-file patches can't deadlock (every caller locks in
         # the same order). An unresolvable path is simply not locked.
         _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
+        if remote_patch_err := _remote_patch_paths(_path_to_resolved, task_id):
+            return tool_error(remote_patch_err)
         _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
@@ -1296,6 +1378,81 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         return tool_error(str(e))
 
 
+def _prepare_remote_search(path: str, task_id: str) -> tuple[bool, tuple[str, ...], str | None]:
+    """``(is_ssh, extra_homes, error)`` for a search on a remote (SSH) task."""
+    if not _rg.is_ssh_task(task_id):
+        return False, (), None
+    try:
+        guard = _rg.resolve_remote_guard_path(path, task_id)
+    except _rg.RemoteGuardError as exc:
+        return True, (), str(exc)
+    if block := _rg.remote_read_block_error(guard):
+        return True, (), block
+    posture = _approval_gate._remote_posture()
+    if posture is not None:
+        if err := _remote_read_posture_error(posture, "searches"):
+            return True, (), err
+        if posture[1] == "ask_all":
+            gate = _approval_gate._run_approval_gate(
+                pattern_key="remote_search",
+                description=f"Search remote path {path} on machine {posture[0]}",
+                display_target=f"<search {path}>",
+                fail_closed_when_no_human=True,
+                no_human_block_message=(
+                    f"BLOCKED: searching {path} on remote machine {posture[0]} requires "
+                    "approval but no human is present."),
+                autoapprove_log_prefix="remote_search")
+            if not gate.get("approved"):
+                return True, (), gate.get("message") or f"Remote search of {path} was denied."
+    return True, guard.extra_homes, None
+
+
+def _filter_remote_search_results(result, homes: tuple[str, ...], paths=None) -> int:
+    """Drop remote-search hits on blocked devices or denied paths; return how many were omitted."""
+    def _resolved(path_text: str) -> str:
+        if paths is not None:
+            try:
+                return str(paths.resolved(path_text))
+            except Exception:  # health: allow BLE001 -- an unresolvable hit is still text-checked
+                return path_text
+        return path_text
+
+    def _remote_sensitive(path_text: str) -> bool:
+        path_text = _resolved(path_text)
+        if is_blocked_device_path(path_text) or path_text.startswith(("/proc/", "/dev/", "/sys/")):
+            return True
+        return bool(get_write_denied_error(path_text, verb="Read"))
+
+    extra_omitted = 0
+    with remote_guard_homes(homes):
+        for attr in ("matches", "files"):
+            val = getattr(result, attr, None)
+            if not val:
+                continue
+            kept = []
+            for item in val:
+                p = getattr(item, "path", item)
+                if _remote_sensitive(str(p)):
+                    extra_omitted += 1
+                else:
+                    kept.append(item)
+            setattr(result, attr, kept)
+        if getattr(result, "counts", None):
+            result.counts = {f: c for f, c in result.counts.items() if not _remote_sensitive(str(f))}
+    return extra_omitted
+
+
+def _redact_search_matches(result, paths) -> None:
+    """Redact secrets in every match's content before it enters the tool result."""
+    for m in getattr(result, "matches", None) or ():
+        if getattr(m, "content", None):
+            hide = partial(redact_sensitive_text, file_read=True,
+                           secret_file=_is_secret_file_arg(paths.resolved(m.path)))
+            if isinstance(m, PreviewMatch):
+                m.seal(hide)
+            m.content = hide(m.content)
+
+
 def search_tool(pattern: str, target: str = "content", path: str = ".",
                 file_glob: str | None = None, limit: int = 50, offset: int = 0,
                 output_mode: str = "content", context: int = 0,
@@ -1342,6 +1499,9 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         block_error = get_read_block_error(resolved_search_path)
         if block_error:
             return tool_error(block_error)
+        _ssh_search, _ssh_search_homes, _ssh_err = _prepare_remote_search(path, task_id)
+        if _ssh_err:
+            return tool_error(_ssh_err)
 
         # A missing search root costs two shells (search + parent listing for
         # "Similar paths"); cache the miss so a retry skips both.
@@ -1354,13 +1514,9 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
         paths = ResultPaths(task_id)
         omitted = _filter_read_blocked_search_results(result, paths)
-        for m in getattr(result, "matches", None) or ():
-            if getattr(m, "content", None):
-                hide = partial(redact_sensitive_text, file_read=True,
-                               secret_file=_is_secret_file_arg(paths.resolved(m.path)))
-                if isinstance(m, PreviewMatch):
-                    m.seal(hide)
-                m.content = hide(m.content)
+        if _ssh_search:
+            omitted += _filter_remote_search_results(result, _ssh_search_homes, paths)
+        _redact_search_matches(result, paths)
         # The path-grouped text block saves the model tokens; a cell also gets the match dicts, always
         # present for a content search (an empty list when nothing matched) so code can iterate them,
         # beside the grouped keys existing cells already read.

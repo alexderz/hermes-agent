@@ -60,6 +60,8 @@ def env(tmp_path, monkeypatch):
     env.get_temp_dir = lambda: str(tmp_path)
     BaseEnvironment.__init__(env, cwd=str(tmp_path), timeout=60)
     env.host, env.user, env.port, env.key_path = "remote.example", "alice", 22, ""
+    env._ssh_bin = str(fake)
+    env._scp_bin = str(fake)
     env.control_socket = tmp_path / "control.sock"
     env._sync_manager = None
     env._pending_remote_kills = []
@@ -111,3 +113,17 @@ def test_interrupt_and_hard_exit_kills_reach_the_remote_command(env, marker, kil
     getattr(env, kill)(proc)
 
     wait_until(lambda: not _sleeping(marker), timeout=10, what=f"the remote command to die after {kill}")
+
+
+def test_remote_kill_uses_scrubbed_client_env(env, monkeypatch):
+    import subprocess
+
+    captured = {}
+    monkeypatch.setattr(ssh_env, "launch_remote_kill",
+                        lambda argv, **kw: captured.update(kw) or None)
+    proc = subprocess.Popen(["true"])
+    proc._hermes_exec_pidfile = "hermes-exec-test.pid"
+    env._kill_process(proc)
+    assert "env" in captured
+    assert "SSH_AUTH_SOCK" not in captured["env"]
+    assert captured["env"] == env._client_env()

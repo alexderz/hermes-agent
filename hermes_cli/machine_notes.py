@@ -9,12 +9,28 @@ contract as the registry; the Electron twin (descriptions only) is ``electron/ma
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from hermes_cli.machine_facts import normalize_description, normalize_facts
 
 NOTES_NAME = "gateway-connection-notes.json"
+
+
+def notes_name(profile: Optional[str] = None) -> str:
+    """Profile-scoped notes filename so one profile's notes never bleed into another's."""
+    if profile is None:
+        try:
+            from hermes_cli.profiles import current_profile_name
+            profile = current_profile_name("default")
+        except (ImportError, OSError, RuntimeError):
+            profile = "default"
+    profile = (profile or "default").strip() or "default"
+    if profile == "default":
+        return NOTES_NAME
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", profile)
+    return f"gateway-connection-notes.{safe}.json"
 
 
 def ssh_target(row: Mapping[str, Any]) -> str:
@@ -32,7 +48,7 @@ def with_notes(rows: list[dict], root: Path) -> list[dict]:
     from hermes_cli.gateway_connections import ConnectionStoreBusy, _read_doc
 
     try:
-        notes = _machines(_read_doc(root / NOTES_NAME)[0])
+        notes = _machines(_read_doc(root / notes_name())[0])
     except ConnectionStoreBusy:
         notes = {}
     return [{**row, **_known(notes.get(row["id"], {}), row)} if row["kind"] == "ssh" else row for row in rows]
@@ -49,7 +65,7 @@ def update_note(connection_id: str, root: Path, *, replace: bool = False, **fiel
     recycled label slugs, so a note must not reach the next machine of that name)."""
     from hermes_cli.gateway_connections import _locked, _read_doc, _replace
 
-    path = root / NOTES_NAME
+    path = root / notes_name()
     if not fields and not path.exists():
         return
     with _locked(path) as still_ours:

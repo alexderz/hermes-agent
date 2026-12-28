@@ -1737,3 +1737,32 @@ def test_hello_cron_budget_uses_agent_profile_config(bridge, tmp_path):
         assert raw.hello["tool_timeouts"]["cronjob_manage"] == 960.0
     finally:
         raw.close()
+
+
+def test_remote_nodes_enabled_reconnect_uses_profile_policy_without_lease(tmp_path, monkeypatch):
+    import yaml
+
+    from agent.transports import delegated_mcp_uds as uds
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    key = tmp_path / "key_ed25519"
+    key.write_text("dummy-key")
+    key.chmod(0o600)
+    known = tmp_path / "known_hosts"
+    known.write_text("")
+    known.chmod(0o600)
+    policy = {
+        "version": 1,
+        "profiles": {"default": {"enabled": True, "allowed_machines": ["gpu-node"]}},
+        "machines": {"gpu-node": {
+            "kind": "ssh", "trust_tier": "house_compute", "approval_mode": "ask_all",
+            "allow_yolo_bypass": False, "allow_unattended": False, "host": "gpu-node",
+            "port": 22, "user": "alice", "identity_file": str(key),
+            "host_key_policy": "pinned", "known_hosts_file": str(known), "allow_tofu": False}},
+    }
+    (tmp_path / "remote-nodes-policy.yaml").write_text(yaml.safe_dump(policy))
+    agent = SimpleNamespace(platform="cli")
+    assert uds._remote_nodes_enabled_for_agent(agent, str(tmp_path)) is True
+    # A delegated child never inherits the operator profile policy on reconnect.
+    agent._remote_caller_kind = "subagent"
+    assert uds._remote_nodes_enabled_for_agent(agent, str(tmp_path)) is False

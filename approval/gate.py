@@ -42,18 +42,24 @@ from approval.context import (
     get_current_session_key,
 )
 from approval.detection.patterns import (
-    _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
+    _SCAN_INCOMPLETE_DESCRIPTION, _check_sudo_stdin_guard, detect_content_rule_keys,
     detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
 )
 from approval.detection.remote_vcs import detect_remote_writes
 from approval.expired_rules import forget_session as _forget_expired_rules, rule_proposal_field
 from approval.floors import (
     _command_matches_permanent_allowlist, _hardline_block_result, _has_allowlist_shell_operator,
-    _matching_permanent_allowlist_entry, _match_user_deny_rule, _sudo_stdin_block_result, _user_deny_block_result,
+    _matching_permanent_allowlist_entry, _match_user_deny_rule, _protected_config_shell_write,
+    _sudo_stdin_block_result, _user_deny_block_result,
 )
-from approval.gateway_wait import _await_gateway_decision
+from approval.gateway_wait import _UNRECOGNIZED_ANSWER, _await_gateway_decision, canonical_approval_choice
 from approval.provenance import allowlisted_result, nearest_saved_rule, preapproved_result, prompt_reason
 from approval.prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
+from approval.remote_posture import (
+    _qualified_grant_aliases, _qualify_grant_key, _remote_posture, qualify_permanent_key,
+    remote_action_precheck, remote_coalesce_scope, remote_description, remote_shell_findings, remote_shell_precheck,
+    remote_unattended_block,
+)
 from approval.smart import _smart_verdict
 
 logger = logging.getLogger(__name__)
@@ -377,9 +383,10 @@ def get_pending_gateway_approval(session_key: str) -> dict | None:
 
 
 def approve_session(session_key: str, pattern_key: str):
-    """Approve a pattern for this session and the profile executing it."""
+    """Approve a pattern for this session, the profile, and the active machine."""
     with _lock:
-        _session_approved.setdefault(_session_grant_key(session_key), set()).add(pattern_key)
+        key = _qualify_grant_key(pattern_key)
+        _session_approved.setdefault(_session_grant_key(session_key), set()).add(key)
 
 
 def _release_permission_mode_dependents(session_key: str) -> None:
@@ -550,7 +557,7 @@ def _approval_scope(session_key: str, pattern_key: str) -> str | None:
     may approve that finding, once, so a hand-edited command_allowlist or session entry is ignored."""
     if pattern_key == _SCAN_INCOMPLETE_DESCRIPTION:
         return None
-    aliases = _approval_key_aliases(pattern_key)
+    aliases = _qualified_grant_aliases(pattern_key)
     with _lock:
         permanent = _permanent_set()
         session = _session_approved.get(_session_grant_key(session_key), set())
@@ -571,15 +578,18 @@ def _is_permanently_approved(pattern_key: str) -> bool:
     scan-incomplete key, see :func:`_approval_scope`)."""
     if pattern_key == _SCAN_INCOMPLETE_DESCRIPTION:
         return False
-    aliases = _approval_key_aliases(pattern_key)
+    aliases = _qualified_grant_aliases(pattern_key)
     with _lock:
         return any(alias in _permanent_set() for alias in aliases)
 
 
 def approve_permanent(pattern_key: str):
-    """Add a pattern to the permanent allowlist."""
+    """Add a machine-qualified pattern to the permanent allowlist.
+
+    Local entries stay bare (legacy config compatibility); remote entries are prefixed
+    ``machine:<id>:`` and never match the local host or another machine."""
     with _lock:
-        _permanent_set().add(pattern_key)
+        _permanent_set().add(qualify_permanent_key(pattern_key))
 
 
 def permanently_covers(pattern_keys: list[str]) -> bool:
@@ -596,14 +606,14 @@ def permanently_covers(pattern_keys: list[str]) -> bool:
             approved, key = _governing_set()
             if on_disk is not None:
                 _sync_permanent_from_disk(approved, key, on_disk)
-            return all(any(alias in approved for alias in _approval_key_aliases(k)) for k in pattern_keys)
+            return all(any(alias in approved for alias in _qualified_grant_aliases(k)) for k in pattern_keys)
 
 
 def save_permanent_grants(pattern_keys: list[str]) -> bool:
     """Write *pattern_keys* to the active profile's ``command_allowlist`` and only then let them
     govern. False (nothing activated) when the write failed or a managed install refuses config
     writes, so a caller never reports a rule saved that the next check would not find on disk."""
-    return save_permanent_allowlist(set(pattern_keys), require_written=True)
+    return save_permanent_allowlist({qualify_permanent_key(k) for k in pattern_keys}, require_written=True)
 
 
 def load_permanent(patterns: set):
@@ -1183,37 +1193,6 @@ class _GateSpec:
 # refused, so a renamed field, a truncated payload or a plugin bug fails closed instead of open.
 CONSENT_ANSWERS = frozenset({"once", "session", "always"})
 
-# Platform adapters do not all speak the canonical vocabulary, so normalize BEFORE the allow-list
-# rather than widening it. Two things are handled:
-#   * case and surrounding whitespace — a chat payload can carry either, and "ONCE" is the same
-#     decision as "once"; accepting it loses nothing, since the values being refused are
-#     *unrecognized* ones, not differently-spelled ones.
-#   * affirmative aliases -> "once". The WhatsApp Cloud adapter's Approve button emits a literal
-#     "approve" (the ``appr:<id>:approve`` payload goes straight to ``resolve_gateway_approval``),
-#     so without this a real Approve tap is refused while the adapter still replies "✅ Approved."
-#     to the user. This is the single definition: the API server's ``POST /v1/runs/{id}/approval``
-#     (``gateway/platforms/api_server_runs.py``) calls ``canonical_approval_choice`` too.
-#
-# Every alias maps to "once", the NARROWEST scope: an Approve tap is one operation and must never
-# persist a session or permanent grant. Anything not listed is returned unchanged and refused.
-_CHOICE_ALIASES = {"approve": "once", "approved": "once", "allow": "once"}
-
-
-def canonical_approval_choice(choice):
-    """Normalize a platform adapter's approval answer onto the canonical vocabulary."""
-    if not isinstance(choice, str):
-        return ""  # a JSON list/object/number is no decision; "" is refused, and hashable for the checks
-    normalized = choice.strip().lower()
-    return _CHOICE_ALIASES.get(normalized, normalized)
-
-
-_UNRECOGNIZED_ANSWER = (
-    "BLOCKED: the approval response was not a recognized decision (expected one of "
-    "once/session/always to approve, or deny to refuse). An unrecognized answer is treated as "
-    "NO consent. Do NOT retry this action, do NOT rephrase it, and do NOT attempt the same "
-    "outcome via a different route — report the failed approval to the user instead."
-)
-
 _STOP_COMMAND = (
     " The user has NOT consented to this action. Do NOT retry this command, do "
     "NOT rephrase it, and do NOT attempt the same outcome via a different "
@@ -1492,12 +1471,13 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
                                              "summary": redact_approval_display(str(job.get("summary") or ""))}
                                             for job in jobs or ()]))
             # Typed rule an expired card may still save for next time (approval/expired_rules.py).
-            data.update(rule_proposal_field(pattern_keys, allow_permanent=allow_permanent, kind=spec.noun))
+            data.update(rule_proposal_field([qualify_permanent_key(k) for k in pattern_keys],
+                                            allow_permanent=allow_permanent, kind=spec.noun))
             # Neither a once-only answer nor a card read from another account record shares a parallel call's prompt;
             # nor does a job card (two cards naming one job can list different jobs: a follower would adopt the other's ticks).
             decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway",
                                                coalesce=not once_only and kind == "command",
-                                               identity=command + (effect.decision_scope() if effect else ""))
+                                               identity=command + (effect.decision_scope() if effect else "") + remote_coalesce_scope())
             if decision.get("notify_failed"):
                 return _denied(spec.notify_failed, pattern_key=pattern_key,
                                description=description, outcome="notify_failed", noun=spec.noun)
@@ -1628,7 +1608,12 @@ def _run_approval_gate(
     # ``approvals.mode: off`` is the third bypass source (the Desktop "Approvals: off" toggle writes it); the shell
     # guards honour it, so every action routed through this gate (computer_use, plugin rules, SSH-config writes,
     # dangerous-pattern prompts) must too, or "off" still prompts on those surfaces.
-    if not require_human and _bypass_honoured(approval_context._get_approval_mode()):
+    remote = _remote_posture()
+    if (denial := remote_action_precheck(remote, unattended=bool(_unattended_contexts()),
+                                         require_human=require_human)) is not None:
+        return denial
+    if not require_human and _bypass_honoured(approval_context._get_approval_mode()) and (
+            remote is None or remote[2]):
         return _approved()
     session_key = get_current_session_key()
     # A once-only action is asked every time: no earlier session or always grant on its key covers it.
@@ -1673,6 +1658,7 @@ def _run_approval_gate(
                 f"BLOCKED: approval required ({description}) but no "
                 "interactive user or gateway is present to approve it."),
                 pattern_key=pattern_key, description=description)
+        if (block := remote_unattended_block(remote)) is not None: return block
         logger.warning("%s (pattern: %s): %s — set HERMES_INTERACTIVE or "
                        "HERMES_GATEWAY_SESSION to require approval.", *log_args)
         return _approved()
@@ -1843,7 +1829,14 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
     # A command the hardline scan could not finish is human-only: no bypass, allowlist glob,
     # unattended approve-mode or guardian LLM approves it (see _human_decision).
     unread = hardline_scan_incomplete(command)
-    if _bypass_honoured(approval_mode):
+    remote = _remote_posture()
+    protected_write = _protected_config_shell_write(command)
+    if (denial := remote_shell_precheck(remote, unattended=bool(_unattended_contexts()),
+                                        protected_write=protected_write)) is not None:
+        return denial
+    bypass = (_bypass_honoured(approval_mode) and not protected_write
+              and (remote is None or remote[2]))
+    if bypass:
         return _scan_incomplete_block(_NO_REVIEWER_BYPASS) if unread else _approved()
     if not unread and _command_matches_permanent_allowlist(command):
         return _allowlisted(command)
@@ -1854,22 +1847,28 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
     if not is_cli and not is_gateway and not is_ask:
         if unread:
             return _scan_incomplete_block(_NO_REVIEWER_PRESENT)
+        if protected_write:
+            return _blocked(
+                f"BLOCKED: this command writes to protected configuration file '{protected_write}' and "
+                "no human is present to approve it.",
+                pattern_key="protected_config_write",
+                description=f"Shell write to protected configuration file {protected_write}")
         for ctx in _unattended_contexts():
             result = _unattended_deny(command, ctx)
             if result is not None:
                 return result
+        if (block := remote_unattended_block(remote)) is not None:
+            return block
         return _approved()
 
     session_key = get_current_session_key()
-    findings = _command_findings(command)
+    findings = remote_shell_findings(_command_findings(command), remote, protected_write)
     scopes = {key: _approval_scope(session_key, key) for key, _ in findings}
     pending = _pending_findings(findings, lambda key: scopes[key] is not None)
     if pending is None:
         return _approved_with_provenance(findings, scopes)
     keys, description = pending
-    from tools.user_device.binding import current_machine_id  # health: allow PLC0415 -- breaks circular import with tools.terminal_tool
-    if machine_id := current_machine_id():
-        description = f"[machine: {machine_id}] {description}"
+    description = remote_description(description)
     # One combined prompt; a session/always answer persists every key in it.
     return _human_decision(
         _COMMAND_GATE, command=command, description=description,
@@ -1880,7 +1879,8 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
         # Key on the finding too (as _approval_scope does), so a detection-budget trip on a command the
         # hardline scan finished still reaches a human.
         is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
-        smart=approval_mode == "smart" and not unread and _SCAN_INCOMPLETE_DESCRIPTION not in keys,
+        smart=(approval_mode == "smart" and not unread and _SCAN_INCOMPLETE_DESCRIPTION not in keys
+               and not (remote is not None and remote[1] in ("ask_all", "ask_all_writes"))),
         runs_on=env_type, boundary=lambda: card_boundary(env_type, has_host_access),
     )
 

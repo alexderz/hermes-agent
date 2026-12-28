@@ -3,9 +3,9 @@
 Server-side port of Desktop's ``apps/desktop/electron/ssh-connection.ts`` (the POSIX mux path;
 ``gateway_connections_ssh_nomux`` is the other). Uses the system ``ssh`` client so ``~/.ssh/config``, the agent, ProxyJump and hardware
 keys work unchanged. Every invocation runs with ``BatchMode=yes`` (a spawned ssh must never hang
-on a passphrase/2FA prompt), ``StrictHostKeyChecking=accept-new`` (TOFU; a changed key fails
-closed) and a hard timeout: a half-open TCP connection after a network change can leave ssh
-hanging forever, so a timeout is treated as a dead connection.
+on a passphrase/2FA prompt), ``StrictHostKeyChecking=yes`` unless an explicit ``allow_tofu=True``
+opt-in asks for first-use acceptance, and a hard timeout: a half-open TCP connection after a
+network change can leave ssh hanging forever, so a timeout is treated as a dead connection.
 """
 
 from __future__ import annotations
@@ -15,11 +15,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
 import sys
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -180,41 +182,110 @@ class SshEndpoint:
         return f"{self.user}@{self.host}" if self.user else self.host
 
 
-def base_ssh_options(control_path: str, connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S) -> list[str]:
+#: Scrubbed subprocess environment base keys: never SSH_AUTH_SOCK, COLORTERM, HERMES_* or
+#: any API key/token from the Hermes host environment.
+_SCRUBBED_ENV_KEYS = ("HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR")
+_SCRUBBED_NEVER_FORWARD = frozenset({"SSH_AUTH_SOCK", "COLORTERM"})
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SSH_LOCKDOWN_OPTIONS = (
+    ("ForwardAgent", "no"),
+    ("ForwardX11", "no"),
+    ("ForwardX11Trusted", "no"),
+    ("GSSAPIAuthentication", "no"),
+    ("PermitLocalCommand", "no"),
+    ("Tunnel", "no"),
+    ("ProxyCommand", "none"),
+    ("ProxyJump", "none"),
+    ("UpdateHostKeys", "no"),
+    ("CanonicalizeHostname", "no"),
+    ("RequestTTY", "no"),
+)
+
+
+def build_scrubbed_ssh_env(passthrough_env: "Mapping[str, str] | None" = None) -> dict[str, str]:
+    """Minimal env for every ssh/scp subprocess: no SSH_AUTH_SOCK, COLORTERM, HERMES_* or host secrets.
+
+    Approved passthrough values are added only when *passthrough_env* is explicitly provided.
+    """
+    env: dict[str, str] = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+    for key in _SCRUBBED_ENV_KEYS:
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    if passthrough_env:
+        for key, value in dict(passthrough_env).items():
+            if (not isinstance(key, str) or not isinstance(value, str) or not _ENV_NAME_RE.match(key)
+                    or key in _SCRUBBED_NEVER_FORWARD or key.startswith("HERMES_")):
+                continue
+            env[key] = value
+    return env
+
+
+def hardened_ssh_options(*, known_hosts_file: str = "", host_key_policy: str = "pinned",
+                         allow_tofu: bool = False, include_strict: bool = True,
+                         include_clear_forwardings: bool = True) -> list[str]:
+    """Locked-down OpenSSH ``-o`` options shared by agent SSH transports and drift checks."""
+    opts: list[str] = []
+    if include_strict:
+        strict = "accept-new" if (allow_tofu and host_key_policy == "tofu_once") else "yes"
+        opts += ["-o", f"StrictHostKeyChecking={strict}"]
+    if known_hosts_file:
+        opts += ["-o", f"UserKnownHostsFile={os.path.expanduser(known_hosts_file)}"]
+        if host_key_policy == "ephemeral_pinned":
+            opts += ["-o", "GlobalKnownHostsFile=/dev/null"]
+    for name, value in _SSH_LOCKDOWN_OPTIONS:
+        opts += ["-o", f"{name}={value}"]
+    opts += ["-o", "IdentitiesOnly=yes"]
+    if include_clear_forwardings:
+        opts += ["-o", "ClearAllForwardings=yes"]
+    return opts
+
+
+def base_ssh_options(control_path: str, connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
+                     *, allow_tofu: bool = False) -> list[str]:
     connect_secs = max(1, round(connect_timeout_s))
     mux = ["-o", f"ControlPath={control_path}", "-o", "ControlMaster=auto",
            "-o", f"ControlPersist={CONTROL_PERSIST_S}"] if control_path else []
-    return [*mux, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+    return [*mux, "-o", "BatchMode=yes",
             "-o", "ExitOnForwardFailure=yes", "-o", f"ConnectTimeout={connect_secs}",
             # 15s keepalive, drop after 3 misses, so NAT/firewall timeouts can't silently kill it.
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "TCPKeepAlive=yes"]
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "TCPKeepAlive=yes",
+            *hardened_ssh_options(host_key_policy="tofu_once" if allow_tofu else "pinned",
+                                  allow_tofu=allow_tofu, include_strict=True,
+                                  include_clear_forwardings=False)]
 
 
 def host_args(endpoint: SshEndpoint) -> list[str]:
     args: list[str] = []
     if endpoint.port and endpoint.port != 22:
         args += ["-p", str(endpoint.port)]
+    args += ["-o", "IdentitiesOnly=yes"]
     if endpoint.key_path:
         validate_key_path(endpoint.key_path)
-        args += ["-o", "IdentitiesOnly=yes", "-i", endpoint.key_path]
+        args += ["-i", endpoint.key_path]
     return args
 
 
 def build_exec_args(endpoint: SshEndpoint, remote_command: str,
-                    connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S) -> list[str]:
-    return [*base_ssh_options(endpoint.control_path, connect_timeout_s), *host_args(endpoint),
-            "--", endpoint.target, remote_command]
+                    connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S, *,
+                    allow_tofu: bool = False) -> list[str]:
+    # ClearAllForwardings=yes ONLY on non-forwarding exec calls: the tunnel forward/cancel/master
+    # builders omit it so Desktop/Webapp -L gateway tunnels keep working.
+    return [*base_ssh_options(endpoint.control_path, connect_timeout_s, allow_tofu=allow_tofu),
+            *host_args(endpoint), "-o", "ClearAllForwardings=yes", "--", endpoint.target, remote_command]
 
 
 def build_control_args(endpoint: SshEndpoint, op: str, extra: tuple[str, ...] = (),
-                       connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S) -> list[str]:
-    return ["-O", op, *extra, *base_ssh_options(endpoint.control_path, connect_timeout_s),
+                       connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S, *,
+                       allow_tofu: bool = False) -> list[str]:
+    return ["-O", op, *extra, *base_ssh_options(endpoint.control_path, connect_timeout_s, allow_tofu=allow_tofu),
             *host_args(endpoint), "--", endpoint.target]
 
 
-def build_master_args(endpoint: SshEndpoint, connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S) -> list[str]:
+def build_master_args(endpoint: SshEndpoint, connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S, *,
+                      allow_tofu: bool = False) -> list[str]:
     # -M -N -f backgrounds ssh once the master is up, so the call returns when it is established.
-    return ["-M", "-N", "-f", *base_ssh_options(endpoint.control_path, connect_timeout_s),
+    return ["-M", "-N", "-f", *base_ssh_options(endpoint.control_path, connect_timeout_s, allow_tofu=allow_tofu),
             *host_args(endpoint), "--", endpoint.target]
 
 
@@ -319,7 +390,7 @@ def run_ssh(ssh_binary: str, args: list[str], *, timeout_s: float, stdin_data: s
         proc = subprocess.run(
             [ssh_binary, *args], input=stdin_data.encode() if stdin_data is not None else None,
             stdin=subprocess.DEVNULL if stdin_data is None else None, capture_output=True,
-            timeout=timeout_s, check=False)
+            timeout=timeout_s, check=False, env=build_scrubbed_ssh_env())
     except subprocess.TimeoutExpired as exc:
         raise _SshTimeout((exc.stderr or b"").decode(errors="replace")) from exc
     return SshResult(proc.returncode, proc.stdout.decode(errors="replace"), proc.stderr.decode(errors="replace"))
@@ -512,9 +583,7 @@ WINDOWS_MUX_REQUIRED = "Gateway SSH connections need OpenSSH ControlMaster, whic
 def resolve_ssh_binary(*, require_mux: bool = False) -> str:
     if require_mux and sys.platform == "win32":
         raise SshReachError("unsupported-platform", WINDOWS_MUX_REQUIRED)
-    from hermes_platform.resolver import locate_command
-
-    found = locate_command("ssh").command
-    if not found:
-        raise SshReachError("unknown", "The OpenSSH client (`ssh`) is not installed on the gateway host.")
-    return found[0]
+    for candidate in (shutil.which("ssh", path="/usr/bin:/bin"), "/usr/bin/ssh"):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise SshReachError("unknown", "The OpenSSH client (`ssh`) is not installed on the gateway host.")

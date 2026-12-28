@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from utils import is_truthy_value
+from tools.user_device.remote_policy import effective_access, intersect_subagent_machines
 
 logger = logging.getLogger(__name__)
 
@@ -256,6 +257,7 @@ def _build_child_agent(
     session_id: Optional[str] = None,
     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
     base_prompts: Optional[dict[tuple, str]] = None,  # one fan-out's base prompts by exact input (_base_system_prompt)
+    remote_allowed_machines: Optional[frozenset[str]] = None,  # parent-intersected remote-node grant for this child
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -418,6 +420,8 @@ def _build_child_agent(
         child._session_init_model_config["_delegate_from"] = parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
+    child._remote_allowed_machines = frozenset(remote_allowed_machines or ())
+    child._remote_caller_kind = "subagent"
     child._delegate_resume = {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
@@ -590,6 +594,7 @@ def _build_children(
     from agent.subagents.output_schema import append_output_contract
     children = []
     base_prompts: dict[tuple, str] = {}  # this fan-out only: the next one reads the context files afresh
+    parent_access = effective_access()
     for i, t in enumerate(task_list):
         route = routes[i]
         if route.error:
@@ -599,10 +604,18 @@ def _build_children(
         try:
             if _task_schema is not None:
                 _child_context = append_output_contract(_child_context, _task_schema)
+            requested_machines = t.get("allowed_machines")
+            if requested_machines is not None and not isinstance(requested_machines, list):
+                raise ValueError(
+                    f"Task {i} allowed_machines must be a list of machine ids, got {type(requested_machines).__name__}.")
+            child_machines = intersect_subagent_machines(
+                parent_access.allowed_machines, requested_machines,
+                subagents_inherit=parent_access.subagents_inherit)
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
                 base_prompts=base_prompts,
+                remote_allowed_machines=child_machines,
                 **_route_overrides(route),
                 # A spawn inherits the parent's toolsets (narrowed by a route cap); a continued child keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
@@ -693,6 +706,7 @@ def delegate_task(
     output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
     credentials_cfg: Optional[dict[str, Any]] = None, request_id: Optional[str] = None,
+    allowed_machines: Optional[list[str]] = None,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
@@ -723,14 +737,15 @@ def delegate_task(
         )
 
     payload = {"goal": goal, "context": context, "tasks": tasks, "role": role, "output_schema": output_schema,
-               "images": images, "background": background, "credentials_cfg": credentials_cfg}
+               "images": images, "background": background, "credentials_cfg": credentials_cfg,
+               "allowed_machines": allowed_machines}
     return admit(parent_agent, request_id, payload, lambda admission: _spawn(
         goal, context, tasks, max_iterations, role, background, output_schema, images, parent_agent,
-        credentials_cfg, admission))
+        credentials_cfg, admission, allowed_machines=allowed_machines))
 
 
 def _spawn(goal, context, tasks, max_iterations, role, background, output_schema, images, parent_agent,
-           credentials_cfg, admission) -> str:
+           credentials_cfg, admission, *, allowed_machines: Optional[list[str]] = None) -> str:
     """The spawn path of :func:`delegate_task`, run at most once per caller request (``admission`` is its held
     claim, or None without a request id)."""
     top_role = _normalize_role(role)
@@ -762,6 +777,13 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
     if task_list is None or err:
         return tool_error(err or "No tasks to delegate.")
+    if allowed_machines is not None:
+        if not isinstance(allowed_machines, list) or not all(isinstance(m, str) for m in allowed_machines):
+            return tool_error("allowed_machines must be a list of machine ids.")
+        if any(m.strip() == "*" for m in allowed_machines):
+            return tool_error("allowed_machines must name explicit machine ids; '*' is not allowed.")
+        for task in task_list:
+            task.setdefault("allowed_machines", list(allowed_machines))
     task_schemas, err = _coerce_task_schemas(task_list, output_schema)
     if not err:
         task_images, err = _coerce_task_images(task_list, images)

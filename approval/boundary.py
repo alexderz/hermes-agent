@@ -193,6 +193,9 @@ def boundary_facts(env_type: str, config: dict | None = None, *, has_host_access
         # The docker_* keys describe this backend only; podman/singularity plugins fall to unknown.
         facts.update(availability=pinned or "configured", **_docker_facts(config, has_host_access))
     elif env_type == "ssh":
+        remote = _remote_machine_boundary()
+        if remote is not None:
+            return remote
         facts.update(availability=pinned or "configured",
                      mounts={"scope": "host", "source": "configured"},
                      network={"policy": "unknown", "source": "unknown"})
@@ -218,6 +221,33 @@ def card_boundary(env_type: str, has_host_access: bool) -> dict:
         except (ValueError, OSError):  # a bad config makes the listed facts unknown, never blocks the card
             logger.debug("approval: terminal config unreadable for boundary facts", exc_info=True)
     return boundary_facts(env_type, config, has_host_access=has_host_access)
+
+
+def _remote_machine_boundary() -> dict | None:
+    """Named SSH machine boundary facts, or None when no named machine is active."""
+    try:
+        from tools.user_device.binding import current_machine_id  # health: allow PLC0415 -- approval loads before the tool registry
+        machine_id = current_machine_id()
+    except Exception:  # health: allow BLE001 -- an unresolvable machine id means the local host boundary
+        return None
+    if not machine_id:
+        return None
+    try:
+        from tools.user_device.remote_policy import resolve_machine  # health: allow PLC0415 -- approval loads before the tool registry
+        policy = resolve_machine(machine_id)
+        host = f"{policy.user}@{policy.host}:{policy.port}"
+        tier, mode = policy.trust_tier, policy.approval_mode
+    except Exception:  # health: allow BLE001 -- fail closed: an unresolvable policy reports deny
+        host, tier, mode = "", "unknown", "deny"
+    return {
+        "host": f"machine:{machine_id}",
+        "target": host,
+        "trust_tier": tier,
+        "approval_mode": mode,
+        "availability": "configured",
+        "mounts": {"scope": "remote_host", "source": "configured"},
+        "network": {"policy": "remote", "source": "configured"},
+    }
 
 
 def _device_availability() -> str:

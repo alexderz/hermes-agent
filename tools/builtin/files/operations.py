@@ -40,8 +40,14 @@ from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC
 from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import OperationType, apply_v4a_operations, parse_v4a_patch
 from tools.builtin.files import native as _native_io
+from tools.builtin.files import remote_guards as _rg
+from agent.file_safety import remote_guard_homes
 
 logger = logging.getLogger(__name__)
+
+# Single remote Python helper for atomic writes: exclusive 0600 temp creation (O_NOFOLLOW),
+# parent (dev, ino) fingerprint re-verification, symlink refusal, mode copy, atomic os.replace.
+from tools.builtin.files.atomic_write_helper import ATOMIC_WRITE_PY as _ATOMIC_WRITE_PY
 
 # --- Binary-content identification -------------------------------------------
 
@@ -803,64 +809,48 @@ class ShellFileOperations(FileOperations):
     def _escape_native_tool_arg(self, arg: str) -> str:
         return self.shell.quote_native(arg)
 
-    def _atomic_write(self, path: str, content: str) -> ExecuteResult:
+    def _atomic_write(self, path: str, content: str, parent_fingerprint: str | None = None) -> ExecuteResult:
         """Write ``content`` atomically: stdin → temp file in the SAME directory →
-        ``mv -f`` (same-FS rename; cross-device ``mv`` is copy+unlink, NOT atomic).
+        atomic ``os.replace`` (same-FS rename; cross-device rename is not atomic).
         ``mkdir -p`` folded in. Exit 0 = swap happened; non-zero = original intact.
 
-        Symlink targets are resolved first (replacing the link would orphan the
-        target) and the temp dir recomputed from the RESOLVED target. Existing
-        target: mode copied via ``stat`` (GNU ``-c%a`` / BSD ``-f%Lp``) + ``chmod``
-        (``chmod --reference`` is GNU-only). New target: ``chmod "=rw"`` AFTER cat
-        gives umask-default perms instead of mktemp's 0600 — not ``$(umask)``
-        arithmetic (zsh parses leading-zero constants as decimal), quoted so zsh
-        doesn't =word-expand. ``trap ... EXIT`` removes the temp on every failure.
-        The local POSIX backend does the same in-process (``tools.builtin.files.native``).
+        One remote Python helper performs ``O_CREAT | O_EXCL | O_NOFOLLOW`` (0600) temp
+        creation, re-verifies the parent ``(dev, ino)`` fingerprint and that the target is
+        not a symlink, copies the existing mode (or umask-default for new files), and
+        atomically replaces the target. When python3 is unavailable a portable POSIX
+        ``mktemp "$d/.hermes-tmp.XXXXXX"`` fallback is used. The predictable
+        ``$d/.hermes-tmp.$$`` name is gone: if neither helper works the write fails closed.
         """
         if self._native_read_enabled():
             error = _native_io.atomic_write(self._native_path(path), content.encode("utf-8", "surrogateescape"))
             return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
         q_path = self._escape_shell_arg(path)
         q_parent = self._escape_shell_arg(os.path.dirname(path) or ".")
-        tmpl = self._escape_shell_arg(".hermes-tmp.XXXXXX")
+        helper = _ATOMIC_WRITE_PY
+        encoded = base64.b64encode(helper.encode("utf-8")).decode("ascii")
+        pin_env = ""
+        if parent_fingerprint:
+            pin_env = f"HERMES_PARENT_DEV_INO={self._escape_shell_arg(parent_fingerprint)} "
         script = (
             "set -e; "
-            # One shell script, fully quoted. Notes: - `mkdir -p "$d"` is folded in here so the parent
-            # directory is created in the same subprocess that writes the temp file — saves one entire
-            # subprocess spawn vs. a separate mkdir call. - `mktemp` lands the temp in the target's own dir
-            # (-p) so `mv` is same-FS atomic; we fall back to a PID-stamped name if the backend lacks mktemp
-            # (rare; busybox/macOS/Linux all ship it). - `chmod --reference` is GNU-only, so we read the
-            # octal mode with `stat` (GNU `-c%a` or BSD `-f%Lp`) and `chmod` it explicitly; silent
-            # best-effort — a perms-copy failure must not abort the write (the file then lands at mktemp's
-            # 0600, same as pre-fix). - brand-new targets get `chmod "=rw"` — the POSIX who-less symbolic
-            # form, which sets rw minus the process umask (e.g. 0644 under umask 022) instead of mktemp's
-            # hardcoded 0600 (#70856). Deliberately NOT shell arithmetic on `$(umask)`: zsh (reachable via
-            # _find_bash's $SHELL fallback) parses leading-zero constants as decimal and silently computes a
-            # garbage mode, while `chmod "=rw"` is spec-identical in bash/dash/ash/zsh and degrades to 0600
-            # (pre-fix behavior) if an exotic chmod rejects it. - `trap ... EXIT` guarantees the temp is
-            # removed on every error path (cat failure, mv failure, signal) but NOT after a successful mv
-            # (the temp no longer exists by then). - we `cat >` the temp, then `mv -f` it over the target.
             f"d={q_parent}; t={q_path}; "
-            'if [ -L "$t" ]; then '
-            'rt="$(readlink -f "$t" 2>/dev/null || realpath "$t" 2>/dev/null || true)"; '
-            '[ -n "$rt" ] && { t="$rt"; d="$(dirname "$t")"; }; '
-            "fi; "
             'mkdir -p "$d"; '
-            'tmp="$(mktemp -p "$d" ' + tmpl + ' 2>/dev/null '
-            '|| mktemp "$d/.hermes-tmp.$$.XXXXXX" 2>/dev/null '
-            '|| { tmp="$d/.hermes-tmp.$$"; : > "$tmp" && echo "$tmp"; })"; '
-            '[ -n "$tmp" ] || { echo "atomic write: could not create temp file" >&2; exit 1; }; '
-            "trap 'rm -f \\\"$tmp\\\"' EXIT; "
+            'if command -v python3 >/dev/null 2>&1; then '
+            f"{pin_env}python3 -c \"import base64;exec(base64.b64decode('{encoded}').decode())\" \"$d\" \"$t\"; "
+            'else '
+            'tmp="$(mktemp "$d/.hermes-tmp.XXXXXX" 2>/dev/null)" '
+            '|| { echo "atomic write: could not create temp file" >&2; exit 1; }; '
+            "trap 'rm -f \"$tmp\"' EXIT; "
+            '[ ! -L "$t" ] || { echo "atomic write: target is a symlink" >&2; exit 1; }; '
             'if [ -e "$t" ]; then '
             'm="$(stat -c%a "$t" 2>/dev/null || stat -f%Lp "$t" 2>/dev/null || true)"; '
             '[ -n "$m" ] && chmod "$m" "$tmp" 2>/dev/null || true; '
             "fi; "
             'cat > "$tmp"; '
-            # new file: umask-default perms instead of mktemp's 0600 (#70856). Runs AFTER cat so a
-            # write-masking umask can't EACCES the stream; quoted "=rw" so zsh doesn't =word-expand it.
             'if [ ! -e "$t" ]; then chmod "=rw" "$tmp" 2>/dev/null || true; fi; '
             'mv -f "$tmp" "$t"; '
-            "trap - EXIT")
+            "trap - EXIT; "
+            "fi")
         return self._exec(script, stdin_data=content)
 
     def _file_has_bom(self, path: str, pre_content: Optional[str] = None) -> bool:
@@ -1560,7 +1550,25 @@ class ShellFileOperations(FileOperations):
         """Why deleting or moving the directory entry ``path`` is refused, or None. An entry operation removes
         the entry itself (a symlink, not its target), so the guards vet the entry as well as the target it
         resolves to. V4A validation calls this too, so a refused entry fails the patch before anything applies."""
-        return get_write_denied_error(self._expand_path(path), verb=verb, entry=True)
+        expanded = self._expand_path(path)
+        if _rg.env_is_ssh(self.env):
+            detected = bool(getattr(self.env, "_remote_home_detected", False))
+            home = getattr(self.env, "_remote_home", None)
+            if not (detected and isinstance(home, str) and os.path.isabs(home)):
+                if expanded.startswith("~") or not os.path.isabs(expanded):
+                    return (f"{verb} denied: the remote home directory could not be detected, "
+                            f"so {path!r} cannot be guarded.")
+            extra = _rg.env_extra_homes(self.env)
+            try:
+                rgp = _rg.resolve_remote_guard_path_for_env(self.env, path, expanded, extra_homes=extra)
+            except _rg.RemoteGuardError as exc:
+                return f"{verb} denied: {exc}"
+            with remote_guard_homes(extra):
+                for candidate, is_entry in ((expanded, True), (rgp.canonical, False), (rgp.lexical, True)):
+                    if denied := get_write_denied_error(candidate, verb=verb, entry=is_entry):
+                        return denied
+            return None
+        return get_write_denied_error(expanded, verb=verb, entry=True)
 
     def delete_file(self, path: str) -> WriteResult:
         """Delete a single file (directories rejected) via the backend's ``python -c``
@@ -1771,7 +1779,8 @@ class ShellFileOperations(FileOperations):
             pass
         return None, None
 
-    def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
+    def write_file(self, path: str, content: str, pre_content: Optional[str] = None,
+                   parent_fingerprint: Optional[str] = None) -> WriteResult:
         """Write content atomically, creating parent directories as needed.
 
         Order: deny list → lone-surrogate refusal → fail-closed syntax gate on the
@@ -1821,7 +1830,7 @@ class ShellFileOperations(FileOperations):
         # this content, so these are the bytes on disk; the early rejection above
         # guarantees this cannot raise.
         content_bytes = content.encode("utf-8", "surrogateescape")
-        write_result = self._atomic_write(path, content)
+        write_result = self._atomic_write(path, content, parent_fingerprint=parent_fingerprint)
         if write_result.exit_code != 0:
             return WriteResult(error=f"Failed to write file: {write_result.stdout}")
         content_verified, verify_error = self._verify_written_hash(path, content_bytes)

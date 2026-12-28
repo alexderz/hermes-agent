@@ -96,18 +96,38 @@ def test_machines_rejects_reserved_device_id_and_local_removal(monkeypatch, tmp_
     assert "cannot be removed" in json.loads(out)["error"]
 
 
+def _probe_nonce(args: list[str]) -> str:
+    import re
+    match = re.search(r"HERMES_FACT_([0-9a-f]{16}) ", args[-1])
+    assert match, "probe argv must carry a fresh HERMES_FACT_<nonce> marker"
+    return match.group(1)
+
+
+def _nonced_probe(nonce: str, **fields) -> str:
+    lines = []
+    for key, value in fields.items():
+        if key == "gpus":
+            lines.extend(f"HERMES_FACT_{nonce} gpu={gpu}" for gpu in value)
+        else:
+            lines.append(f"HERMES_FACT_{nonce} {key}={value}")
+    # Positional junk that must be ignored (a hostile .bashrc / MOTD line).
+    return "NOT_A_FACT os=Evil\n" + "\n".join(lines) + "\n"
+
+
 def test_probe_ssh_machine_classifies_success_and_auth_failure(monkeypatch):
     entry = {"id": "devbox", "label": "Devbox", "kind": "ssh", "host": "devbox.lan", "user": "alice"}
     monkeypatch.setattr("hermes_cli.machines_cmd.resolve_ssh_binary", lambda **_kw: "/usr/bin/ssh")
 
-    monkeypatch.setattr(
-        "hermes_cli.machines_cmd.run_ssh",
-        lambda *_a, **_kw: SshResult(0, "Linux\nx86_64\ndevbox\n/usr/local/bin/hermes\n", ""),
-    )
+    def ok_run(_binary, args, **_kw):
+        nonce = _probe_nonce(args)
+        return SshResult(0, _nonced_probe(nonce, os="Linux", arch="x86_64", hostname="devbox",
+                                          hermes_path="/usr/local/bin/hermes"), "")
+
+    monkeypatch.setattr("hermes_cli.machines_cmd.run_ssh", ok_run)
     ok = probe_ssh_machine(entry)
     assert ok["ok"] is True
     assert ok["os"] == "Linux"
-    assert ok["arch"] == "x86_64"
+    assert ok["arch"] == "x64"
     assert ok["hostname"] == "devbox"
     assert ok["hermes_installed"] is True
 
@@ -121,18 +141,20 @@ def test_probe_ssh_machine_classifies_success_and_auth_failure(monkeypatch):
     assert "BatchMode" in fail["error"]
 
 
-_SPARK_PROBE = (
-    "Linux\naarch64\nspark2\nHERMES_FACT username=teknium\nHERMES_FACT home=/home/teknium\n"
-    "HERMES_FACT cpu=Cortex-X925 + Cortex-A725\nHERMES_FACT cores=20\nHERMES_FACT memory_kb=127600748\n"
-    "HERMES_FACT gpu=NVIDIA GB10, [N/A]\n")
-
-
 def test_probed_facts_and_description_survive_edits_but_facts_never_follow_the_row_to_another_host(
         monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("hermes_cli.machines_cmd.resolve_ssh_binary", lambda **_kw: "/usr/bin/ssh")
-    answers = [SshResult(0, _SPARK_PROBE, ""), SshResult(255, "", "Connection refused")]
-    monkeypatch.setattr("hermes_cli.machines_cmd.run_ssh", lambda *_a, **_kw: answers.pop(0))
+
+    def spark_run(_binary, args, **_kw):
+        nonce = _probe_nonce(args)
+        return SshResult(0, _nonced_probe(
+            nonce, os="Linux", arch="aarch64", hostname="spark2", hermes_path="",
+            username="teknium", home="/home/teknium", cpu="Cortex-X925 + Cortex-A725", cores="20",
+            memory_kb="127600748", gpus=["NVIDIA GB10, [N/A]"]), "")
+
+    answers = [spark_run, lambda *_a, **_kw: SshResult(255, "", "Connection refused")]
+    monkeypatch.setattr("hermes_cli.machines_cmd.run_ssh", lambda *a, **kw: (answers.pop(0))(*a, **kw))
 
     rc, out, _ = _run_cli(["add", "spark2", "teknium@10.0.0.2", "--description", "heavy\n\nbuilds", "--json"], capsys)
     assert rc == 0 and json.loads(out)["probe"]["hermes_installed"] is False
@@ -176,6 +198,9 @@ def test_notes_survive_an_older_apps_save_and_never_reach_the_next_machine_of_th
 
 
 def test_cli_entrypoint_saves_remote_profile_without_global_profile_collision(monkeypatch, tmp_path, capsys):
+    import hermes_cli._early_recovery as early_recovery
+
+    monkeypatch.setattr(early_recovery, "restore_interrupted_pull", lambda *_a, **_k: False)
     from hermes_cli import main as cli_main
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

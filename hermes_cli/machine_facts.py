@@ -5,6 +5,14 @@ One shape serves saved SSH machines (measured over SSH by ``hermes machines add|
 ``hermes_cli.machine_notes``), the user's computer (declared by the Desktop app as ``hardware``) and this
 host. OS versions, installed tools and live load are deliberately absent: they are not needed to pick a
 machine, and a changing value would rebuild cached prompts.
+
+Every SSH probe builds its shell script per call with a fresh 16-hex nonce and emits every field —
+``os``, ``arch``, ``hostname``, ``hermes_path`` and the hardware facts — inside
+``HERMES_FACT_<nonce> key=value`` lines, so positional stdout (``.bashrc``, MOTD) can never be parsed
+as a fact. Values are filtered through strict per-field regex allowlists, GPUs are capped at 8 and the
+rendered hardware summary at 400 characters. (The nonce is framing/hygiene, not a security boundary: a
+hostile ``.bashrc`` can still observe argv/env — the real boundary is omitting probed facts for
+untrusted/ephemeral_cloud tiers in ``agent/user_device_prompt.py``.)
 """
 from __future__ import annotations
 
@@ -12,24 +20,41 @@ import functools
 import os
 import platform
 import re
+import secrets
 import subprocess
 import sys
 from typing import Any, Mapping, Optional
 
 DESCRIPTION_MAX = 200
 _TEXT_MAX = 128
-_GPUS_MAX = 16
+_GPUS_MAX = 8
+_HARDWARE_SUMMARY_MAX = 400
 _TEXT_FIELDS = ("os", "arch", "hostname", "username", "home", "cpu")
 _COUNT_FIELDS = ("cores", "memory_gb")
 _BLANKS = re.compile(r"[\s\x00-\x1f\x7f]+")
 _OS_NAMES = {"linux": "Linux", "darwin": "macOS", "macos": "macOS", "windows": "Windows", "win32": "Windows"}
 _ARCH_NAMES = {"aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}
-_MARK = "HERMES_FACT "
+_NONCE_RE = re.compile(r"^[0-9a-f]{16}$")
+_LEGACY_MARK = "HERMES_FACT "
 
-# Runs under ``sh`` on the machine. A probe that is missing or fails prints nothing: a fact is left out,
-# never guessed. ``nvidia-smi`` reports failures on stdout, so its text counts only on success.
-_FACTS_SH = r"""
-p() { printf "HERMES_FACT %s=%s\n" "$1" "$2"; }
+#: Strict per-field allowlists for values that arrive from a remote probe.
+_FIELD_PATTERNS = {
+    "os": re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,23}$"),
+    "arch": re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,23}$"),
+    "hostname": re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$"),
+    "username": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$"),
+    "home": re.compile(r"^(?:/[A-Za-z0-9._-]+)+/?$|^[A-Za-z]:\\[A-Za-z0-9._\\ -]{0,200}$"),
+    "cpu": re.compile(r"^[A-Za-z0-9][A-Za-z0-9 (),./_+-]{0,127}$"),
+    "hermes_path": re.compile(r"^(?:/[A-Za-z0-9._-]+)+/?$|^[A-Za-z]:\\[A-Za-z0-9._\\ -]{0,200}$"),
+    "gpu": re.compile(r"^[A-Za-z0-9][A-Za-z0-9 (),./+_-]{0,63}$"),
+}
+
+_FACTS_SH_TEMPLATE = r"""
+p() { printf 'HERMES_FACT___NONCE__ %s=%s\n' "$1" "$2"; }
+p os "$(uname -s)"
+p arch "$(uname -m)"
+p hostname "$(hostname 2>/dev/null || uname -n)"
+p hermes_path "$(command -v hermes 2>/dev/null || true)"
 p username "$(id -un)"; p home "$HOME"
 if [ "$(uname -s)" = Darwin ]; then
   cpu=$(sysctl -n machdep.cpu.brand_string); p cpu "$cpu"
@@ -59,8 +84,31 @@ def normalize_description(value: Any) -> str:
     return clean_text(value, DESCRIPTION_MAX)
 
 
+def new_probe_nonce() -> str:
+    return secrets.token_hex(8)
+
+
+def build_probe_script(nonce: Optional[str] = None) -> str:
+    """The per-call probe shell script; *nonce* defaults to a fresh 16-hex nonce."""
+    nonce = nonce or new_probe_nonce()
+    if not _NONCE_RE.match(nonce):
+        raise ValueError("probe nonce must be 16 lowercase hex characters")
+    return _FACTS_SH_TEMPLATE.replace("__NONCE__", nonce)
+
+
+def facts_probe_command(nonce: Optional[str] = None) -> str:
+    """The remote command that prints the per-probe ``HERMES_FACT_<nonce>`` lines."""
+    from hermes_cli.gateway_connections_ssh_transport import login_shell_quote
+
+    return f"sh -c {login_shell_quote(build_probe_script(nonce))} 2>/dev/null || true"
+
+
 def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value < 2**31 else 0
+
+
+def _gpu_ok(value: str) -> bool:
+    return bool(_FIELD_PATTERNS["gpu"].match(value.strip()))
 
 
 def normalize_facts(raw: Any) -> dict[str, Any]:
@@ -70,23 +118,23 @@ def normalize_facts(raw: Any) -> dict[str, Any]:
     out: dict[str, Any] = {name: text for name in _TEXT_FIELDS if (text := clean_text(raw.get(name)))}
     out.update({name: count for name in _COUNT_FIELDS if (count := _count(raw.get(name)))})
     gpus = raw.get("gpus")
-    if isinstance(gpus, (list, tuple)) and (names := [text for gpu in gpus[:_GPUS_MAX] if (text := clean_text(gpu))]):
-        out["gpus"] = names
+    if isinstance(gpus, (list, tuple)):
+        names = [text for gpu in gpus[:_GPUS_MAX] if (text := clean_text(gpu))]
+        if names:
+            out["gpus"] = names
     return out
 
 
-def facts_probe_command() -> str:
-    """The remote command that prints the ``HERMES_FACT`` lines; it never fails the command it follows."""
-    from hermes_cli.gateway_connections_ssh_transport import login_shell_quote
-
-    return f"sh -c {login_shell_quote(_FACTS_SH)} 2>/dev/null || true"
+def probe_mark(nonce: str) -> str:
+    return f"HERMES_FACT_{nonce} "
 
 
-def split_probe_output(stdout: str) -> tuple[list[str], list[str]]:
-    """``(other lines, fact lines)`` of a probe's output."""
+def split_probe_output(stdout: str, nonce: Optional[str] = None) -> tuple[list[str], list[str]]:
+    """``(other lines, fact lines)`` for *nonce* (a nonced stream; legacy default when omitted)."""
+    mark = probe_mark(nonce) if nonce else _LEGACY_MARK
     lines = [line.strip() for line in stdout.splitlines()]
-    return ([line for line in lines if not line.startswith(_MARK)],
-            [line[len(_MARK):] for line in lines if line.startswith(_MARK)])
+    return ([line for line in lines if not line.startswith(mark)],
+            [line[len(mark):] for line in lines if line.startswith(mark)])
 
 
 def _gpu_text(raw: str) -> str:
@@ -98,13 +146,57 @@ def _gpu_text(raw: str) -> str:
     return f"{name} ({round(int(memory) / 1024)} GB)" if memory.isdigit() else f"{name} (shared memory)"
 
 
+def _allowed(field: str, raw: str) -> str:
+    pattern = _FIELD_PATTERNS.get(field)
+    text = (raw or "").strip()
+    if pattern is None:
+        return ""
+    return text if pattern.match(text) else ""
+
+
+def parse_probe_output(stdout: str, nonce: str) -> dict[str, Any]:
+    """Parse a nonced probe stream into normalized fields + facts (zero positional parsing)."""
+    _, fact_lines = split_probe_output(stdout, nonce)
+    other: dict[str, str] = {}
+    gpus: list[str] = []
+    for line in fact_lines:
+        key, _, value = line.partition("=")
+        if key == "gpu":
+            if len(gpus) < _GPUS_MAX:
+                text = _allowed("gpu", _gpu_text(value))
+                if text:
+                    gpus.append(text)
+        elif key == "memory_kb":
+            if value.isdigit() and int(value) > 0:
+                other["memory_gb"] = round(int(value) / 2**20)
+        elif key == "cores":
+            if value.isdigit() and 0 < int(value) <= 1_000_000:
+                other["cores"] = int(value)
+        elif key in _TEXT_FIELDS or key == "hermes_path":
+            cleaned = _allowed(key, value)
+            if cleaned:
+                other[key] = cleaned
+    os_raw = other.pop("os", "")
+    arch_raw = other.pop("arch", "")
+    hostname = other.pop("hostname", "")
+    hermes_path = other.pop("hermes_path", "")
+    remote_os = os_name(os_raw) if os_raw else ""
+    arch = _ARCH_NAMES.get(arch_raw, arch_raw) if arch_raw else ""
+    facts = normalize_facts({**other, "os": remote_os, "arch": arch, "hostname": hostname, "gpus": gpus})
+    return {
+        "os": remote_os, "arch": arch, "hostname": hostname,
+        "hermes_path": hermes_path or None, "hermes_installed": bool(hermes_path), "facts": facts,
+    }
+
+
 def parse_facts(uname_s: str, uname_m: str, hostname: str, fact_lines: list[str]) -> dict[str, Any]:
     raw: dict[str, Any] = {"os": os_name(uname_s), "arch": _ARCH_NAMES.get(uname_m, uname_m), "hostname": hostname}
     gpus = []
     for line in fact_lines:
         key, _, value = line.partition("=")
         if key == "gpu":
-            gpus.append(_gpu_text(value))
+            if len(gpus) < _GPUS_MAX:
+                gpus.append(_gpu_text(value))
         elif key == "memory_kb":
             raw["memory_gb"] = round(int(value) / 2**20) if value.isdigit() else 0
         else:
@@ -120,17 +212,17 @@ def os_name(raw: str) -> str:
 
 @functools.cache
 def this_host_facts() -> dict[str, Any]:
-    """This machine, measured once per process by the probe the SSH machines get (about as long as one
-    ``nvidia-smi``). Windows has no ``sh``: its registry facts, which carry no GPU memory."""
+    """This machine, measured once per process by the same nonced probe the SSH machines get.
+    Windows has no ``sh``: its registry facts, which carry no GPU memory."""
     if sys.platform != "win32":
+        nonce = new_probe_nonce()
         try:
-            done = subprocess.run(["sh", "-c", f"uname -s; uname -m; hostname; {facts_probe_command()}"], check=False,
+            done = subprocess.run(["sh", "-c", build_probe_script(nonce)], check=False,
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                                   errors="replace", timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return parse_facts(platform.system(), platform.machine(), "", [])
-        (uname_s, uname_m, hostname, *_), fact_lines = split_probe_output(done.stdout + "\n\n\n")
-        return parse_facts(uname_s, uname_m, hostname, fact_lines)
+        return parse_probe_output(done.stdout, nonce)["facts"]
     from hermes_platform.host import facts as host
 
     ram, arch = host.ram_total_bytes(), host.native_arch()
@@ -141,7 +233,7 @@ def this_host_facts() -> dict[str, Any]:
 
 
 def hardware_summary(facts: Optional[Mapping[str, Any]]) -> str:
-    """``Linux arm64, Cortex-X925, 20 cores, 122 GB memory, GPU: NVIDIA GB10 (shared memory)``."""
+    """``Linux arm64, Cortex-X925, 20 cores, 122 GB memory, GPU: NVIDIA GB10 (shared memory)`` (<= 400 chars)."""
     known = normalize_facts(facts)
     gpus = known.get("gpus") or []
     counted = [f"{gpus.count(name)}x {name}" if gpus.count(name) > 1 else name for name in dict.fromkeys(gpus)]
@@ -152,4 +244,4 @@ def hardware_summary(facts: Optional[Mapping[str, Any]]) -> str:
         f"{known['memory_gb']} GB memory" if "memory_gb" in known else "",
         f"GPU: {' + '.join(counted)}" if counted else "",
     ]
-    return ", ".join(part for part in parts if part)
+    return ", ".join(part for part in parts if part)[:_HARDWARE_SUMMARY_MAX]

@@ -7,6 +7,8 @@ clear denial for models that respect tool errors plus a visible audit trail.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import ipaddress
 import os
 import posixpath
@@ -16,6 +18,26 @@ from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
+
+# Extra home directories guarded for the current call (a remote SSH machine's detected
+# $HOME plus /root). Set through :func:`remote_guard_homes` by the file-tool guards.
+_EXTRA_GUARD_HOMES: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "file_safety_extra_guard_homes", default=())
+
+
+def extra_guard_homes() -> tuple[str, ...]:
+    return tuple(_EXTRA_GUARD_HOMES.get())
+
+
+@contextlib.contextmanager
+def remote_guard_homes(homes):
+    """Guard the extra homes (e.g. a remote SSH user's $HOME and /root) during this block."""
+    cleaned = tuple(os.path.realpath(str(h)) for h in (homes or ()) if h)
+    token = _EXTRA_GUARD_HOMES.set(cleaned)
+    try:
+        yield
+    finally:
+        _EXTRA_GUARD_HOMES.reset(token)
 
 from hermes_cli.home_data_layout import (
     CREDENTIAL_STORE_DIRS, HERMES_PROTECTED_SUBPATHS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES)
@@ -179,6 +201,8 @@ def _guard_homes(path: str = "") -> set[str]:
         expanded = os.path.expanduser(f"~{name}")
         if not expanded.startswith("~"):
             homes.add(expanded)
+    for extra in _EXTRA_GUARD_HOMES.get():
+        homes.add(extra)
     return {os.path.realpath(h) for h in homes}
 
 
