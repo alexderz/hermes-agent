@@ -137,6 +137,78 @@ def is_interrupted() -> bool:
     return is_thread_interrupted(threading.current_thread().ident) or is_thread_interrupted(acting_for_tid.get())
 
 
+class CallCommitCancelled(Exception):
+    """The host withdrew a delegated call before its commit was claimed; nothing was written."""
+
+
+# Per-call cancellation for a host that can withdraw a running tool call (the
+# delegated MCP bridge). Thread-local, not a ContextVar: the tool runs inside a
+# copied lease context and would otherwise lose a value set on the caller thread.
+_call_cancel_local = threading.local()
+
+
+@contextlib.contextmanager
+def call_cancel_scope(event: object, *, commit_lock: object = None, state: object = None):
+    """Make *event* the running thread's host cancel signal (``is_set()``).
+
+    ``commit_lock``/``state`` (a call's shared dict with ``aborted``/``committed``)
+    let a writer claim the commit fence atomically against host cancellation.
+    """
+    previous = (
+        getattr(_call_cancel_local, "event", None),
+        getattr(_call_cancel_local, "commit_lock", None),
+        getattr(_call_cancel_local, "state", None),
+    )
+    _call_cancel_local.event = event
+    _call_cancel_local.commit_lock = commit_lock
+    _call_cancel_local.state = state
+    try:
+        yield
+    finally:
+        (_call_cancel_local.event, _call_cancel_local.commit_lock,
+         _call_cancel_local.state) = previous
+
+
+def call_cancel_requested() -> bool:
+    event = getattr(_call_cancel_local, "event", None)
+    is_set = getattr(event, "is_set", None)
+    return bool(callable(is_set) and is_set())
+
+
+def call_cancel_reason() -> str | None:
+    return "the delegated call was cancelled" if call_cancel_requested() else None
+
+
+def claim_call_commit() -> bool:
+    """Claim this call's commit fence under its lock; False when the host cancelled first.
+
+    Outside a delegated call scope this always returns True, so ordinary writers
+    are unchanged. Once claimed, ``committed`` is set and the host's abort path
+    leaves the write alone and returns its result.
+    """
+    lock = getattr(_call_cancel_local, "commit_lock", None)
+    state = getattr(_call_cancel_local, "state", None)
+    if not isinstance(state, dict):
+        return True
+    event = getattr(_call_cancel_local, "event", None)
+
+    def _claim() -> bool:
+        if state.get("aborted"):
+            return False
+        if state.get("committed"):
+            return True
+        is_set = getattr(event, "is_set", None)
+        if callable(is_set) and is_set():
+            return False
+        state["committed"] = True
+        return True
+
+    if lock is None:
+        return _claim()
+    with lock:
+        return _claim()
+
+
 def is_thread_interrupted(thread_id: int | None) -> bool:
     """Whether *thread_id* has an interrupt bit set (``None`` never is). Used when
     a wait moves onto a deadline worker (``run_bounded_sync``) so ``/stop``

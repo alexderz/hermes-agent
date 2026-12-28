@@ -20,6 +20,7 @@ import contextlib
 import inspect
 import json
 import logging
+import math
 import os
 import sys
 import asyncio
@@ -193,8 +194,31 @@ def _session_handler(tool_name: str):
     return _dispatch
 
 
-async def _secret_progress_beats(ctx, stop: threading.Event, *, interval: float, total: float) -> None:
-    """Best-effort progress while a masked prompt is open. Never includes a value."""
+_PROGRESS_INTERVAL_S = 15.0
+_SECRET_PROGRESS_INTERVAL_S = 15.0
+_SECRET_PROGRESS_MESSAGE = "waiting for masked secret entry"
+_APPROVAL_PROGRESS_MESSAGE = "waiting for approval"
+_APPROVAL_WAIT_FALLBACK_S = 360.0
+
+
+def _max_safe_timeout_s() -> float:
+    try:
+        from agent.deadline import MAX_SAFE_TIMEOUT_S
+        return float(MAX_SAFE_TIMEOUT_S)
+    except Exception:  # health: allow BLE001 -- only narrows a timeout when the cap is unreadable
+        return 1_000_000.0
+
+
+def _finite_positive(value: Any) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+        return min(_max_safe_timeout_s(), float(value))
+    return 0.0
+
+
+async def _progress_beats(
+    ctx, stop: threading.Event, *, interval: float, total: float, message: str,
+) -> None:
+    """Best-effort progress while a long call is in flight. Never includes a value."""
     started = time.monotonic()
     while not stop.is_set():
         await asyncio.sleep(interval)
@@ -207,20 +231,66 @@ async def _secret_progress_beats(ctx, stop: threading.Event, *, interval: float,
             await report(
                 progress=time.monotonic() - started,
                 total=total,
-                message="waiting for masked secret entry",
+                message=message,
             )
-        except Exception:  # health: allow BLE001 -- progress is best-effort and must not include a value
-            logger.debug("secret_capture progress heartbeat failed", exc_info=True)
+        except Exception:  # health: allow BLE001 -- progress is best-effort and never includes an argument
+            logger.debug("session progress heartbeat failed", exc_info=True)
 
 
-def _secret_capture_handler():
-    interval = _SECRET_PROGRESS_INTERVAL_S
+async def _secret_progress_beats(ctx, stop: threading.Event, *, interval: float, total: float) -> None:
+    """Best-effort progress while a masked prompt is open. Never includes a value."""
+    await _progress_beats(
+        ctx, stop, interval=interval, total=total, message=_SECRET_PROGRESS_MESSAGE,
+    )
 
+
+def _live_approval_wait_budget_s() -> float:
+    """Approvals.timeout plus margin from this host's live config, or 0 when unreadable."""
+    try:
+        from approval.human_wait import human_wait_ceiling
+        return _finite_positive(human_wait_ceiling())
+    except Exception:  # health: allow BLE001 -- the advertised server budget still applies
+        logger.debug("approval wait budget read failed", exc_info=True)
+        return 0.0
+
+
+def _cronjob_manage_client_timeout_s(client: Any) -> float:
+    """Client wait for cronjob_manage: max(server advertised, live local budget) + margin."""
+    advertised = 0.0
+    timeouts = getattr(client, "tool_timeouts", None)
+    if isinstance(timeouts, dict):
+        advertised = _finite_positive(timeouts.get("cronjob_manage"))
+    budget = max(advertised, _live_approval_wait_budget_s())
+    if budget <= 0:
+        budget = _APPROVAL_WAIT_FALLBACK_S
+    return min(_max_safe_timeout_s(), budget + 10.0)
+
+
+def _is_timeout_result(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("error") == "tool_timeout"
+
+
+def _progress_session_handler(
+    tool_name: str,
+    *,
+    message: str,
+    timeout_for,
+    total_for=None,
+    interval_for=None,
+):
     async def _dispatch(ctx=None, **arguments: Any) -> str:
         client = _BRIDGE_CLIENT
         if client is None or getattr(client, "_sock", None) is None:
-            return json.dumps({"error": "session_tool_unavailable", "tool": "secret_capture"})
-        import agent.transports.delegated_mcp_uds as uds
+            return json.dumps({"error": "session_tool_unavailable", "tool": tool_name})
+        timeout = float(timeout_for(client))
+        total = float(total_for(client)) if total_for is not None else timeout
+        interval = float(interval_for()) if callable(interval_for) else _PROGRESS_INTERVAL_S
 
         call_state = None
         begin = getattr(client, "begin_tool_call", None)
@@ -228,10 +298,10 @@ def _secret_capture_handler():
             try:
                 call_state = begin()
             except Exception:  # health: allow BLE001 -- registration must not open a card
-                logger.debug("secret_capture call registration failed", exc_info=True)
+                logger.debug("%s call registration failed", tool_name, exc_info=True)
                 call_state = None
             if call_state is None:
-                return json.dumps({"error": "session_tool_unavailable", "tool": "secret_capture"})
+                return json.dumps({"error": "session_tool_unavailable", "tool": tool_name})
 
         call_id: dict[str, str | None] = {
             "value": call_state.get("id") if isinstance(call_state, dict) else None,
@@ -241,36 +311,75 @@ def _secret_capture_handler():
         def _started(cid: str) -> None:
             call_id["value"] = cid
 
-        beats = asyncio.create_task(_secret_progress_beats(
-            ctx, stop, interval=interval, total=uds.SECRET_CAPTURE_TIMEOUT_S,
+        beats = asyncio.create_task(_progress_beats(
+            ctx, stop, interval=interval, total=total, message=message,
         ))
-        try:
-            kwargs = {
-                "timeout": uds.SECRET_CAPTURE_CLIENT_TIMEOUT_S,
-                "on_started": _started,
-            }
-            if call_state is not None:
-                kwargs["call_state"] = call_state
-            return await asyncio.to_thread(
-                client.tool_call,
-                "secret_capture",
-                dict(arguments),
-                **kwargs,
-            )
-        except asyncio.CancelledError:
+
+        def _cancel_active() -> None:
             cid = call_id["value"]
             if isinstance(cid, str):
                 with contextlib.suppress(Exception):
                     client.cancel_tool_call(cid)
-            raise
+
+        try:
+            kwargs = {
+                "timeout": timeout,
+                "on_started": _started,
+            }
+            if call_state is not None:
+                kwargs["call_state"] = call_state
+            try:
+                result = await asyncio.to_thread(
+                    client.tool_call,
+                    tool_name,
+                    dict(arguments),
+                    **kwargs,
+                )
+            except asyncio.CancelledError:
+                _cancel_active()
+                raise
+            except Exception:  # health: allow BLE001 -- mirrors the sync session handler's unavailable reply
+                logger.exception("session tool %s failed", tool_name)
+                _cancel_active()
+                return json.dumps({"error": "session_tool_unavailable", "tool": tool_name})
+            if _is_timeout_result(result):
+                # A local client timeout must not leave the server-side wait running.
+                _cancel_active()
+            return result
         finally:
             stop.set()
             beats.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await beats
 
-    _dispatch.__name__ = "secret_capture"
+    _dispatch.__name__ = tool_name
     return _dispatch
+
+
+def _secret_capture_handler():
+    def _timeout(_client: Any) -> float:
+        import agent.transports.delegated_mcp_uds as uds
+        return uds.SECRET_CAPTURE_CLIENT_TIMEOUT_S
+
+    def _total(_client: Any) -> float:
+        import agent.transports.delegated_mcp_uds as uds
+        return uds.SECRET_CAPTURE_TIMEOUT_S
+
+    return _progress_session_handler(
+        "secret_capture",
+        message=_SECRET_PROGRESS_MESSAGE,
+        timeout_for=_timeout,
+        total_for=_total,
+        interval_for=lambda: _SECRET_PROGRESS_INTERVAL_S,
+    )
+
+
+def _approval_session_handler(tool_name: str = "cronjob_manage"):
+    return _progress_session_handler(
+        tool_name,
+        message=_APPROVAL_PROGRESS_MESSAGE,
+        timeout_for=_cronjob_manage_client_timeout_s,
+    )
 
 
 def _attach_session_tools(server: Any) -> None:
@@ -299,6 +408,19 @@ def _attach_session_tools(server: Any) -> None:
     }
     for name in delegated.SESSION_TOOL_NAMES:
         description, parameters = specs[name]
+        if name == "cronjob_manage":
+            # The approval card can wait for approvals.timeout: send progress
+            # heartbeats and honor the server's advertised wait budget.
+            mcp_schema.register_passthrough_tool(
+                server,
+                name=name,
+                description=description,
+                parameters=parameters,
+                handler=_approval_session_handler(name),
+                is_async=True,
+                context_kwarg="ctx",
+            )
+            continue
         mcp_schema.register_passthrough_tool(
             server,
             name=name,

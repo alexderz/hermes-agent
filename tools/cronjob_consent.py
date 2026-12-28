@@ -31,6 +31,7 @@ from pathlib import Path
 
 from agent.subagent_lifecycle import get_active_subagent_parent
 from approval import context as approval_context, gate, schedule_card, smart
+from tools.context import call_cancel_requested
 from cron import jobs as cron_jobs
 from cron.jobs_normalize import TOOLSETS_DEFAULTED
 from cron.missed_runs import job_catches_up
@@ -433,6 +434,11 @@ def ask_card(*, action: str, name: str, description: str, display_target: str, k
     # Cards follow ``cron.proactive`` and whether anyone can answer, never ``approvals.mode`` or yolo.
     result = schedule_card.ask_schedule_card(display_target=display_target, description=description, pattern_key=pattern_key,
                                     kind=kind, once_only=once_only, jobs=jobs)
+    if call_cancel_requested():
+        # The host withdrew this call while the card was open: even an answer
+        # that landed in the same instant must not create the job.
+        raise _declined("The schedule card was withdrawn before its answer was applied; nothing was saved. "
+                        "Do not retry it.")
     if result.get("approved"):
         return result
     message = {
@@ -538,6 +544,9 @@ class NewJobConsent:
         if request and not job.get("model") and not turn_user_steered() and not _skip_reason(CREATE_KEY):
             # Read again after the review: the user can write while it runs.
             if smart.smart_job_review(request, _summary(job)) == "approve" and not turn_user_steered():
+                if call_cancel_requested():
+                    raise _declined("The tool call was withdrawn before the job was saved; nothing was saved. "
+                                    "Do not retry it.")
                 self.tier, self.notice = "asked", undo_line(job)
                 return None
         self.tier = "proposed"

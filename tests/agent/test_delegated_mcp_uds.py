@@ -1032,6 +1032,12 @@ def test_watchdog_releases_lock_other_agent_runs(bridge, monkeypatch):
         assert results["b"]["ok"] is True
         assert results["b"]["text"] == "b-ok"
         assert not turn_event.is_set()
+        from tests.waiting import wait_until
+        wait_until(
+            lambda: (_cancel_event_for(lease_a) or threading.Event()).is_set(),
+            timeout=2, what="the watchdog to publish the cancel event",
+        )
+        turn_event.set()  # the timed-out body unwinds within the bridge's abort grace
         worker.join(2)
         assert results["a"]["type"] == "tool_result"
         assert results["a"]["ok"] is False
@@ -1507,5 +1513,227 @@ def test_expected_home_key_failure_fails_closed(bridge, tmp_path, monkeypatch):
         assert frame is not None
         assert frame["type"] == "error"
         assert frame["code"] == "lease_revoked"
+    finally:
+        raw.close()
+
+
+def test_call_timeout_s_assigns_each_tool_budget(bridge, monkeypatch):
+    from approval import human_wait
+
+    monkeypatch.setattr(human_wait, "human_wait_ceiling", lambda: 360.0)
+    assert bridge._call_timeout_s("secret_capture") == bridge.SECRET_CAPTURE_TIMEOUT_S
+    assert bridge._call_timeout_s("cronjob_manage") == 360.0
+    assert bridge._call_timeout_s("todo_list") == bridge.DEFAULT_CALL_TIMEOUT_S
+
+    monkeypatch.setattr(human_wait, "human_wait_ceiling", lambda: 960.0)
+    assert bridge._call_timeout_s("cronjob_manage") == 960.0
+
+
+def test_hello_advertises_cronjob_manage_approval_budget(bridge, monkeypatch):
+    from approval import human_wait
+
+    monkeypatch.setattr(human_wait, "human_wait_ceiling", lambda: 900.0)
+    agent = _Agent("hello-budget")
+    secret = bridge.register_child(agent)
+    assert bridge.acquire_listener() is True
+    raw = _Raw(bridge, secret)
+    try:
+        assert raw.hello["tool_timeouts"]["cronjob_manage"] == 900.0
+        assert "todo_list" not in raw.hello["tool_timeouts"]
+    finally:
+        raw.close()
+
+
+def test_cronjob_manage_call_waits_past_other_tools_60s_budget(bridge, monkeypatch):
+    from approval import human_wait
+
+    monkeypatch.setattr(bridge, "DEFAULT_CALL_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(human_wait, "human_wait_ceiling", lambda: 5.0)
+    agent = _Agent("cron-budget")
+    secret = bridge.register_child(agent)
+    assert bridge.acquire_listener() is True
+    lease = _arm(agent, "turn-cron-budget")
+    def _slow(*args, **kwargs):
+        time.sleep(0.5)  # health: allow HX013 -- the call must outlive the 0.2s default budget
+        return "cron-ok"
+
+    monkeypatch.setattr(bridge, "_invoke_session_tool", _slow)
+    raw = _Raw(bridge, secret)
+    try:
+        frame = raw.call("cronjob_manage", {"action": "list"}, lease=lease.token, timeout=3)
+        assert frame["type"] == "tool_result"
+        assert frame["ok"] is True
+        assert frame["text"] == "cron-ok"
+    finally:
+        raw.close()
+
+
+def test_tool_cancel_aborts_inflight_cronjob_manage_promptly(bridge, monkeypatch):
+    from approval import human_wait
+
+    monkeypatch.setattr(human_wait, "human_wait_ceiling", lambda: 30.0)
+    agent = _Agent("cron-cancel")
+    secret = bridge.register_child(agent)
+    assert bridge.acquire_listener() is True
+    lease = _arm(agent, "turn-cron-cancel")
+    entered = threading.Event()
+    observed = {}
+
+    def _spy(active_lease, name, arguments):
+        event = _cancel_event_for(active_lease)
+        entered.set()
+        observed["cancel"] = bool(event.wait(3.0)) if event is not None else False
+        return "late"
+
+    monkeypatch.setattr(bridge, "_invoke_session_tool", _spy)
+    raw = _Raw(bridge, secret)
+    try:
+        _send(
+            raw.sock,
+            {
+                "type": "tool_call",
+                "id": "cron-cancel-1",
+                "name": "cronjob_manage",
+                "arguments": {"action": "list"},
+                "lease": lease.token,
+            },
+        )
+        assert entered.wait(2)
+        started = time.monotonic()
+        _send(raw.sock, {"type": "tool_cancel", "id": "cron-cancel-1"})
+        frame = raw.read(timeout=2)
+        elapsed = time.monotonic() - started
+        assert frame["type"] == "tool_result"
+        assert frame["ok"] is False
+        assert frame["text"] == "tool_timeout"
+        assert elapsed < 1.0
+        assert observed["cancel"] is True
+    finally:
+        raw.close()
+
+
+def test_committed_call_survives_late_cancel(bridge, monkeypatch):
+    from approval import human_wait
+    from tools.context import claim_call_commit
+
+    monkeypatch.setattr(human_wait, "human_wait_ceiling", lambda: 30.0)
+    agent = _Agent("commit-wins")
+    secret = bridge.register_child(agent)
+    assert bridge.acquire_listener() is True
+    lease = _arm(agent, "turn-commit-wins")
+    committed = threading.Event()
+    release = threading.Event()
+
+    def _spy(_lease, name, arguments):
+        assert claim_call_commit() is True
+        committed.set()
+        release.wait(2)
+        return "created-job"
+
+    monkeypatch.setattr(bridge, "_invoke_session_tool", _spy)
+    raw = _Raw(bridge, secret)
+    try:
+        _send(raw.sock, {
+            "type": "tool_call", "id": "commit-1", "name": "cronjob_manage",
+            "arguments": {"action": "create"}, "lease": lease.token,
+        })
+        assert committed.wait(2)
+        _send(raw.sock, {"type": "tool_cancel", "id": "commit-1"})
+        release.set()
+        frame = raw.read(timeout=2)
+        assert frame["type"] == "tool_result"
+        assert frame["ok"] is True
+        assert frame["text"] == "created-job"
+    finally:
+        raw.close()
+
+
+def test_cancelled_call_holds_dispatch_lock_until_body_unwinds(bridge, monkeypatch):
+    from approval import human_wait
+
+    monkeypatch.setattr(human_wait, "human_wait_ceiling", lambda: 30.0)
+    agent = _Agent("no-overlap")
+    secret = bridge.register_child(agent)
+    assert bridge.acquire_listener() is True
+    lease = _arm(agent, "turn-no-overlap")
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_entered = threading.Event()
+    active = {"count": 0, "max": 0}
+
+    def _spy(_lease, name, arguments):
+        active["count"] += 1
+        active["max"] = max(active["max"], active["count"])
+        try:
+            if name == "cronjob_manage":
+                first_entered.set()
+                release_first.wait(3)
+                return "first"
+            second_entered.set()
+            return "second-ok"
+        finally:
+            active["count"] -= 1
+
+    monkeypatch.setattr(bridge, "_invoke_session_tool", _spy)
+    raw = _Raw(bridge, secret)
+    try:
+        _send(raw.sock, {
+            "type": "tool_call", "id": "first", "name": "cronjob_manage",
+            "arguments": {}, "lease": lease.token,
+        })
+        assert first_entered.wait(2)
+        _send(raw.sock, {"type": "tool_cancel", "id": "first"})
+        _send(raw.sock, {
+            "type": "tool_call", "id": "second", "name": "todo_list",
+            "arguments": {}, "lease": lease.token,
+        })
+        assert not second_entered.wait(0.2)
+        release_first.set()
+        frames = {}
+        deadline = time.monotonic() + 3
+        while len(frames) < 2 and time.monotonic() < deadline:
+            frame = raw.read(timeout=1)
+            if frame and frame.get("type") == "tool_result":
+                frames[frame["id"]] = frame
+        assert frames["first"]["ok"] is False and frames["first"]["text"] == "tool_timeout"
+        assert frames["second"]["ok"] is True and frames["second"]["text"] == "second-ok"
+        assert active["max"] == 1
+    finally:
+        release_first.set()
+        raw.close()
+
+
+def test_tool_timeouts_reject_nonfinite_and_clamp(bridge):
+    from agent.deadline import MAX_SAFE_TIMEOUT_S
+
+    parsed = bridge._tool_timeouts_from_hello({
+        "tool_timeouts": {
+            "cronjob_manage": float("inf"),
+            "huge": 1e308,
+            "neg": -1,
+            "nan": float("nan"),
+            "ok": 900,
+        },
+    })
+    assert parsed == {"huge": MAX_SAFE_TIMEOUT_S, "ok": 900.0}
+
+
+def test_hello_cron_budget_uses_agent_profile_config(bridge, tmp_path):
+    from agent.runtime_scope import bind_profile_scope
+
+    default_home = Path(os.environ["HERMES_HOME"])
+    secondary_home = tmp_path / "profiles" / "secondary"
+    secondary_home.mkdir(parents=True)
+    (default_home / "config.yaml").write_text("approvals:\n  timeout: 300\n", encoding="utf-8")
+    (secondary_home / "config.yaml").write_text("approvals:\n  timeout: 900\n", encoding="utf-8")
+
+    assert bridge.acquire_listener() is True
+    agent = _Agent("profile-budget")
+    with bind_profile_scope(secondary_home, hydrate_secrets=False):
+        secret = bridge.register_child(agent)
+        _arm(agent, "turn-profile-budget")
+    raw = _Raw(bridge, secret)
+    try:
+        assert raw.hello["tool_timeouts"]["cronjob_manage"] == 960.0
     finally:
         raw.close()

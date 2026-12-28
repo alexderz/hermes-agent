@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 
-from tools.context import get_interrupt_reason, is_interrupted
+from tools.context import call_cancel_reason, call_cancel_requested, get_interrupt_reason, is_interrupted
 from approval import context as _ctx
 from approval.human_wait import activity_heartbeat, human_wait_window
 
@@ -97,13 +97,17 @@ def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str,
             # The poll loop below is verifiably blocked on a human answer (the user tapping approve/deny on
             # the gateway surface), bounded by the approval timeout. Record it as human-wait time so the
             # concurrent batch deadline excludes it (#79719).
-            if is_interrupted():
+            if is_interrupted() or call_cancel_requested():
                 logger.info(interrupt_log, session_key)
                 return "interrupted"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return "timeout"
-            if event.wait(timeout=min(1.0, remaining)):
+            # Short slices so a host call cancellation withdraws the card promptly
+            # rather than sleeping up to a full second with a clickable card open.
+            if event.wait(timeout=min(0.05, remaining)):
+                if is_interrupted() or call_cancel_requested():
+                    return "interrupted"
                 return "set"
             heartbeat()
 
@@ -115,7 +119,7 @@ def _cancel_cause(state: str, entry) -> str | None:
     under the prompt (notifier unregistered, result never set). ``None`` for a real answer
     or a plain timeout."""
     if state == "interrupted":
-        return get_interrupt_reason() or "turn interrupted"
+        return get_interrupt_reason() or call_cancel_reason() or "turn interrupted"
     if state == "set" and entry.result is None:
         return entry.cancelled or "the turn ended before the prompt was answered"
     return None
@@ -152,6 +156,8 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
                                       "returning deny for session %s")
     if state == "set" and leader.result is None and leader.expired:
         state = "timeout"
+    if state != "interrupted" and (is_interrupted() or call_cancel_requested()):
+        state = "interrupted"
     cancelled = _cancel_cause(state, leader)
     if state == "interrupted":
         # Deny only OUR follower; the leader thread handles its own signal.
@@ -302,6 +308,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
 
         state = _poll_event(entry.event, session_key, timeout_s=timeout_s,
                             interrupt_log="Approval wait interrupted — returning deny for session %s")
+        if state != "interrupted" and (is_interrupted() or call_cancel_requested()):
+            state = "interrupted"
         cancelled = _cancel_cause(state, entry)
         if state == "interrupted":
             # Coalesced followers wake with the cause instead of a deny nobody issued.

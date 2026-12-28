@@ -248,3 +248,58 @@ def test_stdio_client_close_after_delivery_preserves_response():
     finally:
         client.close()
         peer.close()
+
+
+@_LINUX_ONLY
+def test_hello_tool_timeouts_reach_the_client(monkeypatch):
+    """The server's advertised cronjob_manage budget is stored on connect, not guessed."""
+    import os
+    import tempfile
+    import time
+
+    import agent.transports.delegated_mcp_uds as uds
+
+    assert uds._tool_timeouts_from_hello({
+        "tool_timeouts": {"cronjob_manage": 900, "bad": True, "zero": 0, "text": "x"},
+    }) == {"cronjob_manage": 900.0}
+
+    with tempfile.TemporaryDirectory(prefix="cl-") as home:
+        path = os.path.join(home, "bridge.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen(1)
+        seen = []
+        release = threading.Event()
+
+        def _serve():
+            conn, _addr = server.accept()
+            try:
+                conn.settimeout(2)
+                buf = b""
+                while b"\n" not in buf:
+                    buf += conn.recv(4096)
+                seen.append(json.loads(buf.split(b"\n", 1)[0].decode()))
+                conn.sendall((json.dumps({
+                    "type": "hello_ok",
+                    "server_id": "s1",
+                    "inline_secret_capture": False,
+                    "tool_timeouts": {"cronjob_manage": 900.0},
+                }) + "\n").encode())
+                release.wait(2)
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=_serve, daemon=True)
+        thread.start()
+        monkeypatch.setenv(uds.SOCKET_ENV, path)
+        monkeypatch.setenv(uds.BOOTSTRAP_ENV, "secret")
+        client = uds.StdioBridgeClient()
+        try:
+            assert client.connect(2.0) is True
+            assert client.tool_timeouts == {"cronjob_manage": 900.0}
+        finally:
+            client.close()
+            release.set()
+            server.close()
+            thread.join(2)
+        assert seen and seen[0]["type"] == "hello"

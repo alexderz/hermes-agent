@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+import threading
+import time
 
 import pytest
 
@@ -237,3 +240,225 @@ def test_disabled_toolsets_are_neither_listed_nor_callable(disabled, tmp_path, m
     with pytest.raises(Exception):
         asyncio.run(server.call_tool("web_search", {"query": "release notes"}))
     assert dispatched == []
+
+
+class TestCronApprovalTimeout:
+    def test_client_timeout_honors_server_and_live_budget(self, monkeypatch):
+        import agent.transports.hermes_tools_mcp_server as m
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(m, "_live_approval_wait_budget_s", lambda: 360.0)
+        assert m._cronjob_manage_client_timeout_s(SimpleNamespace(tool_timeouts={})) == 370.0
+        assert m._cronjob_manage_client_timeout_s(
+            SimpleNamespace(tool_timeouts={"cronjob_manage": 900.0})
+        ) == 910.0
+        monkeypatch.setattr(m, "_live_approval_wait_budget_s", lambda: 0.0)
+        assert m._cronjob_manage_client_timeout_s(
+            SimpleNamespace(tool_timeouts={"cronjob_manage": 120.0})
+        ) == 130.0
+        assert m._cronjob_manage_client_timeout_s(SimpleNamespace(tool_timeouts={})) == 370.0
+
+    def test_cronjob_manage_is_registered_async_with_context(self, monkeypatch, _hermetic_environment):
+        import asyncio
+
+        import agent.transports.delegated_mcp_uds as uds
+        import agent.transports.hermes_tools_mcp_server as m
+        from agent.transports.mcp_schema import register_passthrough_tool
+
+        captured = {}
+
+        def _spy(server, *, name, description, parameters, handler, **kwargs):
+            if name == "cronjob_manage":
+                captured["kwargs"] = dict(kwargs)
+            return register_passthrough_tool(
+                server, name=name, description=description, parameters=parameters,
+                handler=handler, **kwargs,
+            )
+
+        monkeypatch.setattr("agent.transports.mcp_schema.register_passthrough_tool", _spy)
+
+        class _Agent:
+            session_id = "cron-schema"
+
+        agent = _Agent()
+        try:
+            assert uds.acquire_listener() is True
+            secret = uds.register_child(agent)
+            monkeypatch.setenv("HERMES_DELEGATED_MCP_SOCKET", str(uds.bridge_path()))
+            monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", secret)
+            server = m._build_server()
+            asyncio.run(server.list_tools())
+            assert captured["kwargs"]["is_async"] is True
+            assert captured["kwargs"]["context_kwarg"] == "ctx"
+        finally:
+            client = getattr(m, "_BRIDGE_CLIENT", None)
+            if client is not None:
+                client.close()
+                m._BRIDGE_CLIENT = None
+            for _ in range(4):
+                uds.release_listener()
+            uds.unregister_child(agent)
+
+    def test_cronjob_manage_handler_beats_progress_and_cancels(self, monkeypatch):
+        import threading
+        import time
+
+        import agent.transports.hermes_tools_mcp_server as m
+
+        monkeypatch.setattr(m, "_PROGRESS_INTERVAL_S", 0.01)
+        monkeypatch.setattr(m, "_live_approval_wait_budget_s", lambda: 360.0)
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        cancelled = []
+        beats = []
+
+        class _Ctx:
+            async def report_progress(self, progress, total=None, message=None):
+                beats.append((message, total))
+
+        class _Client:
+            _sock = object()
+            tool_timeouts = {"cronjob_manage": 360.0}
+
+            def tool_call(self, name, arguments, *, timeout, on_started=None):
+                calls.append((name, timeout))
+                if on_started:
+                    on_started("11")
+                started.set()
+                release.wait(2)
+                return "{}"
+
+            def cancel_tool_call(self, call_id):
+                cancelled.append(call_id)
+                release.set()
+
+        monkeypatch.setattr(m, "_BRIDGE_CLIENT", _Client())
+
+        async def _run():
+            handler = m._approval_session_handler()
+            task = asyncio.create_task(handler(_Ctx(), action="list"))
+            deadline = time.monotonic() + 2
+            while not started.wait(0.02):
+                await asyncio.sleep(0.01)
+                if time.monotonic() > deadline:
+                    raise AssertionError("cronjob_manage handler did not start")
+            while not beats:
+                await asyncio.sleep(0.01)
+                if time.monotonic() > deadline:
+                    raise AssertionError("no progress heartbeat")
+            release.set()
+            assert await task == "{}"
+
+        asyncio.run(_run())
+        assert calls == [("cronjob_manage", 370.0)]
+        assert any(message == "waiting for approval" for message, _total in beats)
+
+        started.clear()
+        release.clear()
+
+        async def _cancel():
+            handler = m._approval_session_handler()
+            task = asyncio.create_task(handler(_Ctx(), action="list"))
+            deadline = time.monotonic() + 2
+            while not started.wait(0.02):
+                await asyncio.sleep(0.01)
+                if time.monotonic() > deadline:
+                    raise AssertionError("cronjob_manage handler did not start")
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_cancel())
+        assert cancelled == ["11"]
+        m._BRIDGE_CLIENT = None
+
+
+def test_cron_timeout_clamps_nonfinite_and_max_safe(monkeypatch):
+    import agent.transports.hermes_tools_mcp_server as m
+    from agent.deadline import MAX_SAFE_TIMEOUT_S
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(m, "_live_approval_wait_budget_s", lambda: 0.0)
+    assert m._cronjob_manage_client_timeout_s(
+        SimpleNamespace(tool_timeouts={"cronjob_manage": float("inf")})
+    ) == 370.0
+    assert m._cronjob_manage_client_timeout_s(
+        SimpleNamespace(tool_timeouts={"cronjob_manage": 1e308})
+    ) == MAX_SAFE_TIMEOUT_S
+    assert m._cronjob_manage_client_timeout_s(
+        SimpleNamespace(tool_timeouts={"cronjob_manage": MAX_SAFE_TIMEOUT_S})
+    ) == MAX_SAFE_TIMEOUT_S
+    monkeypatch.setattr(m, "_live_approval_wait_budget_s", lambda: MAX_SAFE_TIMEOUT_S)
+    assert m._cronjob_manage_client_timeout_s(SimpleNamespace(tool_timeouts={})) == MAX_SAFE_TIMEOUT_S
+
+
+def test_progress_handler_cancels_on_local_timeout_and_wraps_errors(monkeypatch):
+    import agent.transports.hermes_tools_mcp_server as m
+
+    cancelled = []
+
+    class _TimeoutClient:
+        _sock = object()
+        tool_timeouts = {"cronjob_manage": 360.0}
+
+        def tool_call(self, name, arguments, *, timeout, on_started=None):
+            if on_started:
+                on_started("21")
+            return json.dumps({"error": "tool_timeout", "tool": name})
+
+        def cancel_tool_call(self, call_id):
+            cancelled.append(call_id)
+
+    monkeypatch.setattr(m, "_BRIDGE_CLIENT", _TimeoutClient())
+    handler = m._approval_session_handler()
+    result = asyncio.run(handler(None, action="list"))
+    assert json.loads(result)["error"] == "tool_timeout"
+    assert cancelled == ["21"]
+
+    class _BrokenClient(_TimeoutClient):
+        def tool_call(self, name, arguments, *, timeout, on_started=None):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(m, "_BRIDGE_CLIENT", _BrokenClient())
+    result = asyncio.run(m._approval_session_handler()(None, action="list"))
+    assert json.loads(result) == {"error": "session_tool_unavailable", "tool": "cronjob_manage"}
+    m._BRIDGE_CLIENT = None
+
+
+def test_secret_handler_honors_patched_interval(monkeypatch):
+    import agent.transports.hermes_tools_mcp_server as m
+
+    monkeypatch.setattr(m, "_SECRET_PROGRESS_INTERVAL_S", 0.01)
+    started = threading.Event()
+    release = threading.Event()
+    beats = []
+
+    class _Ctx:
+        async def report_progress(self, progress, total=None, message=None):
+            beats.append(message)
+
+    class _Client:
+        _sock = object()
+
+        def tool_call(self, name, arguments, *, timeout, on_started=None):
+            started.set()
+            release.wait(2)
+            return "{}"
+
+    monkeypatch.setattr(m, "_BRIDGE_CLIENT", _Client())
+
+    async def _run():
+        handler = m._secret_capture_handler()
+        task = asyncio.create_task(handler(_Ctx(), kind="secret_env", name="X", question="why"))
+        deadline = time.monotonic() + 2
+        while not beats:
+            await asyncio.sleep(0.005)
+            if time.monotonic() > deadline:
+                raise AssertionError("secret heartbeat did not fire")
+        release.set()
+        await task
+
+    asyncio.run(_run())
+    assert beats and beats[0] == "waiting for masked secret entry"
+    m._BRIDGE_CLIENT = None

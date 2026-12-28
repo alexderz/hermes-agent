@@ -16,6 +16,7 @@ import errno
 import hmac
 import json
 import logging
+import math
 import os
 import queue
 import secrets
@@ -39,6 +40,53 @@ BOOTSTRAP_ENV = "HERMES_DELEGATED_MCP_BOOTSTRAP"
 DEFAULT_CALL_TIMEOUT_S = 60.0
 SECRET_CAPTURE_TIMEOUT_S = 600.0
 SECRET_CAPTURE_CLIENT_TIMEOUT_S = 610.0
+APPROVAL_WAIT_FALLBACK_S = 360.0
+
+
+def _max_safe_timeout_s() -> float:
+    try:
+        from agent.deadline import MAX_SAFE_TIMEOUT_S
+        return float(MAX_SAFE_TIMEOUT_S)
+    except Exception:  # health: allow BLE001 -- only narrows a deadline when the cap is unreadable
+        return 1_000_000.0
+
+
+def _approval_wait_budget_s() -> float:
+    """Approvals.timeout plus the human-wait margin, so an approval card is never cut short."""
+    try:
+        from approval.human_wait import human_wait_ceiling
+        budget = float(human_wait_ceiling())
+        if not math.isfinite(budget):
+            budget = APPROVAL_WAIT_FALLBACK_S
+    except Exception:  # health: allow BLE001 -- fall back to the default approvals.timeout + margin
+        budget = APPROVAL_WAIT_FALLBACK_S
+    return min(_max_safe_timeout_s(), max(DEFAULT_CALL_TIMEOUT_S, budget))
+
+
+def _call_timeout_s(tool_name: Any) -> float:
+    if tool_name == "secret_capture":
+        return SECRET_CAPTURE_TIMEOUT_S
+    if tool_name == "cronjob_manage":
+        return _approval_wait_budget_s()
+    return DEFAULT_CALL_TIMEOUT_S
+
+
+def _tool_timeouts_from_hello(frame: dict) -> dict[str, float]:
+    raw = frame.get("tool_timeouts") if isinstance(frame, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    limit = _max_safe_timeout_s()
+    out: dict[str, float] = {}
+    for name, value in raw.items():
+        if (
+            isinstance(name, str)
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value > 0
+        ):
+            out[name] = min(limit, float(value))
+    return out
 MAX_FRAME_BYTES = 1 << 20
 WRITER_QUEUE_MAX = 16
 # Bound on the client's diagnostic frame history. The client lives as long as
@@ -783,6 +831,23 @@ def _expected_home_key_for_conn(conn: _Conn, agent: Any) -> str | None:
         raise DelegatedMcpLeaseError("lease rejected") from exc
 
 
+def _call_timeout_for_agent(agent: Any, profile_home: str | None, tool_name: Any) -> float:
+    """Resolve a tool budget inside the agent's own profile (satellite approvals.timeout differ)."""
+    if tool_name != "cronjob_manage":
+        return _call_timeout_s(tool_name)
+    home = _agent_profile_home(agent, profile_home)
+    if home:
+        try:
+            from hermes_constants import get_hermes_home_override
+            if get_hermes_home_override() is None:
+                from tools.clarify_secret import profile_secret_scope
+                with profile_secret_scope(home):
+                    return _call_timeout_s(tool_name)
+        except Exception:  # health: allow BLE001 -- budget lookup must not block hello or call setup
+            logger.debug("delegated approval budget profile scope failed", exc_info=True)
+    return _call_timeout_s(tool_name)
+
+
 def _hello(conn: _Conn, frame: dict) -> None:
     agent, profile_home = _match_bootstrap_child(frame.get("bootstrap"))
     if agent is None:
@@ -798,6 +863,9 @@ def _hello(conn: _Conn, frame: dict) -> None:
         logger.debug("inline secret capture flag read failed", exc_info=True)
         enabled = False
     body["inline_secret_capture"] = enabled is True
+    body["tool_timeouts"] = {
+        "cronjob_manage": _call_timeout_for_agent(agent, profile_home, "cronjob_manage"),
+    }
     lease = getattr(agent, "_delegated_mcp_lease", None)
     token = getattr(lease, "token", None) if lease is not None else None
     if isinstance(token, str) and token:
@@ -834,8 +902,8 @@ def _enqueue_call(conn: _Conn, frame: dict) -> None:
         "commit_lock": threading.Lock(),
         "committed": False,
         "aborted": False,
-        "deadline_monotonic": time.monotonic() + (
-            SECRET_CAPTURE_TIMEOUT_S if frame.get("name") == "secret_capture" else DEFAULT_CALL_TIMEOUT_S
+        "deadline_monotonic": time.monotonic() + _call_timeout_for_agent(
+            agent, conn.profile_home, frame.get("name"),
         ),
         "done": False,
     }
@@ -1067,6 +1135,8 @@ def _untrack_call(conn: _Conn, item: dict) -> None:
         rows = _active_calls.get(id(conn), [])
         if item in rows:
             rows.remove(item)
+        if not rows:
+            _active_calls.pop(id(conn), None)
         token = item.get("lease")
         if isinstance(token, str):
             bound = _lease_calls.get(token, [])
@@ -1298,27 +1368,51 @@ def _run_call(agent: Any, item: dict) -> None:
         box: dict[str, Any] = {}
         done = threading.Event()
         cancel = item["cancel"]
+        commit_lock = item["commit_lock"]
         # Publish before invoke. The body waits on this Event; clearing the
         # attribute afterward does not unset the Event it already holds.
         _publish_call_cancel(agent, lease, cancel)
+        _track_call(conn, item)
 
         def _body() -> None:
+            from tools.context import call_cancel_scope
+
             try:
                 if cancel.is_set():
                     return
-                box["text"] = _invoke_session_tool(lease, item["name"], item["arguments"])
+                with call_cancel_scope(cancel, commit_lock=commit_lock, state=item):
+                    box["text"] = _invoke_session_tool(lease, item["name"], item["arguments"])
                 if cancel.is_set():
-                    return
+                    with commit_lock:
+                        committed = bool(item.get("committed"))
+                    if not committed:
+                        return
             except Exception as exc:
                 box["error"] = exc
             finally:
                 done.set()
 
         threading.Thread(target=_body, daemon=True).start()
-        if not done.wait(DEFAULT_CALL_TIMEOUT_S):
-            cancel.set()
-            _result(conn, call_id, ok=False, text="tool_timeout")
-            return
+        deadline = item.get("deadline_monotonic")
+        if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+            deadline = time.monotonic() + _call_timeout_for_agent(
+                agent, conn.profile_home, item.get("name"),
+            )
+        while not done.is_set() and not cancel.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done.wait(timeout=min(0.05, remaining))
+        if cancel.is_set() or not done.is_set():
+            _abort_locked(item)
+            done.wait(5.0)
+            with commit_lock:
+                committed = bool(item.get("committed"))
+            if not committed:
+                _result(conn, call_id, ok=False, text="tool_timeout")
+                return
+            if not done.is_set():
+                done.wait(5.0)
         if "error" in box:
             _result(conn, call_id, ok=False, text="session_tool_unavailable")
             return
@@ -1327,6 +1421,7 @@ def _run_call(agent: Any, item: dict) -> None:
             text = "" if text is None else str(text)
         _result(conn, call_id, ok=True, text=text)
     finally:
+        _untrack_call(item["conn"], item)
         if cancel is not None:
             _clear_call_cancel(agent, lease, cancel)
         lock.release()
@@ -1372,6 +1467,7 @@ class StdioBridgeClient:
     def __init__(self) -> None:
         self.lease_token: str | None = None
         self.inline_secret_capture = False
+        self.tool_timeouts: dict[str, float] = {}
         # Recent frames only: this client outlives every individual call, and the
         # diagnostic history must not grow with the session.
         self.frames: list[dict] = []
@@ -1410,6 +1506,7 @@ class StdioBridgeClient:
             self.close()
             return False
         self.inline_secret_capture = frame.get("inline_secret_capture") is True
+        self.tool_timeouts = _tool_timeouts_from_hello(frame)
         self._note_lease(frame)
         self._remember_frame(frame)
         sock.settimeout(0.2)

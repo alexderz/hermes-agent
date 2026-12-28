@@ -158,7 +158,7 @@ def test_nested_schema_on_session_tool(monkeypatch, _hermetic_environment):
 
     captured = {}
 
-    def _spy(server, *, name, description, parameters, handler):
+    def _spy(server, *, name, description, parameters, handler, **kwargs):
         if name == "session_question_register":
             captured["parameters"] = parameters
         return register_passthrough_tool(
@@ -167,6 +167,7 @@ def test_nested_schema_on_session_tool(monkeypatch, _hermetic_environment):
             description=description,
             parameters=parameters,
             handler=handler,
+            **kwargs,
         )
 
     monkeypatch.setattr("agent.transports.mcp_schema.register_passthrough_tool", _spy)
