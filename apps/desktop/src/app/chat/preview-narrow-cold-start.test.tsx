@@ -135,24 +135,16 @@ describe('a phone cold start does not cover the chat with a persisted file previ
     })
 
     const overlay = globalThis.document.querySelector<HTMLElement>('[data-narrow-overlay]')
-    const close = overlay?.querySelector<HTMLButtonElement>('[data-narrow-overlay-close]')
-    const bar = overlay?.querySelector<HTMLElement>('[data-narrow-overlay-close-bar]')
     const body = overlay?.querySelector('[data-testid="preview-body"]')
 
-    expect(close).not.toBeNull()
-    expect(close?.getAttribute('aria-label')).toBeTruthy()
-    expect(bar).not.toBeNull()
-    expect(bar?.className.split(/\s+/)).not.toContain('absolute')
-    expect(close?.className.split(/\s+/)).not.toContain('absolute')
-    expect(close?.style.position).not.toBe('absolute')
-    expect(close?.className).toContain('focus-visible:outline-2')
-    expect(close?.className).toContain('[-webkit-app-region:no-drag]')
-    expect(bar!.compareDocumentPosition(body!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+    // The preview pane draws its own Variant C narrow header (dismiss), so the
+    // overlay keeps no sheet close bar of its own.
+    expect(body).not.toBeNull()
+    expect(overlay?.querySelector('[data-narrow-overlay-close-bar]')).toBeNull()
 
     act(() => {
-      close?.click()
+      preview.closeRightRail()
     })
-
     expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
 
     act(() => {
@@ -180,7 +172,7 @@ describe('a phone cold start does not cover the chat with a persisted file previ
     })
 
     act(() => {
-      globalThis.document.querySelector<HTMLButtonElement>('[data-narrow-overlay-close]')?.click()
+      preview.closeRightRail()
     })
     expect(globalThis.document.querySelector('[data-narrow-overlay]')).toBeNull()
 
@@ -191,10 +183,7 @@ describe('a phone cold start does not cover the chat with a persisted file previ
     await waitFor(() => {
       expect(globalThis.document.querySelector('[data-narrow-overlay]')).not.toBeNull()
     })
-    expect(globalThis.document.querySelector('[data-narrow-overlay-close-bar]')).not.toBeNull()
-    expect(globalThis.document.querySelector('[data-narrow-overlay-close]')?.className.split(/\s+/)).not.toContain(
-      'absolute'
-    )
+    expect(globalThis.document.querySelector('[data-testid="preview-body"]')).not.toBeNull()
 
     view.unmount()
     render(<NarrowOverlays />)

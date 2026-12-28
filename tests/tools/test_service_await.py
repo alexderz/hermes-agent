@@ -934,7 +934,7 @@ def test_pending_service_receipts_are_extra_beyond_the_settled_cap():
 
 
 def test_replay_splices_the_real_outcome_and_a_new_id_still_runs(request, monkeypatch):
-    from agent.replay_cleanup import canonicalize_replay_history
+    from agent.compaction.assembly import canonicalize_replay_history
 
     with _unit(request, monkeypatch) as case:
         result = _dispatch(

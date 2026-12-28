@@ -171,15 +171,18 @@ def _changed_entries(result: dict, kind: str) -> list[str]:
     return ([single] if single else []) + [batch[k] for k in sorted(batch, key=int)]
 
 
-_MATCHED_ACTION_VERBS = {"replace": "replaces", "remove": "removes", "patch": "patches"}
+_DESTRUCTIVE_VERBS = {"patch": "patches", "replace": "replaces", "remove": "removes"}
 
 
 def _matched_entries(payload) -> list[str]:
-    """The full entry each staged memory replace/remove/patch is pinned to: the summary shows
-    only the old_text search string, and approval applies to this entry, not to that search."""
+    """The full entry each staged memory destructive op is pinned to: the summary names only
+    the old_text search string, and approval applies to this entry, not to that search."""
     from tools.memory_tool import destructive_ops
-    return [f"{_MATCHED_ACTION_VERBS.get(op['action'], op['action'] + 's')} entry: {op['matched_entry']}"
-            if op.get("matched_entry")
+
+    def verb(action: str) -> str:
+        return _DESTRUCTIVE_VERBS.get(action, f"{action}s")
+
+    return [f"{verb(op['action'])} entry: {op['matched_entry']}" if op.get("matched_entry")
             else f"{op['action']}: unpinned legacy target \u2014 reject and recreate before approving"
             for op in destructive_ops(payload)]
 

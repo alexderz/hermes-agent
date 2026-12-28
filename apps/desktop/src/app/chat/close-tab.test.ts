@@ -129,7 +129,7 @@ describe('closeWorkspaceTab', () => {
     try {
       expect(closeWorkspaceTab((id, owner) => promoteSessionToMain(id, navigate, owner))).toBe(true)
       expect(closeSessionTile).toHaveBeenCalledWith('stored-mini')
-      expect(navigate).toHaveBeenCalledWith('/stored-mini?connection=mini&profile=research')
+      expect(navigate).toHaveBeenCalledWith('/stored-mini?connection=mini&profile=research', { replace: true })
       expect(window.location.search).toBe('')
     } finally {
       delete window.document.documentElement.dataset.hermesDesktopHost

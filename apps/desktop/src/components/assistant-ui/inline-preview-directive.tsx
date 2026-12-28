@@ -5,6 +5,7 @@ import { requestComposerSubmit } from '@/app/chat/composer/focus'
 import { useComposerScope } from '@/app/chat/composer/scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { PreviewAttachment } from '@/components/chat/preview-attachment'
+import { ShowInFolder } from '@/components/chat/show-in-folder'
 import { Codicon } from '@/components/ui/codicon'
 import { PreviewDocumentFrame } from '@/components/ui/preview-document-frame'
 import { useThemeEpoch } from '@/hooks/use-theme-epoch'
@@ -572,9 +573,13 @@ function InlineHtmlFrame({
           />
         ) : (
           <span
-            className="relative block max-w-full transition-[height] duration-200"
+            className="group/frame relative block max-w-full transition-[height] duration-200"
             style={{ height, width: width ?? '100%' }}
           >
+            <ShowInFolder
+              className="absolute right-2 top-2 z-10 rounded-full border border-border/70 bg-background/80 opacity-0 shadow-sm backdrop-blur transition-opacity focus-visible:opacity-100 group-hover/frame:opacity-100"
+              path={path}
+            />
             <PreviewDocumentFrame
               className="absolute inset-0 size-full border-0 bg-transparent"
               frameRef={frame}

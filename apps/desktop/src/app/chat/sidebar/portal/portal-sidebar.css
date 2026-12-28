@@ -860,8 +860,7 @@ button.portal-section-title:hover {
 
 .portal-session-item:hover > .portal-session-row:not([aria-current='page'])::before,
 .portal-session-item[data-state='open'] > .portal-session-row:not([aria-current='page'])::before,
-.portal-session-item[data-menu-open]
-  > .portal-session-row:not([aria-current='page'])::before,
+.portal-session-item[data-menu-open] > .portal-session-row:not([aria-current='page'])::before,
 .portal-session-row:not([aria-current='page']):hover::before {
   opacity: 1;
 }
@@ -1115,8 +1114,8 @@ button.portal-section-title:hover {
   outline-offset: var(--portal-focus-ring-offset);
 }
 
-.portal-row-mark > span:not(.portal-indicator-dot),
-.portal-row-mark > span:not(.portal-indicator-dot) > span {
+.portal-row-mark > span:not(.portal-indicator-dot):not(.portal-indicator-layer),
+.portal-row-mark > span:not(.portal-indicator-dot):not(.portal-indicator-layer) > span {
   display: block;
   width: 100%;
   height: 100%;
@@ -1180,18 +1179,15 @@ button.portal-section-title:hover {
   opacity: 1;
 }
 
-.portal-session-item:is([data-source-badge-active], [data-focus-visible='session-source-badge'])
-  > .portal-row-action {
+.portal-session-item:is([data-source-badge-active], [data-focus-visible='session-source-badge']) > .portal-row-action {
   opacity: 0;
   pointer-events: none;
 }
 
-.portal-session-item[data-actions]:is(
-    :hover,
-    [data-focus-visible],
-    [data-state='open'],
-    [data-menu-open]
-  ):not([data-source-badge-active], [data-focus-visible='session-source-badge'])
+.portal-session-item[data-actions]:is(:hover, [data-focus-visible], [data-state='open'], [data-menu-open]):not(
+    [data-source-badge-active],
+    [data-focus-visible='session-source-badge']
+  )
   :is(
     .portal-session-meta > :not(.portal-session-source-badge),
     [data-slot='canonical-group-meta'],
@@ -1211,7 +1207,8 @@ button.portal-section-title:hover {
     padding-inline-end: 2.5rem;
   }
 
-  .portal-session-item[data-actions] :is(.portal-session-meta, [data-slot='canonical-group-meta'], [data-slot='group-chat-meta']) {
+  .portal-session-item[data-actions]
+    :is(.portal-session-meta, [data-slot='canonical-group-meta'], [data-slot='group-chat-meta']) {
     opacity: 1;
   }
 }
@@ -1267,8 +1264,7 @@ button.portal-section-title:hover {
   background: var(--portal-machine-tone);
 }
 
-.portal-sidebar
-  [data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open]) {
+.portal-sidebar [data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open]) {
   background: var(--portal-sidebar-hover);
 }
 
@@ -1344,11 +1340,12 @@ button.portal-section-title:hover {
   stroke-width: 1.5;
 }
 
-/* HADESK-436: the caret flattens and flips vertically; it never rotates, spins or leaves its slot. */
+/* HADESK-436: the caret flattens and flips vertically; it never rotates, spins or leaves its slot.
+   Omit permanent will-change: transform so idle sidebar carets do not promote sibling overlap layers;
+   useCaretFlip drives a WAAPI transform animation, which Chromium promotes while running. */
 .portal-caret-flip {
   display: inline-flex;
   transform-origin: center;
-  will-change: transform;
 }
 
 .portal-sidebar .portal-machine-row:focus-visible {
@@ -1448,13 +1445,11 @@ button.portal-section-title:hover {
 }
 
 /* Focus-visible, not focus: a mouse click's leftover focus must not pin the ellipsis (HADESK-209). */
-[data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open])
-  .portal-status-value {
+[data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open]) .portal-status-value {
   opacity: 0;
 }
 
-[data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open])
-  .portal-status-more {
+[data-slot='gateway-heading']:is(:hover, [data-focus-visible], [data-menu-open]) .portal-status-more {
   opacity: 1;
 }
 
@@ -1514,9 +1509,7 @@ button.portal-section-title:hover {
   --portal-machine-head-state: var(--portal-sidebar-hover);
 }
 
-.portal-sidebar
-  [data-slot='gateway-group'][data-open='true']
-  > [data-slot='gateway-heading']:active {
+.portal-sidebar [data-slot='gateway-group'][data-open='true'] > [data-slot='gateway-heading']:active {
   --portal-machine-head-state: var(--portal-sidebar-press);
 }
 
@@ -1660,9 +1653,7 @@ button.portal-section-title:hover {
   margin-top: var(--portal-sidebar-chats-pad);
 }
 
-.portal-sidebar
-  [data-slot='agent-group'][data-group-has-sessions]
-  + [data-slot='agent-group'] {
+.portal-sidebar [data-slot='agent-group'][data-group-has-sessions] + [data-slot='agent-group'] {
   margin-top: 0;
 }
 
@@ -1841,7 +1832,10 @@ button.portal-section-title:hover {
 /* With a pointer, the menu and new chat stand over the count's end instead of taking room from it,
    the way a chat row's actions replace its age; the name gives way to them only while they show. */
 @media (hover: hover) and (pointer: fine) {
-  :root[data-portal-sidebar] .portal-sidebar [data-slot='agent-heading'] :is(.portal-agent-new, .portal-agent-menu-trigger) {
+  :root[data-portal-sidebar]
+    .portal-sidebar
+    [data-slot='agent-heading']
+    :is(.portal-agent-new, .portal-agent-menu-trigger) {
     position: absolute;
     z-index: 1;
     top: 50%;
@@ -1858,8 +1852,8 @@ button.portal-section-title:hover {
 
   :root[data-portal-sidebar] .portal-sidebar [data-slot='agent-heading'] .portal-agent-menu-trigger {
     inset-inline-end: calc(
-      var(--portal-sidebar-agent-pad-end) - 0.5rem + 2 * (var(--portal-target-min) + var(--portal-sidebar-agent-action-gap)) +
-        0.125rem
+      var(--portal-sidebar-agent-pad-end) - 0.5rem + 2 *
+        (var(--portal-target-min) + var(--portal-sidebar-agent-action-gap)) + 0.125rem
     );
   }
 
@@ -1922,7 +1916,7 @@ button.portal-section-title:hover {
   padding-block: var(--portal-sidebar-chats-pad);
 }
 
-.portal-agent-sessions:not([data-has-sessions]):not([data-has-projects]) {
+.portal-agent-sessions:not([data-has-sessions]):not([data-has-projects]):not([data-has-load-more]) {
   display: none;
 }
 
@@ -1966,19 +1960,9 @@ button.portal-section-title:hover {
 }
 
 .portal-agent-sessions
-  .portal-session-item:is(
-    :hover,
-    [data-focus-visible],
-    [data-state='open'],
-    [data-menu-open]
-  )
+  .portal-session-item:is(:hover, [data-focus-visible], [data-state='open'], [data-menu-open])
   > .portal-session-row,
-.portal-agent-sessions
-  .portal-session-row:is(
-    [aria-current='page'],
-    [data-has-status],
-    [data-has-live-mark]
-  ) {
+.portal-agent-sessions .portal-session-row:is([aria-current='page'], [data-has-status], [data-has-live-mark]) {
   color: var(--portal-sidebar-row-selected-ink);
 }
 
@@ -2714,7 +2698,10 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
 }
 
 @container (max-width: 20rem) {
-  html[data-portal-touch-drawer] .portal-mobile-nav-strip [data-slot='portal-mobile-nav-questions'] .portal-mobile-nav-label {
+  html[data-portal-touch-drawer]
+    .portal-mobile-nav-strip
+    [data-slot='portal-mobile-nav-questions']
+    .portal-mobile-nav-label {
     display: none;
   }
 }
@@ -3298,9 +3285,7 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
    1-to-1 with the open chat (including colored-project shade shifts), separated by a 4px gap.
    When strength is 'off', these attributes are absent and stock Portal geometry applies untouched. */
 
-:root[data-shell='portal']
-  .portal-sidebar:not([data-hud-shell] *)
-  .portal-session-list[data-session-list-identity],
+:root[data-shell='portal'] .portal-sidebar:not([data-hud-shell] *) .portal-session-list[data-session-list-identity],
 :root[data-shell='portal']
   .portal-sidebar:not([data-hud-shell] *)
   .portal-agent-sessions
@@ -3316,9 +3301,7 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
   margin-bottom: 0;
 }
 
-:root[data-shell='portal']
-  .portal-sidebar:not([data-hud-shell] *)
-  .portal-session-row[data-session-row-identity] {
+:root[data-shell='portal'] .portal-sidebar:not([data-hud-shell] *) .portal-session-row[data-session-row-identity] {
   box-sizing: border-box;
   border: 1px solid color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-border-pct), transparent);
   background: color-mix(in srgb, var(--cvi-row-hex) var(--cvi-row-fill-pct), transparent);

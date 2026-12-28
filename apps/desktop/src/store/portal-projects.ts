@@ -299,7 +299,9 @@ export const $portalProjectSharingSupport = atom<Record<string, boolean>>({})
 export function recordPortalProjectSharingSupport(owner: AgentSidebarOwner, supported: boolean): void {
   const key = agentSidebarKey(owner)
   const current = $portalProjectSharingSupport.get()
-  if (current[key] === supported) { return }
+  if (current[key] === supported) {
+    return
+  }
   $portalProjectSharingSupport.set({ ...current, [key]: supported })
 }
 export function ownerSupportsProjectSharing(
@@ -694,34 +696,8 @@ export function portalProjectCacheKey(owner: AgentSidebarOwner, projectId: strin
   return `${agentSidebarKey(owner)}::${projectId}`
 }
 
-/** Map of sessionId -> projectId from backend `projects.tree` / `projects.project_sessions` for one owner. */
-export function backendProjectOwnerMapForAgent(
-  cache: Readonly<Record<string, PortalProjectBackendSessions>>,
-  owner: AgentSidebarOwner,
-  validProjectIds: ReadonlySet<string>
-): Map<string, string> {
-  const prefix = `${agentSidebarKey(owner)}::`
-  const out = new Map<string, string>()
-
-  for (const [key, entry] of Object.entries(cache)) {
-    if (!key.startsWith(prefix)) {
-      continue
-    }
-
-    const projectId = key.slice(prefix.length)
-
-    if (!validProjectIds.has(projectId)) {
-      continue
-    }
-
-    for (const sid of entry.sessionIds) {
-      if (sid && !out.has(sid)) {
-        out.set(sid, projectId)
-      }
-    }
-  }
-
-  return out
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index])
 }
 
 function tagOwnedSession(session: SessionInfo, owner: AgentSidebarOwner): SessionInfo {

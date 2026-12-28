@@ -97,7 +97,7 @@ function backgroundDotClass(state: StatusItemState): string {
     return 'size-1.5 rounded-full border border-(--ui-text-tertiary)'
   }
 
-  return 'size-1.5 rounded-full bg-emerald-500/70'
+  return 'size-1.5 rounded-full bg-ds-success/70'
 }
 
 // Todo rows speak checkbox, not spinner-and-dot: a dashed ring while the item

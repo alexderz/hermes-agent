@@ -519,7 +519,7 @@ def test_handoff_scan_recovers_a_stored_tiered_summary() -> None:
 
 
 def test_prepared_summary_adoption_merges_the_ledger_monotonically() -> None:
-    from agent.prepared_compaction import (
+    from agent.compaction.prepared_compaction import (
         _SUMMARY_CALL_STATE,
         PreparedSummary,
         _worker_copy,

@@ -6,6 +6,7 @@ import { forkParentId } from '@/lib/session-branch-tree'
 import { agentSidebarKey, type AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
 import { $activeGatewayRoute, $gateway, activeGatewayConnectionId } from '@/store/gateway'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
+import { backendProjectOwnerMapForAgent } from '@/store/portal-project-owner-map'
 import {
   $portalAgentProjects,
   $portalLocalProjectSessions,
@@ -15,7 +16,6 @@ import {
   $portalProjectSessions,
   type AgentPortalProjects,
   agentPortalProjectsFor,
-  backendProjectOwnerMapForAgent,
   DETACHED_PORTAL_PROJECT,
   ownerSupportsProjectMembership,
   portalOptimisticKey,

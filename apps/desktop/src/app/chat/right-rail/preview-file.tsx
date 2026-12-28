@@ -3,13 +3,16 @@ import { useStore } from '@nanostores/react'
 import type * as React from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { defaultRehypePlugins, defaultRemarkPlugins, Streamdown } from 'streamdown'
 
 import { getApiRequestConnection } from '@/api/client'
 import { RichCodeBlock } from '@/components/assistant-ui/embeds'
 import { CodeEditor } from '@/components/chat/code-editor'
 import { FileDiffPanel } from '@/components/chat/diff-lines'
+import { FileHistoryButton } from '@/components/chat/file-history-button'
 import { LazyShiki as ShikiHighlighter } from '@/components/chat/shiki-highlighter'
+import { ShowInFolderFrom } from '@/components/chat/show-in-folder'
 import { PageLoader } from '@/components/page-loader'
 import { Tip } from '@/components/ui/tooltip'
 import { translateNow, useI18n } from '@/i18n'
@@ -22,13 +25,14 @@ import {
   desktopGitRoot,
   isReadFileErrorResult,
   readDesktopFileText,
+  type TextFileSource,
   writeDesktopFileText
 } from '@/lib/desktop-fs'
 import { ExternalLink } from '@/lib/external-link'
 import { Check, Pencil, X } from '@/lib/icons'
 import { createMemoizedMathPlugin } from '@/lib/katex-memo'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
-import { shikiLanguageForFilename } from '@/lib/markdown-code'
+import { shikiLanguageForFilename, wrapsLongLines } from '@/lib/markdown-code'
 import { normalizeFilePreviewMath } from '@/lib/markdown-preprocess'
 import { isBrowserHostedDesktop } from '@/lib/platform'
 import {
@@ -43,6 +47,7 @@ import { previewTargetFromMarkdownHref } from '@/lib/preview-targets'
 import { $touchPointer } from '@/lib/touch-interaction'
 import { cn } from '@/lib/utils'
 import { getFileRenameSeq, wasFilePathRenamedSince, withFileSaveLock } from '@/store/file-actions'
+import { openFileHistory } from '@/store/file-history'
 import {
   isPreviewTargetRetargeted,
   isRenamedPreviewTarget,
@@ -100,7 +105,11 @@ interface LocalPreviewState {
    *  the explicit tombstone and prunes the tab from future restores. */
   missing?: boolean
   text?: string
+  /** The read `text` came from; a save needs it to keep the file's line endings. */
+  source?: TextFileSource
   loading: boolean
+  /** Some bytes are not UTF-8: they were read as U+FFFD, and writing `text` back would destroy them. */
+  lossy?: boolean
   truncated?: boolean
 }
 
@@ -514,6 +523,7 @@ async function runCoordinatedFileSave(options: {
   saveScopeChangedMessage: string
   saveTarget: PreviewTarget
   sessionId?: string
+  source?: TextFileSource
 }): Promise<{ kind: 'conflict' } | { kind: 'saved'; writtenDraft: string }> {
   const {
     baseline,
@@ -524,7 +534,8 @@ async function runCoordinatedFileSave(options: {
     saveScope,
     saveScopeChangedMessage,
     saveTarget,
-    sessionId
+    sessionId,
+    source
   } = options
   const saveRouteKey = desktopFsRequestRouteKey({ sessionScope: { sessionId } })
   const startFileRenameSeq = getFileRenameSeq()
@@ -584,7 +595,7 @@ async function runCoordinatedFileSave(options: {
     // Sample the live draft immediately before writing so keystrokes typed
     // during a slow conflict read are included in the saved bytes.
     const writtenDraft = draftRef.current
-    await writeDesktopFileText(filePath, writtenDraft, { sessionId })
+    await writeDesktopFileText(filePath, writtenDraft, { sessionId }, source)
     requirePathUnchanged()
 
     return { kind: 'saved', writtenDraft }
@@ -625,6 +636,35 @@ function useInPlaceRenameReset(
   }, [filePath, reloadKey])
 }
 
+/** "Show in Explorer" for the previewed file, when its chat's agent runs on this computer. */
+export function PreviewShowInFolder({ className, filePath, sessionId }: PreviewFileRef & { className?: string }) {
+  const origin = useMemo(() => ({ sessionId }), [sessionId])
+
+  return <ShowInFolderFrom className={cn('size-5', className)} origin={origin} path={filePath} />
+}
+
+interface PreviewFileRef {
+  filePath: string
+  sessionId?: string
+}
+
+/** What every view of a file offers: where it is on disk and its saved versions. */
+export function PreviewFileActions(file: PreviewFileRef) {
+  return (
+    <>
+      <PreviewShowInFolder {...file} />
+      <FileHistoryButton {...file} />
+    </>
+  )
+}
+
+/** A PDF's own toolbar owns its corners, so the file's buttons sit in a header. */
+function PdfHeader(file: PreviewFileRef) {
+  return (
+    <PreviewModeSwitcher active="rendered" modes={[]} onSelect={() => {}} trailing={<PreviewFileActions {...file} />} />
+  )
+}
+
 function PreviewTrailingActions({
   canEdit,
   filePath,
@@ -648,12 +688,9 @@ function PreviewTrailingActions({
   // Export works on the whole rendered report, never a truncated read.
   const exportable = isMarkdown && mode === 'rendered' && !truncated
 
-  if (!canEdit && !exportable) {
-    return null
-  }
-
   return (
     <>
+      <PreviewFileActions filePath={filePath} sessionId={sessionId} />
       {exportable && <ReportExportMenu filePath={filePath} sessionId={sessionId} text={text} />}
       {canEdit && (
         <Tip label={`${t.preview.edit} (e)`}>
@@ -676,11 +713,13 @@ function FilePreviewWarning({
   target,
   state,
   onSelectRendered,
+  showHistory,
   showSource
 }: {
   target: PreviewTarget
   state: LocalPreviewState
   onSelectRendered?: () => void
+  showHistory: () => void
   showSource: () => void
 }) {
   const { t } = useI18n()
@@ -703,27 +742,51 @@ function FilePreviewWarning({
     <PreviewEmptyState
       body={binary ? t.preview.binaryBody(target.label) : t.preview.largeBody(target.label, formatBytes(size))}
       primaryAction={{ label: t.preview.previewAnyway, onClick: showSource }}
+      secondaryAction={{ label: t.preview.versionHistory.title, onClick: showHistory }}
       title={binary ? t.preview.binaryTitle : t.preview.largeTitle}
       tone="warning"
     />
   )
 }
 
+// A file can also hold U+FFFD itself. Its text then still encodes to the size on disk.
+function lostBytes({ byteSize, text }: { byteSize?: number; text: string }): boolean {
+  return text.includes('\uFFFD') && new TextEncoder().encode(text).length !== byteSize
+}
+
+/** Says why the pane does not offer the file as it is on disk. */
+function PreviewNotice({ lossy, truncated }: Pick<LocalPreviewState, 'lossy' | 'truncated'>) {
+  const { t } = useI18n()
+
+  if (!lossy && !truncated) {
+    return null
+  }
+
+  return (
+    <div className="border-b border-border/60 bg-muted/35 px-3 py-1.5 text-[0.68rem] text-muted-foreground">
+      {truncated ? t.preview.truncated : t.preview.notUtf8}
+    </div>
+  )
+}
+
 // Editing is only offered for whole, readable text within the save cap (8 MB) —
-// never images, binaries, or files whose tail was truncated.
+// never images, binaries, files whose tail was truncated, or files that are not UTF-8.
 function canEditTextPreview(
   isText: boolean,
   isImage: boolean,
   blockedByTarget: boolean | undefined,
-  state: LocalPreviewState
+  state: LocalPreviewState,
+  writing: boolean
 ) {
   return (
+    !writing &&
     isText &&
     !isImage &&
     !blockedByTarget &&
     state.text !== undefined &&
     !state.truncated &&
     !state.binary &&
+    !state.lossy &&
     (state.byteSize ?? 0) <= TEXT_PREVIEW_MAX_BYTES
   )
 }
@@ -742,6 +805,8 @@ function buildTextPreviewState(
       byteSize: result.byteSize,
       language: result.language || fallbackLanguage || 'text',
       loading: false,
+      lossy: !result.binary && !result.truncated && lostBytes(result),
+      source: { exactWrites: result.exactWrites, path: result.path },
       text: shouldBlock ? undefined : result.text,
       truncated: result.truncated
     }
@@ -1500,6 +1565,9 @@ export function LocalFilePreview({
   const [dirty, setDirty] = useState(false)
   const [editorKey, setEditorKey] = useState(0)
   const [saving, setSaving] = useState(false)
+  // The file whose write has not answered yet, even when its editor was closed meanwhile. It cannot be
+  // edited again before that: the new edit would start on the text from before the save.
+  const [writingPath, setWritingPath] = useState<null | string>(null)
   const [saveError, setSaveError] = useState<null | string>(null)
   const [conflict, setConflict] = useState(false)
   const [selfReload, setSelfReload] = useState(0)
@@ -1548,8 +1616,6 @@ export function LocalFilePreview({
       renameAbortErrorRef.current = false
       setSaveError(null)
       setConflict(false)
-      draftRef.current = ''
-      baselineRef.current = ''
     },
     () => {
       setForcedPath(previous => (previous === null ? null : filePath))
@@ -1606,7 +1672,10 @@ export function LocalFilePreview({
 
   usePdfPreviewObjectUrl(isPdf, state.dataUrl, setPdfUrl, setPdfError)
 
-  const canEdit = target.inlineText === undefined && canEditTextPreview(isText, isImage, blockedByTarget, state)
+  const sourceLanguage = shikiLanguageForFilename(filePath) || state.language || 'text'
+  const canEdit =
+    target.inlineText === undefined &&
+    canEditTextPreview(isText, isImage, blockedByTarget, state, writingPath === filePath)
 
   // Per-keystroke: update the draft ref (no render) and only set `dirty` when it
   // actually changes — React bails on an identical value, so a long typing run
@@ -1670,20 +1739,30 @@ export function LocalFilePreview({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [canEdit, editing])
 
-  const cancelEdit = useCallback(() => {
+  // Drops the loaded text together with the editor: it is older than the file now, and an Edit
+  // pressed before the reload starts would open on it.
+  const closeAndReload = () => {
     setEditing(false)
+    setState({ loading: true })
+    setSelfReload(n => n + 1)
+  }
+
+  const cancelEdit = () => {
     setSaveError(null)
     setConflict(false)
-    if (autoReloadKey !== editStartAutoKeyRef.current) {
-      setSelfReload(n => n + 1)
+
+    // The baseline moves when a save lands while the user types on, which leaves the editor open.
+    if (autoReloadKey !== editStartAutoKeyRef.current || baselineRef.current !== state.text) {
+      closeAndReload()
+    } else {
+      setEditing(false)
     }
-  }, [autoReloadKey])
+  }
 
   const discardAndReload = () => {
-    setEditing(false)
     setConflict(false)
     setSaveError(null)
-    setSelfReload(n => n + 1)
+    closeAndReload()
   }
 
   const saveEdit = async (force = false) => {
@@ -1696,6 +1775,9 @@ export function LocalFilePreview({
     setSaveError(null)
 
     const savePath = filePath
+    const closedMeanwhile = () => !editingRef.current && filePathRef.current === savePath
+    let closedByThisSave = false
+    setWritingPath(savePath)
 
     try {
       const outcome = await runCoordinatedFileSave({
@@ -1707,8 +1789,15 @@ export function LocalFilePreview({
         saveScope: editorScopeRef.current,
         saveScopeChangedMessage: t.preview.saveScopeChanged,
         saveTarget: target,
-        sessionId
+        sessionId,
+        source: state.source
       })
+
+      if (closedMeanwhile()) {
+        notifyWorkspaceChanged()
+
+        return
+      }
 
       if (outcome.kind === 'conflict') {
         setConflict(true)
@@ -1725,9 +1814,12 @@ export function LocalFilePreview({
       if (draftRef.current !== outcome.writtenDraft) {
         setDirty(true)
       } else {
-        setDirty(false)
-        setEditing(false)
-        setSelfReload(n => n + 1)
+        // At once: a key pressed before a scheduled close would still reach the editor and go down with it.
+        closedByThisSave = true
+        flushSync(() => {
+          setDirty(false)
+          closeAndReload()
+        })
       }
     } catch (error) {
       if (error instanceof FileRenamedDuringSaveError && filePathRef.current === savePath) {
@@ -1737,6 +1829,12 @@ export function LocalFilePreview({
       setSaveError(error instanceof Error ? error.message : String(error))
     } finally {
       setSaving(false)
+      setWritingPath(path => (path === savePath ? null : path))
+
+      // Cancel came first: what is on disk now is only known from a new read.
+      if (!closedByThisSave && closedMeanwhile()) {
+        closeAndReload()
+      }
     }
   }
 
@@ -1789,6 +1887,7 @@ export function LocalFilePreview({
             onCancel={cancelEdit}
             onChange={handleEditorChange}
             onSave={() => void saveEdit()}
+            wrap={wrapsLongLines(sourceLanguage)}
           />
         </div>
       </div>
@@ -1826,6 +1925,7 @@ export function LocalFilePreview({
     return (
       <FilePreviewWarning
         onSelectRendered={onSelectRendered}
+        showHistory={() => openFileHistory({ path: filePath, storedId: sessionId })}
         showSource={() => setForcedPath(filePath)}
         state={state}
         target={target}
@@ -1853,11 +1953,7 @@ export function LocalFilePreview({
         }}
         ref={readViewRef}
       >
-        {state.truncated && (
-          <div className="border-b border-border/60 bg-muted/35 px-3 py-1.5 text-[0.68rem] text-muted-foreground">
-            {t.preview.truncated}
-          </div>
-        )}
+        <PreviewNotice lossy={state.lossy} truncated={state.truncated} />
         {!unifiedHeader && (
           <PreviewModeSwitcher
             active={mode}
@@ -1896,11 +1992,7 @@ export function LocalFilePreview({
                 showLineNumbers
               />
             ) : (
-              <SourceView
-                filePath={filePath}
-                language={shikiLanguageForFilename(filePath) || state.language || 'text'}
-                text={state.text}
-              />
+              <SourceView filePath={filePath} language={sourceLanguage} text={state.text} />
             )}
           </div>
         )}

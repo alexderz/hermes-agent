@@ -2,7 +2,7 @@
 import logging
 
 from agent.turn_request_assembly import assemble_api_request
-from agent.usage_anchor import capture_usage_anchor
+from agent.compaction.context_accounting import capture_usage_anchor
 
 
 def _agent(tmp_path, monkeypatch):
@@ -20,8 +20,8 @@ def _agent(tmp_path, monkeypatch):
 def _assemble(agent, messages):
     return assemble_api_request(
         agent, messages=messages, current_turn_user_idx=0, _ext_prefetch_cache="",
-        _plugin_user_context="", moa_config=None, active_system_prompt="system",
-        original_user_message="Hello", pending_moa_prepared_request=None,
+        _plugin_user_context="", active_system_prompt="system",
+        pending_moa_prepared_request=None,
         request_logger=logging.getLogger("test"),
     )
 

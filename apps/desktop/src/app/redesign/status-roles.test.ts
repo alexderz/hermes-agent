@@ -189,16 +189,23 @@ const RAW_STATUS_PALETTE =
   /(?<![\w-])(?:[\w[\]&>:-]*:)?-?(?:text|bg|border(?:-[trblxy])?|ring|ring-offset|fill|stroke|outline|decoration|from|to|via|divide|shadow|accent|caret)-(?:emerald|green|lime|amber|yellow|orange|red|rose)-\d{2,3}(?:\/\d+)?(?![\w-])/g
 
 const DELIBERATE: Record<string, { count: number; why: string }> = {
-  'app/chat/right-rail/preview-file.tsx': { count: 4, why: 'line-selection highlight, not a status' },
+  'app/chat/right-rail/preview-file-views.tsx': { count: 4, why: 'line-selection highlight, not a status' },
   'app/command-center/index.tsx': { count: 2, why: 'the token chart’s output series' },
   'app/right-sidebar/review/file-tree.tsx': { count: 1, why: 'git “modified” glyph beside the diff palette' },
+  'components/assistant-ui/clarify/secret-card.tsx': {
+    count: 4,
+    why: 'warning badge and refusal notice on the ask card'
+  },
   'components/assistant-ui/thread/message-reactions.tsx': { count: 7, why: 'emoji picker cell tints' },
   'components/assistant-ui/tool/fallback.tsx': { count: 4, why: 'diff +/− line counts' },
   'components/provider-status-chip.tsx': { count: 4, why: 'warning on the theme-inverted tooltip bubble' },
   'components/ui/badge.tsx': { count: 6, why: 'owned by HADESK-181' },
   'lib/ansi.ts': { count: 12, why: 'ANSI terminal colours' },
   'plugins/hermes-bots/screen-hero.tsx': { count: 3, why: 'live dot on the always-black caption scrim' },
-  'plugins/hermes-bots/screen-pane.tsx': { count: 5, why: 'banners and hold ring over the always-black remote screen' }
+  'plugins/hermes-bots/screen-pane.tsx': { count: 5, why: 'banners and hold ring over the always-black remote screen' },
+  'plugins/session-questions/all-questions-page.tsx': { count: 2, why: 'question-pane status accents' },
+  'plugins/session-questions/list.tsx': { count: 8, why: 'question-pane status accents' },
+  'plugins/session-questions/plugin.tsx': { count: 2, why: 'question-pane status accents' }
 }
 
 function sourceFiles(dir: string, out: string[] = []): string[] {

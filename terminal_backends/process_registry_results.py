@@ -12,13 +12,14 @@ import re
 import time
 from hermes_dir_acl import make_user_dir
 
+from agent.redaction.as_read import strip_codes
+from agent.redaction.cut import CONTEXT_CHARS, LONG_RUN_CHARS, Hide, seal
 from gateway.session_detached import detached_key
 from hermes_constants import assert_named_profile_home_live, get_hermes_home
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from persistence import STORE_FAILURES
 from gateway.session_context import get_session_env
 from utils import atomic_json_write
-from utils.text import strip_ansi
 from persistence_assembly import open_persistence_reader, profile_scope
 from session_rules.automation import admits_identity, encode_completion_identity, process_completion_identity
 
@@ -26,6 +27,9 @@ logger = logging.getLogger("terminal_backends.process_registry")
 
 RESULT_RETENTION_SECONDS = 7 * 24 * 60 * 60
 MAX_RETAINED_RESULTS = 64
+# Tail of the output a completion notification carries. Right for a build log; a spawner whose
+# output IS the payload (a bot DM's reply) asks for more per process (completion_output_chars).
+COMPLETION_OUTPUT_CHARS = 2000
 _RESULT_FIELDS = (
     "id", "command", "cwd", "task_id", "owner_task_id", "session_key",
     "parent_session_id", "started_at", "exit_code", "completion_reason",
@@ -58,10 +62,50 @@ def _receipt_pending(path) -> bool:
     return record.get("admission_pending") is True
 
 
-def output_tail(session, n: int) -> str:
-    """Last *n* chars of a session's output with ANSI sequences stripped. The buffer is masked as it
-    fills (``ProcessSession._append_locked``), so this cut cannot split a registered secret."""
-    return strip_ansi(session.output_buffer[-n:])
+def secret_hider(command: str | None, *, force: bool = False) -> Hide:
+    """What hides secrets in *command*'s output."""
+    from agent.redact import redact_terminal_output  # health: allow PLC0415 -- as on main: not loaded with this module
+    return lambda text: redact_terminal_output(text, command or "", force=force)
+
+
+def chat_hider(session, for_chat: Hide) -> Hide:
+    """What a chat notice hides in *session*'s output: the terminal rules, then the chat's own."""
+    hide = secret_hider(getattr(session, "command", ""))
+    return lambda text: for_chat(hide(text))
+
+
+def raw_output_tail(session, n: int, hide: Hide | None = None) -> str:
+    """Last *n* chars of a session's output, fewer when a secret crosses that cut. Registered values are
+    masked as the buffer fills (``ProcessSession._append_locked``); any other secret can only be recognized
+    whole, so its rest must not start the tail. *hide* when the reader hides more than the process tool."""
+    text = getattr(session, "output_dropped", "") + session.output_buffer
+    start = len(text) - min(n, len(session.output_buffer))
+    if not 0 < start < len(text):
+        return text[start:]
+    before = text[max(0, start - CONTEXT_CHARS - LONG_RUN_CHARS):start]
+    return seal(before, text[start:], "", hide or secret_hider(getattr(session, "command", "")))
+
+
+def output_tail(session, n: int, hide: Hide | None = None) -> str:
+    """``raw_output_tail`` with ANSI sequences stripped."""
+    return plain_output(session, raw_output_tail(session, n, hide))
+
+
+def plain_output(session, text: str) -> str:
+    """*text*, output of *session*, without its control codes."""
+    return strip_codes(text, secret_hider(getattr(session, "command", "")))
+
+
+def _completion_output(session) -> dict:
+    """``output`` sized by the session's ``completion_output_chars`` plus ``output_cut`` when trimmed.
+
+    Shared by the completion notification AND the wait/poll/kill snapshots: a bot in an api_server
+    or one-shot session cannot receive notifications and polls instead, so the polled result must
+    carry the same whole reply and the same cut marker (#115334)."""
+    limit = session.completion_output_chars or COMPLETION_OUTPUT_CHARS
+    output = raw_output_tail(session, limit)
+    cut = len(session.output_buffer) - len(output) if len(session.output_buffer) > limit else 0
+    return {"output": plain_output(session, output), **({"output_cut": cut} if cut > 0 else {})}
 
 
 def _completion_routes(db, owner: str, route: str):
@@ -138,7 +182,7 @@ def frozen_result_record(session) -> dict:
     record.update({
         key: getattr(session, key, default) for key, default in _OPTIONAL_RESULT_FIELDS.items()
     })
-    record["output"] = session.output_buffer[-MAX_OUTPUT_CHARS:]
+    record["output"] = raw_output_tail(session, MAX_OUTPUT_CHARS, secret_hider(session.command, force=True))
     return record
 
 
@@ -288,7 +332,7 @@ def read_session_log(registry, session_id: str, offset: int | None = None, limit
     if session is None:
         return _not_found(session_id)
     with session._lock:
-        full_output = strip_ansi(session.output_buffer)
+        full_output = output_tail(session, len(session.output_buffer))
         exited, finalizing = session.exited, registry._reader_finalizing(session)
     lines = full_output.splitlines()
     total_lines = len(lines)
@@ -296,15 +340,18 @@ def read_session_log(registry, session_id: str, offset: int | None = None, limit
     # default and silently returned the TAIL instead of the head (same falsy-coercion class as the
     # wait() timeout guard; salvaged from PR #60004, credit @isheng-eqi).
     if offset is None and limit > 0:
-        selected = lines[-limit:]
+        offset = max(0, total_lines - limit)
+        selected = lines[offset:]
         observed_completion_output = bool(selected) or total_lines == 0
     else:
         offset = offset or 0
         selected = lines[offset:offset + limit]
         stop = slice(offset, offset + limit).indices(total_lines)[1]
         observed_completion_output = total_lines == 0 or (bool(selected) and stop == total_lines)
+    page = seal("".join(f"{line}\n" for line in lines[:offset]), "\n".join(selected),
+                "".join(f"\n{line}" for line in lines[offset + len(selected):]), secret_hider(session.command))
     result = {
-        **registry._status_head(session), "output": "\n".join(selected),
+        **registry._status_head(session), "output": page,
         "total_lines": total_lines, "showing": f"{len(selected)} lines"}
     if exited and observed_completion_output and not finalizing:
         registry._completion_consumed.add(session.id)

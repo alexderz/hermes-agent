@@ -9,7 +9,7 @@ from agent.context_compressor import (
     _LEAN_RECOVERY_HEADING,
     _LEAN_USER_MESSAGES_HEADING,
 )
-from agent.prepared_compaction import PreparedSummary, adopt
+from agent.compaction.prepared_compaction import PreparedSummary, adopt
 
 _MECHANICAL = (_LEAN_ANCHOR_HEADING, _LEAN_USER_MESSAGES_HEADING, _LEAN_RECOVERY_HEADING)
 

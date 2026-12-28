@@ -9,7 +9,7 @@ import { atom, computed, type ReadableAtom } from 'nanostores'
 import { SIDEBAR_COLLAPSE_MEDIA_QUERY } from '@/app/layout-constants'
 import { $widthClass, BELOW_WIDE_QUERY, type WidthClass } from '@/app/redesign/breakpoints'
 import { setPluginEnabled } from '@/contrib/plugins-store'
-import { registry } from '@/contrib/registry'
+import { contributionById, registry } from '@/contrib/registry'
 import { matchesQuery } from '@/hooks/use-media-query'
 import { translateNow } from '@/i18n'
 import { LAYOUT_KEYS } from '@/lib/layout-persistence'
@@ -550,14 +550,14 @@ export function trackActiveTreeGroup(): () => void {
 
 const isUncloseablePane = (paneId: string): boolean =>
   Boolean(
-    (registry.getArea('panes').find(c => c.id === paneId)?.data as { uncloseable?: boolean } | undefined)?.uncloseable
+    (contributionById(registry.getArea('panes'), paneId)?.data as { uncloseable?: boolean } | undefined)?.uncloseable
   )
 
 /** Hide-only chrome tabs (sessions / Bots): excluded from every close verb —
  *  Close-others / Close-all sweeping the sessions strip must not take standing
  *  chrome with it. They hide through `setStripTabHidden` instead. */
 export const isHideOnlyPane = (paneId: string): boolean =>
-  Boolean((registry.getArea('panes').find(c => c.id === paneId)?.data as { hideOnly?: boolean } | undefined)?.hideOnly)
+  Boolean((contributionById(registry.getArea('panes'), paneId)?.data as { hideOnly?: boolean } | undefined)?.hideOnly)
 
 /** A pane that belongs to a CHAT tab strip — the workspace or a session tile.
  *  Chat surfaces only: this gates where a session may DOCK (drops, ⌘T's "+"),
@@ -569,7 +569,7 @@ export const isSessionStripPane = (paneId: string): boolean =>
  *  zones may host a session drop; the keyboard tab verbs (⌘W, ⌘1…⌘9, ⌃Tab)
  *  serve every visible zone instead (see `tab-zone-target.ts`). */
 export const isMainStripPane = (paneId: string): boolean =>
-  (registry.getArea('panes').find(c => c.id === paneId)?.data as { placement?: string } | undefined)?.placement ===
+  (contributionById(registry.getArea('panes'), paneId)?.data as { placement?: string } | undefined)?.placement ===
   'main'
 
 /** Whether a zone may receive a SESSION drop — an existing session dragged
@@ -703,7 +703,7 @@ export function hideOnlyZoneTabs(groupId: string): { hidden: boolean; id: string
   const hidden = $hiddenTreePanes.get()
 
   return group.panes.flatMap(id => {
-    const pane = panes.find(p => p.id === id)
+    const pane = contributionById(panes, id)
     const chrome = pane?.data as { hideOnly?: boolean; tabTitleText?: () => string } | undefined
 
     if (!chrome?.hideOnly) {
@@ -758,7 +758,7 @@ function resolveGroupNow(group: { active?: string; panes: readonly string[] }, m
     hiddenPanes: $hiddenTreePanes.get(),
     memoryKey,
     narrow: isNarrowViewport(),
-    paneFor: id => registered.find(c => c.id === id),
+    paneFor: id => contributionById(registered, id),
     routeCollapsed: $routeCollapsedPanes.get()
   })
 }
@@ -775,7 +775,7 @@ export function tabStripVisibleForGroup(group: GroupNode): boolean {
     active: group.active,
     isCollapsePane,
     mode: group.tabStrip,
-    paneFor: (id: string) => registered.find(c => c.id === id),
+    paneFor: (id: string) => contributionById(registered, id),
     shown
   })
 }
@@ -814,7 +814,7 @@ export function rootRow(): SplitNode | null {
   const hasMain = (node: LayoutNode): boolean => {
     if (node.type === 'group') {
       return node.panes.some(
-        id => (panes.find(p => p.id === id)?.data as { placement?: string } | undefined)?.placement === 'main'
+        id => (contributionById(panes, id)?.data as { placement?: string } | undefined)?.placement === 'main'
       )
     }
 
@@ -845,7 +845,7 @@ export function paneRootSide(paneId: string): null | TreeSide {
     allPaneIds(child).some(
       id =>
         id === 'workspace' ||
-        (panes.find(p => p.id === id)?.data as { placement?: string } | undefined)?.placement === 'main'
+        (contributionById(panes, id)?.data as { placement?: string } | undefined)?.placement === 'main'
     )
       ? [i]
       : []
@@ -880,7 +880,7 @@ export function closeTreePane(paneId: string) {
   }
 
   const panes = registry.getArea('panes')
-  const pane = panes.find(c => c.id === paneId)
+  const pane = contributionById(panes, paneId)
   const source = pane?.source
 
   if (source?.startsWith('plugin:')) {
@@ -1234,7 +1234,7 @@ function adoptMissingPanes(
   preserveSingleGroup = false
 ): LayoutNode {
   const panes = registry.getArea('panes')
-  const hintOf = (paneId: string) => panes.find(c => c.id === paneId)?.data as AdoptPaneHint | undefined
+  const hintOf = (paneId: string) => contributionById(panes, paneId)?.data as AdoptPaneHint | undefined
   const mainId = panes.find(c => hintOf(c.id)?.placement === 'main')?.id ?? 'workspace'
 
   return adoptMissingPanesFromSource(target, source, hintOf, skip, { mainPaneId: mainId, preserveSingleGroup })
@@ -1404,7 +1404,7 @@ export function adoptContributedPanes(): void {
   const panes = registry.getArea('panes')
 
   const dataOf = (paneId: string) =>
-    panes.find(c => c.id === paneId)?.data as
+    contributionById(panes, paneId)?.data as
       | { defaultCollapsed?: boolean; dock?: PaneDockHint; placement?: string }
       | undefined
 
@@ -2057,7 +2057,7 @@ export function toggleGroupTabStrip(
         active: opts.active ?? group.active,
         isCollapsePane,
         mode: group.tabStrip,
-        paneFor: opts.paneFor ?? (id => registry.getArea('panes').find(c => c.id === id)),
+        paneFor: opts.paneFor ?? (id => contributionById(registry.getArea('panes'), id)),
         shown: opts.shown ?? shownPanesInGroup(group)
       })
     : tabStripVisibleForGroup(group)

@@ -15,6 +15,7 @@ import type { SessionInfo } from '@/hermes'
 import { I18nProvider } from '@/i18n'
 import { PROJECT_MENU_ACTIONS_AREA, type ProjectMenuTarget } from '@/lib/menu-action-contribs'
 import { agentSidebarKey } from '@/store/agent-sidebar-preferences'
+import { completeDesktopBoot } from '@/store/boot'
 import { $confirmRequest } from '@/store/confirm'
 import type * as GatewayStore from '@/store/gateway'
 import { previewInterfaceMode } from '@/store/interface-mode'
@@ -191,6 +192,7 @@ function renderProjectList(opts: {
 }
 
 beforeEach(() => {
+  completeDesktopBoot()
   window.localStorage.clear()
   stubMenuDomApis()
   previewInterfaceMode('advanced')

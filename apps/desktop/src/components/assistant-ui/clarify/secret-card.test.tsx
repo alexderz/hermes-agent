@@ -42,7 +42,12 @@ const tree = (r: SecretRequest) => (
 function ActiveSecret() {
   const active = useStore($secretRequest)
 
-  return active ? <SecretCard key={JSON.stringify([active.connectionId, active.profile, active.sessionId, active.requestId])} request={active} /> : null
+  return active ? (
+    <SecretCard
+      key={JSON.stringify([active.connectionId, active.profile, active.sessionId, active.requestId])}
+      request={active}
+    />
+  ) : null
 }
 
 afterEach(() => {
@@ -94,14 +99,27 @@ describe('inline secret entry', () => {
     $connection.set({ connectionId: 'conn-a', mode: 'ssh' } as never)
     setSecretRequest(request)
     setSecretRequest(other)
-    render(<I18nProvider configClient={null}><ActiveSecret /></I18nProvider>)
+    render(
+      <I18nProvider configClient={null}>
+        <ActiveSecret />
+      </I18nProvider>
+    )
     fireEvent.change(screen.getByLabelText('TEST_KEY'), { target: { value: 'dummy-a' } })
-    act(() => { $activeSessionId.set('s2'); $activeGatewayProfile.set('other') })
+    act(() => {
+      $activeSessionId.set('s2')
+      $activeGatewayProfile.set('other')
+    })
     expect((screen.getByLabelText('TEST_KEY') as HTMLInputElement).value).toBe('')
     fireEvent.change(screen.getByLabelText('TEST_KEY'), { target: { value: 'dummy-b' } })
-    act(() => { $activeSessionId.set('s1'); $activeGatewayProfile.set('default') })
+    act(() => {
+      $activeSessionId.set('s1')
+      $activeGatewayProfile.set('default')
+    })
     expect((screen.getByLabelText('TEST_KEY') as HTMLInputElement).value).toBe('dummy-a')
-    act(() => { $activeSessionId.set('s2'); $activeGatewayProfile.set('other') })
+    act(() => {
+      $activeSessionId.set('s2')
+      $activeGatewayProfile.set('other')
+    })
     expect((screen.getByLabelText('TEST_KEY') as HTMLInputElement).value).toBe('dummy-b')
   })
 
@@ -133,20 +151,23 @@ describe('inline secret entry', () => {
     view.unmount()
   })
 
-  it.each(['Save', 'Cancel'])('wipes a stale draft and gives neutral feedback when %s finds no open server request', action => {
-    setSecretRequest(request)
-    $gateway.set({ request: vi.fn() } as never)
-    render(tree(request))
-    const input = screen.getByLabelText('TEST_KEY') as HTMLInputElement
-    fireEvent.change(input, { target: { value: 'dummy-stale' } })
-    fireEvent.click(screen.getByRole('button', { name: action }))
-    expect(input.value).toBe('')
-    expect(readSecretDraft(request)).toBe('')
-    expect($notifications.get()).toMatchObject([{ kind: 'info', message: 'This request is no longer open.' }])
-    expect(JSON.stringify($notifications.get())).not.toContain('dummy-stale')
-    fireEvent.click(screen.getByRole('button', { name: action }))
-    expect($notifications.get()).toHaveLength(1)
-  })
+  it.each(['Save', 'Cancel'])(
+    'wipes a stale draft and gives neutral feedback when %s finds no open server request',
+    action => {
+      setSecretRequest(request)
+      $gateway.set({ request: vi.fn() } as never)
+      render(tree(request))
+      const input = screen.getByLabelText('TEST_KEY') as HTMLInputElement
+      fireEvent.change(input, { target: { value: 'dummy-stale' } })
+      fireEvent.click(screen.getByRole('button', { name: action }))
+      expect(input.value).toBe('')
+      expect(readSecretDraft(request)).toBe('')
+      expect($notifications.get()).toMatchObject([{ kind: 'info', message: 'This request is no longer open.' }])
+      expect(JSON.stringify($notifications.get())).not.toContain('dummy-stale')
+      fireEvent.click(screen.getByRole('button', { name: action }))
+      expect($notifications.get()).toHaveLength(1)
+    }
+  )
 
   it('keeps card and draft open on offline Save with reconnect toast, then succeeds after reconnect', () => {
     $activeSessionId.set('s1')
@@ -155,7 +176,11 @@ describe('inline secret entry', () => {
     const respond = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
     rememberServerRequest({ id: 'r1', method: 'secret', params: {}, respond, fail: vi.fn() })
     $gateway.set({ request: vi.fn() } as never)
-    render(<I18nProvider configClient={null}><ActiveSecret /></I18nProvider>)
+    render(
+      <I18nProvider configClient={null}>
+        <ActiveSecret />
+      </I18nProvider>
+    )
 
     const input = screen.getByLabelText('TEST_KEY') as HTMLInputElement
     fireEvent.change(input, { target: { value: 'dummy-offline' } })
@@ -195,7 +220,11 @@ describe('inline secret entry', () => {
     const respond = vi.fn().mockReturnValue(false)
     rememberServerRequest({ id: 'r1', method: 'secret', params: {}, respond, fail: vi.fn() })
     $gateway.set({ request: vi.fn() } as never)
-    render(<I18nProvider configClient={null}><ActiveSecret /></I18nProvider>)
+    render(
+      <I18nProvider configClient={null}>
+        <ActiveSecret />
+      </I18nProvider>
+    )
 
     fireEvent.change(screen.getByLabelText('TEST_KEY'), { target: { value: 'dummy-offline-cancel' } })
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
@@ -213,7 +242,11 @@ describe('inline secret entry', () => {
     $connection.set({ connectionId: 'conn-a', mode: 'ssh' } as never)
     setSecretRequest(request)
     $gateway.set({ request: vi.fn() } as never)
-    render(<I18nProvider configClient={null}><ActiveSecret /></I18nProvider>)
+    render(
+      <I18nProvider configClient={null}>
+        <ActiveSecret />
+      </I18nProvider>
+    )
 
     fireEvent.change(screen.getByLabelText('TEST_KEY'), { target: { value: 'dummy-closed' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
@@ -443,7 +476,7 @@ describe('delegated secret provenance', () => {
     expect(panel?.textContent).toContain('operator')
     expect(panel?.textContent).toContain('profile .env as WEATHER_TOKEN')
     expect(panel?.textContent).not.toContain('Model wording stays outside the provenance panel')
-    expect(screen.getByText('Session')).toBeTruthy()
+    expect(screen.getByText('Chat')).toBeTruthy()
     expect(screen.getByText('Runtime')).toBeTruthy()
     expect(screen.getByText('Caller')).toBeTruthy()
     expect(screen.getByText('Destination')).toBeTruthy()

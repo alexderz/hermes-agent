@@ -385,6 +385,10 @@ export const arAssistant = {
         deny: 'عدم السماح',
         askFailed: 'تعذّر حفظ إجابتك'
       },
+      fileEdit: {
+        title: 'السماح بهذا التغيير في الملف؟',
+        partial: 'هذا التغيير أطول من أن يُعرض كاملًا: تم حذف الجزء الأوسط.'
+      },
       schedule: {
         title: 'جدولة هذه المهمة؟',
         allowSession: 'السماح لهذه المحادثة',

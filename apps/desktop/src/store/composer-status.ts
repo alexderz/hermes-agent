@@ -35,7 +35,7 @@ import {
   resetBackgroundPollingGuard as resetRuntimeGoneGuard
 } from './runtime-gone'
 import { $sessions, lineageAliases, sessionOwnerRouteFromRow } from './session'
-import { ambientRequestFor, sessionRebindCount } from './session-gone-latch'
+import { ambientRequestFor, nextSessionClock, sessionRebindCount } from './session-gone-latch'
 import { sessionOwnerMatchesRoute } from './session-request-router'
 import { runtimeSessionOwner } from './session-runtime-owners'
 import { $sessionStates, knownOwnerForSession, requestForOwnedSession } from './session-states'
@@ -848,6 +848,25 @@ let refreshSequence = 0
 const pendingRefreshes = new Map<number, { sid: string; socket?: object }>()
 const ambientSnapshots = new WeakMap<readonly ComposerStatusItem[], WeakRef<object>>()
 const refreshAppliedBySession = new Map<string, number>()
+const latestRefreshBySession = new Map<
+  string,
+  { clock: number; gateway: object; ok: boolean; pending: boolean; settled: Promise<boolean> }
+>()
+
+/** True (or a promise resolving true) when a `process.list` for `sid` on the
+ *  current gateway started strictly after `sinceClock` and succeeded (or is
+ *  still in flight). Callers that defer to an in-flight read wait on the
+ *  returned promise and retry if it fails. */
+export function backgroundRefreshSince(sid: string, sinceClock: number): boolean | Promise<boolean> {
+  const gateway = $gateway.get()
+  const entry = latestRefreshBySession.get(sid)
+
+  if (!gateway || !entry || entry.gateway !== gateway || entry.clock <= sinceClock) {
+    return false
+  }
+
+  return entry.pending ? entry.settled : entry.ok
+}
 
 // Coalesce `agent.terminal.output` discovery probes per (session, process) so a
 // burst of output chunks from a newly spawned process triggers at most one
@@ -859,6 +878,7 @@ export function resetBackgroundPollingGuard(sid?: string): void {
   resetRuntimeGoneGuard(sid)
 
   if (sid) {
+    latestRefreshBySession.delete(sid)
     const prefix = `${sid}\0`
 
     for (const key of outputProbeAtByKey.keys()) {
@@ -870,6 +890,7 @@ export function resetBackgroundPollingGuard(sid?: string): void {
     return
   }
 
+  latestRefreshBySession.clear()
   outputProbeAtByKey.clear()
 }
 
@@ -909,6 +930,13 @@ export async function refreshBackgroundProcesses(sid: string): Promise<void> {
   }
 
   const seq = ++refreshSequence
+  const clock = nextSessionClock()
+  let resolveSettled!: (ok: boolean) => void
+  const settled = new Promise<boolean>(resolve => {
+    resolveSettled = resolve
+  })
+  const entry = { clock, gateway, ok: false, pending: true, settled }
+  latestRefreshBySession.set(sid, entry)
   pendingRefreshes.set(seq, knownOwnerForSession(sid) ? { sid } : { sid, socket: gateway })
   const rebinds = sessionRebindCount(sid)
 
@@ -920,6 +948,10 @@ export async function refreshBackgroundProcesses(sid: string): Promise<void> {
       { session_id: sid }
     )
 
+    entry.ok = true
+    entry.pending = false
+    resolveSettled(true)
+
     if (seq <= (refreshAppliedBySession.get(sid) ?? 0)) {
       return
     }
@@ -929,6 +961,10 @@ export async function refreshBackgroundProcesses(sid: string): Promise<void> {
     // recovery budget (a heal that stuck must not count against the next one).
     noteRuntimeAlive(sid)
   } catch (error) {
+    entry.ok = false
+    entry.pending = false
+    resolveSettled(false)
+
     // A gone session never comes back under this runtime id: stop polling it,
     // or the 5s timer hammers the gateway with 4001s for the window's lifetime.
     // Unless the verdict is stale: a newer read already landed (or a rewind

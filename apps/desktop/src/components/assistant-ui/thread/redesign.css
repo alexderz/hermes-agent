@@ -26,11 +26,7 @@
   --portal-conversation-done: color-mix(in srgb, var(--portal-raw-green) 50%, transparent);
   /* Message bubble transparency (store/user-bubble-transparency.ts) works here too: the
      theme fill is mixed with the one root lever classical reads in styles.css. */
-  --dt-user-bubble: color-mix(
-    in srgb,
-    var(--portal-conversation-fill) var(--user-bubble-keep, 100%),
-    transparent
-  );
+  --dt-user-bubble: color-mix(in srgb, var(--portal-conversation-fill) var(--user-bubble-keep, 100%), transparent);
   /* The stage header overlays the top row (app/chat/stage.css): the first turn
      starts below it and a pinned prompt sticks under it. */
   --sticky-human-top: var(--portal-stage-header-height);
@@ -314,7 +310,9 @@
   color: var(--portal-text-secondary);
 }
 
-:root[data-shell='portal'] [data-portal-group-header] .portal-group-header-status[data-group-header-status='attention'] {
+:root[data-shell='portal']
+  [data-portal-group-header]
+  .portal-group-header-status[data-group-header-status='attention'] {
   background: var(--msg-chip-attention-fill);
   color: var(--msg-chip-attention-ink);
 }
@@ -393,7 +391,12 @@
 
 :root[data-shell='portal']
   [data-portal-group-header]
-  :is(.portal-group-header-icon-btn, .portal-group-header-stop, .portal-group-header-people, .portal-group-header-more):hover:not(:disabled) {
+  :is(
+    .portal-group-header-icon-btn,
+    .portal-group-header-stop,
+    .portal-group-header-people,
+    .portal-group-header-more
+  ):hover:not(:disabled) {
   background: var(--portal-surface-row-hover);
   color: var(--portal-text-primary);
 }
@@ -407,14 +410,25 @@
 
 :root[data-shell='portal']
   [data-portal-group-header]
-  :is(.portal-group-header-icon-btn, .portal-group-header-stop, .portal-group-header-people, .portal-group-header-more):disabled {
+  :is(
+    .portal-group-header-icon-btn,
+    .portal-group-header-stop,
+    .portal-group-header-people,
+    .portal-group-header-more
+  ):disabled {
   cursor: default;
   opacity: var(--portal-opacity-disabled);
 }
 
 :root[data-shell='portal']
   [data-portal-group-header]
-  :is(.portal-group-header-title, .portal-group-header-icon-btn, .portal-group-header-stop, .portal-group-header-people, .portal-group-header-more):focus-visible {
+  :is(
+    .portal-group-header-title,
+    .portal-group-header-icon-btn,
+    .portal-group-header-stop,
+    .portal-group-header-people,
+    .portal-group-header-more
+  ):focus-visible {
   outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
   outline-offset: var(--portal-focus-ring-offset);
 }
@@ -498,7 +512,9 @@
 
 /* ── Branched chat fork boundary marker (Figma 3159:10935) ─────────────── */
 
-:root[data-shell='portal'] [data-slot='aui_message-group'][data-before-fork-marker] {
+/* The row names itself (fork-marker.tsx): a sibling `:has(+ …)` here restyled every mounted turn
+   each time a streaming reply added an element. */
+:root[data-shell='portal'] [data-slot='aui_message-group'][data-before-fork] {
   padding-bottom: 0;
 }
 
@@ -593,7 +609,7 @@
 :root[data-shell='portal'] [data-slot='aui_sticky-prompt-edge'] {
   position: absolute;
   top: calc(var(--sticky-prompt-edge) * 1px);
-  right: var(--portal-scrollbar-size);
+  right: max(var(--portal-scrollbar-size), var(--portal-page-scrollbar-gutter));
   left: 0;
   display: block;
   height: 2.8rem;
@@ -735,11 +751,7 @@
   );
   border-radius: var(--portal-radius-surface);
   padding: calc(0.375rem - 1px) calc(0.625rem - 1px);
-  background-color: color-mix(
-    in srgb,
-    var(--portal-conversation-fill) var(--user-bubble-keep, 100%),
-    transparent
-  );
+  background-color: color-mix(in srgb, var(--portal-conversation-fill) var(--user-bubble-keep, 100%), transparent);
   color: var(--ui-text-primary);
   line-height: var(--human-msg-line-height);
 }
@@ -806,9 +818,7 @@
   font-size: var(--portal-conversation-meta-size);
 }
 
-:root[data-shell='portal']
-  [data-slot='aui_system-message-root']
-  :is(span, a)[class*='text-muted-foreground/'] {
+:root[data-shell='portal'] [data-slot='aui_system-message-root'] :is(span, a)[class*='text-muted-foreground/'] {
   color: var(--ui-text-tertiary);
 }
 
@@ -838,10 +848,7 @@
   padding-inline-start: 0.125rem;
 }
 
-:root[data-shell='portal']
-  :is([data-slot='aui_assistant-message-content'], [data-room-transcript])
-  .aui-md
-  li::marker {
+:root[data-shell='portal'] :is([data-slot='aui_assistant-message-content'], [data-room-transcript]) .aui-md li::marker {
   color: var(--ui-text-secondary);
   font-size: 0.85em;
 }
@@ -956,7 +963,9 @@
    right-aligned duration). Only a summarized run (a record outside a chat) is a card: a chat's work
    log is plain one-line rows, folded as a whole once the turn finishes. */
 
-:root[data-shell='portal'] [data-slot='aui_thread-content'] [data-tool-group][data-tool-summarized]:not([data-tool-count='1']) {
+:root[data-shell='portal']
+  [data-slot='aui_thread-content']
+  [data-tool-group][data-tool-summarized]:not([data-tool-count='1']) {
   gap: 0;
   border: 1px solid var(--portal-stroke-hairline);
   border-radius: var(--portal-radius-tile);
@@ -1053,7 +1062,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps] {
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps] {
   gap: 0.25rem;
   padding: 0.625rem 0;
   border-top: 1px solid var(--portal-stroke-hairline);
@@ -1062,7 +1073,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]:not([data-tool-open]) {
   --conversation-tool-font-size: var(--portal-conversation-meta-size);
   --conversation-line-height: var(--portal-conversation-meta-line);
@@ -1078,7 +1091,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]:not([data-tool-open]):is(:hover, :focus-within) {
   background-color: var(--portal-raw-ink-2);
 }
@@ -1092,7 +1107,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]
   > div
   > [data-slot='disclosure-row']
@@ -1107,7 +1124,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]
   > div
   > [data-slot='disclosure-row']
@@ -1120,7 +1139,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]
   > div
   > [data-slot='disclosure-row']
@@ -1134,7 +1155,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]
   [data-slot='tool-glyph'] {
   width: 1rem;
@@ -1146,7 +1169,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]
   [data-slot='tool-title'] {
   flex: 1 1 0;
@@ -1159,7 +1184,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]
   [data-slot='tool-title']
   > span {
@@ -1170,7 +1197,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]
   [data-slot='tool-meta'] {
   min-width: 0;
@@ -1185,7 +1214,9 @@
 
 :root[data-shell='portal']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row]
   [data-slot='tool-duration'] {
   margin-inline-start: auto;
@@ -1197,7 +1228,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row][data-tool-open] {
   border: 1px solid var(--portal-stroke-hairline);
   border-radius: var(--portal-radius-surface);
@@ -1211,7 +1244,9 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row][data-tool-open]
   > div:first-child {
   --conversation-line-height: var(--portal-conversation-meta-line);
@@ -1253,9 +1288,13 @@
 :root[data-shell='portal']
   [data-slot='aui_thread-content']
   [data-tool-group][data-tool-summarized]:not([data-tool-count='1'])
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-tool-steps]
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-tool-steps]
   > [data-tool-row][data-tool-open]
-  > [data-slot='tool-drawer-body'] > [data-slot='tool-drawer-inner'] > [data-slot='tool-entry-body'] {
+  > [data-slot='tool-drawer-body']
+  > [data-slot='tool-drawer-inner']
+  > [data-slot='tool-entry-body'] {
   padding: 0.375rem calc(1rem - 1px);
 }
 
@@ -1512,37 +1551,11 @@
 
 /* The thinking preview is a real scroller (its `max-h-40` body), but the app's scrollbars are
    hover-only (styles.css): a long reasoning block read as text cut off at the box's edge, with
-   nothing saying the rest was below. Redesign gives that body a resting thin thumb, so overflow
-   announces itself before the pointer arrives; the transcript itself keeps the hover-only
-   treatment. Chromium 121+ (Electron) prefers the standard pair over ::-webkit-scrollbar and
-   ignores the latter when both are set, so the standard pair is gated to engines without webkit
-   scrollbar support (Firefox); the webkit rules below carry the redesign thumb. Both take the
-   same token: ink-28 holds its contrast on the navy stage and on light's near-white. Classic
-   never matches this gate. */
-@supports not selector(::-webkit-scrollbar) {
-  :root[data-shell='portal'] [data-slot='aui_thread-content'] [data-slot='aui_thinking-body'] {
-    scrollbar-width: thin;
-    scrollbar-color: var(--portal-stroke-strong) transparent;
-  }
-}
-
-:root[data-shell='portal'] [data-slot='aui_thread-content'] [data-slot='aui_thinking-body']::-webkit-scrollbar {
-  width: var(--portal-scrollbar-size);
-  height: var(--portal-scrollbar-size);
-}
-
-:root[data-shell='portal'] [data-slot='aui_thread-content'] [data-slot='aui_thinking-body']::-webkit-scrollbar-track,
-:root[data-shell='portal'] [data-slot='aui_thread-content'] [data-slot='aui_thinking-body']::-webkit-scrollbar-corner {
-  background: transparent;
-}
-
-:root[data-shell='portal'] [data-slot='aui_thread-content'] [data-slot='aui_thinking-body']::-webkit-scrollbar-thumb {
-  border-radius: var(--portal-radius-round);
-  background: var(--portal-stroke-strong);
-}
-
-:root[data-shell='portal'] [data-slot='aui_thread-content'] [data-slot='aui_thinking-body']::-webkit-scrollbar-button {
-  display: none;
+   nothing saying the rest was below. Redesign gives that body a resting thin thumb via standard
+   scrollbar-width/scrollbar-color so it stays compositor-driven alongside the rest of the app. */
+:root[data-shell='portal'] [data-slot='aui_thread-content'] [data-slot='aui_thinking-body'] {
+  scrollbar-width: thin;
+  scrollbar-color: var(--portal-stroke-strong) transparent;
 }
 
 /* Errors: the card language, with the destructive banner tint (877:4212) only
@@ -1616,8 +1629,9 @@
 /* Match the Redesign scaffold ink floor (design review 2026-11-17): full ink
    under one resting quiet opacity that lifts cleanly on hover/focus. */
 :root[data-shell='portal']
-  :is([data-slot='aui_turn-activity'], [data-slot='aui_response-loading'])[data-conversation-scaffold]:not(
-    :hover):not([data-focus-visible]) {
+  :is([data-slot='aui_turn-activity'], [data-slot='aui_response-loading'])[data-conversation-scaffold]:not(:hover):not(
+    [data-focus-visible]
+  ) {
   opacity: var(--portal-text-quiet-opacity);
 }
 
@@ -1631,17 +1645,13 @@
   place-items: center;
 }
 
-:root[data-shell='portal']
-  :is([data-slot='aui_turn-activity'], [data-slot='aui_response-loading'])
-  .aui-wait-glyph {
+:root[data-shell='portal'] :is([data-slot='aui_turn-activity'], [data-slot='aui_response-loading']) .aui-wait-glyph {
   width: 0.875rem;
   height: 0.875rem;
   color: var(--portal-text-brand);
 }
 
-:root[data-shell='portal']
-  :is([data-slot='aui_turn-activity'], [data-slot='aui_response-loading'])
-  .aui-wait-label {
+:root[data-shell='portal'] :is([data-slot='aui_turn-activity'], [data-slot='aui_response-loading']) .aui-wait-label {
   animation: aui-wait-label-enter var(--portal-motion-base) var(--portal-ease) both;
 }
 
@@ -1655,9 +1665,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :root[data-shell='portal']
-    :is([data-slot='aui_turn-activity'], [data-slot='aui_response-loading'])
-    .aui-wait-label {
+  :root[data-shell='portal'] :is([data-slot='aui_turn-activity'], [data-slot='aui_response-loading']) .aui-wait-label {
     animation: none;
   }
 }
@@ -1697,7 +1705,13 @@
    transcript's edge, while a tick has focus and for a moment after the user scrolls; inset from the
    stage edge. The current turn is marked in ink, not the theme accent: quiet chrome. */
 :root[data-shell='portal'] {
-  --thread-timeline-inset: 0.375rem;
+  /* Clear the standard thin scrollbar gutter (10px on Linux, 0px on macOS overlay) so the sibling
+     timeline rail does not overlap the scrollbar track or steal :hover from the viewport. */
+  --thread-timeline-inset: max(0.375rem, calc(var(--portal-page-scrollbar-gutter) + 0.125rem));
+}
+
+:root[data-shell='portal'] [data-chat-surface]:hover [data-slot='aui_thread-viewport'] {
+  scrollbar-color: color-mix(in srgb, var(--dt-scrollbar-thumb) 28%, transparent) transparent;
 }
 
 :root[data-shell='portal'] [data-slot='thread-timeline'] {

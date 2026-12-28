@@ -302,7 +302,7 @@ class TestAgentInitIntegration:
         assert _parse_api_mode("custom_delegated_v1") == "custom_delegated_v1"
 
     def test_refuse_checkpoint_required_honors_spec_trait(self, cleanup_modes):
-        from agent.conversation_compression_checkpoint import (
+        from agent.compaction.conversation_compression_checkpoint import (
             _refuse_checkpoint_required_on_codex_app_server,
             _refuse_checkpoint_required_on_delegated_runtime,
         )
@@ -515,7 +515,7 @@ class TestConversationLoopDispatch:
 class TestTraitsAndLifecycle:
     def test_compress_context_honors_delegated_traits(self, cleanup_modes):
         from agent.conversation_compression import compress_context
-        from agent.conversation_compression_checkpoint import CompressionCheckpointUnavailable
+        from agent.compaction.conversation_compression_checkpoint import CompressionCheckpointUnavailable
 
         cleanup_modes(
             DelegatedRuntimeSpec(
@@ -552,7 +552,7 @@ class TestTraitsAndLifecycle:
             compress_context(agent, msgs, "sys-msg", force=True)
 
     def test_turn_context_compaction_gate_honors_traits(self, cleanup_modes):
-        from agent.turn_context_compaction import (
+        from agent.compaction.turn.preflight_flow import (
             _codex_native_auto_compaction,
             _delegated_runtime_skips_auto_compaction,
         )
@@ -577,7 +577,7 @@ class TestTraitsAndLifecycle:
         assert _delegated_runtime_skips_auto_compaction(SimpleNamespace(api_mode="delegated_hermes_compact")) is False
 
         # Prepared compaction uses the exact same supports_hermes_compaction trait.
-        from agent.prepared_compaction import PreparedCompaction
+        from agent.compaction.prepared_compaction import PreparedCompaction
 
         mgr = PreparedCompaction()
         comp = SimpleNamespace(

@@ -156,7 +156,9 @@ describe('streaming-status invalidation scope', () => {
     expect(before).toBeTruthy()
 
     rerender(<Harness messages={[messages[0], assistant('a1', 'working on it', false)]} />)
-    await findByText(/Replied to/)
+    await waitFor(() => {
+      expect(container.querySelector('[data-message-streaming="true"]')).toBeNull()
+    })
 
     const after = container.querySelector('[data-slot="aui_assistant-message-root"]')
 

@@ -41,7 +41,10 @@
 }
 
 /* With tabs the block always reserves the agent header's height (877:4166), description or not. */
-:where(:root[data-shell='portal']) .portal-page-header[data-tabs] .portal-page-header-block > .portal-page-header-title {
+:where(:root[data-shell='portal'])
+  .portal-page-header[data-tabs]
+  .portal-page-header-block
+  > .portal-page-header-title {
   min-height: var(--portal-page-title-block);
 }
 
@@ -180,6 +183,8 @@
   }
 }
 
+/* Set by the header slot (settings/page-header-slot.tsx) while no page has a control in it. Not
+   `:has(> .contents:empty)`: an `:empty` inside `:has()` restyles the window on every keystroke. */
 :where(:root[data-shell='portal']) .portal-page-header-actions[data-actions-empty] {
   display: none;
 }
@@ -196,9 +201,7 @@
       'actions';
   }
 
-  :where(:root[data-shell='portal'])
-    .portal-page-header-title[data-has-capability-scope]
-    .portal-page-header-actions {
+  :where(:root[data-shell='portal']) .portal-page-header-title[data-has-capability-scope] .portal-page-header-actions {
     flex-wrap: wrap;
     justify-content: flex-start;
     margin-top: 0.75rem;
@@ -210,9 +213,7 @@
    the H1 full-width with room to spare, while every other page keeps the inline row above 520px.
    `agent-directory-header` is the opt-in directory.tsx puts on its PageHeader. */
 @container portal-header (max-width: 760px) {
-  :where(:root[data-shell='portal'])
-    .portal-page-header.agent-directory-header
-    .portal-page-header-title {
+  :where(:root[data-shell='portal']) .portal-page-header.agent-directory-header .portal-page-header-title {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
       'title'
@@ -262,7 +263,9 @@
   font-weight: var(--portal-weight-regular);
   line-height: 1.4286;
   white-space: nowrap;
-  transition: color var(--portal-motion-fast) var(--portal-ease), border-color var(--portal-motion-fast) var(--portal-ease);
+  transition:
+    color var(--portal-motion-fast) var(--portal-ease),
+    border-color var(--portal-motion-fast) var(--portal-ease);
 }
 
 :where(:root[data-shell='portal']) .portal-page-tab-content {
@@ -284,9 +287,7 @@
 }
 
 /* When JS measures the sliding indicator, it owns the selected underline so the bar glides 150ms. */
-:where(:root[data-shell='portal'])
-  .portal-page-tabs-list[data-indicator]
-  > [aria-selected='true'] {
+:where(:root[data-shell='portal']) .portal-page-tabs-list[data-indicator] > [aria-selected='true'] {
   border-bottom-color: transparent;
 }
 
@@ -320,10 +321,7 @@
   outline: none;
 }
 
-:where(:root[data-shell='portal'])
-  .portal-page-tabs-list
-  > [role='tab']:focus-visible
-  > .portal-page-tab-content {
+:where(:root[data-shell='portal']) .portal-page-tabs-list > [role='tab']:focus-visible > .portal-page-tab-content {
   outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
   outline-offset: var(--portal-focus-ring-outset);
 }
@@ -355,7 +353,6 @@
   color: var(--portal-tab-ink-active);
 }
 
-
 /* Page destination breadcrumb (HADESK-387, Foundations 03): 12/16 in 60% ink, 8px above the H1;
    parent steps are 90%-ink links, underlined under the pointer; `›` separates the steps and the
    current page is plain text. */
@@ -382,6 +379,7 @@
 }
 
 :root[data-shell='portal'] .portal-page-breadcrumb-link {
+  min-width: 0;
   margin: 0;
   padding: 0;
   border: 0;
@@ -389,7 +387,9 @@
   color: inherit;
   cursor: pointer;
   font: inherit;
+  overflow: hidden;
   text-align: start;
+  text-overflow: ellipsis;
   white-space: nowrap;
   -webkit-app-region: no-drag;
 }
@@ -415,6 +415,7 @@
 }
 
 :root[data-shell='portal'] .portal-page-breadcrumb-sep {
+  flex-shrink: 0;
   color: var(--portal-breadcrumb-ink);
 }
 :where(:root[data-shell='portal']) .portal-page-tabs-more:focus-visible {
@@ -471,7 +472,10 @@
   outline-offset: var(--portal-focus-ring-outset);
 }
 
-:where(:root[data-shell='portal']) .portal-page-tabs[data-variant='segmented'] [aria-selected='true'] > .portal-page-tab-count {
+:where(:root[data-shell='portal'])
+  .portal-page-tabs[data-variant='segmented']
+  [aria-selected='true']
+  > .portal-page-tab-count {
   color: inherit;
 }
 
@@ -556,8 +560,7 @@
 }
 
 /* At rest over hero artwork, a segmented tab bar carries no heavy slab or divider line. */
-:where(:root[data-shell='portal'])
-  .portal-page-sticky-bar[data-segmented-tabs]:not([data-pinned]) {
+:where(:root[data-shell='portal']) .portal-page-sticky-bar[data-segmented-tabs]:not([data-pinned]) {
   --portal-page-bar-divider: transparent;
 }
 
@@ -619,9 +622,7 @@
   bottom: 0;
 }
 
-:where(:root[data-shell='portal'])
-  .portal-page-sticky-bar[data-secondary]
-  > .portal-page-sticky-row:first-child {
+:where(:root[data-shell='portal']) .portal-page-sticky-bar[data-secondary] > .portal-page-sticky-row:first-child {
   position: relative;
   border-bottom: 1px solid transparent;
 }
@@ -640,9 +641,7 @@
 @container page-tab-bar (max-width: 36rem) {
   /* Row 1 is only tabs and the view toggle: keep them on one line instead of pushing the toggle
      onto its own wrapped row. Row 2 owns the wrapping tools. */
-  :where(:root[data-shell='portal'])
-    .portal-page-sticky-bar[data-secondary]
-    > .portal-page-sticky-row:first-child {
+  :where(:root[data-shell='portal']) .portal-page-sticky-bar[data-secondary] > .portal-page-sticky-row:first-child {
     flex-wrap: nowrap;
   }
 

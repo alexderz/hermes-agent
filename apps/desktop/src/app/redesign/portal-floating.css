@@ -179,13 +179,11 @@
   text-transform: none;
 }
 
-:root[data-shell='portal']
-  [data-slot='dropdown-menu-label'][data-model-picker-heading='subheading'] {
+:root[data-shell='portal'] [data-slot='dropdown-menu-label'][data-model-picker-heading='subheading'] {
   padding-inline-start: 1.9375rem;
 }
 
-:root[data-shell='portal']
-  [data-slot='dropdown-menu-label'][data-model-picker-heading='context'] {
+:root[data-shell='portal'] [data-slot='dropdown-menu-label'][data-model-picker-heading='context'] {
   padding: 0.375rem 0.625rem;
   line-height: 1.53846;
 }
@@ -212,8 +210,7 @@
    gap) so no label runs under it — the agent menu's settings reserve it themselves and wider
    (portal-sidebar.css), which still wins there — and both states sit at one inset, so toggling
    never moves the row. */
-:root[data-shell='portal']
-  :is([data-slot='dropdown-menu-checkbox-item'], [data-slot='context-menu-checkbox-item']) {
+:root[data-shell='portal'] :is([data-slot='dropdown-menu-checkbox-item'], [data-slot='context-menu-checkbox-item']) {
   /* The tile's seat at the row's end inset. */
   padding-inline-end: 0.625rem;
 }
@@ -242,10 +239,7 @@
 /* On, the check rides in that tile: the row's own indicator span becomes the brand fill (its 0.5rem
    lead is the tile's centring now), so both states are the same 16px box at the row's end. */
 :root[data-shell='portal']
-  :is(
-    [data-slot='dropdown-menu-checkbox-item'],
-    [data-slot='context-menu-checkbox-item']
-  )[data-state='checked']
+  :is([data-slot='dropdown-menu-checkbox-item'], [data-slot='context-menu-checkbox-item'])[data-state='checked']
   > span:last-child {
   flex: none;
   width: 1rem;
@@ -299,8 +293,7 @@
    The side attribute, not data-slot, identifies the sheet: callers replace data-slot with
    connection-sheet / platform-sheet / catalog-sheet / sidebar. Custom flow headers keep their own
    close button, so only a direct child × is offset; nested header buttons stay in their header. */
-:root[data-window-controls-end]
-  [data-sheet-side='right']:not(.agent-sheet) {
+:root[data-window-controls-end] [data-sheet-side='right']:not(.agent-sheet) {
   padding-block-start: 2.125rem;
 }
 
@@ -312,8 +305,7 @@
 
 @media (min-width: 640px) {
   /* Portal desktop: the cluster spans the card's 6px inset + 48px chat bar (54px). */
-  :root[data-shell='portal'][data-window-controls-end]
-    [data-sheet-side='right']:not(.agent-sheet) {
+  :root[data-shell='portal'][data-window-controls-end] [data-sheet-side='right']:not(.agent-sheet) {
     padding-block-start: calc(var(--portal-workspace-inset-top) + var(--portal-chat-bar-height));
   }
 
@@ -384,25 +376,21 @@
    not: a short dialog seats its buttons one padding above the edge, as a tall one does. The footer
    may close the body itself or the wrappers that close it (a submit form, its fieldset), which the
    sticky footer rides to the body's floor. A flush body (the model picker's p-0) lays its own
-   footer out and is left alone. */
-:root[data-shell='portal']
-  [data-slot='dialog-content']
-  > div:not([class~='p-0'])[data-dialog-footer-last] {
+   footer out and is left alone. `data-dialog-body` keeps the `:has()` off every other div: one that
+   any div can reach restyles the open chat each time a streaming reply adds an element. */
+:root[data-shell='portal'] [data-slot='dialog-content'] > div:not([class~='p-0'])[data-dialog-footer-last] {
   padding-bottom: 0;
 }
 
+:root[data-shell='portal'] [data-slot='dialog-content'] > div:not(.p-0) > [data-slot='dialog-footer']:last-child,
 :root[data-shell='portal']
   [data-slot='dialog-content']
-  > div:not([class~='p-0'])
-  > [data-slot='dialog-footer']:last-child,
-:root[data-shell='portal']
-  [data-slot='dialog-content']
-  > div:not([class~='p-0'])
+  > div:not(.p-0)
   > :last-child
   > [data-slot='dialog-footer']:last-child,
 :root[data-shell='portal']
   [data-slot='dialog-content']
-  > div:not([class~='p-0'])
+  > div:not(.p-0)
   > :last-child
   > :last-child
   > [data-slot='dialog-footer']:last-child {
@@ -585,28 +573,19 @@
 
   /* The body fills the window and lays its blocks in a column, so the footer rests on the floor even
      when the form is short. */
-  :root[data-shell='portal']
-    [data-slot='dialog-content']
-    > div:not([class~='p-0'])[data-dialog-footer-frame],
-  :root[data-shell='portal']
-    [data-slot='dialog-content']
-    > div:not([class~='p-0'])
-    > [data-dialog-footer-host] {
+  :root[data-shell='portal'] [data-slot='dialog-content'] > div:not([class~='p-0'])[data-dialog-footer-frame],
+  :root[data-shell='portal'] [data-slot='dialog-content'] > div:not([class~='p-0']) > [data-dialog-footer-host] {
     display: flex;
     flex: 1 1 auto;
     flex-direction: column;
   }
 
-  :root[data-shell='portal'] [data-slot='dialog-content'] > div:not([class~='p-0']) > * {
+  :root[data-shell='portal'] [data-slot='dialog-content'] > div:not(.p-0) > * {
     min-width: 0;
   }
 
-  :root[data-shell='portal'] [data-slot='dialog-content'] > div:not([class~='p-0']) > [data-slot='dialog-footer'],
-  :root[data-shell='portal']
-    [data-slot='dialog-content']
-    > div:not([class~='p-0'])
-    > :last-child
-    > [data-slot='dialog-footer'] {
+  :root[data-shell='portal'] [data-slot='dialog-content'] > div:not(.p-0) > [data-slot='dialog-footer'],
+  :root[data-shell='portal'] [data-slot='dialog-content'] > div:not(.p-0) > :last-child > [data-slot='dialog-footer'] {
     margin-top: auto;
   }
 

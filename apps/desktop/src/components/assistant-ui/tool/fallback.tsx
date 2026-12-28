@@ -35,6 +35,7 @@ import {
   SCAFFOLD_META_CLASS,
   ScaffoldRow
 } from '@/components/chat/scaffold-row'
+import { ShowInFolder } from '@/components/chat/show-in-folder'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { CopyButton } from '@/components/ui/copy-button'
@@ -84,11 +85,13 @@ import {
   cleanVisibleText,
   CONNECTION_CARD_KEY,
   countDiffLineStats,
+  fileEditDiskPath,
   inlineDiffFromResult,
   isCardTool,
   isFileEditTool,
   isPreviewableTarget,
   looksRedundant,
+  parseMaybeObject,
   type SearchResultRow,
   selectMessageRunning,
   toolCopyPayload,
@@ -497,6 +500,22 @@ function toolEntryMarks(open: boolean, isFileEdit: boolean) {
   }
 }
 
+/** The controls at the right of a tool row. Only a finished file edit whose row is open looks its file up
+ *  on disk (`shows`: all three hold): a long chat holds many closed rows. */
+function rowActions(shows: readonly boolean[], edited: ToolPart, dismiss: ReactNode): ReactNode {
+  return shows.every(Boolean) ? (
+    <>
+      <ShowInFolder
+        className="size-5"
+        path={fileEditDiskPath(parseMaybeObject(edited.args), toolResultRecord(edited))}
+      />
+      {dismiss}
+    </>
+  ) : (
+    dismiss
+  )
+}
+
 function ToolEntry({ part }: ToolEntryProps) {
   const { t } = useI18n()
   const copy = t.assistant.tool
@@ -777,7 +796,7 @@ function ToolEntry({ part }: ToolEntryProps) {
     >
       <div className={cn(open && 'border-b border-(--ui-stroke-tertiary) px-2 py-1.5')} ref={markToolOpen}>
         <DisclosureRow
-          action={dismissAction}
+          action={rowActions([isFileEdit, open, !isPending], stablePart, dismissAction)}
           caretDurationMs={TOOL_DRAWER_HEIGHT_MS}
           caretEase={TOOL_DRAWER_HEIGHT_EASE}
           instantMotion={instantMotion}
@@ -1580,7 +1599,9 @@ export const ToolGroupSlot: FC<PropsWithChildren<{ endIndex: number; startIndex:
         // asked for or decided on (an image, a consent card) stays out of it.
         const drawn = rows
           .slice(start, end + 1)
-          .filter((_, index) => partKeys[start + index]?.keep || !partFolded(fold, messageId, startIndex + start + index))
+          .filter(
+            (_, index) => partKeys[start + index]?.keep || !partFolded(fold, messageId, startIndex + start + index)
+          )
 
         return (
           <Fragment key={`${item.kind}:${start}`}>

@@ -7,6 +7,7 @@ import re
 from enum import Enum
 from typing import Any, Dict, List
 
+from approval.context import _no_user_can_answer
 from hermes_constants import display_hermes_home
 from utils import env_var_enabled
 
@@ -98,7 +99,11 @@ def resolve_secret_capture_callback():
     from tools import skills_tool as _st
     if _messaging_surface():
         return None
-    return _st._turn_secret_capture.get() or _st._secret_capture_callback
+    # A single-query run, a scheduled job or an API turn has nobody to type the value: asking would hold
+    # the tool for the prompt's whole timeout. Checked here, not where the turn binds its callback: a job
+    # started from an open chat inherits that chat's callback with its context (#174895).
+    callback = None if _no_user_can_answer() else _st._turn_secret_capture.get()
+    return callback or _st._secret_capture_callback
 
 
 def _capture_required_environment_variables(
@@ -106,15 +111,23 @@ def _capture_required_environment_variables(
     """Prompt for missing secrets via the registered capture callback (if any)."""
     if not missing_entries:
         return _capture_result([])
+    from tools import skills_tool as _st
     missing_names = [entry["name"] for entry in missing_entries]
-    if _messaging_surface():
+    # A single-query run, a scheduled job or an API turn has nobody to type the value: asking would hold
+    # the tool for the prompt's whole timeout. Checked here, not where the turn binds its callback: a job
+    # started from an open chat inherits that chat's callback with its context (#174895).
+    callback = None if _no_user_can_answer() else _st._turn_secret_capture.get()
+    # Messaging-platform gateway surfaces can't prompt for a secret, so they get the "unsupported"
+    # hint. Interactive gateway surfaces (desktop app / TUI) set HERMES_INTERACTIVE (same flag
+    # approval/gate.py uses) and register a callback routing to a secure secret.request overlay.
+    if callback is None and _is_gateway_surface() and not env_var_enabled("HERMES_INTERACTIVE"):
         try:
             from gateway.platforms.base import GATEWAY_SECRET_CAPTURE_UNSUPPORTED_MESSAGE as hint
         except Exception:
             hint = (f"Secure secret entry is not available. Load this skill in the local CLI to be "
                     f"prompted, or add the key to {display_hermes_home()}/.env manually.")
         return _capture_result(missing_names, gateway_setup_hint=hint)
-    if (callback := resolve_secret_capture_callback()) is None:
+    if (callback := callback or resolve_secret_capture_callback()) is None:
         return _capture_result(missing_names)
     remaining_names: list[str] = []
     for entry in missing_entries:

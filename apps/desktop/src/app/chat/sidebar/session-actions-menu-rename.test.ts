@@ -45,8 +45,10 @@ vi.mock('@/store/gateway', () => ({
   // immediately), pulled in transitively via the session store. Provide a real
   // atom plus the hoisted activeGateway so the synchronous subscriber doesn't
   // throw on an incomplete mock or hit an uninitialized reference.
+  $activeGatewayRoute: atom(null),
   $gateway: atom(null),
-  activeGateway: () => activeGateway()
+  activeGateway: () => activeGateway(),
+  activeGatewayConnectionId: () => null
 }))
 
 const RUNTIME_ID = 'rt-runtime-1'
@@ -181,10 +183,15 @@ it('preserves connection_id from a cached remote-only session row when ownerRout
 
   try {
     await renameSessionPreferringRpc('remote-only-1', 'Renamed remote')
-    expect(mutate).toHaveBeenCalledWith('remote-only-1', 'PATCH', { title: 'Renamed remote' }, {
-      connectionId: 'remote-b',
-      profile: 'agent-a'
-    })
+    expect(mutate).toHaveBeenCalledWith(
+      'remote-only-1',
+      'PATCH',
+      { title: 'Renamed remote' },
+      {
+        connectionId: 'remote-b',
+        profile: 'agent-a'
+      }
+    )
     expect(renameSession).not.toHaveBeenCalled()
   } finally {
     mutate.mockRestore()
@@ -194,9 +201,7 @@ it('preserves connection_id from a cached remote-only session row when ownerRout
 it('does not combine a cached remote connection from another profile with an explicitly requested profile', async () => {
   const mutate = vi.spyOn(sessionApi, 'mutateSessionHttp').mockResolvedValue({ title: 'Renamed work' })
   $selectedStoredSessionId.set('local-active-chat')
-  $sessions.set([
-    { connection_id: 'remote-b', id: 'shared-id', profile: 'agent-a', title: 'Remote copy' } as never
-  ])
+  $sessions.set([{ connection_id: 'remote-b', id: 'shared-id', profile: 'agent-a', title: 'Remote copy' } as never])
 
   try {
     await renameSessionPreferringRpc('shared-id', 'Renamed work', 'work')

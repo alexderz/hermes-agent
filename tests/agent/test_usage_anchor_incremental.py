@@ -2,8 +2,8 @@
 import hashlib
 import json
 
-from agent import usage_anchor
-from agent.usage_anchor import _priced_prefix_fingerprint, message_fingerprint
+from agent.compaction import context_accounting as usage_anchor
+from agent.compaction.context_accounting import _priced_prefix_fingerprint, message_fingerprint
 
 
 def _full_prefix_fingerprint(messages, base_count):

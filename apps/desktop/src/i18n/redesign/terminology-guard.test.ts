@@ -82,6 +82,7 @@ const REDESIGN_KEEPS: Record<string, string> = {
     'settings.gateway.tokenTitle',
     'settings.gateway.tokenDesc',
     'settings.gateway.pasteSessionToken',
+    'settings.gateway.useTokenInstead',
     'settings.gateway.incompleteToken',
     'settings.gateway.incompleteTokenTest',
     'settings.gateway.signedOutMessage',
@@ -102,6 +103,8 @@ const REDESIGN_KEEPS: Record<string, string> = {
     'settings.vault.sources.unlocked',
     'prompts.vaultUnlockDesc'
   ),
+  // The workspace folder a chat is scoped to (relative preview paths resolve against it).
+  ...keep('workspace folder', 'preview.relativePathNeedsCwd'),
   // The OS desktop session, an MCP server state, and the app's current run.
   ...keep(
     'OS / app session',
@@ -119,6 +122,7 @@ const REDESIGN_KEEPS: Record<string, string> = {
     'settings.fieldDescriptions.browser.useRealProfile',
     'settings.fieldDescriptions.memory.userProfileEnabled',
     'settings.memoryLayers.builtinDesc',
+    'settings.memoryLayers.pendingMemory.targetUser',
     'settings.toolsets.browserRealProfile.label',
     'settings.toolsets.browserRealProfile.description',
     'settings.toolsets.browserRealProfile.enabledTitle',

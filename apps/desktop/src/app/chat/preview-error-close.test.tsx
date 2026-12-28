@@ -67,7 +67,12 @@ describe('a preview whose file is gone', () => {
     expect(await screen.findByText('Preview unavailable')).toBeTruthy()
     expect($previewTabs.get().map(tab => tab.id)).toEqual([tabId])
 
-    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    const close = screen
+      .getAllByRole('button', { name: 'Close' })
+      .find(button => !button.hasAttribute('data-preview-dismiss'))
+
+    expect(close).toBeTruthy()
+    fireEvent.click(close!)
 
     expect($previewTabs.get()).toEqual([])
   })

@@ -350,7 +350,7 @@ export function PortalStatusBar({ children }: { children?: ReactNode }) {
   }
 
   const frame = (
-    <div data-open={open || undefined} data-slot="portal-status-bar" ref={attachFrame}>
+    <div data-modal-inert="" data-open={open || undefined} data-slot="portal-status-bar" ref={attachFrame}>
       <CompactPluginCount.Provider value={() => undefined}>
         <PortalStatusBarMenuContext.Provider value={open}>{children}</PortalStatusBarMenuContext.Provider>
       </CompactPluginCount.Provider>

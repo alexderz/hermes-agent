@@ -178,7 +178,7 @@ def test_the_previous_summary_handed_to_the_llm_is_still_stripped():
 
 
 def test_a_spliced_prepared_summary_keeps_the_carried_sections():
-    from agent.prepared_compaction import _SUMMARY_CALL_STATE, PreparedSummary, _worker_copy, adopt
+    from agent.compaction.prepared_compaction import _SUMMARY_CALL_STATE, PreparedSummary, _worker_copy, adopt
 
     compressor = _compressor()
     worker = _worker_copy(compressor)
@@ -542,7 +542,7 @@ def test_the_deterministic_fallback_carries_its_anchors_into_the_next_epoch():
 
 
 def test_adopting_a_prepared_pass_merges_newer_carried_sections():
-    from agent.prepared_compaction import PreparedSummary, adopt
+    from agent.compaction.prepared_compaction import PreparedSummary, adopt
 
     compressor = _compressor()
     pass_state = f"PRs/issues: #222{_ANCHOR_NOTE}"
