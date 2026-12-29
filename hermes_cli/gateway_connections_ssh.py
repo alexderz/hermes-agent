@@ -25,6 +25,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from hermes_cli.gateway_connections_ssh_agent import (
+    cached_hermes_not_found,
+    clear_all_state,
+    clear_connection_state,
+    mark_hermes_not_found,
+)
 from hermes_cli.gateway_connections_ssh_remote import (
     DEFAULT_READY_TIMEOUT_S,
     ConnectDeps,
@@ -46,7 +52,7 @@ from hermes_cli.gateway_connections_ssh_transport import (
 )
 from utils.atomic_rename import publish_file_exclusive
 
-__all__ = ["SshReachError", "SshTarget", "close_all", "disconnect", "ensure_tunnel", "tunnel_status"]
+__all__ = ["SshReachError", "SshTarget", "close_all", "disconnect", "ensure_tunnel", "tunnel_status", "warm_tunnel"]
 
 HEALTH_TIMEOUT_S = 30.0
 _HTTP_TIMEOUT_S = 5.0
@@ -212,11 +218,25 @@ def _teardown(tunnel: _Tunnel) -> None:
         tunnel.ssh.close()
 
 
-def ensure_tunnel(connection: dict, *, root: Path | None = None) -> SshTarget:
+def warm_tunnel(connection: dict) -> SshTarget | None:
+    """The live tunnel *connection* already has, without opening SSH or spawning a remote serve."""
+    connection_id = str(connection.get("id") or "")
+    if not connection_id:
+        return None
+    with _connection_lock(connection_id):
+        existing = _tunnels.get(connection_id)
+        if existing and existing.fingerprint == _fingerprint(connection) and _live_reuse(existing):
+            return _target(existing)
+        return None
+
+
+def ensure_tunnel(connection: dict, *, root: Path | None = None, force: bool = False) -> SshTarget:
     """A live tunnel to the connection's remote serve; synchronous (run it in a threadpool)."""
     connection_id = str(connection.get("id") or "")
     if not connection_id:
         raise SshReachError("unknown", "SSH connection entry has no id.")
+    if not force and cached_hermes_not_found(connection):
+        raise SshReachError("hermes-not-found", "Hermes is not installed on the remote host (no hermes executable found).")
     with _connection_lock(connection_id):
         existing = _tunnels.get(connection_id)
         if existing and existing.fingerprint == _fingerprint(connection) and _live_reuse(existing):
@@ -236,7 +256,12 @@ def ensure_tunnel(connection: dict, *, root: Path | None = None) -> SshTarget:
 def _bootstrap(connection: dict, root: Path, previous: _Tunnel | None) -> SshTarget:
     connection_id = str(connection["id"])
     oid = ownership_id(root, connection_id)
-    ssh = _open_connection(connection, root, oid)
+    try:
+        ssh = _open_connection(connection, root, oid)
+    except SshReachError as exc:
+        if exc.kind == "hermes-not-found":
+            mark_hermes_not_found(connection)
+        raise
     reuse_token = previous.connected.token if previous else ""
     try:
         connected = connect(ConnectDeps(
@@ -244,17 +269,24 @@ def _bootstrap(connection: dict, root: Path, previous: _Tunnel | None) -> SshTar
             probe_reuse_proof=_probe_reuse_proof, profile=str(connection.get("remoteProfile") or ""),
             remote_hermes_path=str(connection.get("remoteHermesPath") or ""), reuse_token=reuse_token,
             ready_timeout_s=DEFAULT_READY_TIMEOUT_S))
+    except SshReachError as exc:
+        ssh.close()
+        if exc.kind == "hermes-not-found":
+            mark_hermes_not_found(connection)
+        raise
     except BaseException:
         ssh.close()
         raise
     tunnel = _Tunnel(ssh, oid, connected, str(connection.get("host") or ""), _fingerprint(connection))
     _tunnels[connection_id] = tunnel
+    clear_connection_state(connection_id)
     return _target(tunnel)
 
 
 def disconnect(connection_id: str) -> bool:
     """Cancel the forward, kill the provably-owned remote serve, close the master."""
     with _connection_lock(connection_id):
+        clear_connection_state(connection_id)
         tunnel = _tunnels.pop(connection_id, None)
         if tunnel is None:
             return False
@@ -285,6 +317,7 @@ def close_all() -> None:
             disconnect(connection_id)
         except SshReachError:
             continue
+    clear_all_state()
 
 
 def tunnel_status(connection_id: str) -> dict | None:

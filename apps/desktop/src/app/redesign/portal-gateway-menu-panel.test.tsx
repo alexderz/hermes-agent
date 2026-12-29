@@ -1,8 +1,12 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { sshAgentToolsCopy } from '@/app/settings/ssh-agent-tools-copy'
+import { StableNavigateContext } from '@/app/stable-navigate'
 import { en } from '@/i18n/en'
 import { $confirmRequest } from '@/store/confirm'
+import { $connectionsRegistry } from '@/store/connection-registry-state'
+import { $fleetRoster } from '@/store/fleet-roster'
 import { setInterfaceMode } from '@/store/interface-mode'
 
 const mocks = vi.hoisted(() => ({
@@ -23,7 +27,7 @@ vi.mock('@/store/system-actions', () => ({
   runGatewayRestart: mocks.restart
 }))
 
-import { PortalGatewayMenuPanel as GatewayMenuPanel } from './portal-gateway-menu-panel'
+import { PortalGatewayMenuPanel as GatewayMenuPanel, MachineStatusPanel } from './portal-gateway-menu-panel'
 
 const copy = en.shell.gatewayMenu
 
@@ -49,6 +53,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   $confirmRequest.set(null)
+  $connectionsRegistry.set(null)
+  $fleetRoster.set(null)
   setInterfaceMode('advanced')
 })
 
@@ -150,6 +156,95 @@ describe('GatewayMenuPanel status truth', () => {
 
     expect(screen.getByText(copy.inferenceNotReady)).toBeTruthy()
     expect(screen.getByText('Model missing')).toBeTruthy()
+  })
+})
+
+describe('MachineStatusPanel for an SSH-only agent machine', () => {
+  const row = {
+    agentExec: true,
+    host: 'gpu.example',
+    id: 'gpu',
+    kind: 'ssh' as const,
+    label: 'GPU box',
+    tokenPreview: null,
+    tokenSet: false
+  }
+
+  const mount = (source: { error?: string; reachable: boolean; sshOnly: boolean }) => {
+    $connectionsRegistry.set({
+      connections: [{ id: 'local', kind: 'local', label: 'This device', tokenPreview: null, tokenSet: false }, row],
+      primary: 'local',
+      version: 2
+    } as never)
+    $fleetRoster.set({
+      agents: [],
+      sources: [{ connectionId: 'gpu', kind: 'ssh', label: 'GPU box', ...source }]
+    } as never)
+
+    render(
+      <StableNavigateContext.Provider value={() => undefined}>
+        <MachineStatusPanel connectionId="gpu" label="GPU box" onClose={() => undefined} />
+      </StableNavigateContext.Provider>
+    )
+  }
+
+  it('shows steady reachability and agent-tools copy, keeps Check again and Settings, and hides Switch', () => {
+    mount({ reachable: true, sshOnly: true })
+
+    expect(screen.getByText(copy.connected)).toBeTruthy()
+    expect(screen.getByText(sshAgentToolsCopy('en').sshOnlyNote)).toBeTruthy()
+    expect(screen.getByRole('button', { name: copy.checkAgain })).toBeTruthy()
+    expect(screen.getByRole('button', { name: copy.machineSettings })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: copy.switchToMachine })).toBeNull()
+  })
+
+  it('shows Offline with the SSH error appended when unreachable', () => {
+    mount({ error: 'SSH auth failed', reachable: false, sshOnly: true })
+
+    expect(screen.getByText(copy.offline)).toBeTruthy()
+    expect(screen.getByText(`${sshAgentToolsCopy('en').sshOnlyNote} SSH auth failed`)).toBeTruthy()
+  })
+
+  it('treats a cold agentExec SSH row as SSH-only before the first roster lands', () => {
+    $connectionsRegistry.set({
+      connections: [{ id: 'local', kind: 'local', label: 'This device', tokenPreview: null, tokenSet: false }, row],
+      primary: 'local',
+      version: 2
+    } as never)
+    $fleetRoster.set(null)
+
+    render(
+      <StableNavigateContext.Provider value={() => undefined}>
+        <MachineStatusPanel connectionId="gpu" label="GPU box" onClose={() => undefined} />
+      </StableNavigateContext.Provider>
+    )
+
+    expect(screen.getByText(sshAgentToolsCopy('en').sshOnlyNote)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: copy.switchToMachine })).toBeNull()
+  })
+
+  it('treats a hermesNotFound SSH row as SSH-only instead of offering Switch', () => {
+    $connectionsRegistry.set({
+      connections: [
+        { id: 'local', kind: 'local', label: 'This device', tokenPreview: null, tokenSet: false },
+        { ...row, agentExec: false, id: 'gpu', remoteHermesPath: '/opt/hermes/bin/hermes' }
+      ],
+      primary: 'local',
+      version: 2
+    } as never)
+    $fleetRoster.set({
+      agents: [],
+      sources: [{ connectionId: 'gpu', kind: 'ssh', label: 'GPU box', reachable: true, hermesNotFound: true }]
+    } as never)
+
+    render(
+      <StableNavigateContext.Provider value={() => undefined}>
+        <MachineStatusPanel connectionId="gpu" label="GPU box" onClose={() => undefined} />
+      </StableNavigateContext.Provider>
+    )
+
+    expect(screen.getByText(sshAgentToolsCopy('en').sshOnlyNote)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: copy.switchToMachine })).toBeNull()
   })
 })
 

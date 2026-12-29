@@ -24,6 +24,7 @@ interface RosterSourceReach {
   kind?: string
   needsSignIn?: boolean
   reachable?: boolean
+  sshOnly?: boolean
 }
 
 /** What a machine's saved row adds to its state: a Hermes Cloud link (*cloud*), a real failure
@@ -84,6 +85,11 @@ export function machineState(
 
   if (selected) {
     return waitingCloud && gatewayState !== 'connecting' ? 'open' : gatewayState
+  }
+
+  // An SSH-only agent machine has no gateway socket to read: its steady reachability is the truth.
+  if (source?.sshOnly) {
+    return source.reachable ? 'open' : 'closed'
   }
 
   if (socket === 'connecting') {

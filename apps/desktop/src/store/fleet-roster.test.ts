@@ -113,6 +113,29 @@ describe('fleet roster recovery', () => {
     expect(getAgentRoster).toHaveBeenCalledTimes(2)
   })
 
+  it('keeps an offline sshOnly source on the 60s stale window instead of fast 5s retries', async () => {
+    vi.useFakeTimers()
+
+    const offlineSshOnly: DesktopAgentRoster = {
+      agents: [],
+      sources: [
+        { connectionId: 'gpu', kind: 'ssh', label: 'GPU', reachable: false, error: 'SSH timeout', sshOnly: true }
+      ]
+    }
+
+    const getAgentRoster = vi.fn().mockResolvedValueOnce(offlineSshOnly).mockResolvedValue(recovered)
+    vi.stubGlobal('window', { hermesDesktop: { getAgentRoster } })
+
+    await refreshFleetRoster()
+    await vi.advanceTimersByTimeAsync(5_000)
+    await refreshFleetRoster()
+    expect(getAgentRoster).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(55_000)
+    await refreshFleetRoster()
+    expect(getAgentRoster).toHaveBeenCalledTimes(2)
+  })
+
   it('HADESK-439: preserves settled machine agents across a transient source failure and drops them when removed or reachable-empty', async () => {
     vi.useFakeTimers()
 

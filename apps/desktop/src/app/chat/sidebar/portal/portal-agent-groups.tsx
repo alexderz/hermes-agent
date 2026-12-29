@@ -14,6 +14,7 @@ import {
 
 import type { AgentSettingsOwner } from '@/app/agent-settings/data'
 import { SIDEBAR_PROFILE_GROUP_HEADER_AREA } from '@/app/routes'
+import { useSshAgentToolsCopy } from '@/app/settings/ssh-agent-tools-copy'
 import { Button } from '@/components/ui/button'
 import { Tip } from '@/components/ui/tooltip'
 import { useContributions } from '@/contrib'
@@ -22,6 +23,7 @@ import { useI18n } from '@/i18n'
 import { ChevronDown, Loader2, Plus } from '@/lib/icons'
 import { qualifiedAgentLabel } from '@/lib/machine-label'
 import { sameList, sameNode, samePropsBy, sameShallow } from '@/lib/same-props'
+import { isSshWithoutRemoteGateway } from '@/lib/ssh-agent-machine'
 import { useRowHandlers } from '@/lib/use-row-handlers'
 import { useStoreSelector, useStoresSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
@@ -31,8 +33,10 @@ import { useBots } from '@/plugins/hermes-bots/i18n'
 import { screenBotOwnFirst } from '@/plugins/hermes-bots/screen-portal'
 import type { RosterRow } from '@/plugins/hermes-bots/types'
 import { $hiddenSidebarAgents, agentSidebarKey } from '@/store/agent-sidebar-preferences'
+import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $activeConnectionId } from '@/store/connections'
 import { recordAction } from '@/store/desktop-metrics'
+import { $fleetRoster } from '@/store/fleet-roster'
 import { $hydratingSecondaryConnections } from '@/store/gateway-kept-routes'
 import { recordIaAction } from '@/store/ia-metrics'
 import {
@@ -683,11 +687,14 @@ function agentRuns(machineKey: string, siblings: SimplifiedAgent[], section: str
 
 export function PortalAgentGroups(props: PortalAgentGroupsProps) {
   const { t } = useI18n()
+  const agentToolsCopy = useSshAgentToolsCopy()
   const botMode = useBotModeLoaded()
   const b = useBots()
   const sectionsOf = useAgentSections()
   const botMeta = useStore($botMeta)
   const roster = useStore($lastRoster)
+  const fleetRoster = useStore($fleetRoster)
+  const connectionsRegistry = useStore($connectionsRegistry)
   const hidden = new Set(useStore($hiddenSidebarAgents))
   const allProjects = useStore($portalAgentProjects)
   const activeConnection = useStore($activeConnectionId)
@@ -973,6 +980,13 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
           const expandedOpen = props.expanded[gatewayId] ?? (legacyLocalId ? props.expanded[legacyLocalId] : undefined)
           const open = Boolean(query) || (expandedOpen ?? true)
           const machine = props.newAgent.find(offer => machineOrderKey(offer.connectionId) === machineKey)!
+          const source = fleetRoster?.sources.find(entry => machineOrderKey(entry.connectionId) === machineKey)
+          const connection = connectionId
+            ? connectionsRegistry?.connections.find(row => row.id === connectionId)
+            : undefined
+          const sshOnly = connection
+            ? isSshWithoutRemoteGateway(connection, fleetRoster)
+            : Boolean(source?.sshOnly || source?.hermesNotFound)
           const machineIndex = machineKeys.indexOf(machineKey)
           const machineDragging = dragMachine === machineKey
           const machineDropHover = dragOverMachine === machineKey && !machineDragging
@@ -1108,7 +1122,11 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
                     ) : machine.selected && machine.state !== 'open' ? null : (
                       <div className="portal-machine-empty" data-slot="gateway-empty">
                         <p className="portal-sidebar-empty">
-                          {props.filtering && total > 0 ? t.sidebar.noFilterMatches : t.profiles.noProfiles}
+                          {props.filtering && total > 0
+                            ? t.sidebar.noFilterMatches
+                            : sshOnly
+                              ? agentToolsCopy.sshOnlyNote
+                              : t.profiles.noProfiles}
                         </p>
                         {props.filtering && total > 0 && (
                           <Button

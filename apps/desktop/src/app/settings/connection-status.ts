@@ -35,6 +35,11 @@ export function connectionStatus(connectionId: string, facts: ConnectionFacts): 
   const selected = connectionId === facts.activeConnectionId
   const source = facts.roster?.sources.find(entry => entry.connectionId === connectionId)
 
+  // An SSH-only agent machine has no Hermes gateway: its status is simply SSH reachability.
+  if (source?.sshOnly) {
+    return source.reachable ? 'online' : 'offline'
+  }
+
   if (!selected && !facts.row?.cloud && !facts.row?.socket && (!source || source.error === 'connect-on-demand')) {
     return null
   }
@@ -46,7 +51,7 @@ export function connectionStatus(connectionId: string, facts: ConnectionFacts): 
 export function connectionAgentCount(connectionId: string, roster: DesktopAgentRoster | null): null | number {
   const source = roster?.sources.find(entry => entry.connectionId === connectionId)
 
-  if (!roster || !source?.reachable) {
+  if (!roster || !source?.reachable || source.sshOnly) {
     return null
   }
 

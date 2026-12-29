@@ -8,10 +8,18 @@ import type { DesktopRegistryConnection } from '@/global'
 import { useI18n } from '@/i18n'
 import { sortConnectionsForDisplay } from '@/lib/connection-display'
 import { Loader2, RefreshCw } from '@/lib/icons'
+import { isSshWithoutRemoteGateway } from '@/lib/ssh-agent-machine'
 import { $backendUpdateWait } from '@/store/backend-update-wait'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
+import { $fleetRoster } from '@/store/fleet-roster'
 import { type MachineState, useMachineState } from '@/store/machine-status'
-import { $machineVersions, isCloudMachineRow, machineVersionFrom, refreshMachineVersions } from '@/store/machine-versions'
+import {
+  $machineVersions,
+  isCloudMachineRow,
+  type MachineVersion,
+  machineVersionFrom,
+  refreshMachineVersions
+} from '@/store/machine-versions'
 import {
   $backendUpdateStatus,
   $backendUpdateStatusScope,
@@ -29,10 +37,11 @@ import {
   useUpdateAllMachines,
   useWindowMachineId
 } from './machine-version'
-import { useMachineVersionCopy } from './machine-version-copy'
+import { type MachineVersionCopy, useMachineVersionCopy } from './machine-version-copy'
 import { ListRow, Pill } from './primitives'
 import { SettingsCard, SettingsGroup } from './settings-card'
 import { useSettingsPagesCopy } from './settings-pages-copy'
+import { useSshAgentToolsCopy } from './ssh-agent-tools-copy'
 
 type StatusKey = 'connected' | 'connecting' | 'offline'
 
@@ -84,12 +93,67 @@ function WindowBackendUpdateAction({ badge }: { badge: null | string }) {
   )
 }
 
+function machineVersionDescription(
+  connection: DesktopRegistryConnection,
+  version: MachineVersion | undefined,
+  reachLabel: null | string,
+  copy: MachineVersionCopy,
+  sshOnly: boolean,
+  sshOnlyNote: string
+): string {
+  const current =
+    !sshOnly && version?.state === 'known' && version.checked && !version.behind && !version.cloud
+      ? copy.upToDate
+      : null
+  // Cloud's answer names itself when it gives one; a sleeping Cloud machine still says who updates it.
+  const cloudNote =
+    !sshOnly && isCloudMachineRow(connection) && !(version?.state === 'known' && version.cloud)
+      ? copy.cloudManaged
+      : null
+
+  return [sshOnly ? sshOnlyNote : machineVersionLine(version, copy), cloudNote, current, reachLabel]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ')
+}
+
+function MachineVersionRowActions({
+  connection,
+  liveBackend,
+  sshOnly,
+  version
+}: {
+  connection: DesktopRegistryConnection
+  liveBackend: boolean
+  sshOnly: boolean
+  version: MachineVersion | undefined
+}) {
+  const copy = useMachineVersionCopy()
+  const pages = useSettingsPagesCopy()
+
+  return (
+    <span className="flex items-center gap-2">
+      {!sshOnly &&
+        (liveBackend ? (
+          <WindowBackendUpdateAction badge={machineUpdateBadge(version, copy)} />
+        ) : (
+          <MachineUpdateAction row={connection} />
+        ))}
+      {connection.kind === 'local' && (
+        <Button onClick={() => openUpdateOverlayFor('client')} size="sm" variant="outline">
+          {pages.about.whatsNew}
+        </Button>
+      )}
+    </span>
+  )
+}
+
 /** One saved machine on About & Updates: its name, the version it runs, whether it is current, its
  *  reachability, and its own Update when one waits. This device is the desktop app and its agent:
  *  its version and update are the app's, and it keeps the app's release notes (What's new). */
 function MachineVersionRow({ connection, liveBackend, thisWindow }: MachineVersionRowProps) {
   const copy = useMachineVersionCopy()
-  const pages = useSettingsPagesCopy()
+  const agentToolsCopy = useSshAgentToolsCopy()
+  const roster = useStore($fleetRoster)
   const status = useI18n().t.shell.gatewayMenu
   // The window's own remote machine reads its whole row (version, status, badge) from the live
   // check its Update button follows, so a channel switch can't leave the two disagreeing.
@@ -105,34 +169,30 @@ function MachineVersionRow({ connection, liveBackend, thisWindow }: MachineVersi
   const version =
     live && saved?.state === 'known' ? { ...live, current: live.current ?? saved.current } : (live ?? saved)
   const reach = STATUS_KEY[useMachineState(connection.id)]
-  const current =
-    version?.state === 'known' && version.checked && !version.behind && !version.cloud ? copy.upToDate : null
-  // Cloud's answer names itself when it gives one; a sleeping Cloud machine still says who updates it.
-  const cloudNote =
-    isCloudMachineRow(connection) && !(version?.state === 'known' && version.cloud) ? copy.cloudManaged : null
+  const sshOnly = isSshWithoutRemoteGateway(connection, roster)
 
   return (
     <ListRow
       action={
-        <span className="flex items-center gap-2">
-          {liveBackend ? (
-            <WindowBackendUpdateAction badge={machineUpdateBadge(version, copy)} />
-          ) : (
-            <MachineUpdateAction row={connection} />
-          )}
-          {connection.kind === 'local' && (
-            <Button onClick={() => openUpdateOverlayFor('client')} size="sm" variant="outline">
-              {pages.about.whatsNew}
-            </Button>
-          )}
-        </span>
+        <MachineVersionRowActions
+          connection={connection}
+          liveBackend={liveBackend}
+          sshOnly={sshOnly}
+          version={version}
+        />
       }
-      description={[machineVersionLine(version, copy), cloudNote, current, reach ? status[reach] : null]
-        .filter((part): part is string => Boolean(part))
-        .join(' · ')}
+      description={machineVersionDescription(
+        connection,
+        version,
+        reach ? status[reach] : null,
+        copy,
+        sshOnly,
+        agentToolsCopy.sshOnlyNote
+      )}
       title={
         <span className="flex min-w-0 items-center gap-2" data-machine-id={connection.id} data-slot="machine-title">
           <span className="truncate">{connection.label}</span>
+          {sshOnly && <Pill>{agentToolsCopy.sshOnlyShort}</Pill>}
           {thisWindow && <Pill tone="primary">{copy.thisWindow}</Pill>}
         </span>
       }

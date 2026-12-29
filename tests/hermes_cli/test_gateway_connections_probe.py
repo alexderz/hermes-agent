@@ -78,6 +78,86 @@ async def test_ssh_test_reaches_status_off_loop_and_preserves_selection(connecti
     assert store.read_registry() == before
 
 
+@pytest.mark.asyncio
+async def test_ssh_agent_test_reports_ssh_only_without_spawning_a_tunnel(monkeypatch, tmp_path):
+    from hermes_cli import gateway_connections_ssh_agent as agent
+    from hermes_cli import machines_cmd
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    agent.clear_all_state()
+    saved = store.save_connection({"kind": "ssh", "label": "Agent box", "host": "gpu-box.example",
+                                   "user": "fixture", "agentExec": True})[0]
+    monkeypatch.setattr(machines_cmd, "probe_ssh_machine", lambda _entry: {
+        "ok": True, "os": "Linux", "arch": "arm64", "hostname": "gpu-box",
+        "hermes_installed": False, "hermes_path": None,
+        "facts": {"os": "Linux", "arch": "arm64", "hostname": "gpu-box"},
+    })
+
+    def forbidden(_entry):
+        raise AssertionError("an SSH-only agent machine must not open a gateway tunnel")
+
+    monkeypatch.setattr(ssh, "ensure_tunnel", forbidden)
+    try:
+        result = await probe.probe_connection(saved["id"])
+        assert result == {"ok": True, "baseUrl": None, "version": None, "sshOnly": True,
+                          "hostname": "gpu-box", "os": "Linux", "arch": "arm64"}
+    finally:
+        agent.clear_all_state()
+
+
+@pytest.mark.asyncio
+async def test_ssh_agent_test_reports_its_ssh_failure_kind(monkeypatch, tmp_path):
+    from hermes_cli import gateway_connections_ssh_agent as agent
+    from hermes_cli import machines_cmd
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    agent.clear_all_state()
+    saved = store.save_connection({"kind": "ssh", "label": "Agent box", "host": "gpu-box.example",
+                                   "user": "fixture", "agentExec": True})[0]
+    monkeypatch.setattr(machines_cmd, "probe_ssh_machine", lambda _entry: {
+        "ok": False, "error_kind": "auth-failed",
+        "error": "SSH authentication failed. Load the key into ssh-agent and retry.",
+    })
+    try:
+        with pytest.raises(ssh.SshReachError) as exc:
+            await probe.probe_connection(saved["id"])
+        assert exc.value.kind == "auth-failed"
+        assert "authentication failed" in str(exc.value)
+    finally:
+        agent.clear_all_state()
+
+
+@pytest.mark.asyncio
+async def test_a_non_agent_exec_ssh_test_still_reports_hermes_not_found(monkeypatch, tmp_path):
+    from hermes_cli import gateway_connections_ssh_agent as agent
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    agent.clear_all_state()
+    saved = store.save_connection({"kind": "ssh", "label": "Remote Hermes", "host": "hermes-box.example",
+                                   "user": "fixture"})[0]
+
+    class FakeSsh:
+        def close(self):
+            pass
+
+    def missing_hermes(_deps):
+        raise ssh.SshReachError("hermes-not-found",
+                                "Hermes is not installed on the remote host (no hermes executable found).")
+
+    monkeypatch.setattr(ssh, "_open_connection", lambda *_args: FakeSsh())
+    monkeypatch.setattr(ssh, "connect", missing_hermes)
+    try:
+        with pytest.raises(ssh.SshReachError) as exc:
+            await probe.probe_connection(saved["id"])
+        assert exc.value.kind == "hermes-not-found"
+        assert agent.cached_hermes_not_found(store.find_connection(saved["id"])) is True
+    finally:
+        agent.clear_all_state()
+
+
 @pytest.mark.parametrize("failure", ["auth-failed", "unreachable", "host-key-changed", "credential"])
 def test_ssh_test_reports_reach_failures_and_keeps_the_webapp_gate(connection, status_server, monkeypatch, failure):
     for key in ("gateway_runner", "listener_public_url", "webapp_home"):

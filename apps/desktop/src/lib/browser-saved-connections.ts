@@ -155,6 +155,23 @@ export function registryChanges(
   return changes
 }
 
+/** The gateway's SSH reachability probe for one saved SSH connection. */
+export interface BrowserSshProbeResult {
+  ok?: boolean
+  mode?: 'gateway' | 'ssh-only' | string
+  connected?: boolean
+  reachable?: boolean
+  hermesInstalled?: boolean
+  sshOnly?: boolean
+  hostname?: string
+  os?: string
+  arch?: string
+  errorKind?: string
+  error?: string
+  connectOnDemand?: boolean
+  hermesNotFound?: boolean
+}
+
 export interface BrowserSavedConnections {
   /** A saved connection this page reaches through its gateway, or undefined (`local` included). */
   gateway: (connectionId: null | string | undefined) => DesktopRegistryConnection | undefined
@@ -167,6 +184,8 @@ export interface BrowserSavedConnections {
   /** A fresh socket URL on *connectionId* for *path*, admitted by a relay ticket minted for this dial. */
   socketUrl: (connectionId: string, path: RelayedSocketPath, profile?: null | string) => Promise<string>
   connection: (connectionId: string, profile?: null | string) => HermesConnection
+  /** Probe an SSH connection's reachability and whether it runs remote Hermes or agent tools only. */
+  probeSsh: (connectionId: string, options?: { force?: boolean }) => Promise<BrowserSshProbeResult>
   rosterAgents: (connectionId: string) => Promise<DesktopRosterAgent[]>
   /** Whether *connectionId* serves *profile*, from the set its last inventory read reported. */
   serves: (connectionId: string, profile?: null | string) => boolean
@@ -413,6 +432,14 @@ export function createBrowserSavedConnections({
 
   const id = (connectionId: string) => encodeURIComponent(connectionId)
 
+  const probeSsh = (connectionId: string, options?: { force?: boolean }) =>
+    api<BrowserSshProbeResult>({
+      body: { force: Boolean(options?.force) },
+      method: 'POST',
+      path: `${ROUTE}/${id(connectionId)}/ssh/probe`,
+      timeoutMs: 20_000
+    })
+
   const connections: Bridge = {
     list,
     onChanged: callback => {
@@ -444,6 +471,7 @@ export function createBrowserSavedConnections({
     gateway,
     gateways,
     localLabel: () => snapshot?.connections.find(row => row.id === LOCAL_CONNECTION_ID)?.label,
+    probeSsh,
     refreshServed,
     rosterAgents,
     serves,

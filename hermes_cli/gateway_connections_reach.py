@@ -31,9 +31,18 @@ import httpx
 from hermes_cli import gateway_connections as store
 from hermes_cli import gateway_connections_oauth as oauth
 from hermes_cli.cloud_agents import passes
+from hermes_cli.gateway_connections_ssh_transport import SshReachError
 
 SESSION_TOKEN_HEADER = "X-Hermes-Session-Token"
 _TICKET_TIMEOUT_S = 8.0
+
+
+class SshConnectOnDemand(SshReachError):
+    """A cold SSH connection: no user asked for it, so it is not dialed in the background."""
+
+
+class SshAgentOnly(SshReachError):
+    """An SSH machine saved for agent tools only, not a remote Hermes gateway."""
 
 
 def _entry(connection_id: str) -> dict:
@@ -65,10 +74,20 @@ def _remote_target(entry: dict, rejected_token: str, background: bool,
     return snap["url"], headers
 
 
-def _ssh_target(entry: dict, _rejected_token: str, _background: bool,
-                _actor_token: str = "") -> tuple[str, dict[str, str]]:
+def _ssh_target(entry: dict, _rejected_token: str, background: bool,
+                _actor_token: str = "", force_ssh: bool = False) -> tuple[str, dict[str, str]]:
     from hermes_cli import gateway_connections_ssh as ssh
+    from hermes_cli.gateway_connections_ssh_agent import cached_ssh_only, clear_connection_state
 
+    if not force_ssh and cached_ssh_only(entry):
+        raise SshAgentOnly("ssh-agent-only", "This SSH machine is configured for agent tools only.")
+    if background:
+        tunnel = ssh.warm_tunnel(entry)
+        if tunnel is None:
+            raise SshConnectOnDemand("connect-on-demand", "Open this machine to connect over SSH.")
+        return tunnel.base_url, {SESSION_TOKEN_HEADER: tunnel.token}
+    if force_ssh:
+        clear_connection_state(str(entry.get("id") or ""))
     tunnel = ssh.ensure_tunnel(entry)
     return tunnel.base_url, {SESSION_TOKEN_HEADER: tunnel.token}
 
@@ -77,20 +96,25 @@ _BY_KIND = {"remote": _remote_target, "cloud": _remote_target, "ssh": _ssh_targe
 
 
 def resolve_target(connection_id: str, *, rejected_token: str = "",
-                   background: bool = False, actor_token: str = "") -> tuple[str, dict[str, str]]:
+                   background: bool = False, actor_token: str = "",
+                   force_ssh: bool = False) -> tuple[str, dict[str, str]]:
     """``(base_url, headers)`` to reach *connection_id* as a normal client of that gateway.
     *background*: no user asked for this request (a roster or keeper poll). *actor_token*: the
-    viewer a Hermes Cloud machine's pass is minted for (``passes.actor_of``).
+    viewer a Hermes Cloud machine's pass is minted for (``passes.actor_of``). *force_ssh*: an
+    explicit user Test may dial a cold SSH target and clear a cached negative probe.
 
     Raises :class:`store.NoSuchConnection` (404), :class:`store.ConnectionStoreError` (400: the
     local entry, or a remote with no URL), :class:`oauth.NotSignedIn` (the user must sign in),
     :class:`oauth.OAuthSignInError` (the remote could not renew it) and
     ``gateway_connections_ssh.SshReachError`` (the tunnel could not be brought up)."""
     entry = _entry(connection_id)
-    target = _BY_KIND.get(str(entry.get("kind") or ""))
+    kind = str(entry.get("kind") or "")
+    if kind == "ssh":
+        return _ssh_target(entry, rejected_token, background, actor_token, force_ssh=force_ssh)
+    target = _BY_KIND.get(kind)
     if target is None:
         raise store.ConnectionStoreError("The local connection is this gateway itself; it is not relayed.")
-    if entry.get("kind") != "ssh" and not entry.get("url"):
+    if not entry.get("url"):
         raise store.ConnectionStoreError(f'"{entry.get("label")}" has no gateway address.')
     return target(entry, rejected_token, background, actor_token)
 

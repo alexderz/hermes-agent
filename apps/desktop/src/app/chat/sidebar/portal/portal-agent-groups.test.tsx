@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $apiRequestScope } from '@/api/client'
 import { newAgentTarget } from '@/app/agent-settings/new-agent-button'
+import { sshAgentToolsCopy } from '@/app/settings/ssh-agent-tools-copy'
 import { StableNavigateProvider } from '@/app/stable-navigate'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
@@ -391,7 +392,98 @@ it('HADESK-625: keeps a saved machine with no roster agents as a sidebar row', (
   expect(within(machine).getByText(en.profiles.noProfiles)).toBeTruthy()
 })
 
-it('says the window\'s own machine has no agents only once it is connected', () => {
+it('tells an expanded SSH-only agent machine it runs agent tools instead of No profiles yet', () => {
+  $fleetRoster.set({
+    agents: [],
+    sources: [{ connectionId: 'gpu', kind: 'ssh', label: 'GPU box', reachable: true, sshOnly: true }]
+  } as never)
+  $connectionsRegistry.set({
+    connections: [
+      { id: 'studio', kind: 'local', label: 'Studio', tokenPreview: null, tokenSet: false },
+      {
+        agentExec: true,
+        host: 'gpu.example',
+        id: 'gpu',
+        kind: 'ssh',
+        label: 'GPU box',
+        tokenPreview: null,
+        tokenSet: false
+      }
+    ],
+    primary: 'studio',
+    secureTokenStorage: true,
+    version: 1
+  } as never)
+
+  mount([agent('studio', 'default', 'Studio')])
+
+  const machine = screen.getByRole('group', { name: 'GPU box' }).closest('[data-slot="gateway-group"]') as HTMLElement
+  expect(within(machine).getByText(sshAgentToolsCopy('en').sshOnlyNote)).toBeTruthy()
+  expect(within(machine).queryByText(en.profiles.noProfiles)).toBeNull()
+})
+
+it('says agent tools before the roster lands for a cold agentExec SSH machine', () => {
+  $fleetRoster.set(null)
+  $connectionsRegistry.set({
+    connections: [
+      { id: 'studio', kind: 'local', label: 'Studio', tokenPreview: null, tokenSet: false },
+      {
+        agentExec: true,
+        host: 'gpu.example',
+        id: 'gpu',
+        kind: 'ssh',
+        label: 'GPU box',
+        tokenPreview: null,
+        tokenSet: false
+      }
+    ],
+    primary: 'studio',
+    secureTokenStorage: true,
+    version: 1
+  } as never)
+
+  mount([agent('studio', 'default', 'Studio')])
+
+  const machine = screen.getByRole('group', { name: 'GPU box' }).closest('[data-slot="gateway-group"]') as HTMLElement
+  expect(within(machine).getByText(sshAgentToolsCopy('en').sshOnlyNote)).toBeTruthy()
+  expect(within(machine).queryByText(en.profiles.noProfiles)).toBeNull()
+})
+
+it('says agent tools for a hermesNotFound SSH machine instead of No profiles yet', () => {
+  $fleetRoster.set({
+    agents: [],
+    sources: [
+      source('studio'),
+      { connectionId: 'gpu', kind: 'ssh', label: 'GPU box', reachable: true, hermesNotFound: true }
+    ]
+  } as never)
+  $connectionsRegistry.set({
+    connections: [
+      { id: 'studio', kind: 'local', label: 'Studio', tokenPreview: null, tokenSet: false },
+      {
+        agentExec: false,
+        host: 'gpu.example',
+        id: 'gpu',
+        kind: 'ssh',
+        label: 'GPU box',
+        remoteHermesPath: '/opt/hermes/bin/hermes',
+        tokenPreview: null,
+        tokenSet: false
+      }
+    ],
+    primary: 'studio',
+    secureTokenStorage: true,
+    version: 1
+  } as never)
+
+  mount([agent('studio', 'default', 'Studio')])
+
+  const machine = screen.getByRole('group', { name: 'GPU box' }).closest('[data-slot="gateway-group"]') as HTMLElement
+  expect(within(machine).getByText(sshAgentToolsCopy('en').sshOnlyNote)).toBeTruthy()
+  expect(within(machine).queryByText(en.profiles.noProfiles)).toBeNull()
+})
+
+it("says the window's own machine has no agents only once it is connected", () => {
   $fleetRoster.set(null)
   $connectionsRegistry.set({
     connections: [{ id: 'studio', kind: 'local', label: 'Studio', tokenPreview: null, tokenSet: false }],
@@ -462,10 +554,7 @@ it('HADESK-625: registry aliases collapse when the roster carries no install id'
 it('HADESK-625: a roster source without an install id still matches its registry alias', () => {
   $fleetRoster.set({
     agents: [installed('studio', 'default')],
-    sources: [
-      source('studio'),
-      { connectionId: 'lab', kind: 'remote', label: 'Lab box', reachable: false }
-    ]
+    sources: [source('studio'), { connectionId: 'lab', kind: 'remote', label: 'Lab box', reachable: false }]
   } as never)
   $connectionsRegistry.set({
     connections: [
@@ -867,9 +956,7 @@ it('HADESK-334: keeps all-hidden machines out of the Move up / Move down order',
 
   const up = await screen.findByRole('button', { name: en.sidebar.gatewayGroups.moveUp })
   expect(up.hasAttribute('disabled')).toBe(true)
-  expect(
-    screen.getByRole('button', { name: en.sidebar.gatewayGroups.moveDown }).hasAttribute('disabled')
-  ).toBe(false)
+  expect(screen.getByRole('button', { name: en.sidebar.gatewayGroups.moveDown }).hasAttribute('disabled')).toBe(false)
 })
 
 describe('Bot Mode roster sections', () => {

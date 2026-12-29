@@ -227,8 +227,10 @@ export function createBrowserConnectionBridge({
 
   // Every saved gateway's profiles, read through the serving gateway, each its own source keyed by
   // its registry id (the id native Desktop and group-chat records route by); one that cannot
-  // answer is listed unreachable rather than failing the roster.
-  const relayedRoster = async () => {
+  // answer is listed unreachable rather than failing the roster. SSH rows are probed first: an
+  // SSH-only agent machine is never enrolled as a gateway, and a cold remote-Hermes box stays
+  // connect-on-demand instead of waking a tunnel on every roster read.
+  const relayedRoster = async (force = false) => {
     if (!relays) {
       return { agents: [], sources: [] }
     }
@@ -238,6 +240,31 @@ export function createBrowserConnectionBridge({
     const read = await Promise.all(
       rows.map(async row => {
         try {
+          if (row.kind === 'ssh') {
+            const probe = await relays.probeSsh(row.id, { force })
+
+            if (probe.sshOnly) {
+              return {
+                agents: [] as DesktopRosterAgent[],
+                row,
+                reachable: Boolean(probe.reachable),
+                sshOnly: true,
+                ...(probe.reachable ? {} : { error: probe.error ?? 'SSH unreachable' })
+              }
+            }
+
+            if (!probe.connected) {
+              return {
+                agents: lastAgents.get(dialKey(row)) ?? [],
+                error: 'connect-on-demand',
+                reachable: true,
+                row,
+                ...(probe.hermesNotFound ? { hermesNotFound: true } : {}),
+                ...(probe.hermesInstalled === true ? { hermesInstalled: true } : {})
+              }
+            }
+          }
+
           const agents = await relays.rosterAgents(row.id)
           lastAgents.set(dialKey(row), agents)
 
@@ -271,7 +298,10 @@ export function createBrowserConnectionBridge({
         label: entry.row.label,
         reachable: !('error' in entry) || entry.reachable === true,
         ...('error' in entry ? { error: entry.error } : {}),
-        ...('needsSignIn' in entry && entry.needsSignIn ? { needsSignIn: true } : {})
+        ...('needsSignIn' in entry && entry.needsSignIn ? { needsSignIn: true } : {}),
+        ...('sshOnly' in entry && entry.sshOnly ? { sshOnly: true } : {}),
+        ...('hermesNotFound' in entry && entry.hermesNotFound ? { hermesNotFound: true } : {}),
+        ...('hermesInstalled' in entry && entry.hermesInstalled ? { hermesInstalled: true } : {})
       }))
     }
   }
@@ -306,8 +336,8 @@ export function createBrowserConnectionBridge({
   }
 
   return {
-    getAgentRoster: async () => {
-      const [profiles, remote] = await Promise.all([installedProfiles(), relayedRoster()])
+    getAgentRoster: async (options?: { force?: boolean }) => {
+      const [profiles, remote] = await Promise.all([installedProfiles(), relayedRoster(Boolean(options?.force))])
       const connectionLabel = relays?.localLabel() || window.location.host
 
       return {

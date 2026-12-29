@@ -16,6 +16,7 @@ import { useI18n } from '@/i18n'
 import { sameBackendPeerLabel } from '@/lib/connection-display'
 import { triggerHaptic } from '@/lib/haptics'
 import { Check, Cloud, Globe, Loader2, Monitor, MoreHorizontal, Pencil, RefreshCw, Terminal, Trash2 } from '@/lib/icons'
+import { isSshWithoutRemoteGateway } from '@/lib/ssh-agent-machine'
 import { $cloudDialFailures } from '@/store/cloud-dial-failure'
 import { $connectionSockets } from '@/store/connection-sockets'
 import { $activeConnectionId } from '@/store/connections'
@@ -164,6 +165,7 @@ function PortalConnectionRow({ cloudOrigin, isCurrent, kindMeta, peerHint, ...ac
   const agents = connectionAgentCount(conn.id, roster)
   const versionCopy = useMachineVersionCopy()
   const version = useStore($machineVersions)[conn.id]
+  const sshOnly = isSshWithoutRemoteGateway(conn, roster)
 
   // The status is the fleet probe's; it runs on demand (not on a timer), and this page asks for it.
   useEffect(() => void refreshFleetRoster(), [])
@@ -174,9 +176,9 @@ function PortalConnectionRow({ cloudOrigin, isCurrent, kindMeta, peerHint, ...ac
     cloudOrigin
       ? cloudCopy.rowTeam(accountTeamName(cloudOrigin.account))
       : connectionAddress(conn) || kindMeta[conn.kind].desc,
-    machineVersionLine(version, versionCopy),
+    sshOnly ? agentToolsCopy.sshOnlyNote : machineVersionLine(version, versionCopy),
     agents === null ? null : pages.gateway.agents(agents),
-    conn.kind === 'ssh' && conn.agentExec ? agentToolsCopy.rowBadge : null,
+    conn.kind === 'ssh' && conn.agentExec && !sshOnly ? agentToolsCopy.rowBadge : null,
     isPrimary ? s.primaryPill : null,
     peerHint
   ]
@@ -189,7 +191,7 @@ function PortalConnectionRow({ cloudOrigin, isCurrent, kindMeta, peerHint, ...ac
       action={
         // The row's one status sits right-aligned before the row's own menu.
         <>
-          <MachineUpdateAction row={conn} />
+          {!sshOnly && <MachineUpdateAction row={conn} />}
           <ConnectionStatusIndicator cloudOrigin={cloudOrigin} status={status} />
           <ConnectionManageMenu {...actions} />
         </>

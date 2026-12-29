@@ -2,8 +2,10 @@ import { useStore } from '@nanostores/react'
 
 import type { AgentSettingsOwner } from '@/app/agent-settings/data'
 import { agentMachine } from '@/app/agent-settings/landing'
+import { useSshAgentToolsCopy } from '@/app/settings/ssh-agent-tools-copy'
 import type { DesktopAgentRoster, DesktopConnectionsRegistry } from '@/global'
 import { useI18n } from '@/i18n'
+import { isSshWithoutRemoteGateway } from '@/lib/ssh-agent-machine'
 import { $cloudDialFailures } from '@/store/cloud-dial-failure'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $connectionSockets } from '@/store/connection-sockets'
@@ -175,6 +177,7 @@ function collectListedMachines(
  *  Agents header both read this, so they cannot say different things about the same machine. */
 export function useNewAgentOffers({ agents, owner }: ReturnType<typeof useSimplifiedAgents>): NewAgentOffer[] {
   const { t } = useI18n()
+  const agentToolsCopy = useSshAgentToolsCopy()
   const status = useMachineStatusText()
   const roster = useStore($fleetRoster)
   const profiles = useStore($profiles)
@@ -205,6 +208,17 @@ export function useNewAgentOffers({ agents, owner }: ReturnType<typeof useSimpli
 
       if (state !== 'open') {
         return waitingFor(status[state])
+      }
+
+      const source = roster?.sources.find(entry => machineOrderKey(entry.connectionId) === machineKey)
+      const connection = connectionId ? registry?.connections.find(row => row.id === connectionId) : undefined
+      const sshOnly = connection
+        ? isSshWithoutRemoteGateway(connection, roster)
+        : Boolean(source?.sshOnly || source?.hermesNotFound)
+
+      // An SSH-only agent machine has no Hermes agents to chat with; say so steadily.
+      if (sshOnly) {
+        return waitingFor(agentToolsCopy.sshOnlyShort)
       }
 
       // An installed agent the machine serves, from the roster or (this window's machine) its own

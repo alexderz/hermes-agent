@@ -25,9 +25,16 @@ POLL_INTERVAL_S = 1.5
 #: What decides where and how an entry dials (``connection_dial_fields_changed``).
 _DIAL_FIELDS = ("kind", "url", "authMode", "org", "host", "user", "port", "keyPath", "remoteHermesPath",
                 "remoteProfile", "token", "headers")
+#: Everything the watcher notices, including fields that only affect the SSH-agent probe cache.
+_WATCH_FIELDS = _DIAL_FIELDS + ("agentExec",)
 
 
 def fingerprints(registry: dict) -> dict[str, str]:
+    return {c["id"]: json.dumps([c.get(k) for k in _WATCH_FIELDS], sort_keys=True, default=str)
+            for c in registry["connections"]}
+
+
+def _dial_fingerprints(registry: dict) -> dict[str, str]:
     return {c["id"]: json.dumps([c.get(k) for k in _DIAL_FIELDS], sort_keys=True, default=str)
             for c in registry["connections"]}
 
@@ -44,11 +51,13 @@ def _teardown(changed: list[str], removed: list[str]) -> None:
     from hermes_cli import gateway_connections_oauth as oauth
     from hermes_cli import gateway_connections_reach as reach
     from hermes_cli import gateway_connections_ssh as ssh
+    from hermes_cli.gateway_connections_ssh_agent import clear_connection_state
     from hermes_cli.web_routers.webapp_relay_proxy import close_gateway_sockets
 
     # Each entry on its own: a host that stopped answering (ssh teardown raising) must not leave
     # the rest open or stop the watcher.
     steps = ([(close_gateway_sockets, i) for i in [*changed, *removed]]
+             + [(clear_connection_state, i) for i in [*changed, *removed]]
              + [(reach.forget, i) for i in removed]
              + [(ssh.disconnect, i) for i in changed] + [(oauth.cancel_sign_in, i) for i in changed])
     for step, connection_id in steps:
@@ -65,11 +74,11 @@ class StoreWatch:
     def __init__(self, path: Path):
         self.path = path
         self.stamp = _stamp(path)
-        self.revision, self.prints = self._read()
+        self.revision, self.prints, self.dial_prints = self._read()
 
-    def _read(self) -> tuple[int, dict[str, str]]:
+    def _read(self) -> tuple[int, dict[str, str], dict[str, str]]:
         registry = store.read_registry(self.path)
-        return registry["revision"], fingerprints(registry)
+        return registry["revision"], fingerprints(registry), _dial_fingerprints(registry)
 
     def check(self) -> tuple[list[str], list[str]]:
         """``(changed, removed)`` ids since the last check; both empty when the file did not move."""
@@ -77,12 +86,20 @@ class StoreWatch:
         if stamp == self.stamp:
             return [], []
         self.stamp = stamp
-        revision, prints = self._read()
+        revision, prints, dial_prints = self._read()
         if revision == self.revision and prints == self.prints:
             return [], []
-        before, self.revision, self.prints = self.prints, revision, prints
+        before, before_dial = self.prints, self.dial_prints
+        self.revision, self.prints, self.dial_prints = revision, prints, dial_prints
         removed = [i for i in before if i not in prints]
-        changed = [i for i in before if i in prints and prints[i] != before[i]]
+        all_changed = [i for i in before if i in prints and prints[i] != before[i]]
+        changed = [i for i in all_changed if dial_prints.get(i) != before_dial.get(i)]
+        agent_only = [i for i in all_changed if i not in changed]
+        if agent_only:
+            from hermes_cli.gateway_connections_ssh_agent import clear_connection_state
+
+            for connection_id in agent_only:
+                clear_connection_state(connection_id)
         return changed, removed
 
 

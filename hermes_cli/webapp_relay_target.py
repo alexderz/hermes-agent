@@ -42,6 +42,14 @@ class Asleep(Unreachable):
     """A background request to a sleeping Hermes Cloud machine: not sent, so it is not woken."""
 
 
+class ConnectOnDemand(Unreachable):
+    """A cold SSH connection with no warm tunnel: the browser must open it first."""
+
+
+class SshAgentOnlyError(Unreachable):
+    """This SSH machine is saved for agent tools only, not as a remote Hermes gateway."""
+
+
 class SignInRequired(Unreachable):
     """The portal refused this install's Nous login a machine pass: only a new Nous sign-in helps
     (a login made before the Cloud consent lacks the scope; an expired or team-less one). *reason*
@@ -88,6 +96,10 @@ def _resolve(connection_id: str, rejected_token: str, background: bool, actor_to
         return None
     except MachineAsleep as exc:
         raise Asleep(str(exc)) from exc
+    except reach.SshAgentOnly as exc:
+        raise SshAgentOnlyError(str(exc)) from exc
+    except reach.SshConnectOnDemand as exc:
+        raise ConnectOnDemand(str(exc)) from exc
     except PassRefused as exc:
         if exc.code in _SIGN_IN_CODES:
             raise SignInRequired(str(exc), exc.code) from exc

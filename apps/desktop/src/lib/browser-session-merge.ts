@@ -3,6 +3,8 @@ import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 import type { DesktopRegistryConnection, HermesApiRequest } from '@/global'
 import type { BrowserSavedConnections } from '@/lib/browser-saved-connections'
 import { browserApi, type BrowserBootstrap } from '@/lib/browser-transport'
+import { isSshWithoutRemoteGateway } from '@/lib/ssh-agent-machine'
+import { $fleetRoster } from '@/store/fleet-roster'
 
 import {
   buildSidebarSessionSliceParams,
@@ -56,10 +58,7 @@ function rowsOf(payload: unknown): SessionRecord[] {
 }
 
 function rowTimestamp(row: SessionRecord, order: string): number {
-  const raw =
-    order === 'created'
-      ? (row.started_at ?? row.last_active)
-      : (row.last_active ?? row.started_at)
+  const raw = order === 'created' ? (row.started_at ?? row.last_active) : (row.last_active ?? row.started_at)
 
   return Number(raw) || 0
 }
@@ -261,8 +260,12 @@ async function fetchLegacySessionsPrefix(
     return browserApi<SessionSlicePayload>(bootstrap, buildRequest(`/api/sessions?${legacy}`))
   }
 
-  return fetchPagedSessionPrefix('/api/sessions', legacy, prefixLimit, LEGACY_SESSION_PAGE_LIMIT, pagePath =>
-    browserApi<SessionSlicePayload>(bootstrap, buildRequest(pagePath)),
+  return fetchPagedSessionPrefix(
+    '/api/sessions',
+    legacy,
+    prefixLimit,
+    LEGACY_SESSION_PAGE_LIMIT,
+    pagePath => browserApi<SessionSlicePayload>(bootstrap, buildRequest(pagePath)),
     startOffset
   )
 }
@@ -624,18 +627,16 @@ function resolveSavedGatewaysBounded(
   return new Promise(resolve => {
     const timer = setTimeout(() => resolve([]), timeoutMs)
 
-    relays
-      .gateways()
-      .then(
-        rows => {
-          clearTimeout(timer)
-          resolve(rows)
-        },
-        () => {
-          clearTimeout(timer)
-          resolve([])
-        }
-      )
+    relays.gateways().then(
+      rows => {
+        clearTimeout(timer)
+        resolve(rows)
+      },
+      () => {
+        clearTimeout(timer)
+        resolve([])
+      }
+    )
   })
 }
 
@@ -690,11 +691,7 @@ function mergeSidebarGatewayResponses(
   }
 }
 
-function sliceSingleGatewayResponse(
-  response: unknown,
-  pathname: string,
-  searchParams: URLSearchParams
-): unknown {
+function sliceSingleGatewayResponse(response: unknown, pathname: string, searchParams: URLSearchParams): unknown {
   if (pathname !== '/api/profiles/sessions' || !response || typeof response !== 'object') {
     return response
   }
@@ -799,26 +796,16 @@ export async function fetchMergedBrowserSessions<T>(
   // keep the single-gateway read and its legacy `/api/sessions` 404 fallback,
   // without fanning out to Hub or other saved gateways.
   if (options?.pinnedConnectionId) {
-    return fetchPinnedGatewaySessions<T>(
-      options.pinnedConnectionId,
-      request,
-      parsed,
-      relays,
-      bootstrapFor,
-      timeoutMs
-    )
+    return fetchPinnedGatewaySessions<T>(options.pinnedConnectionId, request, parsed, relays, bootstrapFor, timeoutMs)
   }
 
   const owner = request.connectionId || LOCAL_CONNECTION_ID
 
   const startPrimary = (singleGateway = false) =>
-    fetchGatewaySessions(
-      bootstrapFor(owner),
-      request,
-      parsed.pathname,
-      parsed.searchParams,
-      { passive: false, singleGateway }
-    ).then(
+    fetchGatewaySessions(bootstrapFor(owner), request, parsed.pathname, parsed.searchParams, {
+      passive: false,
+      singleGateway
+    }).then(
       raw => ({ ok: true as const, response: tagRegistrySessionResponse(request.path, raw, owner) }),
       error => ({ error, ok: false as const, response: null })
     )
@@ -843,7 +830,9 @@ export async function fetchMergedBrowserSessions<T>(
   // their relay bootstrap first, and warm loads kick off secondaries in the
   // same tick ahead of the primary so primary stays last in fetch order.
   const eagerLocalPrimary = owner === LOCAL_CONNECTION_ID && cachedGateways === null ? startPrimary(false) : null
-  const savedRemotes = await resolveSavedGatewaysBounded(relays, timeoutMs)
+  const savedRemotes = (await resolveSavedGatewaysBounded(relays, timeoutMs)).filter(
+    row => !isSshWithoutRemoteGateway(row, $fleetRoster.get())
+  )
 
   if (savedRemotes.length === 0) {
     const primaryResult = await (eagerLocalPrimary ?? startPrimary(true))

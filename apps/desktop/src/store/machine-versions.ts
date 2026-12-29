@@ -13,9 +13,11 @@ import { computed, map, type ReadableAtom } from 'nanostores'
 
 import { checkHermesUpdate } from '@/api/system'
 import type { DesktopRegistryConnection, DesktopUpdateStatus } from '@/global'
+import { isSshWithoutRemoteGateway } from '@/lib/ssh-agent-machine'
 import { shortVersion } from '@/lib/version-label'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $connectionSockets, type ConnectionSocketState } from '@/store/connection-sockets'
+import { $fleetRoster } from '@/store/fleet-roster'
 import { mapBackendCheck } from '@/store/updates-backend-check'
 
 import { cloudMachineLink } from '../../electron/cloud-machines-types'
@@ -159,12 +161,20 @@ function publish(row: DesktopRegistryConnection, result: MachineVersion, target:
   const stored = $machineVersions.get()[row.id]
 
   // A background probe that could not reach a cold machine does not erase what it said when asked.
-  if (!interactive && result.state === 'unknown' && stored?.state === 'known' && answeredTargets.get(row.id) === target) {
+  if (
+    !interactive &&
+    result.state === 'unknown' &&
+    stored?.state === 'known' &&
+    answeredTargets.get(row.id) === target
+  ) {
     return
   }
 
   answeredTargets.set(row.id, target)
-  $machineVersions.setKey(row.id, row.kind === 'local' ? withClientUpdater(result, clientUpdater?.get() ?? null) : result)
+  $machineVersions.setKey(
+    row.id,
+    row.kind === 'local' ? withClientUpdater(result, clientUpdater?.get() ?? null) : result
+  )
 }
 
 /** Re-probe one machine (after its update, or on the user's ask). */
@@ -172,6 +182,18 @@ export async function refreshMachineVersion(
   row: DesktopRegistryConnection,
   options: ProbeOptions = {}
 ): Promise<MachineVersion> {
+  // An SSH-only agent machine has no remote Hermes gateway to ask for its version.
+  if (isSshWithoutRemoteGateway(row, $fleetRoster.get())) {
+    probes.delete(row.id)
+    answeredTargets.delete(row.id)
+
+    if ($machineVersions.get()[row.id] !== undefined) {
+      $machineVersions.setKey(row.id, undefined)
+    }
+
+    return { state: 'unknown' }
+  }
+
   const target = connectionTargetKey(row)
   const previous = probes.get(row.id)
   const generation = (previous?.generation ?? 0) + 1
@@ -252,7 +274,10 @@ function followClientUpdater(client: DesktopUpdateStatus | null): void {
 }
 
 /** A socket to a machine just opened, so it is warm: a background probe can now get its answer. */
-function probeOpenedMachines(next: Readonly<Record<string, ConnectionSocketState>>, previous: Readonly<Record<string, ConnectionSocketState>>) {
+function probeOpenedMachines(
+  next: Readonly<Record<string, ConnectionSocketState>>,
+  previous: Readonly<Record<string, ConnectionSocketState>>
+) {
   for (const row of $connectionsRegistry.get()?.connections ?? []) {
     if (next[row.id] === 'open' && previous[row.id] !== 'open' && $machineVersions.get()[row.id]?.state !== 'known') {
       void refreshMachineVersion(row)
@@ -348,12 +373,18 @@ export function updateAllPlan(
   connections: readonly DesktopRegistryConnection[],
   versions: Readonly<Partial<Record<string, MachineVersion>>>
 ): UpdateAllPlan {
-  const rows = connections.map(connection => ({ connection, version: versions[connection.id] }))
+  const rows = connections
+    .filter(connection => !isSshWithoutRemoteGateway(connection, $fleetRoster.get()))
+    .map(connection => ({ connection, version: versions[connection.id] }))
 
   return {
     rows,
     run: rows.flatMap(({ connection, version }) =>
-      version?.state === 'known' && version.behind && version.updatable && !isCloudMachineRow(connection)
+      version?.state === 'known' &&
+      version.behind &&
+      version.updatable &&
+      !isCloudMachineRow(connection) &&
+      !isSshWithoutRemoteGateway(connection, $fleetRoster.get())
         ? [connection]
         : []
     )
@@ -364,7 +395,9 @@ export function updateAllPlan(
  *  one: Cloud updates it). An empty run with any of these is not "everything is up to date". */
 export function uncheckedMachines(plan: UpdateAllPlan): DesktopRegistryConnection[] {
   return plan.rows.flatMap(({ connection, version }) =>
-    !isCloudMachineRow(connection) && (version?.state !== 'known' || (!version.checked && !version.cloud))
+    !isCloudMachineRow(connection) &&
+    !isSshWithoutRemoteGateway(connection, $fleetRoster.get()) &&
+    (version?.state !== 'known' || (!version.checked && !version.cloud))
       ? [connection]
       : []
   )

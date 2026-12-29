@@ -72,6 +72,9 @@ function sameSource(a: DesktopRosterSource, b: DesktopRosterSource): boolean {
     a.reachable === b.reachable &&
     a.error === b.error &&
     a.needsSignIn === b.needsSignIn &&
+    a.sshOnly === b.sshOnly &&
+    a.hermesNotFound === b.hermesNotFound &&
+    a.hermesInstalled === b.hermesInstalled &&
     a.installId === b.installId
   )
 }
@@ -171,7 +174,7 @@ export async function refreshFleetRoster(options: { force?: boolean } = {}): Pro
 
   const current = $fleetRoster.get()
   const incomplete = current?.sources.some(
-    source => !source.reachable && source.error !== 'connect-on-demand' && !source.needsSignIn
+    source => !source.reachable && source.error !== 'connect-on-demand' && !source.needsSignIn && !source.sshOnly
   )
   const staleMs = incomplete ? FLEET_ROSTER_RETRY_MS : FLEET_ROSTER_STALE_MS
 
@@ -195,7 +198,7 @@ export async function refreshFleetRoster(options: { force?: boolean } = {}): Pro
 
   const askedAt = Date.now()
 
-  inflight = bridge()
+  inflight = (options.force ? bridge({ force: true }) : bridge())
     .then(roster => {
       const previous = $fleetRoster.get()
       const next = reconcileFleetRoster(previous, roster)

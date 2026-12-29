@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, useLocation } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { sshAgentToolsCopy } from '@/app/settings/ssh-agent-tools-copy'
 import { StableNavigateProvider } from '@/app/stable-navigate'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
 import { en } from '@/i18n/en'
@@ -256,6 +257,48 @@ describe('the device row’s resting and folded states', () => {
   })
 })
 
+describe('an SSH-only agent machine in the sidebar', () => {
+  const row = {
+    agentExec: true,
+    host: 'gpu.example',
+    id: 'gpu',
+    kind: 'ssh' as const,
+    label: 'GPU box',
+    tokenPreview: null,
+    tokenSet: false
+  }
+
+  function mountSshAgent(reachable: boolean) {
+    $connectionsRegistry.set({ connections: [row], primary: 'local', version: 1 } as never)
+    $fleetRoster.set({
+      agents: [],
+      sources: [{ connectionId: 'gpu', kind: 'ssh', label: 'GPU box', reachable, sshOnly: true }]
+    } as never)
+    mount({ connectionId: 'gpu', label: 'GPU box', selected: false })
+  }
+
+  it('offers New agent with steady agent-tools copy instead of Loading', () => {
+    mountSshAgent(true)
+
+    expect(
+      screen.getByRole('button', {
+        name: `${en.profiles.newProfile} · ${sshAgentToolsCopy('en').sshOnlyShort}: GPU box`
+      })
+    ).toBeTruthy()
+    expect(screen.queryByText(en.common.loading)).toBeNull()
+  })
+
+  it('reads Offline when the SSH machine is unreachable', () => {
+    mountSshAgent(false)
+
+    expect(
+      screen.getByRole('button', {
+        name: `${en.profiles.newProfile} · ${copy.offline}: GPU box`
+      })
+    ).toBeTruthy()
+  })
+})
+
 describe('the unified device dropdown', () => {
   it('opens from the ellipsis without folding the machine', () => {
     mount()
@@ -416,7 +459,14 @@ describe('the machine name of a Hermes Cloud machine', () => {
   // Every shape the canonical Cloud predicate accepts: a synced row, and a hand-saved remote the sync
   // adopted (kind stays `remote`, the Cloud link is what marks it). A plain remote is the control.
   const synced = { cloudAccountId: 'acct', cloudMachineId: 'm1', id: 'owl', kind: 'cloud', label: 'Night owl' }
-  const adopted = { cloudAccountId: 'acct', cloudMachineId: 'm2', id: 'lark', kind: 'remote', label: 'Lark', url: 'https://lark.example' }
+  const adopted = {
+    cloudAccountId: 'acct',
+    cloudMachineId: 'm2',
+    id: 'lark',
+    kind: 'remote',
+    label: 'Lark',
+    url: 'https://lark.example'
+  }
   const plain = { id: 'lab', kind: 'remote', label: 'Lab box', url: 'https://lab.example' }
 
   async function hoverName(row: { id: string; label: string }) {

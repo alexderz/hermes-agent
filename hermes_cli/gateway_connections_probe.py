@@ -61,6 +61,22 @@ async def _probe(base_url: str, headers: dict[str, str]) -> dict[str, Any]:
     return {"ok": True, "baseUrl": base_url, "version": (body or {}).get("version") or None}
 
 
+async def _probe_ssh(entry: dict, actor_token: str) -> dict[str, Any]:
+    from hermes_cli.gateway_connections_ssh_agent import is_ssh_agent_candidate, probe_ssh_agent
+    from hermes_cli.gateway_connections_ssh_transport import SshReachError
+
+    if is_ssh_agent_candidate(entry):
+        result = await run_in_threadpool(lambda: probe_ssh_agent(entry, force=True))
+        if not result.reachable:
+            raise SshReachError(result.error_kind or "unreachable", result.error or "SSH probe failed.")
+        if not result.hermes_installed:
+            return {"ok": True, "baseUrl": None, "version": None, "sshOnly": True,
+                    "hostname": result.hostname, "os": result.os, "arch": result.arch}
+    target = await run_in_threadpool(
+        reach.resolve_target, entry["id"], actor_token=actor_token, force_ssh=True)
+    return await _probe(*target)
+
+
 async def probe_connection(connection_id: str, actor_token: str = "") -> dict[str, Any]:
     """Raises the store's and the reach path's own errors; the route maps them to HTTP.
     *actor_token*: the viewer a Hermes Cloud machine's pass is minted for (``passes.actor_of``)."""
@@ -71,9 +87,11 @@ async def probe_connection(connection_id: str, actor_token: str = "") -> dict[st
         from hermes_cli import __version__
 
         return {"ok": True, "baseUrl": None, "version": __version__}
+    if entry["kind"] == "ssh":
+        return await _probe_ssh(entry, actor_token)
     # A Cloud machine row (the machine link, whatever its kind) is reached the way the relay
     # reaches it: with its pass, and never while its machine sleeps.
-    if entry["kind"] == "ssh" or sync.machine_link(entry) is not None:
+    if sync.machine_link(entry) is not None:
         target = await run_in_threadpool(reach.resolve_target, connection_id, actor_token=actor_token)
         return await _probe(*target)
     return await _probe(*_credential_headers(entry["id"]))

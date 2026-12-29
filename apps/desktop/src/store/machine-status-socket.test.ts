@@ -151,6 +151,22 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
+it('keeps a steady SSH-only agent machine on its reachability despite a stale closed socket', () => {
+  const roster = {
+    sources: [{ connectionId: 'gpu', kind: 'ssh', reachable: true, sshOnly: true }]
+  }
+  expect(machineState('gpu', false, 'idle', roster, { cloud: false, failed: false, socket: 'closed' })).toBe('open')
+  expect(
+    machineState(
+      'gpu',
+      false,
+      'idle',
+      { sources: [{ connectionId: 'gpu', kind: 'ssh', reachable: false, sshOnly: true }] },
+      { cloud: false, failed: false, socket: 'open' }
+    )
+  ).toBe('closed')
+})
+
 it("a stopped gateway's machine reads down from its dropped socket, then connecting and up as it returns", async () => {
   await openBox()
   expect(boxState()).toBe('open')

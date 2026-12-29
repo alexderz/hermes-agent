@@ -268,6 +268,10 @@ async def relay_http(request: Request, connection_id: str, path: str):
         row = await _resolve(state, connection_id, background=_background(request), actor_token=_actor(request))
     except reach.Asleep:
         return _refusal("machine_asleep", connection_id, "Open this machine to wake it.", 409)
+    except reach.ConnectOnDemand:
+        return _refusal("ssh_connect_on_demand", connection_id, "Open this machine to connect over SSH.", 409)
+    except reach.SshAgentOnlyError:
+        return _refusal("ssh_agent_only", connection_id, "This SSH machine is configured for agent tools only.", 409)
     except reach.SignInRequired as exc:
         return _refusal("cloud_signin_required", connection_id, _SIGN_IN_DETAIL, 409, reason=exc.reason)
     except reach.Unreachable as exc:
@@ -285,6 +289,10 @@ async def relay_http(request: Request, connection_id: str, path: str):
         sent = await _send(request, row, method, target, headers, has_body)
     except _TransferTargetChanged:
         return _refusal("transfer_target_changed", connection_id, "Transfer gateway changed.", 409)
+    except reach.ConnectOnDemand:
+        return _refusal("ssh_connect_on_demand", connection_id, "Open this machine to connect over SSH.", 409)
+    except reach.SshAgentOnlyError:
+        return _refusal("ssh_agent_only", connection_id, "This SSH machine is configured for agent tools only.", 409)
     except reach.SignInRequired as exc:
         return _refusal("cloud_signin_required", connection_id, _SIGN_IN_DETAIL, 409, reason=exc.reason)
     except reach.Unreachable as exc:
@@ -462,7 +470,9 @@ async def relay_ws(ws: WebSocket, connection_id: str, path: str) -> None:
             if await serve_ssh_terminal(ws, connection_id, admitted):
                 return
         actor = str((getattr(ws, "_hermes_auth_identity", None) or {}).get("portal_token") or "")
-        row = await _resolve(ws.app.state, connection_id, actor_token=actor) if admitted is not None else None
+        background = ws.headers.get(BACKGROUND_HEADER) == "1"
+        row = await _resolve(ws.app.state, connection_id, background=background,
+                             actor_token=actor) if admitted is not None else None
         target = raw_target if row else None
         if not target or row is None:
             credential = None

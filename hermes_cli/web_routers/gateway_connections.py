@@ -61,10 +61,13 @@ def _dial(connection_id: object) -> object:
 
 @router.post("/api/gateway-connections")
 def save_connection(payload: dict = Body(...)) -> dict:
+    from hermes_cli.gateway_connections_ssh_agent import clear_connection_state
     from hermes_cli.web_routers.webapp_relay_proxy import close_gateway_sockets
 
     before = _dial(payload.get("id")) if payload.get("id") else None
     connection, registry = _call(lambda: store.save_connection(payload))
+    if (before or {}).get("kind") == "ssh" or connection.get("kind") == "ssh":
+        clear_connection_state(connection["id"])
     # An edit that moves the dial ends the Webapp's relayed sockets to the old target.
     if before is not None and before != _dial(connection["id"]):
         close_gateway_sockets(connection["id"])
@@ -75,10 +78,12 @@ def save_connection(payload: dict = Body(...)) -> dict:
 def remove_connection(connection_id: str) -> dict:
     from hermes_cli.cloud_agents import passes, sync
     from hermes_cli.gateway_connections_reach import forget
+    from hermes_cli.gateway_connections_ssh_agent import clear_connection_state
     from hermes_cli.web_routers.webapp_relay_proxy import close_gateway_sockets
 
     existing = _call(lambda: store.find_connection(connection_id))
     registry = _call(lambda: store.remove_connection(connection_id))
+    clear_connection_state(connection_id)
     close_gateway_sockets(connection_id)
     forget(connection_id)
     link = sync.machine_link(existing) if existing else None

@@ -86,8 +86,8 @@ declare global {
         path: '/api/audio/speak-stream' | '/api/audio/transcribe-stream'
         profile?: null | string
       }) => Promise<string>
-      // Union agent roster across every registered connection.
-      getAgentRoster?: () => Promise<DesktopAgentRoster>
+      // Union agent roster across every registered connection. `force` asks for a fresh SSH probe.
+      getAgentRoster?: (options?: { force?: boolean }) => Promise<DesktopAgentRoster>
       // A source the last roster enumeration deferred became enumerable (a cold-start Hermes
       // Cloud listing confirmed its machine awake after the wait timed out). Consumers re-pull
       // `getAgentRoster` now; absent on hosts that never defer.
@@ -1466,6 +1466,11 @@ export interface DesktopConnectionTestResult {
   ok?: boolean
   version?: string | null
   reachable?: boolean
+  /** A reachable SSH machine that runs agent tools only (no remote Hermes gateway). */
+  sshOnly?: boolean
+  hostname?: string
+  os?: string
+  arch?: string
   sshError?:
     | 'auth-failed'
     | 'hermes-not-found'
@@ -1601,6 +1606,12 @@ export interface DesktopAgentRoster {
     reachable: boolean
     error?: string
     needsSignIn?: boolean
+    /** This SSH machine runs agent tools only (no remote Hermes gateway). */
+    sshOnly?: boolean
+    /** This SSH machine is reachable but has no Hermes install on it. */
+    hermesNotFound?: boolean
+    /** This SSH machine has a Hermes install (even when a cold gateway probe deferred its dial). */
+    hermesInstalled?: boolean
     // Stable backend identity (/api/status install_id) when known.
     installId?: string
   }[]

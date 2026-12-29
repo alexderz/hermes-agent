@@ -278,6 +278,112 @@ it('drops a This device dial still waiting on its probe once the primary route i
   expect(dialedRoutes()).not.toContainEqual(['local', 'default'])
 })
 
+it('never keeps an SSH-only agent machine connected at boot or on a 30s tick, and keeps a normal remote-Hermes SSH gateway', () => {
+  const sshAgent = {
+    agentExec: true,
+    host: 'gpu.example',
+    id: 'gpu',
+    kind: 'ssh' as const,
+    label: 'GPU',
+    tokenPreview: null,
+    tokenSet: false
+  }
+  const sshGateway = {
+    host: 'gw.example',
+    id: 'gw',
+    kind: 'ssh' as const,
+    label: 'GW',
+    remoteHermesPath: '/opt/hermes/bin/hermes',
+    tokenPreview: null,
+    tokenSet: false
+  }
+  $connectionsRegistry.set({
+    ...registry(['local']),
+    connections: [...registry(['local']).connections, sshAgent, sshGateway]
+  })
+  $fleetRoster.set({
+    agents: [],
+    sources: [
+      { connectionId: 'gpu', kind: 'ssh', label: 'GPU', reachable: true, sshOnly: true },
+      { connectionId: 'gw', kind: 'ssh', label: 'GW', reachable: true }
+    ]
+  })
+
+  stop = startPersistentGateways()
+  expect(dialedRoutes()).toEqual([['gw', 'default']])
+
+  openGatewayForAgent.mockClear()
+  vi.advanceTimersByTime(30_000)
+  expect(dialedRoutes()).toEqual([['gw', 'default']])
+  expect(dialedRoutes().some(([id]) => id === 'gpu')).toBe(false)
+})
+
+it('keeps an agentExec SSH machine whose cold probe reports hermesInstalled connect-on-demand', () => {
+  const sshAgent = {
+    agentExec: true,
+    host: 'gpu.example',
+    id: 'gpu',
+    kind: 'ssh' as const,
+    label: 'GPU',
+    tokenPreview: null,
+    tokenSet: false
+  }
+  $connectionsRegistry.set({
+    ...registry(['local']),
+    connections: [...registry(['local']).connections, sshAgent]
+  })
+  $fleetRoster.set({
+    agents: [],
+    sources: [
+      {
+        connectionId: 'gpu',
+        error: 'connect-on-demand',
+        hermesInstalled: true,
+        kind: 'ssh',
+        label: 'GPU',
+        reachable: true
+      }
+    ]
+  })
+
+  stop = startPersistentGateways()
+  expect(dialedRoutes()).toEqual([['gpu', 'default']])
+})
+
+it('releases an SSH agent row when the roster reports hermesNotFound', () => {
+  const sshAgent = {
+    agentExec: true,
+    host: 'box.example',
+    id: 'box',
+    kind: 'ssh' as const,
+    label: 'Box',
+    tokenPreview: null,
+    tokenSet: false
+  }
+  $connectionsRegistry.set({
+    ...registry(['local']),
+    connections: [...registry(['local']).connections, sshAgent]
+  })
+
+  // No roster proof yet: never dialed at boot.
+  stop = startPersistentGateways()
+  expect(openGatewayForAgent).not.toHaveBeenCalled()
+
+  // Roster proves a reachable remote-Hermes gateway: the gateway joins the kept set.
+  $fleetRoster.set({ agents: [], sources: [{ connectionId: 'box', kind: 'ssh', label: 'Box', reachable: true }] })
+  expect(dialedRoutes()).toEqual([['box', 'default']])
+
+  // Roster later proves there is no Hermes install: released and not redialed.
+  openGatewayForAgent.mockClear()
+  $fleetRoster.set({
+    agents: [],
+    sources: [{ connectionId: 'box', kind: 'ssh', label: 'Box', reachable: true, hermesNotFound: true }]
+  })
+  expect(released).toContain('box')
+  vi.advanceTimersByTime(30_000)
+  expect(openGatewayForAgent).not.toHaveBeenCalled()
+})
+
 it('never keeps a synced Hermes Cloud machine the roster defers (asleep), and keeps it once the roster finds it awake', () => {
   const cloud = (id: string) => ({
     id,

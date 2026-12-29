@@ -16,6 +16,7 @@ import {
   X
 } from '@/lib/icons'
 import type { RuntimeReadinessResult } from '@/lib/runtime-readiness'
+import { isSshWithoutRemoteGateway } from '@/lib/ssh-agent-machine'
 import { cn } from '@/lib/utils'
 import { $activeConnectionId, $connectionsRegistry, selectConnection } from '@/store/connections'
 import { $fleetRoster, refreshFleetRoster } from '@/store/fleet-roster'
@@ -30,6 +31,7 @@ import { $gatewayState } from '@/store/session'
 import { runGatewayRestart } from '@/store/system-actions'
 
 import { SETTINGS_ROUTE } from '../routes'
+import { useSshAgentToolsCopy } from '../settings/ssh-agent-tools-copy'
 import { useStatusSnapshot } from '../shell/hooks/use-status-snapshot'
 import { useStableNavigate } from '../stable-navigate'
 
@@ -234,6 +236,37 @@ interface MachineStatusPanelProps {
   onMove?: (delta: -1 | 1) => void
 }
 
+type PanelConnectionState = 'closed' | 'connecting' | 'open'
+
+function panelConnectionState(
+  status: MachineState,
+  sshOnly: boolean,
+  reachable: boolean | undefined
+): PanelConnectionState {
+  if (sshOnly) {
+    return reachable ? 'open' : 'closed'
+  }
+
+  if (status === 'open') {
+    return 'open'
+  }
+
+  return status === 'closed' || status === 'error' ? 'closed' : 'connecting'
+}
+
+function panelStatusNote(
+  sshOnly: boolean,
+  state: PanelConnectionState,
+  error: string | undefined,
+  sshOnlyNote: string
+): null | string {
+  if (sshOnly) {
+    return state === 'closed' && error ? `${sshOnlyNote} ${error}` : sshOnlyNote
+  }
+
+  return state !== 'open' && error ? error : null
+}
+
 /** The dropdown of a machine this window is NOT connected to. Only what the app actually knows about
  *  it is shown: the fleet probe's reachability. Inference and logs are only readable over a
  *  connection, so they are omitted rather than guessed; the actions are the real ones for it. */
@@ -247,12 +280,16 @@ export function MachineStatusPanel({
   onMove
 }: MachineStatusPanelProps) {
   const { t } = useI18n()
+  const agentToolsCopy = useSshAgentToolsCopy()
   const copy = t.shell.gatewayMenu
   const advanced = useStore($showsAdvancedChrome)
   const navigate = useStableNavigate()
   const roster = useStore($fleetRoster)
-  const registered = useStore($connectionsRegistry)?.connections.some(entry => entry.id === connectionId)
+  const registry = useStore($connectionsRegistry)
+  const entry = registry?.connections.find(entry => entry.id === connectionId)
+  const registered = entry !== undefined
   const source = roster?.sources.find(entry => entry.connectionId === connectionId)
+  const sshOnly = entry ? isSshWithoutRemoteGateway(entry, roster) : Boolean(source?.sshOnly)
   const [checking, setChecking] = useState(false)
   const [switching, setSwitching] = useState(false)
 
@@ -279,7 +316,8 @@ export function MachineStatusPanel({
 
   // A null id here is "This device", never the window's own machine (useMachineState's null).
   const status = useMachineState(connectionId ?? LOCAL_CONNECTION_ID)
-  const state = status === 'open' ? 'open' : status === 'closed' || status === 'error' ? 'closed' : 'connecting'
+  const state = panelConnectionState(status, sshOnly, source?.reachable)
+  const note = panelStatusNote(sshOnly, state, source?.error, agentToolsCopy.sshOnlyNote)
 
   return (
     <DeviceMenu name={label} onClose={onClose}>
@@ -292,7 +330,7 @@ export function MachineStatusPanel({
           value={state === 'open' ? copy.connected : state === 'closed' ? copy.offline : copy.connecting}
         />
       </div>
-      {state !== 'open' && source?.error && <DeviceNote>{source.error}</DeviceNote>}
+      {note && <DeviceNote>{note}</DeviceNote>}
       <DeviceDivider />
       <DeviceGroup label={copy.troubleshootConnection}>
         <ActionRow
@@ -301,7 +339,7 @@ export function MachineStatusPanel({
           label={copy.checkAgain}
           onClick={check}
         />
-        {registered && (
+        {registered && !sshOnly && (
           <ActionRow disabled={switching} icon={<Monitor />} label={copy.switchToMachine} onClick={switchTo} />
         )}
         <ActionRow
@@ -387,7 +425,13 @@ function DetailRow({
     <div className="portal-device-detail">
       <span className="portal-device-detail-label">{label}</span>
       {mono ? (
-        <CopyButton appearance="inline" className="portal-device-address" iconClassName="shrink-0" text={value} title={value}>
+        <CopyButton
+          appearance="inline"
+          className="portal-device-address"
+          iconClassName="shrink-0"
+          text={value}
+          title={value}
+        >
           <span className="truncate">{value}</span>
         </CopyButton>
       ) : (

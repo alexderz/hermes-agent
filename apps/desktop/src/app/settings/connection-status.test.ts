@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { DesktopAgentRoster } from '@/global'
 
-import { connectionStatus } from './connection-status'
+import { connectionAgentCount, connectionStatus } from './connection-status'
 
 const roster = (sources: DesktopAgentRoster['sources']): DesktopAgentRoster => ({ agents: [], sources })
 
@@ -21,6 +21,29 @@ describe('connectionStatus', () => {
     expect(connectionStatus('night-owl', facts)).toBeNull()
     expect(connectionStatus('studio', facts)).toBe('offline')
     expect(connectionStatus('vps', facts)).toBe('online')
+  })
+
+  it('reads an SSH-only agent machine by SSH reachability and reports no agent count', () => {
+    const facts = {
+      activeConnectionId: 'local',
+      gatewayState: 'open' as const,
+      roster: roster([
+        { connectionId: 'gpu', label: 'GPU', kind: 'ssh', reachable: true, sshOnly: true },
+        { connectionId: 'dead-box', label: 'Dead box', kind: 'ssh', reachable: false, sshOnly: true, error: 'timeout' }
+      ])
+    }
+
+    expect(connectionStatus('gpu', facts)).toBe('online')
+    expect(connectionStatus('dead-box', facts)).toBe('offline')
+    expect(connectionAgentCount('gpu', facts.roster)).toBeNull()
+    expect(
+      connectionAgentCount('gpu', {
+        agents: [
+          { connectionId: 'gpu', connectionKind: 'ssh', connectionLabel: 'GPU', handle: 'default', profile: 'default' }
+        ],
+        sources: facts.roster!.sources
+      })
+    ).toBeNull()
   })
 })
 

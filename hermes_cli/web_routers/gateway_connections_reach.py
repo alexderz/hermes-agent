@@ -134,14 +134,92 @@ def _tunnel_view(connection_id: str) -> dict:
     return {"ok": True, "connected": status is not None, **(status or {})}
 
 
+def _cached_fields(entry: dict) -> dict:
+    from hermes_cli.gateway_connections_ssh_agent import cached_hermes_not_found, cached_probe
+
+    out: dict[str, Any] = {}
+    result = cached_probe(entry)
+    if result is not None:
+        out["sshOnly"] = result.mode == "ssh-only"
+        out["reachable"] = result.reachable
+        if result.mode == "gateway":
+            out["hermesNotFound"] = False
+    if cached_hermes_not_found(entry):
+        out["hermesNotFound"] = True
+    return out
+
+
+def _ssh_status_view(connection_id: str, entry: dict) -> dict:
+    status = ssh.tunnel_status(connection_id)
+    view = {"ok": True, "connected": status is not None, **(status or {})}
+    view.update(_cached_fields(entry))
+    return view
+
+
+def _warm_view(connection_id: str) -> dict:
+    status = ssh.tunnel_status(connection_id) or {}
+    return {"ok": True, "connected": True, **status, "mode": "gateway", "reachable": True,
+            "hermesInstalled": True, "sshOnly": False}
+
+
+def _ssh_only_probe_view(result: Any) -> dict:
+    if not result.reachable:
+        from hermes_cli.gateway_connections_ssh_agent import public_probe_error
+
+        error_kind, error = public_probe_error(result.error_kind)
+        return {"ok": True, "mode": "ssh-only", "connected": False, "reachable": False,
+                "hermesInstalled": False, "sshOnly": True, "hostname": None, "os": None, "arch": None,
+                "errorKind": error_kind, "error": error}
+    if result.hermes_installed:
+        return {"ok": True, "mode": "gateway", "connected": False, "reachable": False,
+                "connectOnDemand": True, "hermesInstalled": True, "sshOnly": False, "hermesNotFound": False}
+    return {"ok": True, "mode": "ssh-only", "connected": False, "reachable": True,
+            "hermesInstalled": False, "sshOnly": True, "hostname": result.hostname,
+            "os": result.os, "arch": result.arch}
+
+
+def _probe_view(connection_id: str, force: bool) -> dict:
+    from hermes_cli.gateway_connections_ssh_agent import (
+        cached_hermes_not_found,
+        is_ssh_agent_candidate,
+        probe_ssh_agent,
+    )
+
+    entry = _ssh_entry(connection_id)
+    # A live warm tunnel is always authoritative: warm_tunnel re-checks liveness, /api/health
+    # and the remote ownership proof. force only bypasses the probe cache when there is none.
+    if ssh.warm_tunnel(entry) is not None:
+        return _warm_view(connection_id)
+    if is_ssh_agent_candidate(entry):
+        return _ssh_only_probe_view(probe_ssh_agent(entry, force=force))
+    return {"ok": True, "mode": "gateway", "connected": False, "reachable": False,
+            "connectOnDemand": True, "sshOnly": False, "hermesNotFound": cached_hermes_not_found(entry)}
+
+
 @router.get("/api/gateway-connections/{connection_id}/ssh")
 async def ssh_status(connection_id: str) -> dict:
-    return await _call(lambda: (_ssh_entry(connection_id), _tunnel_view(connection_id))[1])
+    return await _call(lambda: _ssh_status_view(connection_id, _ssh_entry(connection_id)))
+
+
+@router.post("/api/gateway-connections/{connection_id}/ssh/probe")
+async def ssh_probe(connection_id: str, body: dict | None = Body(default=None)) -> dict:
+    force = isinstance(body, dict) and body.get("force") is True
+    return await _call(lambda: _probe_view(connection_id, force))
+
+
+def _connect_explicit(connection_id: str) -> dict:
+    from hermes_cli import gateway_connections_ssh_agent as ssh_agent
+
+    entry = _ssh_entry(connection_id)
+    # An explicit Connect action bypasses any cached probe / hermes-not-found negativity.
+    ssh_agent.clear_connection_state(connection_id)
+    ssh.ensure_tunnel(entry)
+    return _tunnel_view(connection_id)
 
 
 @router.post("/api/gateway-connections/{connection_id}/ssh")
 async def ssh_connect(connection_id: str) -> dict:
-    return await _call(lambda: (ssh.ensure_tunnel(_ssh_entry(connection_id)), _tunnel_view(connection_id))[1])
+    return await _call(lambda: _connect_explicit(connection_id))
 
 
 @router.delete("/api/gateway-connections/{connection_id}/ssh")
