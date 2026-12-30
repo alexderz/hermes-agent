@@ -116,8 +116,11 @@ class _KeylessFirecrawlClient:
     def __init__(self, api_url: str = _FIRECRAWL_CLOUD_API_URL):
         self.api_url = api_url.rstrip("/")
 
+    def _headers(self) -> dict[str, str]:
+        return {"Content-Type": "application/json"}
+
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        response = httpx.post(f"{self.api_url}{path}", json=payload, headers={"Content-Type": "application/json"}, timeout=60.0)
+        response = httpx.post(f"{self.api_url}{path}", json=payload, headers=self._headers(), timeout=60.0)
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
@@ -132,6 +135,24 @@ class _KeylessFirecrawlClient:
         if timeout is not None:
             payload["timeout"] = timeout
         return self._post("/v2/scrape", payload)
+
+
+class _DirectRestFirecrawlClient(_KeylessFirecrawlClient):
+    """Bearer REST client used for direct Firecrawl calls when ``firecrawl-py`` is not installed.
+    Sends ``Authorization`` only for a non-blank key, so unauthenticated self-hosted instances work."""
+
+    def __init__(self, api_url: str = _FIRECRAWL_CLOUD_API_URL, api_key: Optional[str] = None):
+        super().__init__(api_url=api_url)
+        self._api_key = (api_key or "").strip()
+
+    def _headers(self) -> dict[str, str]:
+        headers = super()._headers()
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def __repr__(self) -> str:
+        return f"<_DirectRestFirecrawlClient api_url={self.api_url!r} api_key={'***' if self._api_key else None}>"
 
 
 def _get_firecrawl_gateway_url() -> str:
@@ -216,7 +237,19 @@ def _get_firecrawl_client(capability: Optional[str] = None) -> Any:
     cached = getattr(wt, "_firecrawl_client", None)
     if cached is not None and getattr(wt, "_firecrawl_client_config", None) == client_config:
         return cached
-    wt._firecrawl_client = _KeylessFirecrawlClient(api_url=kwargs["api_url"]) if client_mode == "keyless" else Firecrawl(**kwargs)
+    if client_mode == "keyless":
+        wt._firecrawl_client = _KeylessFirecrawlClient(api_url=kwargs["api_url"])
+    else:
+        try:
+            wt._firecrawl_client = Firecrawl(**kwargs)
+        except ImportError:
+            # Only the lazy SDK proxy may fall back: a monkeypatched Firecrawl (tests/callers) keeps its error.
+            if not isinstance(Firecrawl, _FirecrawlProxy):
+                raise
+            wt._firecrawl_client = _DirectRestFirecrawlClient(
+                api_url=kwargs.get("api_url") or _FIRECRAWL_CLOUD_API_URL,
+                api_key=kwargs.get("api_key"),
+            )
     wt._firecrawl_client_config = client_config
     return wt._firecrawl_client
 
@@ -310,7 +343,7 @@ async def _scrape_one(url: str, formats: list[str], format: Optional[str]) -> di
                 ),
                 timeout=60,
             )
-        except TimeoutError:
+        except (TimeoutError, httpx.TimeoutException):
             logger.warning("Firecrawl scrape timed out for %s", url)
             return _error_entry(url, _SCRAPE_TIMEOUT_MSG)
         payload = _extract_scrape_payload(scrape_result)
