@@ -48,58 +48,290 @@ const LEGACY_HEARTBEAT_ROW_RE = /^\[Background process \S+ heartbeat #\d+ /
 const CONTEXT_WARNINGS_MARKER_RE = /(?:^|\n)--- Context Warnings ---[\s\S]*$/
 const CONTEXT_REF_RE = /@(file|folder|url|image|tool|terminal):(?:"[^"\n]+"|'[^'\n]+'|`[^`\n]+`|\S+)/g
 
+const SCREENSHOT_LINE = '[screenshot]'
+const HELD_NOTES_PREFIX = '📡 Held notes · '
+const HELD_NOTES_END = '📡 End of held notes'
+const HELD_NOTE_PREFIX = '📡 Held note '
+const MEMORY_CONTEXT_PREFIX_RE = /^<memory-context>[\s\S]*?(?:<\/memory-context>|$)/i
+
+interface NativeImageBlock {
+  captionEnd: number
+  end: number
+  hintBlock: string
+  paths: string[]
+  screenshotCount: number
+}
+
+// Native ingress persists the image-routing hints followed by one placeholder
+// per flattened image part. Recognize that block anywhere it ends the user
+// text, including before backend-injected context, but not quoted caption prose.
+function nativeImageBlocks(text: string): NativeImageBlock[] {
+  const re = /(?:^|\n\n)((?:\[Image attached(?: at)?: [^\n]+\](?:\n|$))+)((?:\[screenshot\](?:\n|$))*)/g
+  const blocks: NativeImageBlock[] = []
+
+  for (const match of text.matchAll(re)) {
+    const hintBlock = match[1]
+    const screenshots = match[2] ?? ''
+    const paths = [...hintBlock.matchAll(/^\[Image attached(?: at)?: (.+)\]$/gm)].map(hint => hint[1])
+    const screenshotCount = screenshots.split(SCREENSHOT_LINE).length - 1
+    const matchStart = match.index
+    const group2Start = matchStart + match[0].length - screenshots.length
+    const end =
+      screenshotCount > 0
+        ? group2Start + screenshots.lastIndexOf(SCREENSHOT_LINE) + SCREENSHOT_LINE.length
+        : group2Start - (hintBlock.endsWith('\n') ? 1 : 0)
+
+    blocks.push({ captionEnd: matchStart, end, hintBlock: hintBlock.trimEnd(), paths, screenshotCount })
+  }
+
+  return blocks
+}
+
+// Backend injection appended after a multimodal turn (memory prefetch + plugin
+// context, e.g. intercom's held notes) is model context, never what the user
+// typed. Strip a whole trailing sequence of those known blocks; any other text
+// returns null so literal user prose is never touched.
+function stripKnownInjectedContext(text: string): string | null {
+  let rest = text.trimStart()
+
+  while (rest) {
+    if (rest.startsWith(HELD_NOTES_PREFIX)) {
+      const end = rest.lastIndexOf(HELD_NOTES_END)
+
+      if (end === -1) {
+        return ''
+      }
+
+      rest = rest.slice(end + HELD_NOTES_END.length).trimStart()
+      continue
+    }
+
+    if (rest.startsWith(HELD_NOTE_PREFIX)) {
+      return ''
+    }
+
+    const memory = MEMORY_CONTEXT_PREFIX_RE.exec(rest)
+
+    if (memory) {
+      rest = rest.slice(memory[0].length).trimStart()
+      continue
+    }
+
+    return null
+  }
+
+  return ''
+}
+
+function stripKnownNativeImageContext(text: string): string | null {
+  for (const block of nativeImageBlocks(text).reverse()) {
+    if (!block.screenshotCount || block.paths.length !== block.screenshotCount) {
+      continue
+    }
+
+    const rest = text.slice(block.end)
+
+    if (!rest.trim()) {
+      continue
+    }
+
+    if (stripKnownInjectedContext(rest) !== null) {
+      return text.slice(0, block.end)
+    }
+  }
+
+  return null
+}
+
+// display_metadata.typed_ask records the persisted pre-injection ask of a
+// multimodal turn. Its trailing image hints name exactly how many `[screenshot]`
+// lines follow before any backend-appended context, so everything after them is
+// injected regardless of which plugin wrote it.
+function stripTypedAskImageContext(text: string, typedAsk: string | undefined): string | null {
+  if (!typedAsk || !text.startsWith(typedAsk)) {
+    return null
+  }
+
+  const trimmedAsk = typedAsk.replace(/\n+$/, '')
+  const block = nativeImageBlocks(trimmedAsk).find(
+    candidate => candidate.end === trimmedAsk.length && candidate.paths.length > 0
+  )
+
+  if (!block) {
+    return null
+  }
+
+  const count = block.paths.length
+
+  if (block.screenshotCount === count) {
+    const rest = text.slice(typedAsk.length)
+
+    return rest.trim() && !rest.startsWith('\n') ? null : trimmedAsk
+  }
+
+  if (block.screenshotCount !== 0) {
+    return null
+  }
+
+  let after = text.slice(typedAsk.length)
+  let offset = typedAsk.length
+
+  if (after.startsWith('\n')) {
+    after = after.slice(1)
+    offset += 1
+  } else if (!after.startsWith(SCREENSHOT_LINE)) {
+    return null
+  }
+
+  const expected = Array.from({ length: count }, () => SCREENSHOT_LINE).join('\n')
+
+  if (!after.startsWith(expected)) {
+    return null
+  }
+
+  const rest = after.slice(expected.length)
+
+  if (rest && !rest.startsWith('\n')) {
+    return null
+  }
+
+  const nextLine = rest.startsWith('\n') ? rest.slice(1).split('\n', 1)[0] : ''
+
+  if (nextLine === SCREENSHOT_LINE) {
+    return null
+  }
+
+  return text.slice(0, offset + expected.length)
+}
+
+function normalizeNativeUserText(text: string, typedAsk: string | undefined): string {
+  return stripTypedAskImageContext(text, typedAsk) ?? stripKnownNativeImageContext(text) ?? text
+}
+
+function trailingNativeImageBlock(text: string): NativeImageBlock | null {
+  const endLength = text.replace(/\n+$/, '').length
+  const block = nativeImageBlocks(text).findLast(
+    candidate =>
+      candidate.end === endLength &&
+      candidate.screenshotCount === candidate.paths.length &&
+      candidate.screenshotCount > 0
+  )
+
+  return block ?? null
+}
+
 // Native ingress persists the image-routing hints followed by one placeholder
 // per flattened image part. Recognize that suffix only, not quoted caption prose.
 function persistedImageRefs(text: string) {
-  const suffix = /\n\n((?:\[Image attached(?: at)?: [^\n]+\]\n)+)((?:\[screenshot\](?:\n|$))+)$/.exec(text)
+  const normalized = stripKnownNativeImageContext(text) ?? text
+  const block = trailingNativeImageBlock(normalized)
 
-  if (!suffix) { return extractImageRefs(text) }
-  const paths = [...suffix[1].matchAll(/^\[Image attached(?: at)?: (.+)\]$/gm)].map(match => match[1])
+  if (!block) {
+    return extractImageRefs(normalized)
+  }
+  const extracted = extractImageRefs(normalized.slice(0, block.captionEnd))
 
-  if (paths.length !== suffix[2].split('[screenshot]').length - 1) { return extractImageRefs(text) }
-  const extracted = extractImageRefs(text.slice(0, suffix.index))
+  return {
+    cleanedText: extracted.cleanedText,
+    refs: [...extracted.refs, ...block.paths.map(path => `@image:${formatRefValue(path)}`)]
+  }
+}
 
-  return { cleanedText: extracted.cleanedText, refs: [...extracted.refs, ...paths.map(path => `@image:${formatRefValue(path)}`)] }
+function isTextContentPart(part: unknown): part is { text: string; type: 'text' } {
+  if (!part || typeof part !== 'object') {
+    return false
+  }
+
+  const record = part as { text?: unknown; type?: unknown }
+
+  return record.type === 'text' && typeof record.text === 'string'
+}
+
+function isBackendContextPart(part: unknown): boolean {
+  return isTextContentPart(part) && stripKnownInjectedContext(part.text) !== null
+}
+
+function isImageUrlPart(part: unknown): boolean {
+  if (!part || typeof part !== 'object') {
+    return false
+  }
+
+  const record = part as { image_url?: unknown; type?: unknown }
+
+  if (record.type !== 'image_url') {
+    return false
+  }
+
+  const imageUrl = record.image_url as { url?: unknown } | string | undefined
+
+  return typeof imageUrl === 'string' || typeof (imageUrl as { url?: unknown } | undefined)?.url === 'string'
+}
+
+function trailingPartsAllowed(trailing: unknown[], firstText: string, typedAsk: string | undefined): boolean {
+  if (!trailing.length) {
+    return true
+  }
+
+  if (!trailing.every(isTextContentPart)) {
+    return false
+  }
+
+  if (typedAsk !== undefined && (typedAsk === firstText || typedAsk.trim() === firstText.trim())) {
+    return true
+  }
+
+  return trailing.every(isBackendContextPart)
+}
+
+function multipartNativeBlock(text: string, imageCount: number): NativeImageBlock | null {
+  const endLength = text.replace(/\n+$/, '').length
+  const block = nativeImageBlocks(text).findLast(candidate => candidate.end === endLength && candidate.paths.length > 0)
+
+  if (!block || block.paths.length !== imageCount) {
+    return null
+  }
+
+  return block.screenshotCount === 0 || block.screenshotCount === imageCount ? block : null
 }
 
 // A carried native image can be stored as multipart content instead of its
 // flattened form. Normalize only the complete hint/image suffix, so hydration
 // and retained composer rows compare the same caption without serializing bytes.
-function nativeUserContentText(content: unknown): string {
+function nativeUserContentText(content: unknown, typedAsk?: string): string {
   if (
     !Array.isArray(content) ||
     content.length < 2 ||
     content[0]?.type !== 'text' ||
     typeof content[0].text !== 'string'
   ) {
-    return textFromUnknown(content)
+    return normalizeNativeUserText(textFromUnknown(content), typedAsk)
   }
 
-  const images = content.slice(1)
+  const firstText: string = content[0].text
+  let imageEnd = 1
 
-  if (
-    !images.every(
-      part =>
-        part?.type === 'image_url' && (typeof part.image_url === 'string' || typeof part.image_url?.url === 'string')
-    )
-  ) {
-    return textFromUnknown(content)
+  while (imageEnd < content.length && isImageUrlPart(content[imageEnd])) {
+    imageEnd += 1
   }
 
-  const text = content[0].text
-  const suffix = /\n\n((?:\[Image attached(?: at)?: [^\n]+\](?:\n|$))+)((?:\[screenshot\](?:\n|$))*)$/.exec(text)
-  const paths = suffix ? [...suffix[1].matchAll(/^\[Image attached(?: at)?: (.+)\]$/gm)] : []
-  const placeholders = suffix ? suffix[2].split('[screenshot]').length - 1 : 0
+  const images = content.slice(1, imageEnd)
 
-  if (!suffix || paths.length !== images.length || (placeholders !== 0 && placeholders !== images.length)) {
-    return textFromUnknown(content)
+  if (!images.length || !trailingPartsAllowed(content.slice(imageEnd), firstText, typedAsk)) {
+    return normalizeNativeUserText(textFromUnknown(content), typedAsk)
   }
 
-  const caption = text.slice(0, suffix.index)
+  const text = normalizeNativeUserText(firstText, typedAsk)
+  const block = multipartNativeBlock(text, images.length)
+
+  if (!block) {
+    return normalizeNativeUserText(textFromUnknown(content), typedAsk)
+  }
+
+  const caption = text.slice(0, block.captionEnd)
 
   return caption.trim()
-    ? `${caption}\n\n${suffix[1].trimEnd()}\n${images.map(() => '[screenshot]').join('\n')}`
-    : paths.map(match => `@image:${formatRefValue(match[1])}`).join('\n')
+    ? `${caption}\n\n${block.hintBlock}\n${images.map(() => SCREENSHOT_LINE).join('\n')}`
+    : block.paths.map(path => `@image:${formatRefValue(path)}`).join('\n')
 }
 
 const MEDIA_LINE_RE = /^MEDIA:\s*(\S(?:.*\S)?)$/
@@ -139,7 +371,9 @@ function persistedMediaRefs(text: string) {
     const value = FILE_REF_LINE_RE.exec(line.trim())?.[1]
     const relative = value ? unwrapReferenceValue(value).replace(/\\/g, '/').replace(/^\.\//, '') : ''
 
-    return Boolean(relative) && !ABSOLUTE_MEDIA_PATH_RE.test(relative) && paths.some(path => path.endsWith(`/${relative}`))
+    return (
+      Boolean(relative) && !ABSOLUTE_MEDIA_PATH_RE.test(relative) && paths.some(path => path.endsWith(`/${relative}`))
+    )
   }
 
   const cleanedText = segments
@@ -266,8 +500,8 @@ function unwrapStoredSteer(text: string): string {
   return inner || text
 }
 
-function displayContentForMessage(role: SessionMessage['role'], content: unknown): string {
-  const rawText = role === 'user' ? nativeUserContentText(content) : textFromUnknown(content)
+function displayContentForMessage(role: SessionMessage['role'], content: unknown, typedAsk?: string): string {
+  const rawText = role === 'user' ? nativeUserContentText(content, typedAsk) : textFromUnknown(content)
 
   if (role !== 'user') {
     return rawText
@@ -372,7 +606,7 @@ function legacyNoticeField(message: SessionMessage, content: unknown): Pick<Chat
   return message.role === 'user' &&
     declaredPresentation(message) === undefined &&
     !isMachineNotice(message.display_kind) &&
-    LEGACY_PROCESS_NOTICE_RE.test(displayContentForMessage(message.role, content).trim())
+    LEGACY_PROCESS_NOTICE_RE.test(displayContentForMessage(message.role, content, typedAskFromMetadata(message)).trim())
     ? { legacyProcessNotice: true }
     : {}
 }
@@ -391,6 +625,14 @@ function parseDisplayMetadata(metadata: SessionMessage['display_metadata']): nul
   }
 
   return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+}
+
+// The persisted ask of a multimodal turn before backend context was appended
+// (agent/message_metadata.py::TYPED_ASK). Older rows and plain turns carry none.
+function typedAskFromMetadata(message: SessionMessage): string | undefined {
+  const typedAsk = parseDisplayMetadata(message.display_metadata)?.typed_ask
+
+  return typeof typedAsk === 'string' && typedAsk.length > 0 ? typedAsk : undefined
 }
 
 // A micro-compaction merge (`display_metadata.model_only`) is the model's copy of prompts whose originals
@@ -517,9 +759,7 @@ function contentRefusedNotice(metadata: SessionMessage['display_metadata']): str
 // The spreadable contentRefused field for a hydrated row: present only on a
 // retained safety-refused turn, carrying its notice when the backend supplied
 // one. Extracted so toChatMessages keeps its complexity within the ratchet.
-function contentRefusedField(
-  message: SessionMessage
-): { contentRefused: { notice?: string } } | Record<string, never> {
+function contentRefusedField(message: SessionMessage): { contentRefused: { notice?: string } } | Record<string, never> {
   if (message.display_kind !== CONTENT_REFUSED_DISPLAY_KIND) {
     return {}
   }
@@ -551,7 +791,8 @@ function promptSubmission(message: SessionMessage): Pick<ChatMessage, 'submissio
 // `display_metadata.reply_to` (HADESK-838): the quote a user turn replied to, stored so the
 // header renders after reload and compaction even though the original may be gone.
 function replyToField(message: SessionMessage): Pick<ChatMessage, 'replyTo'> {
-  const replyTo = message.role === 'user' ? parseReplyTo(parseDisplayMetadata(message.display_metadata)?.reply_to) : undefined
+  const replyTo =
+    message.role === 'user' ? parseReplyTo(parseDisplayMetadata(message.display_metadata)?.reply_to) : undefined
 
   return replyTo ? { replyTo } : {}
 }
@@ -657,12 +898,15 @@ function timelineDisplayContent(message: SessionMessage, content: string): strin
 // The collapsible result under a background notice: the producer's envelope parsed out,
 // or an internal notification's result without the text addressed to the model.
 // An internal notification's result is tool output: it renders verbatim (`log`), never as Markdown.
-function asyncResultField(message: SessionMessage, content: unknown): Pick<ChatMessage, 'asyncResult' | 'asyncResultKind'> {
+function asyncResultField(
+  message: SessionMessage,
+  content: unknown
+): Pick<ChatMessage, 'asyncResult' | 'asyncResultKind'> {
   if (declaredPresentation(message) === 'notice') {
     // The same text the title is parsed from; an empty body still marks the turn a notice started.
     return {
       asyncResult: internalNotificationNotice(
-        displayContentForMessage(message.role, content),
+        displayContentForMessage(message.role, content, typedAskFromMetadata(message)),
         timelineDisplayText(message.display_metadata)
       ).body,
       asyncResultKind: 'log'
@@ -671,7 +915,9 @@ function asyncResultField(message: SessionMessage, content: unknown): Pick<ChatM
 
   return message.display_kind === 'async_delegation_complete' || message.display_kind === 'process_complete'
     ? {
-        asyncResult: asyncResultBody(displayContentForMessage(message.role, message.content || content)),
+        asyncResult: asyncResultBody(
+          displayContentForMessage(message.role, message.content || content, typedAskFromMetadata(message))
+        ),
         asyncResultKind: message.display_kind === 'process_complete' ? ('process' as const) : ('delegation' as const)
       }
     : {}
@@ -928,7 +1174,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const rawDisplayContent = transcriptContent(
       message.display_kind,
       message.role,
-      timelineDisplayContent(message, displayContentForMessage(message.role, content))
+      timelineDisplayContent(message, displayContentForMessage(message.role, content, typedAskFromMetadata(message)))
     )
 
     const displayRole = isNoticeRow(message) ? 'system' : message.role
@@ -1076,7 +1322,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     result.push({
       id:
-        foldedId ?? storedRendererId(message, displayRole) ?? `${message.timestamp || Date.now()}-${index}-${displayRole}`,
+        foldedId ??
+        storedRendererId(message, displayRole) ??
+        `${message.timestamp || Date.now()}-${index}-${displayRole}`,
       role: displayRole,
       parts,
       ...(message.role === 'assistant' && durableComplete !== undefined ? { durableComplete } : {}),

@@ -815,6 +815,9 @@ export type TimelineDisplayMetadata =
   | { reactions: MessageReaction[] }
   | { tool_result_metadata: ToolResultMetadata }
   | { error?: string; error_surface?: unknown }
+  // The persisted ask of a multimodal turn before backend context was appended
+  // (agent/message_metadata.py::TYPED_ASK); optional on older rows.
+  | { typed_ask?: string }
 
 /** One emoji reaction on a message. One per author, iOS-Tapback style. */
 export interface MessageReaction {

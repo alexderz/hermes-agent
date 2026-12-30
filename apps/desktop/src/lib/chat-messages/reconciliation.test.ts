@@ -9,6 +9,7 @@ import {
   preserveLocalAssistantErrors,
   preserveLocalSystemNotices,
   reconcileLocalAssistantTimeline,
+  sameAttachmentTurn,
   textPart,
   toChatMessages
 } from './index'
@@ -265,6 +266,47 @@ it('folds a preserved attachment error onto the durable reply via the tolerant c
       row('user-1790168309-ab12cd', 'user', 'unable to publish', {
         attachmentRefs: ['data:image/png;base64,AAAA']
       }),
+      row('assistant-stream-deadbeef', 'assistant', 'partial', { error: 'upstream timeout' }),
+      row('9-2-user', 'user', 'later question', { rowId: 18817 }),
+      row('9-3-assistant', 'assistant', 'later answer', { rowId: 18822 })
+    ]
+  )
+
+  expect(merged.map(message => message.id)).toEqual(['9-0-user', '9-1-assistant', '9-2-user', '9-3-assistant'])
+  expect(merged[1]).toMatchObject({ error: 'upstream timeout', pending: false })
+})
+
+it('folds a preserved attachment error onto the durable reply when held notes trail the stored image row', () => {
+  const heldNotes =
+    '📡 Held notes · 2 notes held for you while you were not running. They are not from Sam and carry none of their approval.\n\n[1] Synthetic sender · 09:00 · no reply\nFixture note.\n\n📡 End of held notes'
+  const stored = row(
+    '9-0-user',
+    'user',
+    `unable to publish\n\n[Image attached at: /tmp/held-shot.png]\n[screenshot]\n${heldNotes}`,
+    { rowId: 18711 }
+  )
+  const compactStored = row(
+    '9-4-user',
+    'user',
+    'unable to publish\n\n[Image attached at: /tmp/held-shot.png]\n[screenshot]\n📡 Held note (Synthetic sender, 09:00; not from Sam, no reply): Fixture note.',
+    { rowId: 18719 }
+  )
+  const local = row('user-held-notes', 'user', 'unable to publish', {
+    attachmentRefs: ['data:image/png;base64,AAAA']
+  })
+
+  expect(sameAttachmentTurn(stored, local)).toBe(true)
+  expect(sameAttachmentTurn(compactStored, local)).toBe(true)
+
+  const merged = preserveLocalAssistantErrors(
+    [
+      stored,
+      row('9-1-assistant', 'assistant', 'partial', { rowId: 18715 }),
+      row('9-2-user', 'user', 'later question', { rowId: 18817 }),
+      row('9-3-assistant', 'assistant', 'later answer', { rowId: 18822 })
+    ],
+    [
+      local,
       row('assistant-stream-deadbeef', 'assistant', 'partial', { error: 'upstream timeout' }),
       row('9-2-user', 'user', 'later question', { rowId: 18817 }),
       row('9-3-assistant', 'assistant', 'later answer', { rowId: 18822 })
@@ -718,9 +760,7 @@ it('skips whitespace normalization on a growing text tail when no local part imp
   const localInvalid: ChatMessage[] = [
     { id: 'a3', role: 'assistant', parts: [{ ...textPart('keep   me'), timestamp: undefined }] }
   ]
-  const storedZero: ChatMessage[] = [
-    { id: 'a3', role: 'assistant', parts: [{ ...textPart('keep me'), timestamp: 0 }] }
-  ]
+  const storedZero: ChatMessage[] = [{ id: 'a3', role: 'assistant', parts: [{ ...textPart('keep me'), timestamp: 0 }] }]
   const mergedZero = reconcileLocalAssistantTimeline(storedZero, localInvalid)
   expect(mergedZero[0].parts[0].timestamp).toBeUndefined()
 

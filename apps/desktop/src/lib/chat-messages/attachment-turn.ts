@@ -26,6 +26,9 @@ const ATTACHMENT_REWRITE_MARKER_RE =
   /\[(?:Image|Audio|Video) attached at:[^\]]*\]|\[The user (?:attached|sent) (?:an audio file|a video)|\[(?:screenshot|image|attachment|file)\]/i
 
 const MEMORY_CONTEXT_RE = /<memory-context>[\s\S]*?(?:<\/memory-context>|$)/gi
+// Intercom holds notes until the next turn starts and appends them after the
+// image markers; they are model context, never the user's caption.
+const HELD_NOTES_RE = /(?:^|\n)📡 Held notes · [\s\S]*?(?:📡 End of held notes|$)|(?:^|\n)📡 Held note [\s\S]*$/g
 // Clip hints, a video's frame-group label and an audio part's durable marker are
 // rewrite scaffolding too (agent/media_input.py), never the caption.
 const IMAGE_ATTACHED_RE =
@@ -39,13 +42,16 @@ export const carriesAttachmentRewrite = (value: string): boolean => ATTACHMENT_R
  * The caption a rewrite buried: memory-context block, path markers and short
  * markers stripped, whitespace collapsed. Empty when the row was markers only.
  */
-export const attachmentTolerantUserText = (value: string): string =>
-  value
+export const attachmentTolerantUserText = (value: string): string => {
+  const withoutHeldNotes = carriesAttachmentRewrite(value) ? value.replace(HELD_NOTES_RE, ' ') : value
+
+  return withoutHeldNotes
     .replace(MEMORY_CONTEXT_RE, ' ')
     .replace(IMAGE_ATTACHED_RE, ' ')
     .replace(SHORT_MARKER_RE, ' ')
     .replace(/\s+/g, ' ')
     .trim()
+}
 
 /** Either side showing attachment evidence: real refs or rewrite markers. */
 const carriesAttachmentEvidence = (message: ChatMessage): boolean =>
