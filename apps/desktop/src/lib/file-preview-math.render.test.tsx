@@ -1,6 +1,6 @@
-import { render, waitFor } from '@testing-library/react'
+import { cleanup, render, waitFor } from '@testing-library/react'
 import { Streamdown } from 'streamdown'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
 import { createMemoizedMathPlugin } from '@/lib/katex-memo'
 import { normalizeFilePreviewMath, preprocessMarkdown } from '@/lib/markdown-preprocess'
@@ -10,6 +10,8 @@ import { normalizeFilePreviewMath, preprocessMarkdown } from '@/lib/markdown-pre
 // wiring produces KaTeX output, not raw `$..$` source text.
 describe('file-preview math rendering', () => {
   const mathPlugin = createMemoizedMathPlugin({ singleDollarTextMath: true })
+
+  afterEach(cleanup)
 
   it('renders inline $..$ math as KaTeX', async () => {
     const { container } = render(
@@ -82,5 +84,40 @@ describe('file-preview math rendering', () => {
       expect(container.querySelector('.katex')).toBeNull()
     })
     expect(container.textContent).toContain('$connection 被别的写者整包覆盖')
+  })
+
+  it('renders chat inline code ticker and price amounts verbatim with no backslashes', async () => {
+    const source = 'Price `AGENT-TSLA +$487.00` and `$358` beside $5 and $10.'
+    const { container } = render(
+      <Streamdown mode="static" plugins={{ math: mathPlugin }}>
+        {preprocessMarkdown(source)}
+      </Streamdown>
+    )
+
+    await waitFor(() => {
+      expect(container.querySelector('.katex')).toBeNull()
+    })
+    const codeTexts = Array.from(container.querySelectorAll('code'), code => code.textContent)
+    expect(codeTexts).toContain('AGENT-TSLA +$487.00')
+    expect(codeTexts).toContain('$358')
+    expect(container.textContent).not.toContain('\\')
+    expect(container.textContent).toContain('beside $5 and $10.')
+  })
+
+  it('renders file-preview inline code dollar amounts verbatim with no backslashes', async () => {
+    const source = 'Run `AGENT-TSLA +$487.00` and `echo $HOME` now.'
+    const { container } = render(
+      <Streamdown mode="static" plugins={{ math: mathPlugin }}>
+        {normalizeFilePreviewMath(source)}
+      </Streamdown>
+    )
+
+    await waitFor(() => {
+      expect(container.querySelector('.katex')).toBeNull()
+    })
+    const codeTexts = Array.from(container.querySelectorAll('code'), code => code.textContent)
+    expect(codeTexts).toContain('AGENT-TSLA +$487.00')
+    expect(codeTexts).toContain('echo $HOME')
+    expect(container.textContent).not.toContain('\\')
   })
 })

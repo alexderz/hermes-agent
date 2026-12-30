@@ -515,49 +515,16 @@ function hasCloseFenceLine(body: string, marker: string): boolean {
   return false
 }
 
-function scrubBacktickNoise(text: string): string {
-  if (!text.includes('``')) {
-    return text
+function isProtectedInlineCodeRange(text: string, range: { end: number; start: number }): boolean {
+  if (text[range.start] !== '`' || text[range.start + 1] !== '`' || text[range.start + 2] === '`') {
+    return false
   }
 
-  const balancedFenceRe = /(^|\n)([ \t]*)(`{3,}|~{3,})([^\n]*)\n([\s\S]*?)\n[ \t]*\3[ \t]*(?=\n|$)/g
-  const protectedRanges: { end: number; start: number }[] = []
-  let match: RegExpExecArray | null
+  return text.slice(range.start + 2, range.end - 2).trim() !== ''
+}
 
-  while ((match = balancedFenceRe.exec(text)) !== null) {
-    const start = match.index + match[1].length
-
-    protectedRanges.push({ end: balancedFenceRe.lastIndex, start })
-  }
-
-  const danglingCodeFenceRe = /(^|\n)[ \t]*(`{3,}|~{3,})([a-z0-9][a-z0-9+#-]{0,15})[ \t]*\n([\s\S]*)$/gi
-
-  while ((match = danglingCodeFenceRe.exec(text)) !== null) {
-    const start = match.index + match[1].length
-    const marker = match[2] || '```'
-    const info = match[3] || ''
-    const body = match[4] || ''
-
-    if (!hasCloseFenceLine(body, marker) && sanitizeLanguageTag(info) && !isLikelyProseFence(info, body)) {
-      protectedRanges.push({ end: text.length, start })
-
-      break
-    }
-  }
-
-  protectedRanges.sort((a, b) => a.start - b.start)
-
-  const fenceNoiseRe = /`{3,}/g
-  let out = ''
-  let cursor = 0
-
-  for (const range of protectedRanges) {
-    out += text.slice(cursor, range.start).replace(fenceNoiseRe, '')
-    out += text.slice(range.start, range.end)
-    cursor = range.end
-  }
-
-  out += text.slice(cursor).replace(fenceNoiseRe, '')
+function scrubDoubleBacktickNoise(segment: string): string {
+  let out = segment
 
   for (let pass = 0; pass < 2; pass += 1) {
     // Match EXACTLY 2 backticks (not part of a longer run) on each side.
@@ -572,6 +539,102 @@ function scrubBacktickNoise(text: string): string {
   }
 
   return out
+}
+
+function mergeSortedRanges(ranges: { end: number; start: number }[]): { end: number; start: number }[] {
+  ranges.sort((a, b) => a.start - b.start)
+
+  const merged: { end: number; start: number }[] = []
+
+  for (const range of ranges) {
+    const last = merged.at(-1)
+
+    if (last && range.start <= last.end) {
+      last.end = Math.max(last.end, range.end)
+    } else {
+      merged.push({ ...range })
+    }
+  }
+
+  return merged
+}
+
+function appendProtectedInlineRangesInGap(
+  text: string,
+  gapStart: number,
+  gapEnd: number,
+  out: { end: number; start: number }[]
+): void {
+  if (gapEnd <= gapStart) {
+    return
+  }
+
+  const gapText = text.slice(gapStart, gapEnd)
+
+  if (!gapText.includes('``')) {
+    return
+  }
+
+  for (const range of scanInlineCodeRanges(gapText)) {
+    if (isProtectedInlineCodeRange(gapText, range)) {
+      out.push({ end: gapStart + range.end, start: gapStart + range.start })
+    }
+  }
+}
+
+function scrubBacktickNoise(text: string): string {
+  if (!text.includes('``')) {
+    return text
+  }
+
+  const balancedFenceRe = /(^|\n)([ \t]*)(`{3,}|~{3,})([^\n]*)\n([\s\S]*?)\n[ \t]*\3[ \t]*(?=\n|$)/g
+  const fenceRanges: { end: number; start: number }[] = []
+  let match: RegExpExecArray | null
+
+  while ((match = balancedFenceRe.exec(text)) !== null) {
+    const start = match.index + match[1].length
+
+    fenceRanges.push({ end: balancedFenceRe.lastIndex, start })
+  }
+
+  const danglingCodeFenceRe = /(^|\n)[ \t]*(`{3,}|~{3,})([a-z0-9][a-z0-9+#-]{0,15})[ \t]*\n([\s\S]*)$/gi
+
+  while ((match = danglingCodeFenceRe.exec(text)) !== null) {
+    const start = match.index + match[1].length
+    const marker = match[2] || '```'
+    const info = match[3] || ''
+    const body = match[4] || ''
+
+    if (!hasCloseFenceLine(body, marker) && sanitizeLanguageTag(info) && !isLikelyProseFence(info, body)) {
+      fenceRanges.push({ end: text.length, start })
+
+      break
+    }
+  }
+
+  const mergedFences = mergeSortedRanges(fenceRanges)
+  const merged: { end: number; start: number }[] = []
+  let gapStart = 0
+
+  for (const fence of mergedFences) {
+    appendProtectedInlineRangesInGap(text, gapStart, fence.start, merged)
+    merged.push(fence)
+    gapStart = fence.end
+  }
+
+  appendProtectedInlineRangesInGap(text, gapStart, text.length, merged)
+
+  const fenceNoiseRe = /`{3,}/g
+  let out = ''
+  let cursor = 0
+
+  for (const range of merged) {
+    out += scrubDoubleBacktickNoise(text.slice(cursor, range.start).replace(fenceNoiseRe, ''))
+    out += text.slice(range.start, range.end)
+    cursor = range.end
+  }
+
+  return out + scrubDoubleBacktickNoise(text.slice(cursor).replace(fenceNoiseRe, ''))
 }
 
 // Runs on the ACCUMULATED text every streaming flush, so an unterminated block
@@ -976,14 +1039,29 @@ function rewriteOutsideMath(part: string, sourceListIds: Set<string>): string {
 }
 
 function normalizeVisibleProse(text: string, sourceListIds: Set<string>): string {
-  if (!text.includes('`')) {
+  const ranges = scanInlineCodeRanges(text)
+
+  if (ranges.length === 0) {
     return rewriteOutsideMath(text, sourceListIds)
   }
 
-  return text
-    .split(INLINE_CODE_SPLIT_RE)
-    .map(part => (part.startsWith('`') ? part : rewriteOutsideMath(part, sourceListIds)))
-    .join('')
+  let out = ''
+  let cursor = 0
+
+  for (const range of ranges) {
+    if (range.start > cursor) {
+      out += rewriteOutsideMath(text.slice(cursor, range.start), sourceListIds)
+    }
+
+    out += text.slice(range.start, range.end)
+    cursor = range.end
+  }
+
+  if (cursor < text.length) {
+    out += rewriteOutsideMath(text.slice(cursor), sourceListIds)
+  }
+
+  return out
 }
 
 function isEscapedAt(text: string, index: number): boolean {
@@ -994,6 +1072,242 @@ function isEscapedAt(text: string, index: number): boolean {
   }
 
   return slashCount % 2 === 1
+}
+
+interface BacktickRun {
+  end: number
+  length: number
+  start: number
+}
+
+interface InlineCodeLift {
+  close: string
+  entries: string[]
+  open: string
+  text: string
+}
+
+interface InlineCodeRange {
+  end: number
+  start: number
+}
+
+// Placeholder delimiters for inline code lifted out of prose during math
+// normalization. Chosen per call from BMP private-use code points not already in
+// the text, so a literal U+E002/U+E003 survives and directive slots
+// (U+E000/U+E001) and citation transport markers (U+E200..U+E202) stay clear.
+const INLINE_CODE_SENTINEL_START = 0xe002
+const INLINE_CODE_SENTINEL_END = 0xf8ff
+const INLINE_CODE_PARAGRAPH_BREAK_RE = /\n[ \t\r]*\n/g
+
+function isReservedInlineCodeSentinel(code: number): boolean {
+  return code === 0xe000 || code === 0xe001 || (code >= 0xe200 && code <= 0xe202)
+}
+
+function chooseInlineCodeSentinels(text: string): { close: string; open: string } {
+  if (!text.includes('\uE002') && !text.includes('\uE003')) {
+    return { close: '\uE003', open: '\uE002' }
+  }
+
+  const used = new Set<number>()
+
+  for (let index = 0; index < text.length; index += 1) {
+    used.add(text.charCodeAt(index))
+  }
+
+  const candidates: string[] = []
+
+  for (let code = INLINE_CODE_SENTINEL_START; code <= INLINE_CODE_SENTINEL_END && candidates.length < 2; code += 1) {
+    if (!isReservedInlineCodeSentinel(code) && !used.has(code)) {
+      candidates.push(String.fromCharCode(code))
+    }
+  }
+
+  for (let code = 0xf0000; code <= 0xffffd && candidates.length < 2; code += 1) {
+    const candidate = String.fromCodePoint(code)
+
+    if (!text.includes(candidate)) {
+      candidates.push(candidate)
+    }
+  }
+
+  const [open = '\u0000', close = '\u0001'] = candidates
+
+  return { close, open }
+}
+
+function collectBacktickRuns(text: string): BacktickRun[] {
+  const runs: BacktickRun[] = []
+  let cursor = 0
+
+  while (cursor < text.length) {
+    if (text[cursor] !== '`') {
+      cursor += 1
+
+      continue
+    }
+
+    let end = cursor + 1
+
+    while (text[end] === '`') {
+      end += 1
+    }
+
+    runs.push({ end, length: end - cursor, start: cursor })
+    cursor = end
+  }
+
+  return runs
+}
+
+function collectParagraphBreaks(text: string): number[] {
+  const breaks: number[] = []
+  let match = INLINE_CODE_PARAGRAPH_BREAK_RE.exec(text)
+
+  while (match !== null) {
+    breaks.push(match.index)
+    match = INLINE_CODE_PARAGRAPH_BREAK_RE.exec(text)
+  }
+
+  INLINE_CODE_PARAGRAPH_BREAK_RE.lastIndex = 0
+
+  return breaks
+}
+
+function scanInlineCodeRanges(text: string): InlineCodeRange[] {
+  const runs = collectBacktickRuns(text)
+
+  if (runs.length < 2) {
+    return []
+  }
+
+  const breaks = collectParagraphBreaks(text)
+  const runsByLength = new Map<number, number[]>()
+
+  for (let index = 0; index < runs.length; index += 1) {
+    const bucket = runsByLength.get(runs[index].length)
+
+    if (bucket) {
+      bucket.push(index)
+    } else {
+      runsByLength.set(runs[index].length, [index])
+    }
+  }
+
+  const nextCandidateByLength = new Map<number, number>()
+  const ranges: InlineCodeRange[] = []
+  let breakIndex = 0
+  let runIndex = 0
+
+  while (runIndex < runs.length) {
+    const opening = runs[runIndex]
+
+    while (breakIndex < breaks.length && breaks[breakIndex] < opening.start) {
+      breakIndex += 1
+    }
+
+    const paragraphEnd = breaks[breakIndex] ?? text.length
+
+    if (isEscapedAt(text, opening.start)) {
+      runIndex += 1
+
+      continue
+    }
+
+    const bucket = runsByLength.get(opening.length) ?? []
+    let candidate = nextCandidateByLength.get(opening.length) ?? 0
+
+    while (candidate < bucket.length && bucket[candidate] <= runIndex) {
+      candidate += 1
+    }
+
+    const closingRunIndex = bucket[candidate]
+
+    if (closingRunIndex === undefined || runs[closingRunIndex].start >= paragraphEnd) {
+      nextCandidateByLength.set(opening.length, candidate)
+      runIndex += 1
+
+      continue
+    }
+
+    const closing = runs[closingRunIndex]
+    ranges.push({ end: closing.end, start: opening.start })
+    nextCandidateByLength.set(opening.length, candidate + 1)
+    runIndex = closingRunIndex + 1
+  }
+
+  return ranges
+}
+
+function liftInlineCode(text: string): InlineCodeLift | null {
+  const spans = scanInlineCodeRanges(text)
+
+  if (spans.length === 0) {
+    return null
+  }
+
+  const { close, open } = chooseInlineCodeSentinels(text)
+  const entries: string[] = []
+  const parts: string[] = []
+  let cursor = 0
+
+  for (let index = 0; index < spans.length; index += 1) {
+    const span = spans[index]
+    entries.push(text.slice(span.start, span.end))
+    parts.push(text.slice(cursor, span.start), `${open}${index}${close}`)
+    cursor = span.end
+  }
+
+  parts.push(text.slice(cursor))
+
+  return { close, entries, open, text: parts.join('') }
+}
+
+function restoreInlineCode(rewritten: string, lift: InlineCodeLift): string {
+  const pattern = new RegExp(`${lift.open}(\\d+)${lift.close}`, 'g')
+
+  return rewritten.replace(pattern, (_slot: string, index: string) => lift.entries[Number(index)] ?? '')
+}
+
+function transformOutsideInlineCode(
+  text: string,
+  transform: (prose: string, inlineCodeSlotOpen: string) => string
+): string {
+  if (!text.includes('`')) {
+    return transform(text, '')
+  }
+
+  const lift = liftInlineCode(text)
+
+  if (!lift) {
+    return transform(text, '')
+  }
+
+  return restoreInlineCode(transform(lift.text, lift.open), lift)
+}
+
+function normalizeProseMathOutsideInlineCode(text: string): string {
+  if (!text.includes('`')) {
+    return normalizeProseMath(text)
+  }
+
+  const lift = liftInlineCode(text)
+
+  if (!lift) {
+    return normalizeProseMath(text)
+  }
+
+  const normalized = restoreInlineCode(normalizeProseMathSyntax(lift.text), lift)
+
+  if (!normalized.includes('$')) {
+    return normalized
+  }
+
+  const cjkEscaped = escapeCjkProseDollars(normalized)
+
+  return transformOutsideInlineCode(cjkEscaped, (prose, slotOpen) =>
+    escapeCurrencyDollarsPreservingMath(prose, slotOpen)
+  )
 }
 
 /**
@@ -1040,7 +1354,13 @@ function findClosingSingleDollar(text: string, openingIndex: number): number {
   return -1
 }
 
-function isLikelyNumericInlineMath(body: string, followingCharacter: string): boolean {
+function isLikelyNumericInlineMath(body: string, followingCharacter: string, inlineCodeSlotOpen = ''): boolean {
+  // A lifted code span is prose between two prices (`$5 (`code`)$`), never a
+  // numeric math body, even when it removes the text that would look unstable.
+  if (inlineCodeSlotOpen && body.includes(inlineCodeSlotOpen)) {
+    return false
+  }
+
   const value = body.trim()
 
   if (!/^\d/u.test(value)) {
@@ -1092,7 +1412,7 @@ function opensCompleteInlineMath(text: string, openingIndex: number): boolean {
  * prose as math. We retain the price behavior for `$5 and $10` and `$5-$10`,
  * but preserve balanced, same-line numeric math spans.
  */
-function escapeCurrencyDollarsPreservingMath(text: string): string {
+function escapeCurrencyDollarsPreservingMath(text: string, inlineCodeSlotOpen = ''): string {
   let out = ''
   let copiedThrough = 0
 
@@ -1110,7 +1430,7 @@ function escapeCurrencyDollarsPreservingMath(text: string): string {
       // equation wrapping the prose between them.
       !isCurrencyOpenerAt(text, closingIndex) &&
       !opensCompleteInlineMath(text, closingIndex) &&
-      isLikelyNumericInlineMath(text.slice(cursor + 1, closingIndex), text[closingIndex + 1] || '')
+      isLikelyNumericInlineMath(text.slice(cursor + 1, closingIndex), text[closingIndex + 1] || '', inlineCodeSlotOpen)
     ) {
       cursor = closingIndex
 
@@ -1155,10 +1475,22 @@ const CJK_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufa
  * than corrupting a sentence's copy-out.
  */
 function escapeCjkProseDollars(text: string): string {
+  const ranges = text.includes('`') ? scanInlineCodeRanges(text) : []
+  let rangeIndex = 0
   let out = ''
   let copiedThrough = 0
 
   for (let cursor = 0; cursor < text.length; cursor += 1) {
+    while (rangeIndex < ranges.length && (ranges[rangeIndex]?.end ?? 0) <= cursor) {
+      rangeIndex += 1
+    }
+
+    const range = ranges[rangeIndex]
+
+    if (range && cursor >= range.start) {
+      continue
+    }
+
     if (text[cursor] !== '$' || text[cursor - 1] === '$' || isEscapedAt(text, cursor)) {
       continue
     }
@@ -1291,7 +1623,7 @@ function normalizeDisplayMathForMarkdown(text: string): string {
   return lines.join('\n')
 }
 
-function normalizeProseMath(text: string): string {
+function normalizeProseMathSyntax(text: string): string {
   // No dollar math or currency, LaTeX delimiters, or [/math] and [/inline] tags.
   if (!text.includes('$') && !text.includes('\\') && !text.includes('[/')) {
     return text
@@ -1315,9 +1647,12 @@ function normalizeProseMath(text: string): string {
     hasBackslash || hasMathTag || hasInlineTag || displayNormalized.includes('$$')
       ? normalizeMathDelimiters(displayNormalized)
       : displayNormalized
-  const normalized = delimitersNormalized.includes('$$')
-    ? splitHuggingDisplayMath(delimitersNormalized)
-    : delimitersNormalized
+
+  return delimitersNormalized.includes('$$') ? splitHuggingDisplayMath(delimitersNormalized) : delimitersNormalized
+}
+
+function normalizeProseMath(text: string): string {
+  const normalized = normalizeProseMathSyntax(text)
 
   if (!normalized.includes('$')) {
     return normalized
@@ -1497,7 +1832,8 @@ function preprocessProseSegment(part: string, sourceListIds: Set<string>, cachea
   }
 
   const { text: prose, restore } = liftDirectives(part)
-  const visible = normalizeVisibleProse(stripPreviewTargets(normalizeProseMath(prose)), sourceListIds)
+  const normalized = normalizeProseMathOutsideInlineCode(prose)
+  const visible = normalizeVisibleProse(stripPreviewTargets(normalized), sourceListIds)
   const result = restore(visible.includes('<') ? clampHtmlNestingDepth(visible) : visible)
 
   if (cacheable) {
@@ -1582,10 +1918,7 @@ export function normalizeFilePreviewMath(text: string): string {
         return part
       }
 
-      return part
-        .split(INLINE_CODE_SPLIT_RE)
-        .map(segment => (segment.startsWith('`') ? segment : normalizeProseMath(segment)))
-        .join('')
+      return normalizeProseMathOutsideInlineCode(part)
     })
     .join('')
 }
