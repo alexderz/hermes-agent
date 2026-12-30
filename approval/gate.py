@@ -1401,7 +1401,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     # A job card (kind != command) asks whatever approvals.mode says, so no mode line fits it either.
     layer = (None if kind != "command" else "smart_denied" if smart_denied else "one_run" if one_shot
              else "smart_escalated" if smart
-             else None if approval_context._get_approval_mode() == "smart" else "manual")
+             else "manual" if approval_context._get_approval_mode() == "manual" else None)
     why_text = prompt_reason(layer, pending=description, **(why() if why else {})) if layer else None
 
     def deny(template: str, outcome: str, **fmt) -> dict:
