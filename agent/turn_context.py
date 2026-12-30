@@ -681,6 +681,7 @@ class TurnContext:
     current_turn_user_idx: int  # index of the current user turn within ``messages``
     should_review_memory: bool = False  # post-turn memory review should fire
     plugin_user_context: str = ""  # ``pre_llm_call`` context (appended to user message)
+    delegated_user_context: str = ""  # one-shot hook context opted into delegated runtimes
     plugin_block_message: str = ""  # ``pre_llm_call`` veto: the turn ends with this, no inference
     ext_prefetch_cache: str = ""  # external-memory prefetch, reused across iterations
     preflight_compression_blocked: bool = False  # immediate retry proved ineffective
@@ -1109,12 +1110,11 @@ def _withhold_blocked_prompt(agent: Any, turn_user_msg: dict[str, Any], typed: A
 def _collect_pre_llm_call_context(
     agent: Any, *, effective_task_id: str, turn_id: str, original_user_message: Any,
     messages: list[Any], conversation_history: Optional[list[Any]], blocks: Optional[list[str]] = None,
+    delegated_parts: Optional[list[str]] = None,
 ) -> str:
-    """Run ``pre_llm_call`` plugins; their context is injected into the user message
-    (never the system prompt). Oversized per-hook context is spilled to disk so a
-    runaway plugin can't inflate every subsequent turn's prompt. Each
-    ``{"action": "block", "message": ...}`` veto is appended to ``blocks`` (#57364); one
-    without a message is ignored, as for ``pre_tool_call``."""
+    """Run ``pre_llm_call`` plugins; context injects into the user message (not system prompt),
+    spilling oversized output to disk. ``{"action": "block", "message": ...}`` vetoes join
+    ``blocks`` (#57364); ``deliver_to_delegated=True`` also joins ``delegated_parts``."""
     if getattr(agent, "_persist_disabled", False):
         return ""
     try:
@@ -1157,8 +1157,10 @@ def _collect_pre_llm_call_context(
                 if blocks is not None and isinstance(_msg, str) and _msg.strip():
                     blocks.append(_msg.strip())
                 continue
+            _deliver_delegated = False
             if isinstance(r, dict) and r.get("context"):
                 _piece = str(r["context"])
+                _deliver_delegated = r.get("deliver_to_delegated") is True
             elif isinstance(r, str) and r.strip():
                 _piece = r
             else:
@@ -1172,6 +1174,8 @@ def _collect_pre_llm_call_context(
                 except Exception as _spill_exc:
                     logger.warning("hook context spill failed: %s", _spill_exc)
             _ctx_parts.append(_piece)
+            if _deliver_delegated and delegated_parts is not None:
+                delegated_parts.append(_piece)
         return "\n\n".join(_ctx_parts)
     except Exception as exc:
         logger.warning("pre_llm_call hook failed: %s", exc)
@@ -1331,6 +1335,7 @@ def _record_voice_transcript(agent: Any, msg: dict[str, Any]) -> None:
 def _stamp_turn_user_row(
     agent: Any, messages: list[Any], idx: int, ext_prefetch_cache: str, plugin_user_context: str,
     plugin_block_message: Any, original_user_message: Any, *, preflight_compressed: bool,
+    delegated_user_context: str = "",
 ) -> None:
     """What the turn's user row records beside its content: the withheld prompt, the injected context
     (sidecar skipped for codex_app_server, other delegated runtimes, and MoA; list content carries it
@@ -1342,7 +1347,8 @@ def _stamp_turn_user_row(
         return
     if isinstance(messages[idx].get("content"), list):
         _append_multimodal_context(agent, messages[idx], ext_prefetch_cache, plugin_user_context,
-                                   preflight_compressed=preflight_compressed)
+                                   preflight_compressed=preflight_compressed,
+                                   delegated_user_context=delegated_user_context)
         _stamp_multimodal_memory_note(agent, messages[idx])
     else:
         from agent.delegated_runtime import is_delegated_runtime
@@ -1435,19 +1441,15 @@ def _stamp_multimodal_memory_note(agent: Any, turn_user_msg: dict[str, Any]) -> 
 
 def _append_multimodal_context(
     agent: Any, turn_user_msg: dict[str, Any], ext_prefetch_cache: str, plugin_user_context: str,
-    *, preflight_compressed: bool,
+    *, preflight_compressed: bool, delegated_user_context: str = "",
 ) -> None:
-    """Multimodal (list) content takes no string sidecar: the turn's context becomes a durable
-    text part on the current turn's live list (the gateway must-deliver-note channel, #71998),
-    so wire, persisted row, compaction and replay all carry the same parts. Runs once per turn,
-    before the first request; historical rows are never touched.
-
-    A user row another writer materialized BEFORE the prologue (in-place preflight compaction,
-    a close/early flush that raced it) is updated in place: the crash persist marker-skips that
-    message, so without this a resumed session replays a view the model never saw. Same
-    ``_row_id``-under-lock protocol as the string sidecar backfill; the row keeps its writer's
-    shape (compaction inserted the raw parts, a flush the text projection)."""
-    _mm_ctx = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
+    """Multimodal (list) content takes no string sidecar: context becomes a durable text part on
+    the current turn's live list (#71998; delegated runtimes carry only ``delegated_user_context``),
+    so wire, persisted row, compaction and replay match. Backfills in place if another writer
+    already materialized the row (preflight compaction or early flush)."""
+    from agent.delegated_runtime import is_delegated_runtime
+    _is_del = is_delegated_runtime(getattr(agent, "api_mode", None))
+    _mm_ctx = compose_multimodal_context_part("" if _is_del else ext_prefetch_cache, delegated_user_context if _is_del else plugin_user_context)
     if _mm_ctx:
         _stamp_typed_ask_once(agent, turn_user_msg)
     # A stamp means injected context landed on the parts (here or as gateway notes): backfill either way.
@@ -1733,11 +1735,13 @@ def build_turn_context(
     # Before turn-start compaction: its summary request quotes recent user turns, this one included,
     # so a vetoed prompt skips it (the turn makes no model call at all).
     _blocks: list[str] = []
+    _delegated_parts: list[str] = []
     plugin_user_context = _collect_pre_llm_call_context(
         agent, effective_task_id=effective_task_id, turn_id=turn_id,
         original_user_message=original_user_message, messages=messages,
-        conversation_history=conversation_history, blocks=_blocks,
+        conversation_history=conversation_history, blocks=_blocks, delegated_parts=_delegated_parts,
     )
+    delegated_user_context = "\n\n".join(_delegated_parts)
     plugin_block_message = _blocks[0] if _blocks else ""  # first veto wins
     turn_start_session_id = _str_attr(agent, "session_id")  # compaction may rotate it
     try:
@@ -1782,7 +1786,8 @@ def build_turn_context(
         _maybe_title_session_at_turn_start(agent, messages, title_user_message)
 
     _stamp_turn_user_row(agent, messages, current_turn_user_idx, ext_prefetch_cache, plugin_user_context,
-                         plugin_block_message, original_user_message, preflight_compressed=compaction.compressed)
+                         plugin_block_message, original_user_message, preflight_compressed=compaction.compressed,
+                         delegated_user_context=delegated_user_context)
 
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)
 
@@ -1792,7 +1797,8 @@ def build_turn_context(
         conversation_history=conversation_history, active_system_prompt=active_system_prompt,
         effective_task_id=effective_task_id, turn_id=turn_id,
         current_turn_user_idx=current_turn_user_idx, should_review_memory=memory_review_due(agent),
-        plugin_user_context=plugin_user_context, plugin_block_message=plugin_block_message,
+        plugin_user_context=plugin_user_context, delegated_user_context=delegated_user_context,
+        plugin_block_message=plugin_block_message,
         ext_prefetch_cache=ext_prefetch_cache, preflight_compression_blocked=compaction.blocked,
         spoken_reply_note=spoken_reply_note,
     )

@@ -184,6 +184,7 @@ def test_success_post_llm_call_once_no_finalize(spies: SimpleNamespace) -> None:
         "conversation_history": history,
         "model": "model-a",
         "platform": None,
+        "api_call_count": 2,
         "side_question_token": None,
         "review_signals": None,
     }

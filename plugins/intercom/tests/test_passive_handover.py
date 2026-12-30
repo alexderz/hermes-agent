@@ -169,7 +169,8 @@ class HandoverTestBase(unittest.TestCase):
         self.last_turn = turn_id
         if result is None:
             return None
-        self.assertEqual(list(result), ["context"])
+        self.assertEqual(set(result), {"context", "deliver_to_delegated"})
+        self.assertIs(result["deliver_to_delegated"], True)
         return result["context"]
 
     @staticmethod
@@ -334,7 +335,8 @@ class OfferConfirmTests(HandoverTestBase):
             passive.register(ctx)
             self.assertIs(passive._ctx["ctx"], ctx)
         self.assertEqual(ctx.hooks, [("pre_llm_call", passive.on_pre_llm_call),
-                                     ("pre_api_request", passive.on_pre_api_request)])
+                                     ("pre_api_request", passive.on_pre_api_request),
+                                     ("post_llm_call", passive.on_post_llm_call)])
 
 
 class AllTests(HandoverTestBase):

@@ -988,8 +988,9 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
         if retire:
             logger.warning("codex app-server session retired (turn error: %s)", turn.error)
             _close_codex_session(agent)
+    reached_model = turn.turn_id is not None or bool(turn.final_text) or bool(turn.projected_messages)
     return _turn_result(
-        interrupt, messages, api_calls=1, completed=not turn.interrupted and turn.error is None, error=turn.error,
+        interrupt, messages, api_calls=1 if reached_model else 0, completed=not turn.interrupted and turn.error is None, error=turn.error,
         # We flushed the projected rows ourselves (agent_persisted); the gateway must skip its own DB write.
         agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id, **reply, **usage_result,
     )

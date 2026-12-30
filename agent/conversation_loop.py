@@ -1484,6 +1484,7 @@ class _LoopState:
     # a consecutive-ineffective-attempt backstop, rearmed only after a provider response
     # reports a prompt below threshold.
     max_compression_attempts: Any
+    _delegated_user_context: Any = ""
     api_call_count: int = 0
     final_response: Any = None
     interrupted: bool = False
@@ -1547,6 +1548,7 @@ _CTX_FIELDS = frozenset({
     "user_message", "original_user_message", "conversation_history", "effective_task_id", "turn_id",
     "_should_review_memory", "_plugin_user_context", "_ext_prefetch_cache", "messages",
     "active_system_prompt", "current_turn_user_idx", "_preflight_compression_blocked", "_spoken_reply_note",
+    "_delegated_user_context",
 })
 # Keyword names each phase helper takes (minus ``agent``), cached per function object.
 _PHASE_PARAMS: dict[Any, tuple] = {}
@@ -1661,12 +1663,52 @@ def _turn_project(agent: Any) -> Optional[str]:
     return None
 
 
+def _delegated_turn_reached_model(delegated_result: Any) -> bool:
+    """Whether a delegated runtime turn actually reached its model.
+
+    Delegated runtimes return ``api_calls=0`` when startup or admission fails before any
+    model turn; those must not confirm one-shot hook context that was never delivered. A
+    result that omits ``api_calls`` is treated as reached unless it explicitly failed with
+    an error or no reply.
+    """
+    if not isinstance(delegated_result, dict):
+        return False
+    api_calls = delegated_result.get("api_calls")
+    if api_calls is not None:
+        if isinstance(api_calls, bool):
+            return False
+        try:
+            return int(api_calls) > 0
+        except (TypeError, ValueError):
+            return False
+    if delegated_result.get("completed") is False and (
+        bool(delegated_result.get("error")) or not delegated_result.get("final_response")
+    ):
+        return False
+    return True
+
+
+def _delegated_api_call_count(delegated_result: Any) -> int:
+    """Non-negative model call count forwarded to ``post_llm_call`` for a delegated turn."""
+    if not _delegated_turn_reached_model(delegated_result):
+        return 0
+    raw = delegated_result.get("api_calls")
+    if isinstance(raw, bool) or raw is None:
+        return 1
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _delegated_epilogue(agent: Any, s: Any, delegated_result: Any) -> None:
     """Fire ``post_llm_call`` and drain delegate completions for a returned turn.
 
-    Does not finalize, persist a second assistant row, compress, review, or
-    issue a side-question token. Hook and drain errors are logged and swallowed.
-    A detached fork skips the hook and still drains.
+    Passes ``api_call_count`` (> 0 only when the delegated runtime actually reached its
+    model) so one-shot turn-start hooks can confirm delivery without emitting an unpaired
+    post-turn ``pre_api_request``. Does not finalize, persist a second assistant row,
+    compress, review, or issue a side-question token. Hook and drain errors are logged and
+    swallowed. A detached fork skips the hook and still drains.
     """
     if not getattr(agent, "_persist_disabled", False):
         try:
@@ -1683,6 +1725,7 @@ def _delegated_epilogue(agent: Any, s: Any, delegated_result: Any) -> None:
                 conversation_history=list(delegated_result.get("messages") or s.messages),
                 model=agent.model,
                 platform=getattr(agent, "platform", None),
+                api_call_count=_delegated_api_call_count(delegated_result),
                 side_question_token=None,
                 review_signals=None,
             )
@@ -1776,12 +1819,19 @@ def _delegated_runtime_turn(agent: Any, s: Any, spec: Any) -> Optional[dict[str,
         agent._delegated_mcp_lease = lease
         if lease is not None:
             _notify_stdio_lease_set(agent, lease)
-        # Delegated threads take no api_content sidecar and keep every input, so only the spoken-reply
-        # note rides them (the reply must be brief); per-turn pre_llm_call context would pile up there.
+        # Delegated threads take no api_content sidecar and keep every input, so they take only the
+        # spoken-reply note and one-shot context whose hook explicitly opted in (``deliver_to_delegated``);
+        # generic per-turn pre_llm_call context stays off.
         user_input = s.user_message
         spoken_note = getattr(s, "_spoken_reply_note", None)
-        if isinstance(user_input, str) and spoken_note:
-            user_input = f"{user_input}\n\n{spoken_note}"
+        delegated_ctx = getattr(s, "_delegated_user_context", None)
+        if isinstance(user_input, str):
+            _parts = [user_input]
+            if spoken_note and not (isinstance(delegated_ctx, str) and spoken_note in delegated_ctx):
+                _parts.append(spoken_note)
+            if isinstance(delegated_ctx, str) and delegated_ctx:
+                _parts.append(delegated_ctx)
+            user_input = "\n\n".join(_parts)
         delegated_result = spec.run_turn(
             agent,
             user_message=user_input,

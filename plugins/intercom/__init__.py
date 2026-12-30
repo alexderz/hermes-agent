@@ -458,6 +458,11 @@ def register(ctx) -> None:
     from .address import note_registration
 
     projects = bool(note_registration())
+    # The held-note hooks (pre_llm_call, pre_api_request, post_llm_call) register before replies
+    # so delegated turns confirm delivered notes before replies checks record.confirmed_in_turn.
+    from . import passive
+
+    passive.register(ctx)
     # The reply hook (post_llm_call). The ask and reply actions dispatch to it.
     from . import replies
 
@@ -466,10 +471,6 @@ def register(ctx) -> None:
     from . import echo
 
     echo.register(ctx)
-    # The held-note hooks (pre_llm_call, pre_api_request): passive notes at turn start.
-    from . import passive
-
-    passive.register(ctx)
     # The dispatcher-tick hook (on_kanban_dispatch_tick): deadlines on held notes.
     from . import deadline
 

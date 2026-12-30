@@ -64,14 +64,17 @@ _instance: dict[str, str | None] = {"id": None}
 
 
 def register(ctx) -> None:
-    """Keep *ctx* for settings and the echo, and register both hooks."""
+    """Keep *ctx* for settings and the echo, and register the handover hooks."""
     _ctx["ctx"] = ctx
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("pre_api_request", on_pre_api_request)
+    ctx.register_hook("post_llm_call", on_post_llm_call)
 
 
 def on_pre_llm_call(session_id=None, turn_id=None, user_message=None, **_kw):
-    """Offer this turn its held notes. Returns ``{"context": <frame>}``, or None when none."""
+    """Offer this turn its held notes. Returns ``{"context": <frame>, "deliver_to_delegated": True}``,
+    or None when none. Delegated runtimes keep generic per-turn plugin text off their threads but
+    accept this one-shot handover, since there is no later Hermes request to carry it."""
     if not _usable(session_id) or not _usable(turn_id):
         return None
     try:
@@ -102,14 +105,13 @@ def on_pre_llm_call(session_id=None, turn_id=None, user_message=None, **_kw):
             for stale in [t for t, r in _offered.items() if r == root]:
                 del _offered[stale]
             _offered[turn_id] = root
-        return {"context": text}
+        return {"context": text, "deliver_to_delegated": True}
     except Exception as exc:  # health: allow BLE001 -- log the type only; a note body can be in the traceback
         logger.warning("intercom: held-note handover failed (%s)", type(exc).__name__)
         return None
 
 
-def on_pre_api_request(session_id=None, turn_id=None, platform=None, **_kw) -> None:
-    """Confirm the notes offered to *turn_id* at its first model request, then echo them."""
+def _confirm_offered(turn_id, platform) -> None:
     if not _usable(turn_id):
         return
     with _lock:
@@ -121,6 +123,18 @@ def on_pre_api_request(session_id=None, turn_id=None, platform=None, **_kw) -> N
         _echo(confirmed, platform)
     except Exception as exc:  # health: allow BLE001 -- log the type only; a note body can be in the traceback
         logger.warning("intercom: held-note confirm failed (%s)", type(exc).__name__)
+
+
+def on_pre_api_request(session_id=None, turn_id=None, platform=None, **_kw) -> None:
+    """Confirm the notes offered to *turn_id* at its first model request, then echo them."""
+    _confirm_offered(turn_id, platform)
+
+
+def on_post_llm_call(session_id=None, turn_id=None, platform=None, api_call_count=None, **_kw) -> None:
+    """Confirm an unconfirmed offer after a delegated turn reached its model without ``pre_api_request``."""
+    if isinstance(api_call_count, bool) or not isinstance(api_call_count, int) or api_call_count <= 0:
+        return
+    _confirm_offered(turn_id, platform)
 
 
 # ── internals ────────────────────────────────────────────────────────────────
