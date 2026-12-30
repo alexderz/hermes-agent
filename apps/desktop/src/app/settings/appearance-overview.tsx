@@ -12,6 +12,7 @@ import { triggerHaptic } from '@/lib/haptics'
 import { $chatTextScale, CHAT_TEXT_SCALE_PRESETS, setChatTextScale } from '@/store/chat-text-scale'
 import { $chatVisualIdentity, setChatVisualIdentityStrength } from '@/store/chat-visual-identity'
 import { $composerAutopredict, setComposerAutopredict } from '@/store/composer-autopredict'
+import { $composerRepoBar, setComposerRepoBar } from '@/store/composer-repo-bar'
 import { $edgeHoverReveal, setEdgeHoverReveal } from '@/store/edge-hover-reveal'
 import { recordIaAction } from '@/store/ia-metrics'
 import { $spentTipCount, $tipsEnabled, resetTips, setTipsEnabled } from '@/store/tips'
@@ -51,6 +52,7 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
   const chatTextScale = useStore($chatTextScale)
   const chatVisualIdentity = useStore($chatVisualIdentity)
   const composerAutopredict = useStore($composerAutopredict)
+  const composerRepoBar = useStore($composerRepoBar)
   const edgeHoverReveal = useStore($edgeHoverReveal)
   const tipsEnabled = useStore($tipsEnabled)
   const toursEnabled = useStore($toursEnabled)
@@ -114,6 +116,13 @@ export function AppearanceOverview({ advanced, search }: AppearanceOverviewProps
                 id={settingElementId(ids.composerAutopredict)}
                 label={t.settings.appearance.composerAutopredictTitle}
                 onChange={setComposerAutopredict}
+              />
+              <ToggleRow
+                checked={composerRepoBar}
+                description={t.settings.appearance.composerRepoBarDesc}
+                id={settingElementId(ids.composerRepoBar)}
+                label={t.settings.appearance.composerRepoBarTitle}
+                onChange={setComposerRepoBar}
               />
               <ListRow
                 action={

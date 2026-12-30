@@ -25,6 +25,7 @@ const THEME = 'hermes-desktop-theme-v2'
 const KEYBINDS = 'hermes.desktop.keybinds'
 const HAPTICS_MUTED = 'hermes.desktop.hapticsMuted'
 const COMPOSER_AUTOPREDICT = 'hermes.desktop.composerAutopredict.v1'
+const COMPOSER_REPO_BAR = 'hermes.desktop.composerRepoBar.v1'
 const EDGE_HOVER = 'hermes.desktop.edgeHoverReveal.v1'
 
 // Every store that writes its value the moment its module evaluates.
@@ -189,6 +190,22 @@ it('a fresh tab hydrates a preseeded composer autopredict false without writing 
   stop()
 
   expect(window.localStorage.getItem(COMPOSER_AUTOPREDICT)).toBe('false')
+  expect(writes).toEqual([])
+  expect(readUiPreferences(file)).toEqual(before)
+})
+
+it('a fresh tab hydrates a preseeded composer repo bar false without writing it back', async () => {
+  const file = storeFile()
+  await writeUiPreferences(file, { values: { [COMPOSER_REPO_BAR]: 'false' } })
+  const before = readUiPreferences(file)
+
+  const { stop, writes } = await load(file, async () => {
+    const { $composerRepoBar } = await import('@/store/composer-repo-bar')
+    expect($composerRepoBar.get()).toBe(false)
+  })
+  stop()
+
+  expect(window.localStorage.getItem(COMPOSER_REPO_BAR)).toBe('false')
   expect(writes).toEqual([])
   expect(readUiPreferences(file)).toEqual(before)
 })

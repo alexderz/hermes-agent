@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import type { ComponentProps, MutableRefObject } from 'react'
 
 import { useStoresSelector } from '@/lib/use-session-slice'
+import { $composerRepoBar } from '@/store/composer-repo-bar'
 import { $showsAdvancedChrome } from '@/store/interface-mode'
 import { toggleReview } from '@/store/review'
 import { $botChatSessionIds, $sessionStates, $sessionTiles, isBotChatSession } from '@/store/session-states'
@@ -71,7 +72,20 @@ export function useComposerCodingRow({
   }
 }
 
-export function ComposerCodingStatus({ collapsed, id, ...options }: ComposerCodingStatusProps) {
+/** Outer gate: while the repository bar preference is off, return nothing
+ *  before the row's hooks run, so no drawer, row, presence flag or repo/PR
+ *  probe mounts at all. */
+export function ComposerCodingStatus(props: ComposerCodingStatusProps) {
+  const composerRepoBar = useStore($composerRepoBar)
+
+  if (!composerRepoBar) {
+    return null
+  }
+
+  return <ComposerCodingStatusContent {...props} />
+}
+
+function ComposerCodingStatusContent({ collapsed, id, ...options }: ComposerCodingStatusProps) {
   const row = useComposerCodingRow(options)
 
   if (!row) {

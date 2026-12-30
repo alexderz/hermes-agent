@@ -1133,6 +1133,8 @@ export const en: Translations = {
       composerAutopredictTitle: 'Composer autopredict',
       composerAutopredictDesc:
         'Show inline ghost-text completions from past prompts and next-message suggestions while typing.',
+      composerRepoBarTitle: 'Repository bar above composer',
+      composerRepoBarDesc: 'Show the current folder, git branch, pull request, and diff summary above the chat input.',
       userBubbleTitle: 'Message Bubble',
       userBubbleDesc: 'How see-through your own messages are. Solid at 0; only the outline remains at 100.',
       textDirectionTitle: 'Text direction',

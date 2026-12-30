@@ -305,6 +305,28 @@ export const SETTINGS_MANIFEST = {
       ],
       'composerAutopredict'
     ),
+    composerRepoBar: appearanceSetting(
+      'chat-display',
+      [
+        'repository',
+        'repo',
+        'branch',
+        'branches',
+        'git',
+        'diff',
+        'coding',
+        'status',
+        'bar',
+        'strip',
+        'composer',
+        'folder',
+        'worktree',
+        'pull request',
+        'pr',
+        'above chat'
+      ],
+      'composerRepoBar'
+    ),
     composerPopout: appearanceSetting(
       'window-layout',
       ['composer', 'floating', 'drag', 'popout', 'pop out', 'dock', 'lock', 'peel', 'input'],

@@ -8,6 +8,7 @@ import { en } from '@/i18n/en'
 import { $backdrop, setBackdrop } from '@/store/backdrop'
 import { $chatTextScale, CHAT_TEXT_SCALE_PRESETS, setChatTextScale } from '@/store/chat-text-scale'
 import { $composerAutopredict, setComposerAutopredict } from '@/store/composer-autopredict'
+import { $composerRepoBar, setComposerRepoBar } from '@/store/composer-repo-bar'
 import { $edgeHoverReveal, setEdgeHoverReveal } from '@/store/edge-hover-reveal'
 import { $portalSidebarStyle, setPortalSidebarStyle } from '@/store/portal-sidebar-style'
 import { $shellChoice } from '@/store/shell-variant'
@@ -24,6 +25,7 @@ const initialScale = $chatTextScale.get()
 const initialChoice = $shellChoice.get()
 const initialEdgeHoverReveal = $edgeHoverReveal.get()
 const initialComposerAutopredict = $composerAutopredict.get()
+const initialComposerRepoBar = $composerRepoBar.get()
 const initialBackdrop = $backdrop.get()
 
 beforeEach(() => {
@@ -31,6 +33,7 @@ beforeEach(() => {
   setChatTextScale(110)
   setEdgeHoverReveal(false)
   setComposerAutopredict(true)
+  setComposerRepoBar(true)
   Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
 })
 
@@ -40,6 +43,7 @@ afterEach(() => {
   $shellChoice.set(initialChoice)
   setEdgeHoverReveal(initialEdgeHoverReveal)
   setComposerAutopredict(initialComposerAutopredict)
+  setComposerRepoBar(initialComposerRepoBar)
   setBackdrop(initialBackdrop)
 })
 
@@ -98,6 +102,28 @@ describe('Appearance overview composer autopredict', () => {
 
     expect($composerAutopredict.get()).toBe(true)
     expect(localStorage.getItem('hermes.desktop.composerAutopredict.v1')).toBe('true')
+  })
+})
+
+describe('Appearance overview composer repo bar', () => {
+  it('renders the Switch on and persists turning it off', () => {
+    const { container } = renderOverview()
+    const row = container.ownerDocument.getElementById(settingElementId(SETTING_IDS.appearance.composerRepoBar))!
+    const toggle = within(row).getByRole('switch')
+
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
+    expect($composerRepoBar.get()).toBe(true)
+
+    fireEvent.click(toggle)
+
+    expect($composerRepoBar.get()).toBe(false)
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(localStorage.getItem('hermes.desktop.composerRepoBar.v1')).toBe('false')
+
+    fireEvent.click(toggle)
+
+    expect($composerRepoBar.get()).toBe(true)
+    expect(localStorage.getItem('hermes.desktop.composerRepoBar.v1')).toBe('true')
   })
 })
 

@@ -1204,6 +1204,9 @@ export const deOverrides = {
       composerAutopredictTitle: 'Automatische Vorschläge im Eingabefeld',
       composerAutopredictDesc:
         'Beim Tippen Ergänzungen aus früheren Prompts und Vorschläge für die nächste Nachricht als blassen Text anzeigen.',
+      composerRepoBarTitle: 'Repository-Leiste über dem Eingabefeld',
+      composerRepoBarDesc:
+        'Den aktuellen Ordner, Git-Branch, Pull Request und die Diff-Zusammenfassung über dem Chat-Eingabefeld anzeigen.',
       userBubbleTitle: 'Nachrichten-Blase',
       userBubbleDesc:
         'Wie durchsichtig Ihre eigenen Nachrichten sind. Bei 0 deckend; bei 100 bleibt nur die Kontur übrig.',
@@ -4188,7 +4191,8 @@ export const deOverrides = {
     markAllRead: 'Alle als gelesen markieren'
   },
   composer: {
-    imageAttachmentLimit: limit => `Eine Nachricht kann bis zu ${limit} Bilder enthalten. Entferne überzählige Bilder und sende sie erneut.`,
+    imageAttachmentLimit: limit =>
+      `Eine Nachricht kann bis zu ${limit} Bilder enthalten. Entferne überzählige Bilder und sende sie erneut.`,
     ...portalComposerCopy.de,
     message: 'Nachricht',
     switchingProfile: profile => `Wechsel zu ${profile}…`,
@@ -5359,7 +5363,8 @@ export const deOverrides = {
     largeBody: (label, size) => `${label} ist ${size}. Große Dateien brauchen beim Laden eventuell einen Moment.`,
     previewAnyway: 'Trotzdem anzeigen',
     truncated: 'Vorschau am Größenlimit gekürzt.',
-    notUtf8: 'Diese Datei ist nicht UTF-8-kodiert: Einige Zeichen lassen sich nicht anzeigen, daher ist sie hier schreibgeschützt.',
+    notUtf8:
+      'Diese Datei ist nicht UTF-8-kodiert: Einige Zeichen lassen sich nicht anzeigen, daher ist sie hier schreibgeschützt.',
     noInlineTitle: 'Keine Inline-Vorschau',
     noInlineBody: mimeType => `${mimeType || 'Dieser Dateityp'} kann trotzdem als Kontext angehängt werden.`,
     edit: 'Bearbeiten',

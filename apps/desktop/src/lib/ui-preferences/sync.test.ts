@@ -60,6 +60,7 @@ const MODE = 'hermes-desktop-mode-v1'
 const DRAFT = 'hermes.desktop.composerQueue.v1'
 const EDGE_HOVER = 'hermes.desktop.edgeHoverReveal.v1'
 const COMPOSER_AUTOPREDICT = 'hermes.desktop.composerAutopredict.v1'
+const COMPOSER_REPO_BAR = 'hermes.desktop.composerRepoBar.v1'
 
 describe('machine UI preferences sync', () => {
   let stop: () => void = () => undefined
@@ -167,6 +168,30 @@ describe('machine UI preferences sync', () => {
     await vi.runAllTimersAsync()
     expect($composerAutopredict.get()).toBe(true)
     expect(window.localStorage.getItem(COMPOSER_AUTOPREDICT)).toBe('true')
+  })
+
+  it('shares the composer repo bar switch with every open window', async () => {
+    const store = memoryStore(null)
+
+    stop = startUiPreferencesSync(store.bridge)
+    await vi.runAllTimersAsync()
+
+    // Loaded here, not statically: the store reads its seed as its module
+    // evaluates, which must happen after this test's storage is set up.
+    const { $composerRepoBar, setComposerRepoBar } = await import('@/store/composer-repo-bar')
+
+    expect($composerRepoBar.get()).toBe(true)
+
+    setComposerRepoBar(false)
+    await vi.runAllTimersAsync()
+    expect(store.snapshot().values).toEqual({ [COMPOSER_REPO_BAR]: 'false' })
+    expect(window.localStorage.getItem(COMPOSER_REPO_BAR)).toBe('false')
+
+    // Another window turns it back on: this one follows without a reload.
+    store.external({ [COMPOSER_REPO_BAR]: 'true' })
+    await vi.runAllTimersAsync()
+    expect($composerRepoBar.get()).toBe(true)
+    expect(window.localStorage.getItem(COMPOSER_REPO_BAR)).toBe('true')
   })
 
   it('keeps a change made right before a reload and writes it on the next load', async () => {

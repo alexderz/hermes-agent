@@ -4837,6 +4837,8 @@
     "settings.appearance.composerAutopredictTitle",
     "settings.appearance.composerPopoutDesc",
     "settings.appearance.composerPopoutTitle",
+    "settings.appearance.composerRepoBarDesc",
+    "settings.appearance.composerRepoBarTitle",
     "settings.appearance.edgeHoverRevealDesc",
     "settings.appearance.edgeHoverRevealTitle",
     "settings.appearance.embedsAlways",

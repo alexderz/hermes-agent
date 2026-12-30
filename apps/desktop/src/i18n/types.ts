@@ -944,6 +944,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       edgeHoverRevealDesc: string
       composerAutopredictTitle: string
       composerAutopredictDesc: string
+      composerRepoBarTitle: string
+      composerRepoBarDesc: string
       userBubbleTitle: string
       userBubbleDesc: string
       textDirectionTitle: string

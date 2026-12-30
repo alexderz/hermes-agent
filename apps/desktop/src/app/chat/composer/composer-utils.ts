@@ -262,6 +262,20 @@ export function liveComposerDraft(editor: HTMLElement | null | undefined, mirror
   return editor ? composerPlainText(editor) : mirror
 }
 
+/** The history ghost is off with the input, or when the user turns composer autopredict off. */
+export function historyGhostDisabled(inputDisabled: boolean, autopredict: boolean): boolean {
+  return inputDisabled || !autopredict
+}
+
+/** The status grip opens the repo bar's drawer only while that drawer is mounted. */
+export function statusDrawerToggleControls(
+  statusDrawerId: string,
+  codingDrawerId: string,
+  composerRepoBar: boolean
+): string {
+  return composerRepoBar ? `${statusDrawerId} ${codingDrawerId}` : statusDrawerId
+}
+
 /** The Portal/Classic surface split (body, input a11y label, classic-only dictation banner).
  *  `portal` is the simplified composer, not the HUD. */
 export function composerSurfaceMode(

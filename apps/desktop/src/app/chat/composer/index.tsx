@@ -41,6 +41,7 @@ import {
 } from '@/store/composer-input-history'
 import { POPOUT_WIDTH_REM } from '@/store/composer-popout'
 import { parkQueuedPrompts } from '@/store/composer-queue'
+import { $composerRepoBar } from '@/store/composer-repo-bar'
 import { $hudMode } from '@/store/hud'
 import { $chatOnboardingSolo } from '@/store/onboarding-intro'
 import { useReplyPaused } from '@/store/paused-replies'
@@ -64,10 +65,12 @@ import {
   acceptsTriggerCompletion,
   composerInputWidthClass,
   composerSurfaceMode,
+  historyGhostDisabled,
   implicitSlashAcceptIndex,
   liveComposerDraft,
   type QueueEditState,
-  slashArgStage
+  slashArgStage,
+  statusDrawerToggleControls
 } from './composer-utils'
 import { ComposerConnectionNotice, ComposerStartingNotice } from './connection-notice'
 import { ContextMenu } from './context-menu'
@@ -156,11 +159,6 @@ function composerInputWidthClassFor(redesigned: boolean, stacked: boolean) {
 /** The shared scope key the two composer bodies use; one branch, outside ChatBar. */
 function portalScopeKey(activeQueueSessionKey: string | null | undefined, freshDraftKey: string | undefined) {
   return activeQueueSessionKey ?? freshDraftKey ?? 'new'
-}
-
-/** The history ghost is off with the input, or when the user turns composer autopredict off. */
-function historyGhostDisabled(inputDisabled: boolean, autopredict: boolean): boolean {
-  return inputDisabled || !autopredict
 }
 
 /** Grid areas for the menu / input / controls row: one row when roomy, input
@@ -648,6 +646,7 @@ export const ChatBar = memo(function ChatBar({
 
   const emoji = useEmojiCompletions()
   const composerAutopredict = useStore($composerAutopredict)
+  const composerRepoBar = useStore($composerRepoBar)
   const historySuggest = useHistorySuggestion({ enabled: composerAutopredict, gateway, profile, sessionId })
 
   const { t } = useI18n()
@@ -1892,7 +1891,7 @@ export const ChatBar = memo(function ChatBar({
               {!hudMode && !guidedChat && (
                 <StatusDrawerToggle
                   collapsed={statusDrawerCollapsed}
-                  controls={`${statusDrawerId} ${codingDrawerId}`}
+                  controls={statusDrawerToggleControls(statusDrawerId, codingDrawerId, composerRepoBar)}
                   onToggle={toggleStatusDrawer}
                 />
               )}

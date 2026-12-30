@@ -106,6 +106,12 @@ describe('the redesign’s settings in search', () => {
     }
   })
 
+  it('finds composer repo bar by its repository and branch names', () => {
+    for (const query of ['repository', 'repo', 'branch', 'git', 'diff', 'pull request', 'worktree', 'composer']) {
+      expect(matchedIds(query), query).toContain(SETTING_IDS.appearance.composerRepoBar)
+    }
+  })
+
   it('names the overview’s text size the way the overview does', () => {
     expect(target(SETTING_IDS.appearance.chatTextScale).label).toBe(appearanceOverviewCopy('en').size)
   })
@@ -169,6 +175,16 @@ describe('the redesign’s deep-link anchors', () => {
 
     expect(row).not.toBeNull()
     expect(row?.textContent).toContain(TRANSLATIONS.en.settings.appearance.composerAutopredictTitle)
+  })
+
+  it('anchors composer repo bar on classic’s chat-display page', () => {
+    $shellChoice.set(false)
+    renderPage('chat-display')
+
+    const row = byId(SETTING_IDS.appearance.composerRepoBar)
+
+    expect(row).not.toBeNull()
+    expect(row?.textContent).toContain(TRANSLATIONS.en.settings.appearance.composerRepoBarTitle)
   })
 
   it('highlights an advanced row directly on the flattened overview', async () => {

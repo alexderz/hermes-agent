@@ -22,6 +22,7 @@ import { $backdrop, setBackdrop } from '@/store/backdrop'
 import { $chatTextScale, CHAT_TEXT_SCALE_PRESETS, setChatTextScale } from '@/store/chat-text-scale'
 import { $composerAutopredict, setComposerAutopredict } from '@/store/composer-autopredict'
 import { $composerPopoutGesturesEnabled, setComposerPopoutGesturesEnabled } from '@/store/composer-popout'
+import { $composerRepoBar, setComposerRepoBar } from '@/store/composer-repo-bar'
 import { $desktopMetricsGate } from '@/store/desktop-metrics'
 import { $edgeHoverReveal, setEdgeHoverReveal } from '@/store/edge-hover-reveal'
 import { $embedAllowed, $embedMode, clearEmbedAllowed, type EmbedMode, setEmbedMode } from '@/store/embed-consent'
@@ -1354,6 +1355,22 @@ function ComposerAutopredictRow() {
   )
 }
 
+function ComposerRepoBarRow() {
+  const { t } = useI18n()
+  const a = t.settings.appearance
+  const enabled = useStore($composerRepoBar)
+
+  return (
+    <ToggleRow
+      checked={enabled}
+      description={a.composerRepoBarDesc}
+      id={settingElementId(ids.composerRepoBar)}
+      label={a.composerRepoBarTitle}
+      onChange={setComposerRepoBar}
+    />
+  )
+}
+
 function BackdropRow() {
   const { t } = useI18n()
   const a = t.settings.appearance
@@ -1406,6 +1423,7 @@ function AppearanceBehaviorSettings({ subpage }: AppearanceSettingsProps) {
       {show('window-layout') && <ComposerPopoutRow />}
       {show('general') && <ResumeLastSessionSetting />}
       {show('chat-display') && <ComposerAutopredictRow />}
+      {show('chat-display') && <ComposerRepoBarRow />}
       {show('chat-display') && <ReactionsRow />}
       {show('general') && <TipsRow />}
       {show('general') && <ToursRow />}

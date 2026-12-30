@@ -1203,6 +1203,9 @@ export const esOverrides = {
       composerAutopredictTitle: 'Sugerencias del compositor',
       composerAutopredictDesc:
         'Muestra mientras escribes completados en texto fantasma de prompts anteriores y sugerencias para el próximo mensaje.',
+      composerRepoBarTitle: 'Barra del repositorio sobre el compositor',
+      composerRepoBarDesc:
+        'Muestra la carpeta actual, la rama de Git, la solicitud de extracción y el resumen de cambios encima del campo de chat.',
       userBubbleTitle: 'Burbuja de mensaje',
       userBubbleDesc: 'Cuánta transparencia tienen tus propios mensajes. Opaca en 0; en 100 solo queda el contorno.',
       textDirectionTitle: 'Dirección del texto',
@@ -4167,7 +4170,8 @@ export const esOverrides = {
     markAllRead: 'Marcar todo como leído'
   },
   composer: {
-    imageAttachmentLimit: limit => `Un mensaje puede incluir hasta ${limit} imágenes. Quita las que sobren y vuelve a enviarlo.`,
+    imageAttachmentLimit: limit =>
+      `Un mensaje puede incluir hasta ${limit} imágenes. Quita las que sobren y vuelve a enviarlo.`,
     ...portalComposerCopy.es,
     message: 'Mensaje',
     switchingProfile: profile => `Cambiando a ${profile}…`,

@@ -681,6 +681,9 @@ export const ruOverrides = {
       composerAutopredictTitle: 'Автоподсказки в поле ввода',
       composerAutopredictDesc:
         'Показывать при вводе призрачные дополнения из прошлых запросов и подсказки для следующего сообщения.',
+      composerRepoBarTitle: 'Панель репозитория над полем ввода',
+      composerRepoBarDesc:
+        'Показывать текущую папку, ветку Git, запрос на слияние и сводку изменений над полем ввода чата.',
       userBubbleTitle: 'Пузырь сообщения',
       userBubbleDesc: 'Насколько прозрачны ваши сообщения. 0 — сплошная заливка, 100 — остаётся только контур.',
       textDirectionTitle: 'Направление текста',
@@ -2977,7 +2980,8 @@ export const ruOverrides = {
     markAllRead: 'Отметить все как прочитанные'
   },
   composer: {
-    imageAttachmentLimit: limit => `В сообщении может быть не более ${limit} изображений. Удалите лишние и отправьте снова.`,
+    imageAttachmentLimit: limit =>
+      `В сообщении может быть не более ${limit} изображений. Удалите лишние и отправьте снова.`,
     ...portalComposerCopy.ru,
     message: 'Сообщение',
     switchingProfile: profile => `Переключение на ${profile}…`,

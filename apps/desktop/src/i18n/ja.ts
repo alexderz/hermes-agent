@@ -727,6 +727,9 @@ export const jaOverrides = {
       composerAutopredictTitle: '入力欄の自動予測',
       composerAutopredictDesc:
         '入力中に、過去のプロンプトからの続きと次のメッセージの候補をゴーストテキストで表示します。',
+      composerRepoBarTitle: '入力欄の上にリポジトリバー',
+      composerRepoBarDesc:
+        '現在のフォルダー、Git ブランチ、プルリクエスト、変更の概要をチャット入力欄の上に表示します。',
       userBubbleTitle: 'メッセージの吹き出し',
       userBubbleDesc: '自分のメッセージの透け具合。0 で不透明、100 で枠線だけが残ります。',
       textDirectionTitle: 'テキストの方向',
@@ -2769,7 +2772,8 @@ export const jaOverrides = {
   },
 
   composer: {
-    imageAttachmentLimit: limit => `1 件のメッセージに添付できる画像は ${limit} 枚までです。余分な画像を削除して、もう一度送信してください。`,
+    imageAttachmentLimit: limit =>
+      `1 件のメッセージに添付できる画像は ${limit} 枚までです。余分な画像を削除して、もう一度送信してください。`,
     ...portalComposerCopy.ja,
     message: 'メッセージ',
     switchingProfile: profile => `${profile} に切り替え中…`,
