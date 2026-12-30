@@ -114,6 +114,19 @@ function projectMenuSlug(project: PortalProject): string {
   return typeof slug === 'string' && slug.trim() ? slug.trim() : project.id
 }
 
+function validProjectColor(color: null | string | undefined): null | string {
+  const trimmed = color?.trim() || null
+
+  return trimmed && parseCssColorToRgb(trimmed) ? trimmed : null
+}
+
+function projectGroupAccentProps(projectColor: null | string): {
+  'data-has-color'?: 'true'
+  style?: CSSProperties
+} {
+  return projectColor ? { 'data-has-color': 'true', style: { '--project-accent': projectColor } as CSSProperties } : {}
+}
+
 interface ProjectRowProps {
   activity?: PortalProjectActivity
   agent: SimplifiedAgent
@@ -837,8 +850,8 @@ function PortalProjectRow({
   }
   const dragHandlers = renaming ? {} : { onDragEnd, onDragLeave, onDragOver, onDragStart, onDrop }
   const rowTooltip = project.path ? `${project.name} — ${project.path}` : project.name
-  const trimmedColor = project.color?.trim() || null
-  const projectColor = trimmedColor && parseCssColorToRgb(trimmedColor) ? trimmedColor : null
+  const projectColor = validProjectColor(project.color)
+  const accentProps = projectGroupAccentProps(projectColor)
   const menuProps: PortalProjectMenuProps = {
     moveDownDisabled,
     moveUpDisabled,
@@ -858,11 +871,10 @@ function PortalProjectRow({
 
   return (
     <div
+      {...accentProps}
       className="portal-project-group"
-      data-has-color={projectColor ? 'true' : undefined}
       data-open={open || undefined}
       data-slot="portal-project-group"
-      style={projectColor ? ({ '--project-accent': projectColor } as CSSProperties) : undefined}
     >
       <ActionsContextMenu
         ariaLabel={copy.projectActions(project.name)}
