@@ -19,6 +19,7 @@ import { Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { useAncestorFlags } from '@/lib/ancestor-flags'
+import { parseCssColorToRgb } from '@/lib/chat-visual-identity'
 import { hostHas } from '@/lib/host-capabilities'
 import { ChevronRight, MoreVertical, Pencil, Plus, Trash2 } from '@/lib/icons'
 import { isSubmitEnter } from '@/lib/ime'
@@ -331,6 +332,7 @@ interface ProjectRowHeaderProps {
   onToggle: () => void
   open: boolean
   project: PortalProject
+  projectColor: string | null
   renameLabel: string
   renaming: boolean
   rowTooltip: string
@@ -404,6 +406,7 @@ function ProjectRowHeader({
   onToggle,
   open,
   project,
+  projectColor,
   renameLabel,
   renaming,
   rowTooltip,
@@ -413,7 +416,7 @@ function ProjectRowHeader({
   const { t } = useI18n()
   const cancelMenuFocusRestoreRef = useRef<(() => void) | null>(null)
   const iconName = drawableProjectIcon(project.icon) ?? DEFAULT_PROJECT_ICON
-  const iconStyle = project.color ? { color: project.color } : undefined
+  const iconStyle = projectColor ? { color: projectColor } : undefined
   const rollupSpoken = formatCollapsedRollupSpoken(live.collapsedSummary, t.sidebar.row)
   const rowAriaLabel = rollupSpoken ? `${project.name}, ${rollupSpoken}` : undefined
   const labelSpan = (
@@ -834,7 +837,8 @@ function PortalProjectRow({
   }
   const dragHandlers = renaming ? {} : { onDragEnd, onDragLeave, onDragOver, onDragStart, onDrop }
   const rowTooltip = project.path ? `${project.name} — ${project.path}` : project.name
-  const projectColor = project.color?.trim() || null
+  const trimmedColor = project.color?.trim() || null
+  const projectColor = trimmedColor && parseCssColorToRgb(trimmedColor) ? trimmedColor : null
   const menuProps: PortalProjectMenuProps = {
     moveDownDisabled,
     moveUpDisabled,
@@ -888,6 +892,7 @@ function PortalProjectRow({
             onToggle={onToggleOpen}
             open={open}
             project={project}
+            projectColor={projectColor}
             renameLabel={copy.renameLabel(project.name)}
             renaming={renaming}
             rowTooltip={rowTooltip}

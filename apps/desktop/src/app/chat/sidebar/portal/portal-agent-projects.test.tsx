@@ -1452,6 +1452,21 @@ describe('PortalAgentProjects tiles', () => {
     expect(group.querySelector('[data-slot="portal-project-icon-badge"] .portal-project-icon')).toBeTruthy()
   })
 
+  it.each(['url(https://example.com/a.png)', 'not-a-color', '   '])(
+    'ignores an invalid or unsafe project color (%j)',
+    color => {
+      const created = createPortalProject(localOwner, 'Unsafe', undefined, '/srv/unsafe')!
+      patchPortalProject(localOwner, created.project.id, { color })
+
+      const { container } = renderProjectList({ agent: localAgent, owner: localOwner })
+      const group = container.querySelector('[data-slot="portal-project-group"]')!
+
+      expect(group.hasAttribute('data-has-color')).toBe(false)
+      expect((group as HTMLElement).style.getPropertyValue('--project-accent')).toBe('')
+      expect((group.querySelector('.portal-project-icon') as HTMLElement).style.color).toBe('')
+    }
+  )
+
   it('declares the project tile surface, rule, radius and nested chat rail contract in CSS', () => {
     const here = dirname(fileURLToPath(import.meta.url))
     const sidebarCss = readFileSync(resolve(here, 'portal-sidebar.css'), 'utf8')
@@ -1479,6 +1494,18 @@ describe('PortalAgentProjects tiles', () => {
     expect(rowRule).toContain('border-radius: var(--portal-sidebar-project-radius);')
     expect(rowRule).toContain('background: var(--portal-sidebar-project-fill);')
     expect(rowRule).toContain('box-shadow: var(--portal-sidebar-project-shadow);')
+
+    const itemRule = sidebarCss.match(/^\.portal-project-item\s*\{[^}]*\}/m)?.[0] ?? ''
+    expect(itemRule).toContain('border-radius: var(--portal-sidebar-project-radius);')
+
+    const stripeRule = sidebarCss.match(/^\.portal-project-row::before\s*\{[^}]*\}/m)?.[0] ?? ''
+    expect(stripeRule).toContain('background-color: var(--portal-sidebar-project-accent-fallback);')
+    expect(sidebarCss).toContain('background-color: color-mix(in srgb, var(--project-accent) 72%, transparent);')
+    expect(sidebarCss).toContain('background-color: var(--project-accent);')
+
+    expect(sidebarCss).toContain(
+      ":where(.portal-project-group[data-open='true'] > .portal-project-item) > .portal-project-row {"
+    )
 
     const chatsRule = sidebarCss.match(/^\.portal-project-chats\s*\{[^}]*\}/m)?.[0] ?? ''
     expect(chatsRule).toContain('margin-top: 0.375rem;')

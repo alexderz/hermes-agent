@@ -2743,6 +2743,7 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
   position: relative;
   display: flex;
   align-items: center;
+  border-radius: var(--portal-sidebar-project-radius);
 }
 
 .portal-project-row {
@@ -2773,19 +2774,19 @@ html[data-portal-touch-drawer] .portal-mobile-nav-more-btn > [data-slot='rail-al
   inset-inline-start: 0.25rem;
   width: 0.1875rem;
   border-radius: var(--portal-radius-round);
-  background: var(--portal-sidebar-project-accent-fallback);
+  background-color: var(--portal-sidebar-project-accent-fallback);
   pointer-events: none;
 }
 
 .portal-project-group[data-has-color='true'] > .portal-project-item > .portal-project-row::before {
-  background: color-mix(in srgb, var(--project-accent) 72%, transparent);
+  background-color: color-mix(in srgb, var(--project-accent) 72%, transparent);
 }
 
 .portal-project-group[data-open='true'][data-has-color='true'] > .portal-project-item > .portal-project-row::before {
-  background: var(--project-accent);
+  background-color: var(--project-accent);
 }
 
-.portal-project-group[data-open='true'] > .portal-project-item > .portal-project-row {
+:where(.portal-project-group[data-open='true'] > .portal-project-item) > .portal-project-row {
   background: var(--portal-sidebar-project-fill-open);
   border-color: var(--portal-sidebar-project-rule-open);
 }
