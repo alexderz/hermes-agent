@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { type DragEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, type DragEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 
 import { requestComposerFocus } from '@/app/chat/composer/focus'
 import { $contextMenu } from '@/app/context-menu/store'
@@ -433,7 +433,9 @@ function ProjectRowHeader({
   if (renaming) {
     return (
       <div className="portal-project-row is-renaming">
-        <Codicon aria-hidden className="portal-project-icon" name={iconName} size="0.875rem" style={iconStyle} />
+        <span aria-hidden="true" className="portal-project-icon-badge" data-slot="portal-project-icon-badge">
+          <Codicon aria-hidden className="portal-project-icon" name={iconName} size="0.875rem" style={iconStyle} />
+        </span>
         <input
           aria-label={renameLabel}
           autoFocus
@@ -509,7 +511,9 @@ function ProjectRowHeader({
       onFocus={event => checkTruncation(event.currentTarget.querySelector('.portal-project-name'))}
       type="button"
     >
-      <Codicon aria-hidden className="portal-project-icon" name={iconName} size="0.875rem" style={iconStyle} />
+      <span aria-hidden="true" className="portal-project-icon-badge" data-slot="portal-project-icon-badge">
+        <Codicon aria-hidden className="portal-project-icon" name={iconName} size="0.875rem" style={iconStyle} />
+      </span>
       {truncated || project.path ? (
         <Tip label={rowTooltip} placement="row">
           {labelSpan}
@@ -830,6 +834,7 @@ function PortalProjectRow({
   }
   const dragHandlers = renaming ? {} : { onDragEnd, onDragLeave, onDragOver, onDragStart, onDrop }
   const rowTooltip = project.path ? `${project.name} — ${project.path}` : project.name
+  const projectColor = project.color?.trim() || null
   const menuProps: PortalProjectMenuProps = {
     moveDownDisabled,
     moveUpDisabled,
@@ -848,7 +853,13 @@ function PortalProjectRow({
   }
 
   return (
-    <div className="portal-project-group" data-open={open || undefined} data-slot="portal-project-group">
+    <div
+      className="portal-project-group"
+      data-has-color={projectColor ? 'true' : undefined}
+      data-open={open || undefined}
+      data-slot="portal-project-group"
+      style={projectColor ? ({ '--project-accent': projectColor } as CSSProperties) : undefined}
+    >
       <ActionsContextMenu
         ariaLabel={copy.projectActions(project.name)}
         disabled={renaming}

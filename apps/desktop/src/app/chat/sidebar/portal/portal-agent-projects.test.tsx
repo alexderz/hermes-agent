@@ -1,4 +1,8 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { useStore } from '@nanostores/react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
@@ -32,6 +36,7 @@ import {
   mergeBackendPortalProjects,
   mergePortalProjectView,
   moveSessionToPortalProject,
+  patchPortalProject,
   portalProjectCacheKey,
   recordPortalBackendProjectSupport,
   setPortalProjectSessionsFailed,
@@ -1401,5 +1406,82 @@ describe('PortalAgentProjects sharing (HADESK-1097)', () => {
     openMenu('Shared')
     expect(await screen.findByRole('menuitem', { name: 'Delete project' })).toBeTruthy()
     expect(screen.queryByRole('menuitem', { name: 'Share with agents…' })).toBeNull()
+  })
+})
+
+describe('PortalAgentProjects tiles', () => {
+  const localOwner = { connectionId: null, profile: 'default' }
+  const localAgent = { ...remoteAgent, connectionId: null }
+
+  it('marks a colored project tile and renders its icon badge, including during rename', async () => {
+    const created = createPortalProject(localOwner, 'Colored', undefined, '/srv/colored')!
+    const projectId = created.project.id
+
+    patchPortalProject(localOwner, projectId, { color: '#3b82f6' })
+    const { container } = renderProjectList({ agent: localAgent, owner: localOwner })
+
+    const group = container.querySelector('[data-slot="portal-project-group"]')!
+    expect(group.getAttribute('data-has-color')).toBe('true')
+    expect((group as HTMLElement).style.getPropertyValue('--project-accent')).toBe('#3b82f6')
+
+    const badge = group.querySelector('[data-slot="portal-project-icon-badge"]')!
+    expect(badge.getAttribute('aria-hidden')).toBe('true')
+    expect(badge.querySelector('.portal-project-icon')).toBeTruthy()
+
+    fireEvent.contextMenu(group.querySelector('.portal-project-item')!, { button: 2 })
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename…' }))
+
+    await screen.findByRole('textbox', { name: 'Rename Colored' })
+
+    expect(group.getAttribute('data-has-color')).toBe('true')
+    expect(
+      group.querySelector(
+        '.portal-project-row.is-renaming [data-slot="portal-project-icon-badge"] .portal-project-icon'
+      )
+    ).toBeTruthy()
+  })
+
+  it('omits color attributes on an uncolored project tile while keeping its icon badge', () => {
+    createPortalProject(localOwner, 'Plain', undefined, '/srv/plain')
+
+    const { container } = renderProjectList({ agent: localAgent, owner: localOwner })
+    const group = container.querySelector('[data-slot="portal-project-group"]')!
+
+    expect(group.hasAttribute('data-has-color')).toBe(false)
+    expect((group as HTMLElement).style.getPropertyValue('--project-accent')).toBe('')
+    expect(group.querySelector('[data-slot="portal-project-icon-badge"] .portal-project-icon')).toBeTruthy()
+  })
+
+  it('declares the project tile surface, rule, radius and nested chat rail contract in CSS', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const sidebarCss = readFileSync(resolve(here, 'portal-sidebar.css'), 'utf8')
+    const tokensCss = readFileSync(resolve(here, '../../../redesign/tokens/sidebar.css'), 'utf8')
+
+    for (const token of [
+      '--portal-sidebar-project-fill',
+      '--portal-sidebar-project-fill-open',
+      '--portal-sidebar-project-hover',
+      '--portal-sidebar-project-rule',
+      '--portal-sidebar-project-rule-open',
+      '--portal-sidebar-project-shadow',
+      '--portal-sidebar-project-radius',
+      '--portal-sidebar-project-badge-fill',
+      '--portal-sidebar-project-badge-rule',
+      '--portal-sidebar-project-accent-fallback',
+      '--portal-sidebar-project-count-fill',
+      '--portal-sidebar-project-rail'
+    ]) {
+      expect(tokensCss).toContain(`${token}:`)
+    }
+
+    const rowRule = sidebarCss.match(/^\.portal-project-row\s*\{[^}]*\}/m)?.[0] ?? ''
+    expect(rowRule).toContain('border: 1px solid var(--portal-sidebar-project-rule);')
+    expect(rowRule).toContain('border-radius: var(--portal-sidebar-project-radius);')
+    expect(rowRule).toContain('background: var(--portal-sidebar-project-fill);')
+    expect(rowRule).toContain('box-shadow: var(--portal-sidebar-project-shadow);')
+
+    const chatsRule = sidebarCss.match(/^\.portal-project-chats\s*\{[^}]*\}/m)?.[0] ?? ''
+    expect(chatsRule).toContain('margin-top: 0.375rem;')
+    expect(chatsRule).toContain('border-inline-start: 2px solid var(--portal-sidebar-project-rail);')
   })
 })

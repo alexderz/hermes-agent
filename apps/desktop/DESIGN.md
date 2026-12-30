@@ -1386,6 +1386,18 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 | `--portal-sidebar-chats-pad` | `0.375rem` | ″ | An agent's chats (list 1250:37633): 6px over and under, rows as wide as the agent's card, the dot 24px into the row, the title 22px after it, the age 14px from the row's end. |
 | `--portal-sidebar-chat-start` | `0.75rem` | ″ | `(max-width: 639.98px)`: `0.5rem`. |
 | `--portal-sidebar-chat-end` | `0.625rem` | ″ | `(max-width: 639.98px)`: `0.5rem`. |
+| `--portal-sidebar-project-fill` | `color-mix(in srgb, var(--ui-base) 7%, var(--portal-sidebar-background))` | `color-mix(in srgb, var(--ui-base) 4%, var(--portal-sidebar-background))` | Project tiles: a framed header surface stepped off the sidebar, with an open/hover state, a restrained rule, an accent stripe and a nested chat rail so project headers read apart from the agent session cards beneath them. |
+| `--portal-sidebar-project-fill-open` | `color-mix( in srgb, var(--ui-base) 10%, var(--portal-sidebar-background) )` | `color-mix( in srgb, var(--ui-base) 7%, var(--portal-sidebar-background) )` |  |
+| `--portal-sidebar-project-hover` | `color-mix(in srgb, var(--ui-base) 12%, var(--portal-sidebar-background))` | `color-mix(in srgb, var(--ui-base) 8%, var(--portal-sidebar-background))` |  |
+| `--portal-sidebar-project-rule` | `color-mix(in srgb, var(--ui-base) 13%, transparent)` | `color-mix(in srgb, var(--ui-base) 12%, transparent)` |  |
+| `--portal-sidebar-project-rule-open` | `color-mix(in srgb, var(--ui-base) 22%, transparent)` | `color-mix(in srgb, var(--ui-base) 20%, transparent)` |  |
+| `--portal-sidebar-project-shadow` | `inset 0 1px 0 var(--portal-raw-highlight-5), 0 1px 2px var(--portal-raw-shadow-20)` | `0 0 transparent` |  |
+| `--portal-sidebar-project-radius` | `var(--portal-sidebar-agent-radius)` | ″ |  |
+| `--portal-sidebar-project-badge-fill` | `var(--portal-raw-ink-7)` | ″ |  |
+| `--portal-sidebar-project-badge-rule` | `var(--portal-stroke-hairline)` | ″ |  |
+| `--portal-sidebar-project-accent-fallback` | `color-mix(in srgb, var(--ui-base) 24%, transparent)` | ″ |  |
+| `--portal-sidebar-project-count-fill` | `color-mix(in srgb, var(--ui-base) 8%, transparent)` | ″ |  |
+| `--portal-sidebar-project-rail` | `color-mix(in srgb, var(--ui-base) 16%, transparent)` | ″ |  |
 | `--portal-sidebar-chat-dot-gap` | `0.625rem` | ″ |  |
 | `--portal-sidebar-chat-title` | `calc( var(--portal-sidebar-chat-start) + var(--portal-sidebar-dot) + var(--portal-sidebar-chat-dot-gap) )` | ″ |  |
 | `--portal-sidebar-branch-indent` | `1.5rem` | ″ | Branched chat rows (Figma 3159:10891 / 3159:10935): indented 24px from the parent's leading edge with zero connector lines/elbows; 32px pill on a 36px pitch (4px gap) and 10px inner horizontal padding. `(max-width: 639.98px)`: `var(--portal-space-compact)`. |
