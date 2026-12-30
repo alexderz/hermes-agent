@@ -27,6 +27,27 @@ JPEG_DEADLINE_S = 60.0
 _HARNESS_MODULE = "browser_harness.helpers"
 _log = logging.getLogger("hermes_browser_use_shot")
 
+_VAULT_FILLED_SELECTOR = '[data-hermes-vault-filled="1"]'
+_MASK_VAULT_FILLED_JS = (
+    "(() => { const sel = '" + _VAULT_FILLED_SELECTOR + "';"
+    " const roots = []; (function walk(root) { roots.push(root);"
+    " for (const e of root.querySelectorAll('*')) if (e.shadowRoot) walk(e.shadowRoot); })(document);"
+    " const saved = [];"
+    " for (const root of roots) for (const el of root.querySelectorAll(sel)) {"
+    "   saved.push([el, el.getAttribute('style')]);"
+    "   el.style.setProperty('visibility', 'hidden', 'important');"
+    " }"
+    " window.__hermesVaultMaskedStyles = saved; return saved.length; })()"
+)
+_RESTORE_VAULT_FILLED_JS = (
+    "(() => { const saved = window.__hermesVaultMaskedStyles;"
+    " delete window.__hermesVaultMaskedStyles;"
+    " if (!Array.isArray(saved)) return 0;"
+    " for (const pair of saved) { const el = pair[0]; if (!el) continue;"
+    "   if (pair[1] === null) el.removeAttribute('style'); else el.setAttribute('style', pair[1]); }"
+    " return saved.length; })()"
+)
+
 
 def _default_shot_path() -> str:
     try:
@@ -72,18 +93,31 @@ def make_capture_screenshot(cdp: Callable[..., Any], current_tab: Callable[[], d
         if activate_hidden():
             _bring_to_front_if_hidden(cdp, current_tab)
         fmt = "png"
+        masked = False
         try:
-            r = cdp("Page.captureScreenshot", _response_timeout=PNG_DEADLINE_S,
-                    format="png", captureBeyondViewport=full)
-        except TimeoutError:
-            fmt = "jpeg"
             try:
-                r = cdp("Page.captureScreenshot", _response_timeout=JPEG_DEADLINE_S,
-                        format="jpeg", quality=90, captureBeyondViewport=full)
-            except TimeoutError as e:
-                raise RuntimeError(
-                    f"Page.captureScreenshot timed out (png after {PNG_DEADLINE_S:g}s, "
-                    f"jpeg after {JPEG_DEADLINE_S:g}s)") from e
+                cdp("Runtime.evaluate", expression=_MASK_VAULT_FILLED_JS, returnByValue=True)
+                masked = True
+            except (RuntimeError, OSError, TimeoutError, KeyError, ValueError):
+                masked = False
+            try:
+                r = cdp("Page.captureScreenshot", _response_timeout=PNG_DEADLINE_S,
+                        format="png", captureBeyondViewport=full)
+            except TimeoutError:
+                fmt = "jpeg"
+                try:
+                    r = cdp("Page.captureScreenshot", _response_timeout=JPEG_DEADLINE_S,
+                            format="jpeg", quality=90, captureBeyondViewport=full)
+                except TimeoutError as e:
+                    raise RuntimeError(
+                        f"Page.captureScreenshot timed out (png after {PNG_DEADLINE_S:g}s, "
+                        f"jpeg after {JPEG_DEADLINE_S:g}s)") from e
+        finally:
+            if masked:
+                try:
+                    cdp("Runtime.evaluate", expression=_RESTORE_VAULT_FILLED_JS, returnByValue=True)
+                except (RuntimeError, OSError, TimeoutError, KeyError, ValueError):
+                    _log.debug("vault-filled screenshot mask restore failed", exc_info=True)
         _write_shot(base64.b64decode(r["data"]), path, fmt)
         if max_dim:
             from PIL import Image

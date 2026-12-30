@@ -525,7 +525,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "discovery_concurrency": 4,
     },
     # Off unless boolean true: the tool stays hidden and a direct call is refused.
-    "delegated_mcp": {"inline_secret_capture": False},
+    "delegated_mcp": {"inline_secret_capture": False, "browser_tools": False, "computer_use": False},
     # Tool-output truncation: max_bytes, max_lines, and max_line_length.
     "tool_output": {"max_bytes": 50000, "max_lines": 2000, "max_line_length": 2000},
     # Tool loop guardrails: warnings and the identical-call steer (not run again, turn continues) are

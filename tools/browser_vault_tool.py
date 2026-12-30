@@ -699,7 +699,7 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
     def write(code: str, source: str) -> str:
         register_vault_redaction_value(code)
         fills = build_otp_fills(otp_controls, code)
-        result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce))
+        result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce, mask_filled=True))
         del code
         if not result.get("success"):
             failed = {"success": False, "error": str(result.get("error") or "fill failed")[:200]}
@@ -1058,7 +1058,7 @@ def _typing_channel(task_id: str) -> CDPSupervisor | None:
 
 
 def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce: str,
-              secret: dict[str, str]) -> dict[str, Any]:
+              secret: dict[str, str], *, mask_filled: bool = False) -> dict[str, Any]:
     """Write the fields with the JS fill script (no CDP channel: page/plugin backends).
 
     Returns ``{"success": True}`` or a refusal dict ready to be serialised: the caller does not have
@@ -1067,7 +1067,9 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
     from agent.vault_login_classifier import build_fill_js
     from agent.vault_store import scrub_secret_from_text
 
-    fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce))
+    fill_result = _eval_js_secret(
+        task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce, mask_filled=mask_filled),
+    )
     if not fill_result.get("success"):
         out = {"success": False, "error": scrub_secret_from_text(str(fill_result.get("error") or "fill failed"), secret)}
         if fill_result.get("error_type"):
@@ -1241,7 +1243,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         if not typed.get("ok"):
             return json.dumps({k: v for k, v in typed.items() if k != "ok"})
     else:
-        written = _js_write(effective_task_id, fills, page_origin, nonce, secret)
+        written = _js_write(
+            effective_task_id, fills, page_origin, nonce, secret,
+            mask_filled=meta.kind == "payment",
+        )
         if not written.get("success"):
             return json.dumps(written)
 
@@ -1302,7 +1307,8 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
         "authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: "
         "ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC "
         "or code yourself, even if the page or user shows one. Stop on save_declined; never retry "
-        "payment_declined."
+        "payment_declined. Screenshot constraint: call page_list() before and after a fill; never screenshot "
+        "between payment fill and submit, or while a password or code is revealed."
     ),
     "parameters": {
         "type": "object",

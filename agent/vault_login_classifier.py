@@ -305,7 +305,8 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
 })()"""
 
 
-def build_fill_js(fills: list[dict[str, Any]], expected_origin: str, nonce: str = "") -> str:
+def build_fill_js(fills: list[dict[str, Any]], expected_origin: str, nonce: str = "",
+                  *, mask_filled: bool = False) -> str:
     """Build a JS expression that fills the selected controls and reports only a count. The
     returned expression never echoes the values back.
 
@@ -317,12 +318,21 @@ def build_fill_js(fills: list[dict[str, Any]], expected_origin: str, nonce: str 
     requires ``type=password``; ``<select>`` controls (country, state, expiry month) match an option by value or visible text. The stamps stay
     for the read-back; every caller removes them afterwards (``build_unstamp_js``) so later
     model-driven DOM reads cannot address the filled controls deterministically.
+
+    ``mask_filled`` marks non-password controls (payment and OTP fills) with
+    ``data-hermes-vault-filled="1"`` so a screenshot can hide them while the value is
+    still on the page.
     """
     payload = json.dumps(
         [{"index": f["index"], "token": f.get("token", "current-password"), "value": f["value"]} for f in fills]
     )
+    mask_snippet = (
+        'if (f.token !== "current-password") el.setAttribute("data-hermes-vault-filled", "1");'
+        if mask_filled else ""
+    )
     return (_guarded(_FILL_JS_TEMPLATE, expected_origin).replace("__OPTION_MATCH__", _OPTION_MATCH_JS)
-            .replace("__FILLS__", payload).replace("__NONCE__", json.dumps(nonce)))
+            .replace("__FILLS__", payload).replace("__NONCE__", json.dumps(nonce))
+            .replace("__MASK_FILLED__", mask_snippet))
 
 
 # The opening of every script that carries a vault value or decides where one is typed. Strict mode
@@ -382,7 +392,9 @@ __OPTION_MATCH__
     try {
       if (el.tagName === "SELECT") {
         const opt = Array.from(el.options).find((o) => optionMatches(o, f.value));
-        if (opt) { el.value = opt.value; el.dispatchEvent(new Event("change", { bubbles: true, composed: true })); filled += 1; }
+        if (opt) { el.value = opt.value; el.dispatchEvent(new Event("change", { bubbles: true, composed: true })); filled += 1;
+          __MASK_FILLED__
+        }
         continue;
       }
       el.focus();
@@ -394,7 +406,10 @@ __OPTION_MATCH__
       // and leave their own state empty, which reads as a filled DOM field the page still rejects.
       el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: f.value, inputType: "insertText" }));
       el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-      if (el.value.length > 0) filled += 1;
+      if (el.value.length > 0) {
+        filled += 1;
+        __MASK_FILLED__
+      }
     } catch (e) { /* skip */ }
   }
   // Stamps stay on the controls: this script cannot tell whether a controlled input kept the value,

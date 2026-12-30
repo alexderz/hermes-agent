@@ -122,6 +122,7 @@ def test_lease_shape_and_token_entropy(monkeypatch):
         "issued_at",
         "delegation_result_operator",
         "allowed_machines",
+        "thread_callbacks",
     }
     assert lease.delegation_result_operator is False
     assert lease.session_id == "sess-1"

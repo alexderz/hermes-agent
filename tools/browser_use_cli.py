@@ -44,7 +44,8 @@ from tools.browser_use_shot import ACTIVATE_NEVER, CREATED_TARGETS_ENV, harness_
 from utils import is_truthy_value
 from approval.gate import check_execute_code_guard
 from browser.exec_workspace import UnshowableWorkspaceFile, WorkspaceSnapshot
-from tools.context import clear_current_thread_interrupt
+from tools import context as tool_context
+from tools.context import call_cancel_requested, clear_current_thread_interrupt, is_interrupted
 from tools.registry import tool_error
 
 logger = logging.getLogger(__name__)
@@ -652,6 +653,21 @@ def _clamp_timeout(timeout_s: Any) -> int:
 # After a whole-group SIGKILL, every pipe holder is dead, so the drain below is normally
 # instant; the deadline only guards against a process outside the group still holding a pipe.
 _POST_KILL_DRAIN_S = 10.0
+_CANCEL_POLL_S = 0.2
+
+
+def _cli_exec_cancelled() -> bool:
+    """True when the host cancelled this call or interrupted the current turn."""
+    try:
+        return bool(
+            tool_context.call_cancel_requested()
+            or tool_context.is_interrupted()
+            or call_cancel_requested()
+            or is_interrupted()
+        )
+    except Exception:  # health: allow BLE001 -- a cancel probe failure must not abort a normal run
+        logger.debug("browser_exec cancel probe failed", exc_info=True)
+        return False
 
 
 def _kill_cli_process_group(proc) -> None:
@@ -675,18 +691,31 @@ def _run_cli_killing_process_group(cmd, code, env, timeout):
     inherited the stdout/stderr pipes (browser_harness daemon / Chrome helper) is orphaned
     still holding them, and on Windows ``run()``'s unbounded post-kill ``communicate()`` then
     blocks on pipe EOF forever — so the tool call, plus its activity heartbeat, wedges (#106244).
+    A delegated turn end or MCP cancellation also kills the group promptly instead of pinning
+    the browser and its worker until ``timeout``.
     """
     proc = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", env=env, **_group_popen_kwargs(),
     )
-    try:
-        stdout, stderr = proc.communicate(input=code, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_cli_process_group(proc)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.communicate(timeout=_POST_KILL_DRAIN_S)
-        raise
+    deadline = time.monotonic() + timeout
+    first = True
+    while True:
+        if _cli_exec_cancelled() or time.monotonic() >= deadline:
+            _kill_cli_process_group(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.communicate(timeout=_POST_KILL_DRAIN_S)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        remaining = deadline - time.monotonic()
+        try:
+            if first:
+                stdout, stderr = proc.communicate(input=code, timeout=min(_CANCEL_POLL_S, remaining))
+                first = False
+            else:
+                stdout, stderr = proc.communicate(timeout=min(_CANCEL_POLL_S, remaining))
+            break
+        except subprocess.TimeoutExpired:
+            first = False
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
@@ -1289,7 +1318,9 @@ _HELPERS_DIGEST = (
     "navigates or redraws the control. fill_input(selector, text) types by CSS selector, click_at_xy(x, y) clicks viewport "
     "coordinates, capture_screenshot() saves and prints a screenshot path, cdp('Domain.method', **kwargs) is "
     "raw CDP. ensure_real_tab() recovers from a stale/internal tab. Login walls: never guess "
-    "credentials; see the vault note below if present, otherwise stop and ask the user."
+    "credentials; see the vault note below if present, otherwise stop and ask the user. Vault fills: "
+    "call page_list() before and after a fill to verify; never screenshot between payment fill and "
+    "submit, or while a password or code is revealed."
 )
 
 

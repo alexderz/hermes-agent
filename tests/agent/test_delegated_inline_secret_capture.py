@@ -114,7 +114,12 @@ def _env_args(name="WEATHER_TOKEN"):
 
 def test_session_tool_names_stay_closed():
     assert "secret_capture" not in SESSION_TOOL_NAMES
-    assert OPT_IN_STDIO_SESSION_TOOLS == ("secret_capture",)
+    assert set(OPT_IN_STDIO_SESSION_TOOLS) == {
+        "secret_capture",
+        "remote_machines", "remote_exec", "remote_read_file", "remote_write_file",
+        "remote_patch", "remote_search_files", "remote_process",
+        "browser_exec", "browser_vault", "browser_cdp", "browser_dialog", "computer_use",
+    }
     assert len(SESSION_TOOL_NAMES) == 15
 
 

@@ -16,16 +16,21 @@ if __name__ == "__main__":
     except ModuleNotFoundError:
         pass  # a partial ``hermes update`` can leave the bootstrap unregistered
 
+import base64
 import contextlib
 import inspect
 import json
 import logging
 import math
 import os
+import re
+import stat
 import sys
 import asyncio
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Annotated, Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -265,6 +270,15 @@ def _session_tool_client_timeout_s(client: Any, tool_name: str) -> float:
         if budget <= 0:
             budget = _APPROVAL_WAIT_FALLBACK_S
         return min(_max_safe_timeout_s(), budget + 10.0)
+    if tool_name == "browser_exec":
+        import agent.transports.delegated_mcp_uds as uds
+        base = advertised if advertised > 0 else uds.BROWSER_EXEC_TIMEOUT_S
+        return min(_max_safe_timeout_s(), base + 10.0)
+    if tool_name in {"browser_vault", "browser_cdp", "browser_dialog", "computer_use"}:
+        budget = max(advertised, _live_approval_wait_budget_s())
+        if budget <= 0:
+            budget = _APPROVAL_WAIT_FALLBACK_S
+        return min(_max_safe_timeout_s(), budget + 10.0)
     if tool_name == "remote_machines":
         base = advertised if advertised > 0 else 120.0
         return min(_max_safe_timeout_s(), base + 10.0)
@@ -302,8 +316,9 @@ def _progress_session_handler(
     timeout_for,
     total_for=None,
     interval_for=None,
+    transform_result=None,
 ):
-    async def _dispatch(ctx=None, **arguments: Any) -> str:
+    async def _dispatch(ctx=None, **arguments: Any) -> Any:
         client = _BRIDGE_CLIENT
         if client is None or getattr(client, "_sock", None) is None:
             return json.dumps({"error": "session_tool_unavailable", "tool": tool_name})
@@ -364,6 +379,11 @@ def _progress_session_handler(
             if _is_timeout_result(result):
                 # A local client timeout must not leave the server-side wait running.
                 _cancel_active()
+            if callable(transform_result):
+                try:
+                    result = transform_result(result)
+                except Exception:  # health: allow BLE001 -- hydration failure degrades to the raw text result
+                    logger.debug("session tool %s result transform failed", tool_name, exc_info=True)
             return result
         finally:
             stop.set()
@@ -373,6 +393,108 @@ def _progress_session_handler(
 
     _dispatch.__name__ = tool_name
     return _dispatch
+
+
+_DELEGATED_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+_DELEGATED_MIME_RE = re.compile(r"^image/[a-z0-9.+-]{1,64}$")
+
+
+def _delegated_allowed_image_roots() -> tuple[str, ...]:
+    roots: list[str] = []
+    try:
+        from hermes_constants import get_hermes_home
+
+        roots.append(str(Path(get_hermes_home()).resolve() / "cache"))
+    except Exception:  # health: allow BLE001 -- missing home leaves only the tempdir root
+        logger.debug("delegated image home root unavailable", exc_info=True)
+    roots.append(str(Path(tempfile.gettempdir()).resolve()))
+    return tuple(dict.fromkeys(roots))
+
+
+def _delegated_image_mime(path: str, mime_type: Any) -> str:
+    if isinstance(mime_type, str) and _DELEGATED_MIME_RE.match(mime_type.strip().lower()):
+        return mime_type.strip().lower()
+    lower = path.lower()
+    if lower.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    if lower.endswith(".webp"):
+        return "image/webp"
+    if lower.endswith(".gif"):
+        return "image/gif"
+    return "image/png"
+
+
+def _read_delegated_image(image_path: Any) -> bytes | None:
+    if not isinstance(image_path, str) or not image_path:
+        return None
+    try:
+        st = os.lstat(image_path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size <= 0:
+        return None
+    if st.st_size > _DELEGATED_IMAGE_MAX_BYTES:
+        return None
+    try:
+        resolved = os.path.realpath(image_path)
+        roots = _delegated_allowed_image_roots()
+        if not any(os.path.commonpath((root, resolved)) == root for root in roots):
+            return None
+    except (OSError, ValueError):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(image_path, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.geteuid()
+            or fst.st_size <= 0
+            or fst.st_size > _DELEGATED_IMAGE_MAX_BYTES
+        ):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(_DELEGATED_IMAGE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if not data or len(data) > _DELEGATED_IMAGE_MAX_BYTES:
+        return None
+    return data
+
+
+def _hydrate_delegated_result(tool_name: str, raw: Any) -> Any:
+    """Turn a compact file-backed multimodal payload into TextContent + ImageContent."""
+    if not isinstance(raw, str):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    if not isinstance(parsed, dict) or parsed.get("_delegated_multimodal") is not True:
+        return raw
+    from mcp.types import CallToolResult, ImageContent, TextContent
+
+    text = parsed.get("text")
+    text = text if isinstance(text, str) else ""
+    image_path = parsed.get("image_path")
+    mime_type = _delegated_image_mime(image_path if isinstance(image_path, str) else "", parsed.get("mime_type"))
+    data = _read_delegated_image(image_path)
+    if data is None:
+        logger.debug("delegated %s image unavailable; returning text only", tool_name)
+        return CallToolResult(content=[TextContent(type="text", text=text)])
+    encoded = base64.b64encode(data).decode("ascii")
+    return CallToolResult(content=[
+        TextContent(type="text", text=text),
+        ImageContent(type="image", data=encoded, mimeType=mime_type),
+    ])
 
 
 def _secret_capture_handler():
@@ -425,6 +547,14 @@ def _attach_session_tools(server: Any) -> None:
         name: (description, parameters)
         for name, description, parameters in delegated._tool_specs()
     }
+    browser_enabled = getattr(client, "browser_tools_enabled", False) is True
+    browser_cdp_enabled = getattr(client, "browser_cdp_enabled", False) is True
+    computer_use_enabled = getattr(client, "computer_use_enabled", False) is True
+    if browser_enabled or browser_cdp_enabled or computer_use_enabled:
+        specs.update({
+            name: (description, parameters)
+            for name, description, parameters in delegated.web_cua_tool_specs()
+        })
     for name in delegated.SESSION_TOOL_NAMES:
         description, parameters = specs[name]
         if name == "cronjob_manage":
@@ -473,6 +603,36 @@ def _attach_session_tools(server: Any) -> None:
                 is_async=True,
                 context_kwarg="ctx",
             )
+
+    def _register_web_tool(name: str, message: str, *, hydrate: bool = False) -> None:
+        description, parameters = specs[name]
+        transform = (
+            (lambda raw, n=name: _hydrate_delegated_result(n, raw))
+            if hydrate else None
+        )
+        mcp_schema.register_passthrough_tool(
+            server,
+            name=name,
+            description=description,
+            parameters=parameters,
+            handler=_progress_session_handler(
+                name,
+                message=message,
+                timeout_for=lambda c, n=name: _session_tool_client_timeout_s(c, n),
+                transform_result=transform,
+            ),
+            is_async=True,
+            context_kwarg="ctx",
+        )
+
+    if browser_enabled:
+        _register_web_tool("browser_exec", "working in the browser", hydrate=True)
+        _register_web_tool("browser_vault", "working with saved logins")
+    if browser_cdp_enabled:
+        _register_web_tool("browser_cdp", "talking to the browser")
+        _register_web_tool("browser_dialog", "answering browser dialog")
+    if computer_use_enabled:
+        _register_web_tool("computer_use", "working on the desktop", hydrate=True)
     server._lowlevel_server.instructions = _session_instructions()
     server._session_tools_attached = True
 

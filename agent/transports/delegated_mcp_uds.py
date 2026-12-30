@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- delegated browser/CUA bridge keeps UDS framing and cancellation teardown together
 """Parent Unix-socket bridge for stdio session tools.
 
 Fail-closed rules: the peer uid must equal ``os.geteuid()``, each child presents
@@ -40,6 +41,7 @@ BOOTSTRAP_ENV = "HERMES_DELEGATED_MCP_BOOTSTRAP"
 DEFAULT_CALL_TIMEOUT_S = 60.0
 SECRET_CAPTURE_TIMEOUT_S = 600.0
 SECRET_CAPTURE_CLIENT_TIMEOUT_S = 610.0
+BROWSER_EXEC_TIMEOUT_S = 300.0
 APPROVAL_WAIT_FALLBACK_S = 360.0
 REMOTE_EXEC_MAX_TIMEOUT_S = 300.0
 REMOTE_PROCESS_GRACE_S = 60.0
@@ -47,6 +49,15 @@ REMOTE_MACHINES_TIMEOUT_S = 120.0
 CLIENT_MAX_FRAME_BYTES = 512 * 1024
 REMOTE_EXECUTOR_WORKERS = 4
 REMOTE_EXECUTOR_QUEUE_CAP = 4
+WEB_EXECUTOR_WORKERS = 4
+WEB_EXECUTOR_QUEUE_CAP = 4
+WEB_CUA_TIMEOUT_NAMES = (
+    "browser_exec",
+    "browser_vault",
+    "browser_cdp",
+    "browser_dialog",
+    "computer_use",
+)
 
 from tools.user_device.remote_nodes import REMOTE_NODE_MCP_TOOLS, REMOTE_NODE_TOOL_ORDER
 
@@ -74,6 +85,10 @@ def _approval_wait_budget_s() -> float:
 def _call_timeout_s(tool_name: Any) -> float:
     if tool_name == "secret_capture":
         return SECRET_CAPTURE_TIMEOUT_S
+    if tool_name == "browser_exec":
+        return BROWSER_EXEC_TIMEOUT_S
+    if tool_name in {"browser_vault", "browser_cdp", "browser_dialog", "computer_use"}:
+        return _approval_wait_budget_s()
     if tool_name == "cronjob_manage":
         return _approval_wait_budget_s()
     if tool_name in REMOTE_NODE_MCP_TOOLS:
@@ -846,7 +861,11 @@ def _expected_home_key_for_conn(conn: _Conn, agent: Any) -> str | None:
 
 def _call_timeout_for_agent(agent: Any, profile_home: str | None, tool_name: Any) -> float:
     """Resolve a tool budget inside the agent's own profile (satellite approvals.timeout differ)."""
-    if tool_name != "cronjob_manage" and tool_name not in REMOTE_NODE_MCP_TOOLS:
+    profile_budget_tools = (
+        {"cronjob_manage", "browser_vault", "browser_cdp", "browser_dialog", "computer_use"}
+        | REMOTE_NODE_MCP_TOOLS
+    )
+    if tool_name not in profile_budget_tools:
         return _call_timeout_s(tool_name)
     home = _agent_profile_home(agent, profile_home)
     if home:
@@ -912,6 +931,101 @@ def _remote_nodes_enabled_for_agent(agent: Any, profile_home: str | None) -> boo
         return False
 
 
+def _read_in_agent_scope(agent: Any, profile_home: str | None, read: Any) -> bool:
+    """Run a boolean probe inside the agent's profile and lease context, failing closed."""
+    home = _agent_profile_home(agent, profile_home)
+    lease = getattr(agent, "_delegated_mcp_lease", None)
+    ctx = getattr(lease, "context", None) if lease is not None else None
+
+    def _inner() -> bool:
+        if home:
+            try:
+                from hermes_constants import get_hermes_home_override
+                if get_hermes_home_override() is None:
+                    from tools.clarify_secret import profile_secret_scope
+                    with profile_secret_scope(home):
+                        return read(home) is True
+            except Exception:  # health: allow BLE001 -- a scope probe failure stays closed
+                logger.debug("delegated profile-scope probe failed", exc_info=True)
+                return False
+        return read(home) is True
+
+    if isinstance(ctx, contextvars.Context):
+        return ctx.copy().run(_inner) is True
+    return _inner()
+
+
+def _browser_tools_enabled_for_agent(agent: Any, profile_home: str | None) -> bool:
+    """hello hint: browser_tools opt-in, browser toolset selected, and browser available."""
+    try:
+        from agent.transports import delegated_mcp_tools as dmt
+
+        def _read(home: Any) -> bool:
+            if dmt.is_browser_tools_enabled(profile_home=home) is not True:
+                return False
+            exec_selected = dmt._agent_tool_selected(agent, "browser_exec", {"browser-use", "browser"})
+            vault_selected = dmt._agent_tool_selected(agent, "browser_vault", {"browser"})
+            if not (exec_selected or vault_selected):
+                return False
+            if exec_selected:
+                from tools.browser_use_cli import browser_exec_available
+                if browser_exec_available() is True:
+                    return True
+            if vault_selected:
+                try:
+                    from tools.browser_vault_tool import _check_vault_available
+                    if _check_vault_available() is True:
+                        return True
+                except Exception:  # health: allow BLE001 -- unavailable vault check stays closed
+                    logger.debug("delegated browser vault availability probe failed", exc_info=True)
+            return False
+
+        return _read_in_agent_scope(agent, profile_home, _read)
+    except Exception:  # health: allow BLE001 -- hello hint fails closed
+        logger.debug("delegated browser_tools hello probe failed", exc_info=True)
+        return False
+
+
+def _browser_cdp_enabled_for_agent(agent: Any, profile_home: str | None, browser_tools: bool) -> bool:
+    """hello hint: browser_tools enabled, browser-cdp toolset selected, and CDP reachable."""
+    if browser_tools is not True:
+        return False
+    try:
+        from agent.transports import delegated_mcp_tools as dmt
+
+        def _read(home: Any) -> bool:
+            if dmt.is_browser_tools_enabled(profile_home=home) is not True:
+                return False
+            if not dmt._agent_tool_selected(agent, "browser_cdp", {"browser-cdp", "browser"}):
+                return False
+            from tools.browser_cdp_tool import _browser_cdp_check
+            return _browser_cdp_check() is True
+
+        return _read_in_agent_scope(agent, profile_home, _read)
+    except Exception:  # health: allow BLE001 -- hello hint fails closed
+        logger.debug("delegated browser_cdp hello probe failed", exc_info=True)
+        return False
+
+
+def _computer_use_enabled_for_agent(agent: Any, profile_home: str | None) -> bool:
+    """hello hint: computer_use opt-in, toolset selected, and the backend is available."""
+    try:
+        from agent.transports import delegated_mcp_tools as dmt
+
+        def _read(home: Any) -> bool:
+            if dmt.is_computer_use_enabled(profile_home=home) is not True:
+                return False
+            if not dmt._agent_tool_selected(agent, "computer_use", {"computer_use"}):
+                return False
+            from tools.computer_use.tool import check_computer_use_requirements
+            return check_computer_use_requirements() is True
+
+        return _read_in_agent_scope(agent, profile_home, _read)
+    except Exception:  # health: allow BLE001 -- hello hint fails closed
+        logger.debug("delegated computer_use hello probe failed", exc_info=True)
+        return False
+
+
 def _hello(conn: _Conn, frame: dict) -> None:
     agent, profile_home = _match_bootstrap_child(frame.get("bootstrap"))
     if agent is None:
@@ -928,11 +1042,19 @@ def _hello(conn: _Conn, frame: dict) -> None:
         enabled = False
     body["inline_secret_capture"] = enabled is True
     body["remote_nodes_enabled"] = _remote_nodes_enabled_for_agent(agent, profile_home) is True
+    browser_tools = _browser_tools_enabled_for_agent(agent, profile_home)
+    body["browser_tools_enabled"] = browser_tools is True
+    body["browser_cdp_enabled"] = _browser_cdp_enabled_for_agent(agent, profile_home, browser_tools) is True
+    body["computer_use_enabled"] = _computer_use_enabled_for_agent(agent, profile_home) is True
     body["tool_timeouts"] = {
         "cronjob_manage": _call_timeout_for_agent(agent, profile_home, "cronjob_manage"),
         **{
             name: _call_timeout_for_agent(agent, profile_home, name)
             for name in REMOTE_NODE_TOOL_ORDER
+        },
+        **{
+            name: _call_timeout_for_agent(agent, profile_home, name)
+            for name in WEB_CUA_TIMEOUT_NAMES
         },
     }
     lease = getattr(agent, "_delegated_mcp_lease", None)
@@ -953,6 +1075,12 @@ def _ensure_worker(agent: Any) -> _Worker:
         return worker
 
 
+def _is_web_cua_tool(name: Any) -> bool:
+    from agent.transports.delegated_mcp_tools import WEB_CUA_MCP_TOOLS
+
+    return name in WEB_CUA_MCP_TOOLS
+
+
 def _enqueue_call(conn: _Conn, frame: dict) -> None:
     agent = conn.agent()
     if agent is None:
@@ -961,10 +1089,11 @@ def _enqueue_call(conn: _Conn, frame: dict) -> None:
     arguments = frame.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
+    name = frame.get("name")
     item = {
         "conn": conn,
         "id": frame.get("id"),
-        "name": frame.get("name"),
+        "name": name,
         "arguments": arguments,
         "lease": frame.get("lease"),
         "cancel": threading.Event(),
@@ -972,15 +1101,18 @@ def _enqueue_call(conn: _Conn, frame: dict) -> None:
         "committed": False,
         "aborted": False,
         "deadline_monotonic": time.monotonic() + _call_timeout_for_agent(
-            agent, conn.profile_home, frame.get("name"),
+            agent, conn.profile_home, name,
         ),
         "done": False,
     }
-    if frame.get("name") == "secret_capture":
+    if name == "secret_capture":
         _start_secret_capture(agent, item)
         return
-    if frame.get("name") in REMOTE_NODE_MCP_TOOLS:
+    if name in REMOTE_NODE_MCP_TOOLS:
         _enqueue_remote_call(agent, conn, item)
+        return
+    if _is_web_cua_tool(name):
+        _enqueue_web_call(agent, conn, item)
         return
     worker = _ensure_worker(agent)
     try:
@@ -1402,16 +1534,22 @@ def _clear_call_cancel(agent: Any, lease: Any, cancel: threading.Event) -> None:
 
 
 class _RemoteExecutor:
-    """Per-agent bounded executor for remote_* tools, off the dispatch lock."""
+    """Per-agent bounded executor for off-lock session tools (remote_* and browser/CUA)."""
 
-    def __init__(self) -> None:
-        self.queue: queue.Queue[Any] = queue.Queue(maxsize=REMOTE_EXECUTOR_QUEUE_CAP)
+    def __init__(
+        self,
+        *,
+        name: str = "remote",
+        workers: int = REMOTE_EXECUTOR_WORKERS,
+        queue_cap: int = REMOTE_EXECUTOR_QUEUE_CAP,
+    ) -> None:
+        self.queue: queue.Queue[Any] = queue.Queue(maxsize=queue_cap)
         self.stop = threading.Event()
         self.workers = [
             threading.Thread(
-                target=self._worker, daemon=True, name=f"delegated-remote-{i}",
+                target=self._worker, daemon=True, name=f"delegated-{name}-{i}",
             )
-            for i in range(REMOTE_EXECUTOR_WORKERS)
+            for i in range(workers)
         ]
         for worker in self.workers:
             worker.start()
@@ -1442,16 +1580,18 @@ class _RemoteExecutor:
 _remote_executor_lock = threading.Lock()
 
 
-def _remote_executor_for(agent: Any) -> _RemoteExecutor:
-    executor = getattr(agent, "_delegated_mcp_remote_executor", None)
+def _executor_for(
+    agent: Any, attr: str, *, name: str, workers: int, queue_cap: int
+) -> _RemoteExecutor:
+    executor = getattr(agent, attr, None)
     if isinstance(executor, _RemoteExecutor):
         return executor
     with _remote_executor_lock:
-        executor = getattr(agent, "_delegated_mcp_remote_executor", None)
+        executor = getattr(agent, attr, None)
         if not isinstance(executor, _RemoteExecutor):
-            executor = _RemoteExecutor()
+            executor = _RemoteExecutor(name=name, workers=workers, queue_cap=queue_cap)
             try:
-                agent._delegated_mcp_remote_executor = executor
+                setattr(agent, attr, executor)
                 import weakref
                 try:
                     weakref.finalize(agent, executor.stop.set)
@@ -1460,6 +1600,20 @@ def _remote_executor_for(agent: Any) -> _RemoteExecutor:
             except (AttributeError, TypeError):
                 pass
         return executor
+
+
+def _remote_executor_for(agent: Any) -> _RemoteExecutor:
+    return _executor_for(
+        agent, "_delegated_mcp_remote_executor",
+        name="remote", workers=REMOTE_EXECUTOR_WORKERS, queue_cap=REMOTE_EXECUTOR_QUEUE_CAP,
+    )
+
+
+def _web_executor_for(agent: Any) -> _RemoteExecutor:
+    return _executor_for(
+        agent, "_delegated_mcp_web_executor",
+        name="web", workers=WEB_EXECUTOR_WORKERS, queue_cap=WEB_EXECUTOR_QUEUE_CAP,
+    )
 
 
 def _enqueue_remote_call(agent: Any, conn: _Conn, item: dict) -> None:
@@ -1474,7 +1628,27 @@ def _enqueue_remote_call(agent: Any, conn: _Conn, item: dict) -> None:
         _result(conn, item["id"], ok=False, text="remote_busy")
 
 
+def _enqueue_web_call(agent: Any, conn: _Conn, item: dict) -> None:
+    """Validate, track, then run a browser/CUA tool off _dispatch_lock on its bounded executor."""
+    lease = _validated_secret_lease(agent, item)
+    if lease is None:
+        return
+    _track_call(conn, item)
+    executor = _web_executor_for(agent)
+    if not executor.submit(lambda: _run_web_call(agent, item, lease)):
+        _untrack_call(conn, item)
+        _result(conn, item["id"], ok=False, text="browser_busy")
+
+
 def _run_remote_call(agent: Any, item: dict, lease: Any) -> None:
+    _run_offlock_call(agent, item, lease, thread_name="delegated-remote-call")
+
+
+def _run_web_call(agent: Any, item: dict, lease: Any) -> None:
+    _run_offlock_call(agent, item, lease, thread_name="delegated-web-call")
+
+
+def _run_offlock_call(agent: Any, item: dict, lease: Any, *, thread_name: str) -> None:
     conn = item["conn"]
     call_id = item["id"]
     cancel = item["cancel"]
@@ -1503,7 +1677,7 @@ def _run_remote_call(agent: Any, item: dict, lease: Any) -> None:
         def _body() -> None:
             lease.context.copy().run(_invoke)
 
-        threading.Thread(target=_body, daemon=True, name="delegated-remote-call").start()
+        threading.Thread(target=_body, daemon=True, name=thread_name).start()
         deadline = item.get("deadline_monotonic")
         if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
             deadline = time.monotonic() + _call_timeout_for_agent(
@@ -1678,6 +1852,9 @@ class StdioBridgeClient:
         self.lease_token: str | None = None
         self.inline_secret_capture = False
         self.remote_nodes_enabled = False
+        self.browser_tools_enabled = False
+        self.browser_cdp_enabled = False
+        self.computer_use_enabled = False
         self.tool_timeouts: dict[str, float] = {}
         # Recent frames only: this client outlives every individual call, and the
         # diagnostic history must not grow with the session.
@@ -1718,6 +1895,9 @@ class StdioBridgeClient:
             return False
         self.inline_secret_capture = frame.get("inline_secret_capture") is True
         self.remote_nodes_enabled = frame.get("remote_nodes_enabled") is True
+        self.browser_tools_enabled = frame.get("browser_tools_enabled") is True
+        self.browser_cdp_enabled = frame.get("browser_cdp_enabled") is True
+        self.computer_use_enabled = frame.get("computer_use_enabled") is True
         self.tool_timeouts = _tool_timeouts_from_hello(frame)
         self._note_lease(frame)
         self._remember_frame(frame)

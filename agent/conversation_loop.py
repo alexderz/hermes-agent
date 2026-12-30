@@ -1821,14 +1821,20 @@ def _delegated_runtime_turn(agent: Any, s: Any, spec: Any) -> Optional[dict[str,
             _notify_stdio_lease_set(agent, lease)
         # Delegated threads take no api_content sidecar and keep every input, so they take only the
         # spoken-reply note and one-shot context whose hook explicitly opted in (``deliver_to_delegated``);
-        # generic per-turn pre_llm_call context stays off.
+        # generic per-turn pre_llm_call context stays off. Gateway staged notes (e.g. the Bot Screen
+        # status from the display watcher) must still reach the delegated runtime.
         user_input = s.user_message
         spoken_note = getattr(s, "_spoken_reply_note", None)
+        from agent.turn_context import consume_gateway_turn_context_notes
+
+        gateway_note = consume_gateway_turn_context_notes(agent)
         delegated_ctx = getattr(s, "_delegated_user_context", None)
         if isinstance(user_input, str):
             _parts = [user_input]
             if spoken_note and not (isinstance(delegated_ctx, str) and spoken_note in delegated_ctx):
                 _parts.append(spoken_note)
+            if gateway_note and not (isinstance(delegated_ctx, str) and gateway_note in delegated_ctx):
+                _parts.append(gateway_note)
             if isinstance(delegated_ctx, str) and delegated_ctx:
                 _parts.append(delegated_ctx)
             user_input = "\n\n".join(_parts)

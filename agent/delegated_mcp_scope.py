@@ -61,6 +61,7 @@ class DelegatedMcpLease:
     issued_at: float
     delegation_result_operator: bool = False
     allowed_machines: frozenset[str] | None = None
+    thread_callbacks: tuple = ()
 
     def __repr__(self) -> str:
         return (
@@ -281,6 +282,13 @@ def issue_lease(
         allowed_machines = frozenset(current_remote_node_scope().allowed_machines or ())
     except Exception:
         logger.debug("delegated_mcp remote-machine scope read failed", exc_info=True)
+    thread_callbacks: tuple = ()
+    try:
+        from tools.context import capture_thread_callbacks
+        thread_callbacks = tuple(capture_thread_callbacks() or ())
+    except Exception:
+        logger.debug("delegated_mcp thread callback capture failed", exc_info=True)
+        thread_callbacks = ()
     lease = DelegatedMcpLease(
         token=secrets.token_urlsafe(32),
         agent_ref=weakref.ref(agent),
@@ -295,6 +303,7 @@ def issue_lease(
         issued_at=time.monotonic(),
         delegation_result_operator=delegation_result_operator,
         allowed_machines=allowed_machines,
+        thread_callbacks=thread_callbacks,
     )
     # Purge and insert share the lock. The lock is not re-entrant.
     with _LOCK:
