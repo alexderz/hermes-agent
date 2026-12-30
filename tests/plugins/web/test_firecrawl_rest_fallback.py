@@ -338,3 +338,22 @@ def test_direct_rest_client_repr_masks_api_key():
     assert API_KEY not in text
     assert "***" in text
     assert SELF_HOSTED in text
+
+
+def test_missing_sdk_does_not_prompt_pm_ensure_import(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("FIRECRAWL_API_URL", SELF_HOSTED)
+    monkeypatch.setenv("FIRECRAWL_API_KEY", API_KEY)
+    monkeypatch.setattr(firecrawl_provider, "_FIRECRAWL_CLS_CACHE", None)
+    monkeypatch.delitem(sys.modules, "firecrawl", raising=False)
+    monkeypatch.setattr(firecrawl_provider.importlib.util, "find_spec", lambda _name: None)
+
+    def _forbid_pm(*_args, **_kwargs):
+        raise AssertionError("pm.ensure_import must not be called when REST fallback handles missing SDK")
+
+    monkeypatch.setitem(sys.modules, "pm", SimpleNamespace(ensure_import=_forbid_pm))
+    client = firecrawl_provider._get_firecrawl_client("extract")
+    assert isinstance(client, firecrawl_provider._DirectRestFirecrawlClient)
+    assert client.api_url == SELF_HOSTED

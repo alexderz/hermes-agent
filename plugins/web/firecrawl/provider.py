@@ -7,7 +7,9 @@ Env: FIRECRAWL_API_KEY, FIRECRAWL_API_URL (self-hosted), FIRECRAWL_GATEWAY_URL /
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
+import sys
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -25,6 +27,16 @@ _FIRECRAWL_CLOUD_API_URL = "https://api.firecrawl.dev"
 
 # The SDK costs ~200ms of imports on a cold CLI; defer to first use (tests patch ``Firecrawl`` here).
 _FIRECRAWL_CLS_CACHE: Optional[type] = None
+
+
+def _has_firecrawl_sdk() -> bool:
+    """True when ``firecrawl-py`` is already loaded or importable without invoking ``pm.ensure_import``."""
+    if _FIRECRAWL_CLS_CACHE is not None or "firecrawl" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("firecrawl") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _load_firecrawl_cls() -> type:
@@ -239,6 +251,11 @@ def _get_firecrawl_client(capability: Optional[str] = None) -> Any:
         return cached
     if client_mode == "keyless":
         wt._firecrawl_client = _KeylessFirecrawlClient(api_url=kwargs["api_url"])
+    elif isinstance(Firecrawl, _FirecrawlProxy) and not _has_firecrawl_sdk():
+        wt._firecrawl_client = _DirectRestFirecrawlClient(
+            api_url=kwargs.get("api_url") or _FIRECRAWL_CLOUD_API_URL,
+            api_key=kwargs.get("api_key"),
+        )
     else:
         try:
             wt._firecrawl_client = Firecrawl(**kwargs)
