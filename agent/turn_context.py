@@ -686,6 +686,7 @@ class TurnContext:
     ext_prefetch_cache: str = ""  # external-memory prefetch, reused across iterations
     preflight_compression_blocked: bool = False  # immediate retry proved ineffective
     spoken_reply_note: str = ""  # this turn's spoken-reply note (also merged into plugin_user_context)
+    gateway_turn_context_notes: str = ""  # gateway must-deliver notes consumed for this turn
 
 
 def _persist_under_lock(agent: Any, fn, failure_msg: str, pending_cli_message: Any) -> None:
@@ -1184,7 +1185,7 @@ def _collect_pre_llm_call_context(
 
 def _merge_gateway_notes(
     agent: Any, messages: list[Any], current_turn_user_idx: int, plugin_user_context: str, spoken_note: str,
-    turn_start_session_id: str = ""
+    turn_start_session_id: str = "", *, gateway_notes: Optional[str] = None
 ) -> str:
     """Must-deliver per-turn notes ride the user-message injection channel (one-shot) so the
     ephemeral system prompt stays byte-stable: the spoken-turn note, the gateway's staged notes, plugin go-live notices no
@@ -1198,8 +1199,9 @@ def _merge_gateway_notes(
         and isinstance(messages[current_turn_user_idx], dict)
         else None
     )
+    gateway_notes = consume_gateway_turn_context_notes(agent) if gateway_notes is None else gateway_notes
     _turn_notes = "\n\n".join(
-        part for part in (spoken_note, consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
+        part for part in (spoken_note, gateway_notes, pop_plugin_notices(agent),
                           consume_surface_switch_note(agent), consume_skills_index_note(agent),
                           consume_cron_session_notes(agent, turn_start_session_id),
                           "" if isinstance(_gw_turn_content, list) else _pop_turn_note(agent, "_memory_note")) if part
@@ -1770,9 +1772,9 @@ def build_turn_context(
     stage_memory_note(agent, active_system_prompt, messages)
     from agent.voice_turn_route import voice_turn_note
     spoken_reply_note = voice_turn_note(agent)
-    plugin_user_context = _merge_gateway_notes(
-        agent, messages, current_turn_user_idx, plugin_user_context, spoken_reply_note, turn_start_session_id
-    )
+    gateway_turn_context_notes = consume_gateway_turn_context_notes(agent)
+    plugin_user_context = _merge_gateway_notes(agent, messages, current_turn_user_idx, plugin_user_context,
+        spoken_reply_note, turn_start_session_id, gateway_notes=gateway_turn_context_notes)
 
     _bind_interrupt_scope(agent, ra)
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
@@ -1800,7 +1802,7 @@ def build_turn_context(
         plugin_user_context=plugin_user_context, delegated_user_context=delegated_user_context,
         plugin_block_message=plugin_block_message,
         ext_prefetch_cache=ext_prefetch_cache, preflight_compression_blocked=compaction.blocked,
-        spoken_reply_note=spoken_reply_note,
+        spoken_reply_note=spoken_reply_note, gateway_turn_context_notes=gateway_turn_context_notes,
     )
 
 

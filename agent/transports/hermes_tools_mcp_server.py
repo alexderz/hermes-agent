@@ -24,14 +24,18 @@ import logging
 import math
 import os
 import re
-import stat
 import sys
 import asyncio
-import tempfile
 import threading
 import time
-from pathlib import Path
 from typing import Annotated, Any, Optional
+
+from agent.transports.delegated_image_store import (
+    DELEGATED_IMAGE_MAX_BYTES,
+    allowed_image_roots,
+    read_eligible_image,
+    sniff_image_mime,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -395,20 +399,16 @@ def _progress_session_handler(
     return _dispatch
 
 
-_DELEGATED_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+_DELEGATED_IMAGE_MAX_BYTES = DELEGATED_IMAGE_MAX_BYTES
 _DELEGATED_MIME_RE = re.compile(r"^image/[a-z0-9.+-]{1,64}$")
 
 
 def _delegated_allowed_image_roots() -> tuple[str, ...]:
-    roots: list[str] = []
     try:
-        from hermes_constants import get_hermes_home
-
-        roots.append(str(Path(get_hermes_home()).resolve() / "cache"))
-    except Exception:  # health: allow BLE001 -- missing home leaves only the tempdir root
-        logger.debug("delegated image home root unavailable", exc_info=True)
-    roots.append(str(Path(tempfile.gettempdir()).resolve()))
-    return tuple(dict.fromkeys(roots))
+        return allowed_image_roots()
+    except Exception:  # health: allow BLE001 -- missing roots degrade to refusing the image
+        logger.debug("delegated image roots unavailable", exc_info=True)
+        return ()
 
 
 def _delegated_image_mime(path: str, mime_type: Any) -> str:
@@ -425,49 +425,7 @@ def _delegated_image_mime(path: str, mime_type: Any) -> str:
 
 
 def _read_delegated_image(image_path: Any) -> bytes | None:
-    if not isinstance(image_path, str) or not image_path:
-        return None
-    try:
-        st = os.lstat(image_path)
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size <= 0:
-        return None
-    if st.st_size > _DELEGATED_IMAGE_MAX_BYTES:
-        return None
-    try:
-        resolved = os.path.realpath(image_path)
-        roots = _delegated_allowed_image_roots()
-        if not any(os.path.commonpath((root, resolved)) == root for root in roots):
-            return None
-    except (OSError, ValueError):
-        return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(image_path, flags)
-    except OSError:
-        return None
-    try:
-        fst = os.fstat(fd)
-        if (
-            not stat.S_ISREG(fst.st_mode)
-            or fst.st_uid != os.geteuid()
-            or fst.st_size <= 0
-            or fst.st_size > _DELEGATED_IMAGE_MAX_BYTES
-        ):
-            return None
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            data = handle.read(_DELEGATED_IMAGE_MAX_BYTES + 1)
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-    if not data or len(data) > _DELEGATED_IMAGE_MAX_BYTES:
-        return None
-    return data
+    return read_eligible_image(image_path, roots=_delegated_allowed_image_roots())
 
 
 def _hydrate_delegated_result(tool_name: str, raw: Any) -> Any:
@@ -485,11 +443,16 @@ def _hydrate_delegated_result(tool_name: str, raw: Any) -> Any:
     text = parsed.get("text")
     text = text if isinstance(text, str) else ""
     image_path = parsed.get("image_path")
-    mime_type = _delegated_image_mime(image_path if isinstance(image_path, str) else "", parsed.get("mime_type"))
+    declared_mime = _delegated_image_mime(
+        image_path if isinstance(image_path, str) else "", parsed.get("mime_type")
+    )
     data = _read_delegated_image(image_path)
     if data is None:
         logger.debug("delegated %s image unavailable; returning text only", tool_name)
         return CallToolResult(content=[TextContent(type="text", text=text)])
+    # The bytes decide the MIME type; the declared label is only a fallback for
+    # unrecognised headers.
+    mime_type = sniff_image_mime(data[:32], fallback=declared_mime)
     encoded = base64.b64encode(data).decode("ascii")
     return CallToolResult(content=[
         TextContent(type="text", text=text),
@@ -547,10 +510,22 @@ def _attach_session_tools(server: Any) -> None:
         name: (description, parameters)
         for name, description, parameters in delegated._tool_specs()
     }
-    browser_enabled = getattr(client, "browser_tools_enabled", False) is True
-    browser_cdp_enabled = getattr(client, "browser_cdp_enabled", False) is True
+    raw_browser_tools = getattr(client, "browser_tools", None)
+    if isinstance(raw_browser_tools, (list, tuple)):
+        # Strictly obey the parent's per-tool list when present (including an empty one).
+        browser_tools = tuple(
+            name for name in delegated.WEB_CUA_MCP_TOOL_ORDER
+            if name in raw_browser_tools and name in delegated.BROWSER_MCP_TOOLS
+        )
+    else:
+        browser_tools = tuple(
+            (("browser_exec", "browser_vault")
+             if getattr(client, "browser_tools_enabled", False) is True else ())
+            + (("browser_cdp", "browser_dialog")
+               if getattr(client, "browser_cdp_enabled", False) is True else ())
+        )
     computer_use_enabled = getattr(client, "computer_use_enabled", False) is True
-    if browser_enabled or browser_cdp_enabled or computer_use_enabled:
+    if browser_tools or computer_use_enabled:
         specs.update({
             name: (description, parameters)
             for name, description, parameters in delegated.web_cua_tool_specs()
@@ -625,14 +600,19 @@ def _attach_session_tools(server: Any) -> None:
             context_kwarg="ctx",
         )
 
-    if browser_enabled:
-        _register_web_tool("browser_exec", "working in the browser", hydrate=True)
-        _register_web_tool("browser_vault", "working with saved logins")
-    if browser_cdp_enabled:
-        _register_web_tool("browser_cdp", "talking to the browser")
-        _register_web_tool("browser_dialog", "answering browser dialog")
+    web_tool_details = {
+        "browser_exec": ("working in the browser", True),
+        "browser_vault": ("working with saved logins", False),
+        "browser_cdp": ("talking to the browser", False),
+        "browser_dialog": ("answering browser dialog", False),
+        "computer_use": ("working on the desktop", True),
+    }
+    for name in browser_tools:
+        message, hydrate = web_tool_details[name]
+        _register_web_tool(name, message, hydrate=hydrate)
     if computer_use_enabled:
-        _register_web_tool("computer_use", "working on the desktop", hydrate=True)
+        message, hydrate = web_tool_details["computer_use"]
+        _register_web_tool("computer_use", message, hydrate=hydrate)
     server._lowlevel_server.instructions = _session_instructions()
     server._session_tools_attached = True
 

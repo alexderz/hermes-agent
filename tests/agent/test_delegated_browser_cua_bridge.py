@@ -125,12 +125,15 @@ def _enable_web(
     cua: bool = True,
     cdp: bool = True,
     available: bool = True,
+    dialog: bool | None = None,
 ) -> None:
     monkeypatch.setattr(tools, "is_browser_tools_enabled", lambda **_kw: browser)
     monkeypatch.setattr(tools, "is_computer_use_enabled", lambda **_kw: cua)
     monkeypatch.setattr("tools.browser_use_cli.browser_exec_available", lambda: available)
     monkeypatch.setattr("tools.browser_vault_tool._check_vault_available", lambda: available)
     monkeypatch.setattr("tools.browser_cdp_tool._browser_cdp_check", lambda: cdp and available)
+    dialog_ok = cdp if dialog is None else dialog
+    monkeypatch.setattr("tools.browser_dialog_tool._browser_dialog_check", lambda: dialog_ok and available)
     monkeypatch.setattr("tools.computer_use.tool.check_computer_use_requirements", lambda: available)
 
 
@@ -720,12 +723,8 @@ def test_constraint5_masked_fill_js_marks_payment_and_otp_only():
     assert 'data-hermes-vault-filled' in otp
 
 
-def test_constraint5_screenshot_masks_and_restores_inline_style(tmp_path):
-    from tools.browser_use_shot import (
-        _MASK_VAULT_FILLED_JS,
-        _RESTORE_VAULT_FILLED_JS,
-        make_capture_screenshot,
-    )
+def test_constraint5_screenshot_masks_and_restores_inline_style(tmp_path, monkeypatch):
+    from tools import browser_use_shot as shot_mod
 
     calls: list[tuple[str, dict]] = []
 
@@ -737,16 +736,22 @@ def test_constraint5_screenshot_masks_and_restores_inline_style(tmp_path):
             return {"data": base64.b64encode(_PNG).decode("ascii")}
         raise AssertionError(method)
 
-    shot = make_capture_screenshot(_cdp, lambda: {"targetId": "t"})
+    monkeypatch.setattr(shot_mod, "_vault_mask_key", lambda: "key-1")
+    mask_expr = shot_mod._mask_vault_filled_js("key-1")
+    restore_expr = shot_mod._restore_vault_filled_js("key-1")
+    shot = shot_mod.make_capture_screenshot(_cdp, lambda: {"targetId": "t"})
     path = shot(str(tmp_path / "shot.png"))
     assert Path(path).read_bytes() == _PNG
     assert [c[0] for c in calls] == ["Runtime.evaluate", "Page.captureScreenshot", "Runtime.evaluate"]
-    assert calls[0][1]["expression"] == _MASK_VAULT_FILLED_JS
-    assert calls[2][1]["expression"] == _RESTORE_VAULT_FILLED_JS
-    assert '[data-hermes-vault-filled="1"]' in _MASK_VAULT_FILLED_JS
-    assert "removeAttribute('style')" in _RESTORE_VAULT_FILLED_JS
-    assert "setAttribute('style', pair[1])" in _RESTORE_VAULT_FILLED_JS
-    assert "shadowRoot" in _MASK_VAULT_FILLED_JS
+    assert calls[0][1]["expression"] == mask_expr
+    assert calls[2][1]["expression"] == restore_expr
+    assert '[data-hermes-vault-filled="1"]' in mask_expr
+    assert "const key = 'key-1'" in mask_expr
+    assert "window.__hermesVaultMasked[key] = saved" in mask_expr
+    assert "delete map[key]" in restore_expr
+    assert "removeAttribute('style')" in restore_expr
+    assert "setAttribute('style', pair[1])" in restore_expr
+    assert "shadowRoot" in mask_expr
 
     calls.clear()
 
@@ -756,10 +761,37 @@ def test_constraint5_screenshot_masks_and_restores_inline_style(tmp_path):
             return {"result": {"value": 1}}
         raise RuntimeError("capture failed")
 
-    shot = make_capture_screenshot(_failing_cdp, lambda: {"targetId": "t"})
+    shot = shot_mod.make_capture_screenshot(_failing_cdp, lambda: {"targetId": "t"})
     with pytest.raises(RuntimeError):
         shot(str(tmp_path / "failed.png"))
     assert [c[0] for c in calls] == ["Runtime.evaluate", "Page.captureScreenshot", "Runtime.evaluate"]
+    assert calls[0][1]["expression"] == mask_expr
+    assert calls[2][1]["expression"] == restore_expr
+
+
+def test_constraint5_concurrent_screenshot_masks_use_distinct_keys(tmp_path, monkeypatch):
+    from tools import browser_use_shot as shot_mod
+
+    keys = iter(["key-a", "key-b"])
+    monkeypatch.setattr(shot_mod, "_vault_mask_key", lambda: next(keys))
+    calls: list[tuple[str, dict]] = []
+
+    def _cdp(method, **params):
+        calls.append((method, params))
+        if method == "Runtime.evaluate":
+            return {"result": {"value": 1}}
+        return {"data": base64.b64encode(_PNG).decode("ascii")}
+
+    shot = shot_mod.make_capture_screenshot(_cdp, lambda: {"targetId": "t"})
+    shot(str(tmp_path / "one.png"))
+    shot(str(tmp_path / "two.png"))
+    evaluates = [params["expression"] for method, params in calls if method == "Runtime.evaluate"]
+    assert len(evaluates) == 4
+    assert "const key = 'key-a'" in evaluates[0]
+    assert "const key = 'key-a'" in evaluates[1]
+    assert "const key = 'key-b'" in evaluates[2]
+    assert "const key = 'key-b'" in evaluates[3]
+    assert "window.__hermesVaultMaskedStyles" not in "".join(evaluates)
 
 
 def test_constraint5_vault_write_masks_payment_only(monkeypatch):
@@ -1107,6 +1139,682 @@ def test_constraint4_mcp_browser_handlers_are_async_and_cancel(monkeypatch):
     finally:
         release.set()
         server_mod._BRIDGE_CLIENT = None
+
+
+# ---------------------------------------------------------------------------
+# Round 1 review remediation regressions
+# ---------------------------------------------------------------------------
+
+
+def _vault_meta(*, kind="login", label=None, origin="https://example.com"):
+    from agent.vault_store import VaultItemMeta
+
+    return VaultItemMeta(
+        id="op:item",
+        kind=kind,
+        label=label or ("Card" if kind == "payment" else "Example"),
+        origin=origin,
+        created_at="2026-01-01T00:00:00Z",
+        identifier_type="username",
+        identifier="user@example.com",
+        allowed_origins=(origin,),
+    )
+
+
+def _vault_backend(*, kind="login", locked=False, origin="https://example.com"):
+    class _Backend:
+        name = "onepassword"
+        display_name = "1Password"
+        needs_unlock = locked
+
+        def is_unlocked(self):
+            return not self.needs_unlock
+
+        def get_meta(self, handle):
+            return _vault_meta(kind=kind, origin=origin)
+
+        def fill_context(self):
+            return contextlib.nullcontext()
+
+        def resolve_password(self, handle):
+            return "pw"
+
+        def resolve_secret(self, handle):
+            return {"password": "pw"}
+
+    return _Backend()
+
+
+def test_fix1_non_operator_fill_on_locked_backend_refused_without_unlock(monkeypatch):
+    _enable_web(monkeypatch)
+    unlock_calls: list[str] = []
+    monkeypatch.setattr(
+        "tools.browser_vault_tool.browser_vault_unlock",
+        lambda name: unlock_calls.append(name) or json.dumps({"success": True}),
+    )
+    handler_calls: list[dict] = []
+    monkeypatch.setattr(
+        "tools.browser_vault_tool._handle_vault",
+        lambda args, **kw: handler_calls.append({"args": dict(args), **kw}) or json.dumps({"success": True}),
+    )
+    monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _h: _vault_backend(locked=True))
+    sub_agent = _Agent("sess-sub", delegate_depth=1)
+    _agent, sub_lease = _lease(sub_agent)
+    body = _body(invoke_session_tool(
+        "browser_vault", {"action": "fill", "handle": "op:item"}, sub_lease,
+    ))
+    assert body["error"] == "caller_forbidden"
+    assert body["tool"] == "browser_vault"
+    assert unlock_calls == []
+    assert handler_calls == []
+
+
+def test_fix1_browser_vault_fill_itself_refuses_unlock_and_payment(monkeypatch):
+    from tools import browser_vault_tool
+
+    unlock_calls: list[str] = []
+    confirm_calls: list[tuple] = []
+    monkeypatch.setattr(
+        browser_vault_tool, "browser_vault_unlock",
+        lambda name: unlock_calls.append(name) or json.dumps({"success": True}),
+    )
+    monkeypatch.setattr(
+        browser_vault_tool, "_confirm_payment_fill",
+        lambda *a, **k: confirm_calls.append((a, k)) or True,
+    )
+    monkeypatch.setattr(browser_vault_tool, "_fenced_page_op", lambda _tid, fn: fn())
+
+    # Locked backend: fill itself refuses before calling the unlock prompt.
+    backend = _vault_backend(kind="payment", locked=True)
+    monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _h: backend)
+    locked = json.loads(browser_vault_tool.browser_vault_fill(
+        "op:item", task_id="t", allow_unlock=False, allow_payment=False,
+    ))
+    assert locked["error_type"] == "caller_forbidden"
+    assert unlock_calls == []
+    assert confirm_calls == []
+
+    # Concurrent unlock between the outer pre-check and fill: the backend is now
+    # unlocked and shows a payment card, but fill still refuses without confirmation.
+    unlocked_backend = _vault_backend(kind="payment", locked=False)
+    monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _h: unlocked_backend)
+    payment = json.loads(browser_vault_tool.browser_vault_fill(
+        "op:item", task_id="t", allow_unlock=False, allow_payment=False,
+    ))
+    assert payment["error_type"] == "caller_forbidden"
+    assert confirm_calls == []
+
+    # And through the delegated handler: a pre-check that saw login metadata must
+    # still fail closed inside browser_vault_fill when the backend now reports payment.
+    _enable_web(monkeypatch)
+    monkeypatch.setattr(tools, "_delegated_vault_meta", lambda _h: ("ok", _vault_meta(kind="login")))
+    sub_agent = _Agent("sess-sub", delegate_depth=1)
+    _agent, sub_lease = _lease(sub_agent)
+    body = _body(invoke_session_tool(
+        "browser_vault", {"action": "fill", "handle": "op:item"}, sub_lease,
+    ))
+    assert body["error_type"] == "caller_forbidden"
+    assert confirm_calls == []
+
+
+def test_fix1_non_operator_fill_refuses_unconfirmable_handle_kind(monkeypatch):
+    _enable_web(monkeypatch)
+    handler_calls: list[dict] = []
+    monkeypatch.setattr(
+        "tools.browser_vault_tool._handle_vault",
+        lambda args, **kw: handler_calls.append({"args": dict(args), **kw}) or json.dumps({"success": True}),
+    )
+    sub_agent = _Agent("sess-sub", delegate_depth=1)
+    _agent, sub_lease = _lease(sub_agent)
+
+    # Handle unknown on every unlocked backend.
+    monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _h: None)
+    missing = _body(invoke_session_tool(
+        "browser_vault", {"action": "fill", "handle": "op:missing"}, sub_lease,
+    ))
+    assert missing["error"] == "caller_forbidden"
+    assert handler_calls == []
+
+    # Metadata whose kind is not an allowed non-payment kind.
+    odd = SimpleNamespace(get_meta=lambda _h: SimpleNamespace(kind="note"))
+    monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _h: odd)
+    unknown_kind = _body(invoke_session_tool(
+        "browser_vault", {"action": "fill", "handle": "op:odd"}, sub_lease,
+    ))
+    assert unknown_kind["error"] == "caller_forbidden"
+    assert handler_calls == []
+
+    # A confirmed address item is allowed through for a non-operator.
+    address = SimpleNamespace(get_meta=lambda _h: SimpleNamespace(kind="address"))
+    monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _h: address)
+    allowed = _body(invoke_session_tool(
+        "browser_vault", {"action": "fill", "handle": "op:addr"}, sub_lease,
+    ))
+    assert allowed["success"] is True
+    assert handler_calls[-1]["allow_unlock"] is False
+    assert handler_calls[-1]["allow_payment"] is False
+
+
+def test_fix1_operator_payment_fill_still_confirms_interactive_card(monkeypatch):
+    from tools import browser_vault_tool
+
+    _enable_web(monkeypatch)
+    backend = _vault_backend(kind="payment", locked=False)
+    monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _h: backend)
+    monkeypatch.setattr(browser_vault_tool, "_fenced_page_op", lambda _tid, fn: fn())
+    monkeypatch.setattr(
+        browser_vault_tool, "_bound_page_origin",
+        lambda *_a, **_k: SimpleNamespace(origin="https://example.com"),
+    )
+    monkeypatch.setattr(browser_vault_tool, "_pinned_page_session", lambda *_a, **_k: contextlib.nullcontext(None))
+    monkeypatch.setattr(browser_vault_tool, "_stamps_removed", lambda *_a, **_k: contextlib.nullcontext())
+    confirms: list[tuple] = []
+    monkeypatch.setattr(
+        browser_vault_tool, "_confirm_payment_fill",
+        lambda label, origin: confirms.append((label, origin)) or True,
+    )
+    monkeypatch.setattr(
+        browser_vault_tool, "_fill_bound_page",
+        lambda *_a, **_k: json.dumps({"success": True, "filled_fields": 2}),
+    )
+    _agent, lease = _lease()
+    body = _body(invoke_session_tool(
+        "browser_vault", {"action": "fill", "handle": "op:item"}, lease,
+    ))
+    assert body["success"] is True
+    assert confirms == [("Card", "https://example.com")]
+
+
+def test_fix2_run_clears_stale_callbacks_for_partial_thread_callbacks():
+    from agent.vault_backends import unlock
+    from tools import terminal_tool
+
+    stale_save = lambda origin, host: {"identifier": "u", "password": "p"}
+    stale_approval = lambda *a, **k: True
+    fresh_agent = _Agent("sess-partial")
+    fresh_agent._current_turn_id = "turn-1"
+    lease = contextvars.copy_context().run(
+        lambda: issue_lease(fresh_agent, turn_id="turn-1", host_id="stdio"),
+    )
+    fresh_agent._delegated_mcp_lease = lease
+    # A partial non-empty callback tuple (only the session id, no unlock/approval).
+    lease.thread_callbacks = ((unlock.set_current_session_id, "sess-2"),)
+    seen: dict[str, object] = {}
+
+    def _stale_worker() -> None:
+        unlock.set_save_login_prompt_callback(stale_save)
+        terminal_tool.set_approval_callback(stale_approval)
+        try:
+            def _during():
+                return (
+                    unlock.get_current_session_id(),
+                    unlock.get_save_login_prompt_callback(),
+                    terminal_tool._get_approval_callback(),
+                )
+
+            seen["during"] = tools._run(lease, _during)
+            seen["after"] = (
+                unlock.get_save_login_prompt_callback(),
+                terminal_tool._get_approval_callback(),
+            )
+        finally:
+            unlock.set_save_login_prompt_callback(None)
+            terminal_tool.set_approval_callback(None)
+
+    thread = threading.Thread(target=_stale_worker)
+    thread.start()
+    thread.join(5)
+    assert seen["during"] == ("sess-2", None, None)
+    assert seen["after"] == (stale_save, stale_approval)
+
+
+def test_fix3_per_tool_availability_and_selection(monkeypatch):
+    _enable_web(monkeypatch)
+    default_agent = _Agent("sess-all")
+    assert tools.available_browser_tools_for_agent(default_agent) == (
+        "browser_exec", "browser_vault", "browser_cdp", "browser_dialog",
+    )
+
+    # Disabled browser-use toolset hides only browser_exec.
+    no_exec_agent = _Agent("sess-nobuse", disabled_toolsets=["browser-use"])
+    assert tools.available_browser_tools_for_agent(no_exec_agent) == (
+        "browser_vault", "browser_cdp", "browser_dialog",
+    )
+
+    # Unavailable browser_exec (while vault is available) hides exec.
+    monkeypatch.setattr("tools.browser_use_cli.browser_exec_available", lambda: False)
+    assert tools.available_browser_tools_for_agent(default_agent) == (
+        "browser_vault", "browser_cdp", "browser_dialog",
+    )
+
+    # Unavailable vault hides vault.
+    _enable_web(monkeypatch)
+    monkeypatch.setattr("tools.browser_vault_tool._check_vault_available", lambda: False)
+    assert tools.available_browser_tools_for_agent(default_agent) == (
+        "browser_exec", "browser_cdp", "browser_dialog",
+    )
+
+    # Unavailable browser_dialog hides only dialog.
+    _enable_web(monkeypatch, dialog=False)
+    assert tools.available_browser_tools_for_agent(default_agent) == (
+        "browser_exec", "browser_vault", "browser_cdp",
+    )
+
+
+def test_fix3_disabled_or_unavailable_tool_refused_at_invoke(monkeypatch):
+    calls: list[str] = []
+    ok_json = json.dumps({"success": True})
+    monkeypatch.setattr("tools.browser_use_cli._handle_browser_exec", lambda *a, **k: calls.append("exec") or ok_json)
+    monkeypatch.setattr("tools.browser_vault_tool._handle_vault", lambda *a, **k: calls.append("vault") or ok_json)
+    monkeypatch.setattr("tools.browser_cdp_tool.browser_cdp", lambda *a, **k: calls.append("cdp") or ok_json)
+    monkeypatch.setattr("tools.browser_dialog_tool.browser_dialog", lambda *a, **k: calls.append("dialog") or ok_json)
+    monkeypatch.setattr("tools.computer_use.tool.handle_computer_use", lambda *a, **k: calls.append("cua") or ok_json)
+    args_by_name = {
+        "browser_exec": {"code": "print(1)"},
+        "browser_vault": {"action": "list"},
+        "browser_cdp": {"method": "Target.getTargets"},
+        "browser_dialog": {"action": "accept"},
+        "computer_use": {"action": "list_windows"},
+    }
+    _enable_web(monkeypatch)
+    monkeypatch.setattr("tools.browser_use_cli.browser_exec_available", lambda: False)
+    monkeypatch.setattr("tools.browser_vault_tool._check_vault_available", lambda: False)
+    monkeypatch.setattr("tools.browser_dialog_tool._browser_dialog_check", lambda: False)
+    monkeypatch.setattr("tools.computer_use.tool.check_computer_use_requirements", lambda: False)
+    _agent, lease = _lease()
+    for name in ("browser_exec", "browser_vault", "browser_dialog", "computer_use"):
+        assert _body(invoke_session_tool(name, args_by_name[name], lease))["error"] == "caller_forbidden", name
+    # browser_cdp remains available and reachable on its own.
+    assert _body(invoke_session_tool("browser_cdp", args_by_name["browser_cdp"], lease))["success"] is True
+    assert calls == ["cdp"]
+
+    calls.clear()
+    _enable_web(monkeypatch)
+    disabled_agent = _Agent("sess-nobuse", disabled_toolsets=["browser-use"])
+    _agent, disabled_lease = _lease(disabled_agent)
+    assert _body(invoke_session_tool("browser_exec", args_by_name["browser_exec"], disabled_lease))["error"] == "caller_forbidden"
+    assert _body(invoke_session_tool("browser_vault", args_by_name["browser_vault"], disabled_lease))["success"] is True
+    assert calls == ["vault"]
+
+    calls.clear()
+    _enable_web(monkeypatch, dialog=False)
+    _agent, lease2 = _lease()
+    assert _body(invoke_session_tool("browser_dialog", args_by_name["browser_dialog"], lease2))["error"] == "caller_forbidden"
+    assert calls == []
+
+
+@_LINUX_ONLY
+def test_fix3_uds_hello_per_tool_list_and_unknown_availability(monkeypatch):
+    _enable_web(monkeypatch)
+    agent = _Agent("sess-nobuse", disabled_toolsets=["browser-use"])
+    monkeypatch.setattr("tools.browser_use_cli._handle_browser_exec", lambda *a, **k: "{}")
+    monkeypatch.setattr("tools.browser_vault_tool._handle_vault", lambda *a, **k: json.dumps({"success": True}))
+    with _bridge(monkeypatch) as bridge:
+        raw = _Raw(bridge, agent)
+        try:
+            tools_list = raw.hello["browser_tools"]
+            assert "browser_exec" not in tools_list
+            assert "browser_vault" in tools_list
+            assert raw.hello["browser_tools_enabled"] is True
+            assert raw.hello["browser_cdp_enabled"] is True
+            raw.send_tool_call("1", "browser_exec", {"code": "print(1)"}, raw.hello["lease"])
+            refused = json.loads(raw.read_until("1")["text"])
+            assert refused["error"] == "caller_forbidden"
+            raw.send_tool_call("2", "browser_vault", {"action": "list"}, raw.hello["lease"])
+            ok = json.loads(raw.read_until("2")["text"])
+            assert ok["success"] is True
+        finally:
+            raw.close()
+
+    # Unavailable backend is absent from the advertised list as well.
+    _enable_web(monkeypatch)
+    monkeypatch.setattr("tools.browser_use_cli.browser_exec_available", lambda: False)
+    monkeypatch.setattr("tools.computer_use.tool.check_computer_use_requirements", lambda: False)
+    agent2 = _Agent("sess-unavail")
+    with _bridge(monkeypatch) as bridge:
+        raw = _Raw(bridge, agent2)
+        try:
+            assert "browser_exec" not in raw.hello["browser_tools"]
+            assert "browser_vault" in raw.hello["browser_tools"]
+            assert raw.hello["computer_use_enabled"] is False
+        finally:
+            raw.close()
+
+
+def test_fix3_mcp_registration_obeys_exact_browser_tools_list(monkeypatch):
+    monkeypatch.setenv("HERMES_DELEGATED_MCP_SOCKET", "/tmp/unused.sock")
+    monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", "unused")
+
+    class _FakeClient:
+        _sock = object()
+        inline_secret_capture = False
+        remote_nodes_enabled = False
+        tool_timeouts: dict[str, float] = {}
+
+    def _names(client) -> set[str]:
+        server_mod._BRIDGE_CLIENT = client
+        try:
+            from mcp.server import MCPServer
+
+            mcp = MCPServer("t")
+            server_mod._attach_session_tools(mcp)
+            return {tool.name for tool in asyncio.run(mcp.list_tools())}
+        finally:
+            server_mod._BRIDGE_CLIENT = None
+
+    class _Exact(_FakeClient):
+        browser_tools = ("browser_vault", "browser_dialog")
+
+    names = _names(_Exact())
+    assert {"browser_vault", "browser_dialog"} <= names
+    assert {"browser_exec", "browser_cdp", "computer_use"}.isdisjoint(names)
+
+    class _EmptyOverridesBool(_FakeClient):
+        browser_tools = ()
+        browser_tools_enabled = True
+        browser_cdp_enabled = True
+        computer_use_enabled = True
+
+    names = _names(_EmptyOverridesBool())
+    assert BROWSER_MCP_TOOLS.isdisjoint(names)
+    assert "computer_use" in names
+
+
+class _TurnContextAgent:
+    """Minimal stand-in for build_turn_context plus delegated-runtime fields."""
+
+    session_id = "sess-turn"
+    model = "test/model"
+    provider = "openrouter"
+    base_url = "https://openrouter.ai/api/v1"
+    api_key = "sk-x"
+    api_mode = "chat_completions"
+    platform = "discord"
+    quiet_mode = True
+    max_iterations = 90
+    tools: list = []
+    valid_tool_names: set = set()
+    _skip_mcp_refresh = True
+    compression_enabled = False
+    context_compressor = SimpleNamespace(protect_first_n=2, protect_last_n=2)
+    _cached_system_prompt = "SYSTEM"
+    _memory_store = None
+    _memory_manager = None
+    _memory_nudge_interval = 0
+    _turns_since_memory = 0
+    _user_turn_count = 0
+    _todo_store = SimpleNamespace(has_items=lambda: True)
+    _tool_guardrails = SimpleNamespace(reset_for_turn=lambda: None)
+    _compression_warning = None
+    _interrupt_requested = False
+    _memory_write_origin = "assistant_tool"
+    _stream_context_scrubber = None
+    _stream_think_scrubber = None
+
+    def __init__(self):
+        self._current_turn_id = None
+        self._delegated_mcp_lease = None
+        self._delegate_depth = 0
+        self._persist_disabled = True
+        self._oneshot_session = None
+        self._pending_delegate_completions = None
+        self._gateway_turn_context_notes = ""
+
+    def _ensure_db_session(self):
+        pass
+
+    def _restore_primary_runtime(self):
+        pass
+
+    def _cleanup_dead_connections(self):
+        return False
+
+    def _emit_status(self, _msg):
+        pass
+
+    def _replay_compression_warning(self):
+        pass
+
+    def _hydrate_todo_store(self, *_a, **_k):
+        pass
+
+    def _safe_print(self, *_a, **_k):
+        pass
+
+    def _persist_session(self, messages, _history=None):
+        pass
+
+
+def _build_turn_context_for_pipeline(monkeypatch, agent, user_message):
+    from agent.turn_context import build_turn_context
+
+    monkeypatch.setattr("agent.auxiliary_client.set_runtime_main", lambda *a, **k: None)
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *a, **k: [])
+    return build_turn_context(
+        agent=agent,
+        user_message=user_message,
+        system_message=None,
+        conversation_history=None,
+        task_id=None,
+        stream_callback=None,
+        persist_user_message=None,
+        restore_or_build_system_prompt=lambda *a, **k: None,
+        install_safe_stdio=lambda: None,
+        sanitize_surrogates=lambda s: s,
+        summarize_user_message_for_log=lambda s: str(s),
+        set_session_context=lambda _sid: None,
+        set_current_write_origin=lambda _o: None,
+        ra=lambda: SimpleNamespace(_set_interrupt=lambda *a, **k: None),
+    )
+
+
+def _delegated_state_from_context(ctx):
+    from dataclasses import fields
+
+    from agent.conversation_loop import _CTX_FIELDS, _LoopState
+
+    return _LoopState(
+        system_message=None,
+        max_compression_attempts=3,
+        **{f.name: getattr(ctx, f.name.lstrip("_")) for f in fields(_LoopState) if f.name in _CTX_FIELDS},
+    )
+
+
+def _delegated_spec(captured):
+    return SimpleNamespace(
+        lease_host_id=None,
+        activate_fallback=None,
+        api_mode="test",
+        run_turn=lambda _agent, **kw: captured.update(kw) or {
+            "final_response": "ok", "messages": [], "api_calls": 1,
+        },
+    )
+
+
+def test_fix4_build_turn_context_gateway_note_reaches_delegated_runtime_string(monkeypatch):
+    from agent.conversation_loop import _delegated_runtime_turn
+
+    note = "Bot Screen: this profile's own headless desktop is RUNNING."
+    agent = _TurnContextAgent()
+    agent._gateway_turn_context_notes = note
+    ctx = _build_turn_context_for_pipeline(monkeypatch, agent, "do the thing")
+    assert ctx.gateway_turn_context_notes == note
+    assert agent._gateway_turn_context_notes == ""
+    state = _delegated_state_from_context(ctx)
+    assert state._gateway_turn_context_notes == note
+    captured: dict[str, object] = {}
+    _delegated_runtime_turn(agent, state, _delegated_spec(captured))
+    assert note in captured["user_message"]
+    assert captured["user_message"].startswith("do the thing")
+
+
+def test_fix4_build_turn_context_gateway_note_reaches_delegated_runtime_multimodal(monkeypatch):
+    from agent.conversation_loop import _delegated_runtime_turn
+
+    note = "Bot Screen: this profile's own headless desktop is RUNNING."
+    agent = _TurnContextAgent()
+    agent._gateway_turn_context_notes = note
+    content = [
+        {"type": "text", "text": "look at this"},
+        {"type": "image_url", "image_url": {"url": "https://x/img.png"}},
+    ]
+    ctx = _build_turn_context_for_pipeline(monkeypatch, agent, content)
+    assert ctx.gateway_turn_context_notes == note
+    assert agent._gateway_turn_context_notes == ""
+    state = _delegated_state_from_context(ctx)
+    captured: dict[str, object] = {}
+    _delegated_runtime_turn(agent, state, _delegated_spec(captured))
+    passed = captured["user_message"]
+    assert isinstance(passed, list)
+    texts = [part.get("text", "") for part in passed if isinstance(part, dict) and part.get("type") == "text"]
+    assert any("look at this" in t for t in texts)
+    assert any(note in t for t in texts)
+    assert any(isinstance(part, dict) and part.get("type") == "image_url" for part in passed)
+
+
+def test_fix4_delegated_runtime_multimodal_append_does_not_mutate_list():
+    from agent.conversation_loop import _delegated_runtime_turn
+
+    note = "late gateway note"
+    agent = _TurnContextAgent()
+    content = [
+        {"type": "text", "text": "look"},
+        {"type": "image_url", "image_url": {"url": "https://x/img.png"}},
+    ]
+    state = SimpleNamespace(
+        user_message=content,
+        original_user_message=content,
+        messages=[],
+        effective_task_id="t",
+        _should_review_memory=False,
+        turn_id="turn-1",
+        _spoken_reply_note=None,
+        _gateway_turn_context_notes=note,
+        _delegated_user_context="",
+    )
+    captured: dict[str, object] = {}
+    _delegated_runtime_turn(agent, state, _delegated_spec(captured))
+    assert content == [
+        {"type": "text", "text": "look"},
+        {"type": "image_url", "image_url": {"url": "https://x/img.png"}},
+    ]
+    passed = captured["user_message"]
+    assert isinstance(passed, list) and passed is not content
+    assert passed[-1] == {"type": "text", "text": note}
+
+
+def test_fix5_png_screenshot_path_with_jpeg_data_uri_keeps_png_mime(monkeypatch, isolated):
+    _enable_web(monkeypatch)
+    image_dir = isolated / "cache" / "images"
+    image_dir.mkdir(parents=True)
+    png_path = image_dir / "shot.png"
+    png_path.write_bytes(_PNG)
+    jpeg_uri = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff" + b"j" * 64).decode("ascii")
+    monkeypatch.setattr(
+        "tools.browser_use_cli._handle_browser_exec",
+        lambda args, **kw: {
+            "_multimodal": True,
+            "text_summary": "native shot",
+            "content": [
+                {"type": "text", "text": "attached"},
+                {"type": "image_url", "image_url": {"url": jpeg_uri}},
+            ],
+            "meta": {"screenshot_path": str(png_path)},
+        },
+    )
+    _agent, lease = _lease()
+    raw = invoke_session_tool("browser_exec", {"code": "print(1)"}, lease)
+    parsed = _body(raw)
+    assert parsed["image_path"] == str(png_path)
+    assert parsed["mime_type"] == "image/png"
+    hydrated = server_mod._hydrate_delegated_result("browser_exec", raw)
+    assert hydrated.content[1].mime_type == "image/png"
+    assert base64.b64decode(hydrated.content[1].data) == _PNG
+
+
+def test_fix5_ineligible_screenshot_path_persists_uri_and_prunes(monkeypatch, isolated):
+    from agent.transports.delegated_image_store import persist_delegated_image
+
+    _enable_web(monkeypatch)
+    monkeypatch.setattr(tools, "allowed_image_roots", lambda: (str(isolated / "cache"),))
+    outside = isolated / "outside.png"
+    outside.write_bytes(_PNG)
+    jpeg_bytes = b"\xff\xd8\xff" + b"j" * 64
+    jpeg_uri = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+    monkeypatch.setattr(
+        "tools.browser_use_cli._handle_browser_exec",
+        lambda args, **kw: {
+            "_multimodal": True,
+            "text_summary": "resized shot",
+            "content": [
+                {"type": "text", "text": "attached"},
+                {"type": "image_url", "image_url": {"url": jpeg_uri}},
+            ],
+            "meta": {"screenshot_path": str(outside)},
+        },
+    )
+    _agent, lease = _lease()
+    raw = invoke_session_tool("browser_exec", {"code": "print(1)"}, lease)
+    parsed = _body(raw)
+    persisted = parsed["image_path"]
+    assert persisted and persisted != str(outside)
+    assert Path(persisted).parent == isolated / "cache" / "images"
+    assert Path(persisted).name.startswith("delegated_")
+    assert Path(persisted).suffix == ".jpg"
+    assert stat.S_IMODE(os.stat(persisted).st_mode) == 0o600
+    assert parsed["mime_type"] == "image/jpeg"
+    hydrated = server_mod._hydrate_delegated_result("browser_exec", raw)
+    assert hydrated.content[1].mime_type == "image/jpeg"
+    assert base64.b64decode(hydrated.content[1].data) == jpeg_bytes
+
+    # Oversize screenshot_path also falls back to persisting the URI bytes.
+    big = isolated / "cache" / "images" / "big.png"
+    with open(big, "wb") as handle:
+        handle.truncate(server_mod._DELEGATED_IMAGE_MAX_BYTES + 1)
+    monkeypatch.setattr(
+        "tools.browser_use_cli._handle_browser_exec",
+        lambda args, **kw: {
+            "_multimodal": True,
+            "text_summary": "oversize",
+            "content": [{"type": "image_url", "image_url": {"url": jpeg_uri}}],
+            "meta": {"screenshot_path": str(big)},
+        },
+    )
+    parsed_big = _body(invoke_session_tool("browser_exec", {"code": "print(1)"}, lease))
+    assert parsed_big["image_path"] != str(big)
+    assert parsed_big["image_path"].endswith(".jpg")
+
+    # Purging: old delegated_* files are capped while unrelated cache files stay.
+    cache_dir = isolated / "cache" / "images"
+    unrelated = cache_dir / "computer_use_keep.png"
+    unrelated.write_bytes(_PNG)
+    for i in range(60):
+        path = cache_dir / f"delegated_old_{i:02d}.png"
+        path.write_bytes(_PNG)
+        os.utime(path, (1_700_000_000 - i, 1_700_000_000 - i))
+    newest = persist_delegated_image(_PNG, "image/png")
+    assert newest is not None
+    remaining = sorted(p.name for p in cache_dir.iterdir() if p.name.startswith("delegated_"))
+    assert len(remaining) <= 50
+    assert Path(newest).name in remaining
+    assert "delegated_old_59.png" not in remaining
+    assert unrelated.exists()
+
+
+def test_fix5_hydration_sniffs_actual_bytes_over_declared_mime(isolated):
+    image_dir = isolated / "cache" / "images"
+    image_dir.mkdir(parents=True)
+    png_path = image_dir / "mislabelled.jpg"
+    png_path.write_bytes(_PNG)
+    raw = json.dumps({
+        "_delegated_multimodal": True,
+        "text": "image",
+        "image_path": str(png_path),
+        "mime_type": "image/jpeg",
+        "meta": {},
+    })
+    hydrated = server_mod._hydrate_delegated_result("browser_exec", raw)
+    assert hydrated.content[1].mime_type == "image/png"
 
 
 # ---------------------------------------------------------------------------

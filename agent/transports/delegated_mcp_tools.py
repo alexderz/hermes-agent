@@ -27,10 +27,16 @@ import sys
 import threading
 import time
 import types
-import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from agent.transports.delegated_image_store import (
+    DELEGATED_IMAGE_MAX_BYTES,
+    allowed_image_roots,
+    image_file_eligible,
+    image_file_mime,
+    persist_delegated_image,
+)
 from agent.transports.mcp_schema import register_passthrough_tool
 from tools.user_device.remote_nodes import (
     REMOTE_NODE_MCP_TOOLS,
@@ -98,14 +104,6 @@ WEB_CUA_MCP_TOOL_ORDER = (
 )
 _VAULT_ACTIONS = frozenset({"list", "fill", "enter_code", "save_login", "unlock"})
 _DELIVERED_MULTIMODAL_JSON_LIMIT = 3800
-_DELEGATED_IMAGE_MAX_BYTES = 10 * 1024 * 1024
-_IMAGE_EXT_BY_MIME = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/jpg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-}
 
 _SECRET_CAPTURE_DESCRIPTION = (
     "Ask the operator to type one masked secret. You never see the value. "
@@ -390,20 +388,20 @@ def _run(lease: Any, fn: Callable[[], Any]) -> Any:
             logger.debug("delegated_mcp prior prompt callback read failed", exc_info=True)
             prior.append((setter, None))
     try:
-        if callbacks:
-            for setter, callback in callbacks:
-                try:
-                    setter(callback)
-                except Exception:  # health: allow BLE001 -- one callback failure stays fail-closed for the rest
-                    logger.debug("delegated_mcp prompt callback install failed", exc_info=True)
-        else:
-            # A lease captured on a thread with no callbacks must not inherit
-            # another session's callbacks from a reused worker thread.
-            for _getter, setter in accessors:
-                try:
-                    setter(None)
-                except Exception:  # health: allow BLE001 -- clearing a stale callback is best-effort
-                    logger.debug("delegated_mcp stale prompt callback clear failed", exc_info=True)
+        # Always clear every accessor first: a lease captures only the callbacks
+        # that were installed when it was issued (``capture_thread_callbacks``
+        # omits ``None``), so a partial tuple must not inherit another session's
+        # callbacks from a reused worker thread.
+        for _getter, setter in accessors:
+            try:
+                setter(None)
+            except Exception:  # health: allow BLE001 -- clearing a stale callback is best-effort
+                logger.debug("delegated_mcp stale prompt callback clear failed", exc_info=True)
+        for setter, callback in callbacks:
+            try:
+                setter(callback)
+            except Exception:  # health: allow BLE001 -- one callback failure stays fail-closed for the rest
+                logger.debug("delegated_mcp prompt callback install failed", exc_info=True)
         return lease.context.copy().run(fn)
     finally:
         if prior:
@@ -1642,7 +1640,6 @@ def _runtime_label(lease: Any) -> str:
 
 
 def _delegated_base_dir(lease: Any) -> str | None:
-    import os
     cwd = getattr(lease, "cwd", None)
     if not isinstance(cwd, str) or not cwd.strip():
         return None
@@ -1883,8 +1880,65 @@ def _agent_tool_selected(
     return tool_name in selected
 
 
+def _tool_backend_available(tool_name: str) -> bool:
+    """True when the host dependency for one browser/CUA tool is present."""
+    if tool_name == "browser_exec":
+        from tools.browser_use_cli import browser_exec_available
+
+        return browser_exec_available() is True
+    if tool_name == "browser_vault":
+        from tools.browser_vault_tool import _check_vault_available
+
+        return _check_vault_available() is True
+    if tool_name == "browser_cdp":
+        from tools.browser_cdp_tool import _browser_cdp_check
+
+        return _browser_cdp_check() is True
+    if tool_name == "browser_dialog":
+        from tools.browser_dialog_tool import _browser_dialog_check
+
+        return _browser_dialog_check() is True
+    if tool_name == "computer_use":
+        from tools.computer_use.tool import check_computer_use_requirements
+
+        return check_computer_use_requirements() is True
+    return False
+
+
+_BROWSER_MCP_TOOL_ORDER = ("browser_exec", "browser_vault", "browser_cdp", "browser_dialog")
+
+
+def available_browser_tools_for_agent(
+    agent: Any, *, profile_home: str | Path | None = None
+) -> tuple[str, ...]:
+    """Exact browser tools this agent may expose over the delegated bridge.
+
+    Each tool is checked on its own: the browser_tools opt-in, that tool's toolset
+    selection, and that tool's backend availability. A disabled or unavailable sibling
+    never stays visible because another browser tool is enabled.
+    """
+    if is_browser_tools_enabled(profile_home=profile_home) is not True:
+        return ()
+    toolset_aliases = {"browser_exec": frozenset({"browser-use", "browser"}),
+                       "browser_vault": frozenset({"browser"}),
+                       "browser_cdp": frozenset({"browser-cdp", "browser"}),
+                       "browser_dialog": frozenset({"browser-cdp", "browser"})}
+    available: list[str] = []
+    for name in _BROWSER_MCP_TOOL_ORDER:
+        if not _agent_tool_selected(agent, name, toolset_aliases.get(name, _WEB_TOOLSET_ALIASES.get(name, frozenset()))):
+            continue
+        try:
+            if _tool_backend_available(name) is not True:
+                continue
+        except Exception:  # health: allow BLE001 -- a failing availability probe hides that tool
+            logger.debug("delegated_mcp %s availability probe failed", name, exc_info=True)
+            continue
+        available.append(name)
+    return tuple(available)
+
+
 def _web_cua_refusal(name: str, lease: Any) -> str | None:
-    """Opt-in, toolset, host, and CDP-check gate for one browser/CUA tool call."""
+    """Opt-in, toolset, host, and availability gate for one browser/CUA tool call."""
     if getattr(lease, "host_id", None) != "stdio":
         return tool_error(name, "caller_forbidden")
     agent = lease.agent_ref()
@@ -1895,14 +1949,11 @@ def _web_cua_refusal(name: str, lease: Any) -> str | None:
         if not _agent_tool_selected(agent, name, _WEB_TOOLSET_ALIASES.get(name, frozenset())):
             return False
         if name in COMPUTER_USE_MCP_TOOLS:
-            return is_computer_use_enabled() is True
-        if is_browser_tools_enabled() is not True:
+            if is_computer_use_enabled() is not True:
+                return False
+        elif is_browser_tools_enabled() is not True:
             return False
-        if name in BROWSER_CDP_MCP_TOOLS:
-            from tools.browser_cdp_tool import _browser_cdp_check
-
-            return _browser_cdp_check() is True
-        return True
+        return _tool_backend_available(name) is True
 
     try:
         allowed = _run(lease, _allowed)
@@ -1914,20 +1965,38 @@ def _web_cua_refusal(name: str, lease: Any) -> str | None:
     return None
 
 
-def _delegated_vault_meta(handle: Any) -> Any:
-    """Handle metadata for the payment-only check; never resolves a secret."""
+def _delegated_vault_meta(handle: Any) -> tuple[str, Any]:
+    """Return ``("locked"|"missing"|"ok", meta)`` for a handle; never resolves a secret."""
     if not isinstance(handle, str) or not handle:
-        return None
+        return "missing", None
     try:
-        from agent.vault_backends import backend_for_handle
-
+        from agent.vault_backends import UnlockRequired, backend_for_handle
+    except Exception:  # health: allow BLE001 -- an unreadable backend table stays closed
+        logger.debug("delegated browser_vault backend lookup unavailable", exc_info=True)
+        return "missing", None
+    try:
         backend = backend_for_handle(handle)
-        if backend is None:
-            return None
-        return backend.get_meta(handle)
-    except Exception:  # health: allow BLE001 -- a locked/missing backend keeps the metadata probe closed
+    except Exception:  # health: allow BLE001 -- a lookup failure is treated as unknown/missing
+        logger.debug("delegated browser_vault backend lookup failed", exc_info=True)
+        return "missing", None
+    if backend is None:
+        return "missing", None
+    try:
+        if getattr(backend, "needs_unlock", False) and not backend.is_unlocked():
+            return "locked", None
+    except Exception:  # health: allow BLE001 -- an unreadable lock state stays closed
+        logger.debug("delegated browser_vault lock probe failed", exc_info=True)
+        return "locked", None
+    try:
+        meta = backend.get_meta(handle)
+    except UnlockRequired:
+        return "locked", None
+    except Exception:  # health: allow BLE001 -- an unconfirmable item stays closed
         logger.debug("delegated browser_vault metadata probe failed", exc_info=True)
-        return None
+        return "missing", None
+    if meta is None:
+        return "missing", None
+    return "ok", meta
 
 
 def _invoke_browser_vault(arguments: Any, lease: Any) -> str:
@@ -1940,8 +2009,9 @@ def _invoke_browser_vault(arguments: Any, lease: Any) -> str:
     action = str(prepared.get("action") or "")
     if action not in _VAULT_ACTIONS:
         return tool_error("browser_vault", "invalid_arguments", key="action")
+    is_operator = getattr(lease, "caller_kind", None) == "operator"
     if action in {"save_login", "unlock"} and (
-        getattr(lease, "host_id", None) != "stdio" or getattr(lease, "caller_kind", None) != "operator"
+        getattr(lease, "host_id", None) != "stdio" or not is_operator
     ):
         return tool_error(
             "browser_vault",
@@ -1953,32 +2023,50 @@ def _invoke_browser_vault(arguments: Any, lease: Any) -> str:
         return refused
 
     def _body() -> str:
-        if action == "fill":
-            meta = _delegated_vault_meta(prepared.get("handle"))
-            if (
-                meta is not None
-                and getattr(meta, "kind", None) == "payment"
-                and getattr(lease, "caller_kind", None) != "operator"
-            ):
+        if action == "fill" and not is_operator:
+            state, meta = _delegated_vault_meta(prepared.get("handle"))
+            if state == "locked":
                 return tool_error(
                     "browser_vault",
                     "caller_forbidden",
-                    message="Payment card fill is operator-only and requires interactive confirmation.",
+                    message="Unlocking a password manager is operator-only.",
+                )
+            kind = getattr(meta, "kind", None) if state == "ok" else None
+            if state != "ok" or kind not in {"login", "address"}:
+                if kind == "payment":
+                    return tool_error(
+                        "browser_vault",
+                        "caller_forbidden",
+                        message="Payment card fill is operator-only and requires interactive confirmation.",
+                    )
+                return tool_error(
+                    "browser_vault",
+                    "caller_forbidden",
+                    message=(
+                        "Non-operator browser_vault fill is limited to confirmed login and address items."
+                    ),
                 )
         from tools.browser_vault_tool import _handle_vault
 
-        return _handle_vault(prepared, task_id=lease.session_id)
+        return _handle_vault(
+            prepared,
+            task_id=lease.session_id,
+            allow_unlock=is_operator,
+            allow_payment=is_operator,
+        )
 
     return _run(lease, _body)
 
 
-def _usable_delegated_image_path(value: Any) -> bool:
-    if not isinstance(value, str) or not value:
-        return False
+def _decode_data_uri_image(encoded: str) -> bytes | None:
     try:
-        return not os.path.islink(value) and os.path.isfile(value)
-    except OSError:
-        return False
+        data = base64.b64decode(encoded, validate=False)
+    except (ValueError, binascii.Error):
+        logger.debug("delegated multimodal image base64 decode failed")
+        return None
+    if not data or len(data) > DELEGATED_IMAGE_MAX_BYTES:
+        return None
+    return data
 
 
 def _bounded_delegated_meta(meta: Any) -> dict[str, Any]:
@@ -2019,36 +2107,6 @@ def _data_uri_image(raw: dict[str, Any]) -> tuple[str, str] | None:
         if mime.startswith("image/") and payload:
             return mime, payload
     return None
-
-
-def _persist_delegated_image(payload: str, mime_type: str) -> str | None:
-    try:
-        data = base64.b64decode(payload, validate=False)
-    except (ValueError, binascii.Error):
-        logger.debug("delegated multimodal image base64 decode failed")
-        return None
-    if not data or len(data) > _DELEGATED_IMAGE_MAX_BYTES:
-        return None
-    ext = _IMAGE_EXT_BY_MIME.get(mime_type, ".png")
-    path: Path | None = None
-    try:
-        from hermes_constants import get_hermes_home
-
-        root = Path(get_hermes_home()) / "cache" / "images"
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path = root / f"delegated_{uuid.uuid4().hex}{ext}"
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-        except Exception:  # health: allow BLE001 -- remove the partial file, then the caller degrades to text
-            with contextlib.suppress(OSError):
-                os.unlink(path)
-            raise
-    except Exception:  # health: allow BLE001 -- an unwritable image cache degrades to a text-only result
-        logger.debug("delegated multimodal image persist failed", exc_info=True)
-        return None
-    return str(path)
 
 
 def _fit_multimodal_json(payload: dict[str, Any]) -> str:
@@ -2097,22 +2155,26 @@ def _delegated_multimodal_payload(raw: dict[str, Any]) -> dict[str, Any]:
                     break
     meta = _bounded_delegated_meta(raw.get("meta"))
     image_path = meta.get("screenshot_path")
-    if not _usable_delegated_image_path(image_path):
+    roots = allowed_image_roots()
+    if not isinstance(image_path, str) or not image_file_eligible(image_path, roots=roots):
         image_path = None
     mime_type = "image/png"
     if isinstance(image_path, str):
-        lower = image_path.lower()
-        if lower.endswith((".jpg", ".jpeg")):
-            mime_type = "image/jpeg"
-        elif lower.endswith(".webp"):
-            mime_type = "image/webp"
-        elif lower.endswith(".gif"):
-            mime_type = "image/gif"
+        # Label the retained file from its own header bytes; a differently
+        # encoded data URI must never relabel these bytes.
+        mime_type = image_file_mime(image_path, roots=roots)
     uri = _data_uri_image(raw)
-    if uri is not None:
-        mime_type, encoded = uri
-        if image_path is None:
-            image_path = _persist_delegated_image(encoded, mime_type)
+    if uri is not None and image_path is None:
+        uri_mime, encoded = uri
+        data = _decode_data_uri_image(encoded)
+        if data is not None:
+            normalized = uri_mime.strip().lower()
+            if normalized == "image/jpg":
+                normalized = "image/jpeg"
+            persisted = persist_delegated_image(data, normalized)
+            if persisted:
+                image_path = persisted
+                mime_type = normalized
     return {
         "_delegated_multimodal": True,
         "text": text,

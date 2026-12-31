@@ -1485,6 +1485,7 @@ class _LoopState:
     # reports a prompt below threshold.
     max_compression_attempts: Any
     _delegated_user_context: Any = ""
+    _gateway_turn_context_notes: Any = ""
     api_call_count: int = 0
     final_response: Any = None
     interrupted: bool = False
@@ -1548,6 +1549,7 @@ _CTX_FIELDS = frozenset({
     "user_message", "original_user_message", "conversation_history", "effective_task_id", "turn_id",
     "_should_review_memory", "_plugin_user_context", "_ext_prefetch_cache", "messages",
     "active_system_prompt", "current_turn_user_idx", "_preflight_compression_blocked", "_spoken_reply_note",
+    "_gateway_turn_context_notes",
     "_delegated_user_context",
 })
 # Keyword names each phase helper takes (minus ``agent``), cached per function object.
@@ -1827,7 +1829,13 @@ def _delegated_runtime_turn(agent: Any, s: Any, spec: Any) -> Optional[dict[str,
         spoken_note = getattr(s, "_spoken_reply_note", None)
         from agent.turn_context import consume_gateway_turn_context_notes
 
-        gateway_note = consume_gateway_turn_context_notes(agent)
+        staged_gateway_note = getattr(s, "_gateway_turn_context_notes", "") or ""
+        late_gateway_note = consume_gateway_turn_context_notes(agent)
+        _gateway_parts: list[str] = []
+        for _part in (staged_gateway_note, late_gateway_note):
+            if isinstance(_part, str) and _part and _part not in _gateway_parts:
+                _gateway_parts.append(_part)
+        gateway_note = "\n\n".join(_gateway_parts)
         delegated_ctx = getattr(s, "_delegated_user_context", None)
         if isinstance(user_input, str):
             _parts = [user_input]
@@ -1838,6 +1846,29 @@ def _delegated_runtime_turn(agent: Any, s: Any, spec: Any) -> Optional[dict[str,
             if isinstance(delegated_ctx, str) and delegated_ctx:
                 _parts.append(delegated_ctx)
             user_input = "\n\n".join(_parts)
+        elif isinstance(user_input, list):
+            # Multimodal list content: append a durable text part without mutating
+            # the caller's list (same shape as ``_append_multimodal_context``).
+            _texts = [
+                part.get("text") for part in user_input
+                if isinstance(part, dict) and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ]
+
+            def _present(note: str) -> bool:
+                if isinstance(delegated_ctx, str) and note in delegated_ctx:
+                    return True
+                return any(note in text for text in _texts)
+
+            _extra_parts: list[str] = []
+            if spoken_note and not _present(spoken_note):
+                _extra_parts.append(spoken_note)
+            if gateway_note and not _present(gateway_note):
+                _extra_parts.append(gateway_note)
+            if isinstance(delegated_ctx, str) and delegated_ctx:
+                _extra_parts.append(delegated_ctx)
+            if _extra_parts:
+                user_input = [*user_input, {"type": "text", "text": "\n\n".join(_extra_parts)}]
         delegated_result = spec.run_turn(
             agent,
             user_message=user_input,

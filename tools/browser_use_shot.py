@@ -17,6 +17,7 @@ import io
 import json
 import logging
 import os
+import secrets
 import tempfile
 from typing import Any, Callable, Optional
 
@@ -28,8 +29,8 @@ _HARNESS_MODULE = "browser_harness.helpers"
 _log = logging.getLogger("hermes_browser_use_shot")
 
 _VAULT_FILLED_SELECTOR = '[data-hermes-vault-filled="1"]'
-_MASK_VAULT_FILLED_JS = (
-    "(() => { const sel = '" + _VAULT_FILLED_SELECTOR + "';"
+_MASK_VAULT_FILLED_JS_TEMPLATE = (
+    "(() => { const key = '__KEY__'; const sel = '" + _VAULT_FILLED_SELECTOR + "';"
     " const roots = []; (function walk(root) { roots.push(root);"
     " for (const e of root.querySelectorAll('*')) if (e.shadowRoot) walk(e.shadowRoot); })(document);"
     " const saved = [];"
@@ -37,16 +38,31 @@ _MASK_VAULT_FILLED_JS = (
     "   saved.push([el, el.getAttribute('style')]);"
     "   el.style.setProperty('visibility', 'hidden', 'important');"
     " }"
-    " window.__hermesVaultMaskedStyles = saved; return saved.length; })()"
+    " window.__hermesVaultMasked = window.__hermesVaultMasked || {};"
+    " window.__hermesVaultMasked[key] = saved; return saved.length; })()"
 )
-_RESTORE_VAULT_FILLED_JS = (
-    "(() => { const saved = window.__hermesVaultMaskedStyles;"
-    " delete window.__hermesVaultMaskedStyles;"
+_RESTORE_VAULT_FILLED_JS_TEMPLATE = (
+    "(() => { const key = '__KEY__'; const map = window.__hermesVaultMasked;"
+    " const saved = map && map[key];"
+    " if (map) { delete map[key]; if (!Object.keys(map).length) delete window.__hermesVaultMasked; }"
     " if (!Array.isArray(saved)) return 0;"
     " for (const pair of saved) { const el = pair[0]; if (!el) continue;"
     "   if (pair[1] === null) el.removeAttribute('style'); else el.setAttribute('style', pair[1]); }"
     " return saved.length; })()"
 )
+
+
+def _vault_mask_key() -> str:
+    """Per-capture key so concurrent captures never clobber each other's saved styles."""
+    return secrets.token_hex(12)
+
+
+def _mask_vault_filled_js(key: str) -> str:
+    return _MASK_VAULT_FILLED_JS_TEMPLATE.replace("__KEY__", key)
+
+
+def _restore_vault_filled_js(key: str) -> str:
+    return _RESTORE_VAULT_FILLED_JS_TEMPLATE.replace("__KEY__", key)
 
 
 def _default_shot_path() -> str:
@@ -94,9 +110,10 @@ def make_capture_screenshot(cdp: Callable[..., Any], current_tab: Callable[[], d
             _bring_to_front_if_hidden(cdp, current_tab)
         fmt = "png"
         masked = False
+        mask_key = _vault_mask_key()
         try:
             try:
-                cdp("Runtime.evaluate", expression=_MASK_VAULT_FILLED_JS, returnByValue=True)
+                cdp("Runtime.evaluate", expression=_mask_vault_filled_js(mask_key), returnByValue=True)
                 masked = True
             except (RuntimeError, OSError, TimeoutError, KeyError, ValueError):
                 masked = False
@@ -115,7 +132,7 @@ def make_capture_screenshot(cdp: Callable[..., Any], current_tab: Callable[[], d
         finally:
             if masked:
                 try:
-                    cdp("Runtime.evaluate", expression=_RESTORE_VAULT_FILLED_JS, returnByValue=True)
+                    cdp("Runtime.evaluate", expression=_restore_vault_filled_js(mask_key), returnByValue=True)
                 except (RuntimeError, OSError, TimeoutError, KeyError, ValueError):
                     _log.debug("vault-filled screenshot mask restore failed", exc_info=True)
         _write_shot(base64.b64decode(r["data"]), path, fmt)

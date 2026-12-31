@@ -736,7 +736,14 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
 
 
 @plugin_errors_as_refusal
-def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_identifier: bool = True) -> str:
+def browser_vault_fill(
+    handle: str,
+    task_id: Optional[str] = None,
+    *,
+    with_identifier: bool = True,
+    allow_unlock: bool = True,
+    allow_payment: bool = True,
+) -> str:
     """Fill the current page's login from a vault handle: the identifier and the password.
 
     The identifier is typed as trusted browser input: a normal input tool writes the value into
@@ -753,6 +760,9 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
     effective_task_id = task_id or "default"
     backend = backend_for_handle(handle)
     if backend is not None and backend.needs_unlock and not backend.is_unlocked():
+        if not allow_unlock:
+            return json.dumps({"success": False, "error_type": "caller_forbidden",
+                               "error": "Unlocking a password manager is operator-only."})
         unlocked = json.loads(browser_vault_unlock(backend.name))
         if not unlocked.get("success"):
             return json.dumps(unlocked)
@@ -760,6 +770,9 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
     try:
         meta = backend.get_meta(handle) if backend is not None else None
     except UnlockRequired:
+        if not allow_unlock:
+            return json.dumps({"success": False, "error_type": "caller_forbidden",
+                               "error": "Unlocking a password manager is operator-only."})
         return json.dumps({"success": False, "error_type": "unlock_required",
                            "error": f"{backend.display_name} locked again; call browser_vault action=unlock."})
     if backend is None or meta is None:
@@ -773,6 +786,9 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
                 ),
             }
         )
+    if meta.kind == "payment" and not allow_payment:
+        return json.dumps({"success": False, "error_type": "caller_forbidden",
+                           "error": "Payment card fill is operator-only and requires interactive confirmation."})
     # Origin binding pre-check (the authoritative re-check runs inside the fill script), before the user is
     # asked to confirm a card, before the backend's fill_context is entered and before any value is resolved.
     page = _bound_page_origin(effective_task_id, meta, meta.kind)
@@ -1345,7 +1361,13 @@ def _fenced_page_op(task_id: Optional[str], fn) -> str:
     return res["raw"] if "raw" in res else json.dumps(res)
 
 
-def _handle_vault(args: dict[str, Any], **kwargs) -> str:
+def _handle_vault(
+    args: dict[str, Any],
+    *,
+    allow_unlock: bool = True,
+    allow_payment: bool = True,
+    **kwargs,
+) -> str:
     tid = kwargs.get("task_id")
     action = str(args.get("action") or "")
     handle, label = str(args.get("handle") or ""), str(args.get("label") or "")
@@ -1354,7 +1376,12 @@ def _handle_vault(args: dict[str, Any], **kwargs) -> str:
     if action == "unlock":
         return browser_vault_unlock(str(args.get("backend") or ""))
     page_ops = {
-        "fill": lambda: browser_vault_fill(handle=handle, task_id=tid),
+        "fill": lambda: browser_vault_fill(
+            handle=handle,
+            task_id=tid,
+            allow_unlock=allow_unlock,
+            allow_payment=allow_payment,
+        ),
         "save_login": lambda: browser_vault_save_login(label=label, task_id=tid),
         "enter_code": lambda: browser_vault_enter_code(handle=handle, task_id=tid),
     }

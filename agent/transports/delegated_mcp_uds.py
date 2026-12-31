@@ -931,80 +931,56 @@ def _remote_nodes_enabled_for_agent(agent: Any, profile_home: str | None) -> boo
         return False
 
 
-def _read_in_agent_scope(agent: Any, profile_home: str | None, read: Any) -> bool:
-    """Run a boolean probe inside the agent's profile and lease context, failing closed."""
+def _in_agent_scope(agent: Any, profile_home: str | None, read: Any) -> Any:
+    """Run a probe inside the agent's profile and lease context; ``None`` on failure."""
     home = _agent_profile_home(agent, profile_home)
     lease = getattr(agent, "_delegated_mcp_lease", None)
     ctx = getattr(lease, "context", None) if lease is not None else None
 
-    def _inner() -> bool:
+    def _inner() -> Any:
         if home:
             try:
                 from hermes_constants import get_hermes_home_override
                 if get_hermes_home_override() is None:
                     from tools.clarify_secret import profile_secret_scope
                     with profile_secret_scope(home):
-                        return read(home) is True
+                        return read(home)
             except Exception:  # health: allow BLE001 -- a scope probe failure stays closed
                 logger.debug("delegated profile-scope probe failed", exc_info=True)
-                return False
-        return read(home) is True
+                return None
+        try:
+            return read(home)
+        except Exception:  # health: allow BLE001 -- a probe failure stays closed
+            logger.debug("delegated profile-scope probe failed", exc_info=True)
+            return None
 
     if isinstance(ctx, contextvars.Context):
-        return ctx.copy().run(_inner) is True
+        return ctx.copy().run(_inner)
     return _inner()
 
 
-def _browser_tools_enabled_for_agent(agent: Any, profile_home: str | None) -> bool:
-    """hello hint: browser_tools opt-in, browser toolset selected, and browser available."""
+def _read_in_agent_scope(agent: Any, profile_home: str | None, read: Any) -> bool:
+    """Run a boolean probe inside the agent's profile and lease context, failing closed."""
+    return _in_agent_scope(agent, profile_home, read) is True
+
+
+def _browser_tools_for_agent(agent: Any, profile_home: str | None) -> tuple[str, ...]:
+    """hello hint: exact ordered browser tools enabled, selected and available for this agent."""
     try:
         from agent.transports import delegated_mcp_tools as dmt
 
-        def _read(home: Any) -> bool:
-            if dmt.is_browser_tools_enabled(profile_home=home) is not True:
-                return False
-            exec_selected = dmt._agent_tool_selected(agent, "browser_exec", {"browser-use", "browser"})
-            vault_selected = dmt._agent_tool_selected(agent, "browser_vault", {"browser"})
-            if not (exec_selected or vault_selected):
-                return False
-            if exec_selected:
-                from tools.browser_use_cli import browser_exec_available
-                if browser_exec_available() is True:
-                    return True
-            if vault_selected:
-                try:
-                    from tools.browser_vault_tool import _check_vault_available
-                    if _check_vault_available() is True:
-                        return True
-                except Exception:  # health: allow BLE001 -- unavailable vault check stays closed
-                    logger.debug("delegated browser vault availability probe failed", exc_info=True)
-            return False
-
-        return _read_in_agent_scope(agent, profile_home, _read)
+        result = _in_agent_scope(
+            agent, profile_home,
+            lambda home: dmt.available_browser_tools_for_agent(agent, profile_home=home),
+        )
+        if not isinstance(result, (tuple, list)):
+            return ()
+        allowed = set(dmt.WEB_CUA_MCP_TOOL_ORDER)
+        chosen = {name for name in result if isinstance(name, str) and name in allowed}
+        return tuple(name for name in dmt.WEB_CUA_MCP_TOOL_ORDER if name in chosen)
     except Exception:  # health: allow BLE001 -- hello hint fails closed
         logger.debug("delegated browser_tools hello probe failed", exc_info=True)
-        return False
-
-
-def _browser_cdp_enabled_for_agent(agent: Any, profile_home: str | None, browser_tools: bool) -> bool:
-    """hello hint: browser_tools enabled, browser-cdp toolset selected, and CDP reachable."""
-    if browser_tools is not True:
-        return False
-    try:
-        from agent.transports import delegated_mcp_tools as dmt
-
-        def _read(home: Any) -> bool:
-            if dmt.is_browser_tools_enabled(profile_home=home) is not True:
-                return False
-            if not dmt._agent_tool_selected(agent, "browser_cdp", {"browser-cdp", "browser"}):
-                return False
-            from tools.browser_cdp_tool import _browser_cdp_check
-            return _browser_cdp_check() is True
-
-        return _read_in_agent_scope(agent, profile_home, _read)
-    except Exception:  # health: allow BLE001 -- hello hint fails closed
-        logger.debug("delegated browser_cdp hello probe failed", exc_info=True)
-        return False
+        return ()
 
 
 def _computer_use_enabled_for_agent(agent: Any, profile_home: str | None) -> bool:
@@ -1017,8 +993,7 @@ def _computer_use_enabled_for_agent(agent: Any, profile_home: str | None) -> boo
                 return False
             if not dmt._agent_tool_selected(agent, "computer_use", {"computer_use"}):
                 return False
-            from tools.computer_use.tool import check_computer_use_requirements
-            return check_computer_use_requirements() is True
+            return dmt._tool_backend_available("computer_use") is True
 
         return _read_in_agent_scope(agent, profile_home, _read)
     except Exception:  # health: allow BLE001 -- hello hint fails closed
@@ -1042,9 +1017,12 @@ def _hello(conn: _Conn, frame: dict) -> None:
         enabled = False
     body["inline_secret_capture"] = enabled is True
     body["remote_nodes_enabled"] = _remote_nodes_enabled_for_agent(agent, profile_home) is True
-    browser_tools = _browser_tools_enabled_for_agent(agent, profile_home)
-    body["browser_tools_enabled"] = browser_tools is True
-    body["browser_cdp_enabled"] = _browser_cdp_enabled_for_agent(agent, profile_home, browser_tools) is True
+    browser_tools = _browser_tools_for_agent(agent, profile_home)
+    from agent.transports.delegated_mcp_tools import BROWSER_BASE_MCP_TOOLS, BROWSER_CDP_MCP_TOOLS
+
+    body["browser_tools"] = list(browser_tools)
+    body["browser_tools_enabled"] = bool(set(browser_tools) & BROWSER_BASE_MCP_TOOLS)
+    body["browser_cdp_enabled"] = bool(set(browser_tools) & BROWSER_CDP_MCP_TOOLS)
     body["computer_use_enabled"] = _computer_use_enabled_for_agent(agent, profile_home) is True
     body["tool_timeouts"] = {
         "cronjob_manage": _call_timeout_for_agent(agent, profile_home, "cronjob_manage"),
@@ -1852,6 +1830,7 @@ class StdioBridgeClient:
         self.lease_token: str | None = None
         self.inline_secret_capture = False
         self.remote_nodes_enabled = False
+        self.browser_tools: tuple[str, ...] = ()
         self.browser_tools_enabled = False
         self.browser_cdp_enabled = False
         self.computer_use_enabled = False
@@ -1898,6 +1877,20 @@ class StdioBridgeClient:
         self.browser_tools_enabled = frame.get("browser_tools_enabled") is True
         self.browser_cdp_enabled = frame.get("browser_cdp_enabled") is True
         self.computer_use_enabled = frame.get("computer_use_enabled") is True
+        raw_browser_tools = frame.get("browser_tools")
+        if isinstance(raw_browser_tools, list):
+            # Strictly obey the parent's per-tool list when present (including an empty one).
+            self.browser_tools = tuple(
+                name for name in raw_browser_tools if isinstance(name, str)
+            )
+        else:
+            # Backwards-compatible fallback for an older parent that only sends the booleans.
+            fallback: list[str] = []
+            if self.browser_tools_enabled:
+                fallback.extend(("browser_exec", "browser_vault"))
+            if self.browser_cdp_enabled:
+                fallback.extend(("browser_cdp", "browser_dialog"))
+            self.browser_tools = tuple(fallback)
         self.tool_timeouts = _tool_timeouts_from_hello(frame)
         self._note_lease(frame)
         self._remember_frame(frame)
