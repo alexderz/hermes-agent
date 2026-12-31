@@ -19,8 +19,8 @@ def skills(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("hermes_cli.config.load_config", lambda: {
         "skills": {"guard_agent_created": False, "write_approval": False}})
-    root = tmp_path / "skills"
-    root.mkdir()
+    root = tmp_path / ".hermes" / "skills"
+    root.mkdir(parents=True)
     from tools.skill_tier import ActiveProject
     project = ActiveProject(
         id="p_bg", slug="bg-project", name="BG Project",

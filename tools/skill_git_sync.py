@@ -237,6 +237,14 @@ def _is_ancestor(toplevel: Path, ancestor_ref: str) -> Optional[bool]:
     return None
 
 
+def _remote_branch_exists(toplevel: Path, remote: str, branch: str) -> Optional[bool]:
+    """Return True if ``refs/heads/<branch>`` exists on *remote*, False if absent, None on error."""
+    proc = _git(toplevel, "ls-remote", "--heads", remote, f"refs/heads/{branch}")
+    if proc.returncode != 0:
+        return None
+    return bool(proc.stdout.strip())
+
+
 def _merge_remote_branch(toplevel: Path, remote: str, branch: str, tracking_ref: str) -> str:
     """Merge ``tracking_ref`` into HEAD if needed -> 'ok' | 'merge_conflict' | 'merge_failed'."""
     ancestor = _is_ancestor(toplevel, tracking_ref)
@@ -245,7 +253,7 @@ def _merge_remote_branch(toplevel: Path, remote: str, branch: str, tracking_ref:
     if ancestor:
         return "ok"
     proc = _git(toplevel, "merge", "--quiet", "--no-edit", "--no-ff",
-                "-m", f"chore(skills): merge {tracking_ref}", tracking_ref)
+                "-m", f"chore(skills): merge {remote}/{branch}", tracking_ref)
     if proc.returncode == 0:
         return "ok"
     with suppress(Exception):
@@ -306,10 +314,26 @@ def _repo_preflight(toplevel: Path, git_dir: Path, rel_paths: list[str]) -> Opti
     return None
 
 
+def _active_rel_paths(toplevel: Path, rel_paths: list[str]) -> list[str]:
+    """Keep only *rel_paths* that exist on disk or have tracked files in git."""
+    active: list[str] = []
+    for rel in rel_paths:
+        if (toplevel / rel).exists():
+            active.append(rel)
+            continue
+        tracked = _git(toplevel, "ls-files", "--", rel)
+        if tracked.returncode == 0 and tracked.stdout.strip():
+            active.append(rel)
+    return active
+
+
 def _stage_and_commit(
     toplevel: Path, rel_paths: list[str], *, action: str, skill_names: list[str],
 ) -> tuple[Optional[dict[str, Any]], str]:
-    add = _git(toplevel, "add", "-A", "--", *rel_paths)
+    active_paths = _active_rel_paths(toplevel, rel_paths)
+    if not active_paths:
+        return {"synced": True, "committed": False, "pushed": False, "reason": "no_changes"}, ""
+    add = _git(toplevel, "add", "-A", "--", *active_paths)
     if add.returncode != 0:
         return _refuse("git_add_failed", (add.stderr or "git add failed").strip()), ""
     staged_after = _git(toplevel, "diff", "--cached", "--name-only", "-z")
@@ -317,7 +341,7 @@ def _stage_and_commit(
         _unstage(toplevel)
         return _refuse("git_failed", "could not verify staged paths"), ""
     staged_paths = [p for p in staged_after.stdout.split("\0") if p]
-    prefix_check = tuple(rel.rstrip("/") for rel in rel_paths)
+    prefix_check = tuple(rel.rstrip("/") for rel in active_paths)
     outside = [
         p for p in staged_paths
         if not any(p == rel or p.startswith(rel + "/") for rel in prefix_check)
@@ -330,7 +354,7 @@ def _stage_and_commit(
     if quiet.returncode == 0:
         return {"synced": True, "committed": False, "pushed": False, "reason": "no_changes"}, ""
     message = _commit_message(action, skill_names)
-    commit = _git(toplevel, "commit", "-q", "-m", message, "--", *rel_paths)
+    commit = _git(toplevel, "commit", "-q", "-m", message, "--", *active_paths)
     if commit.returncode != 0:
         _unstage(toplevel)
         return _refuse("commit_failed", (commit.stderr or "git commit failed").strip()), ""
@@ -347,14 +371,25 @@ def _push_after_commit(toplevel: Path, short_sha: str, mode: str) -> dict[str, A
         return {"synced": True, "committed": True, "commit": short_sha,
                 "pushed": False, "reason": "no_remote"}
     remote, branch = remote_branch
-    tracking_ref = f"{remote}/{branch}"
     last_reason = "push_failed"
     for attempt in range(2):
-        fetched = _git(toplevel, "fetch", "--quiet", remote, branch)
+        exists = _remote_branch_exists(toplevel, remote, branch)
+        if exists is None:
+            last_reason = "fetch_failed"
+            break
+        if not exists:
+            if _push_no_force(toplevel, remote, branch):
+                return {"synced": True, "committed": True, "commit": short_sha,
+                        "pushed": True, "reason": "pushed"}
+            last_reason = "push_rejected"
+            if attempt == 0:
+                continue
+            break
+        fetched = _git(toplevel, "fetch", "--quiet", remote, f"refs/heads/{branch}")
         if fetched.returncode != 0:
             last_reason = "fetch_failed"
             break
-        merge_state = _merge_remote_branch(toplevel, remote, branch, tracking_ref)
+        merge_state = _merge_remote_branch(toplevel, remote, branch, "FETCH_HEAD")
         if merge_state == "merge_conflict":
             return {"synced": False, "committed": True, "commit": short_sha,
                     "pushed": False, "reason": "merge_conflict"}

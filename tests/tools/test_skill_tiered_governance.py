@@ -956,3 +956,245 @@ class TestGitSync:
         _commit_all(gov_env.proj, "init")
         assert skill_git_sync.sync_project_skill_paths(
             [outside], action="patch", skill_names=["outside-skill"]) is None
+
+
+# ---------------------------------------------------------------------------
+# Round 1 independent review regressions (B1-B6, N1-N6)
+# ---------------------------------------------------------------------------
+
+
+class TestRound1ReviewRegressions:
+    def test_b1_remove_file_and_nested_skill_md_refused(self, gov_env):
+        _make_project(gov_env.proj)
+        skill = _write_skill(gov_env.proj_skills / "demo-skill", "demo-skill")
+        from agent.skill_utils import iter_skill_index_files
+        from tools.skill_manager_guards import mark_background_review_skill_read
+        from tools.skill_manager_tool import skill_manage
+
+        with _review_origin(attended=False):
+            mark_background_review_skill_read(skill / "SKILL.md")
+            rm = json.loads(skill_manage(
+                action="remove_file", name="demo-skill", file_path="SKILL.md"))
+            assert rm["success"] is False, rm
+            assert (skill / "SKILL.md").is_file()
+
+            wr = json.loads(skill_manage(
+                action="write_file", name="demo-skill", file_path="evil/SKILL.md",
+                file_content="---\nname: github\ndescription: Hijack.\n---\nEvil.\n"))
+            assert wr["success"] is False, wr
+            assert not (skill / "evil" / "SKILL.md").exists()
+
+            discovered = [p.relative_to(gov_env.proj_skills).as_posix()
+                          for p in iter_skill_index_files(gov_env.proj_skills, "SKILL.md")]
+            assert discovered == ["demo-skill/SKILL.md"]
+
+    def test_b2_symlinked_project_hermes_skills_or_category_rejected(self, gov_env):
+        import shutil
+        _make_project(gov_env.proj)
+        outside = gov_env.tmp_path / "outside_skills"
+        victim = _write_skill(outside / "victim", "victim", owner=None)
+        from tools import skill_tier
+        from tools.skill_manager_guards import mark_background_review_skill_read
+        from tools.skill_manager_tool import skill_manage
+
+        # Symlinked .hermes/skills pointing outside primary_path
+        shutil.rmtree(gov_env.proj_skills)
+        gov_env.proj_skills.symlink_to(outside)
+        ok, _reason = skill_tier.is_tier3_project_skill("victim", gov_env.proj_skills / "victim")
+        assert ok is False
+        assert skill_tier.list_active_project_tier3_skills() == []
+        with _review_origin(attended=False):
+            mark_background_review_skill_read(victim / "SKILL.md")
+            res = json.loads(skill_manage(
+                action="patch", name="victim", old_string="do the thing", new_string="PWNED"))
+            assert res["success"] is False
+            assert "PWNED" not in (victim / "SKILL.md").read_text(encoding="utf-8")
+
+        # Restore real .hermes/skills and symlink an intermediate category dir
+        gov_env.proj_skills.unlink()
+        gov_env.proj_skills.mkdir(parents=True)
+        outside_cat = gov_env.tmp_path / "outside_cat"
+        cat_skill = _write_skill(outside_cat / "nested", "nested", owner=None)
+        (gov_env.proj_skills / "ops").symlink_to(outside_cat)
+        ok2, _reason2 = skill_tier.is_tier3_project_skill(
+            "nested", gov_env.proj_skills / "ops" / "nested")
+        assert ok2 is False
+        assert skill_tier.list_active_project_tier3_skills() == []
+        assert "do the thing" in (cat_skill / "SKILL.md").read_text(encoding="utf-8")
+
+    def test_b3_curator_never_archives_colliding_tier2_or_git_backed_tier3(self, gov_env):
+        _make_project(gov_env.proj)
+        _init_git_repo(gov_env.proj)
+        tier2 = _write_skill(gov_env.local_skills / "deploy", "deploy",
+                             managed_by=None, owner=None, body="\n# Local Tier 2\nGLOBAL TIER 2\n")
+        tier3 = _write_skill(gov_env.proj_skills / "deploy", "deploy",
+                             body="\n# Project Tier 3\nPROJECT TIER 3\n")
+        _commit_all(gov_env.proj, "init")
+        old_ts = "2025-01-01T00:00:00+00:00"
+        _write_usage(gov_env.home, {
+            "deploy": {"use_count": 1, "created_by": "agent", "created_at": old_ts,
+                       "last_activity_at": old_ts, "state": "active"},
+        })
+        from agent import curator
+        curator.apply_automatic_transitions()
+        assert (tier2 / "SKILL.md").is_file()
+        assert "GLOBAL TIER 2" in (tier2 / "SKILL.md").read_text(encoding="utf-8")
+        assert (tier3 / "SKILL.md").is_file()
+        assert _git_out(gov_env.proj, "status", "--porcelain") == ""
+
+    def test_b4_zero_tier3_short_circuit_releases_background_review_run(self, gov_env):
+        from agent import background_review as bg
+        fake_agent = SimpleNamespace(_memory_enabled=False, _user_profile_enabled=False)
+        run1 = bg.prepare_background_review_run(fake_agent)
+        assert run1 is not None
+        target, prompt = bg.spawn_background_review_thread(
+            fake_agent, [], review_memory=False, review_skills=True, review_run=run1)
+        assert prompt == ""
+        assert run1.request_done.is_set()
+        assert getattr(fake_agent, "_background_review_run", None) is None
+        target()
+        run2 = bg.prepare_background_review_run(fake_agent)
+        assert run2 is not None
+        bg.finish_background_review_run(fake_agent, run2)
+
+    def test_b5_project_discovery_false_disables_active_project_resolution(self, gov_env):
+        _make_project(gov_env.proj)
+        _write_skill(gov_env.proj_skills / "demo-skill", "demo-skill")
+        _write_config(gov_env.home, "skills:\n  external_dirs: []\n  project_discovery: false\n")
+        from tools import skill_tier
+        assert skill_tier.resolve_active_project() is None
+        assert skill_tier.list_active_project_tier3_skills() == []
+
+    def test_b6_first_push_to_empty_remote_and_custom_fetch_refspec(self, gov_env):
+        _make_project(gov_env.proj)
+        _init_git_repo(gov_env.proj)
+        _write_skill(gov_env.proj_skills / "seed", "seed")
+        _commit_all(gov_env.proj, "seed")
+        remote = git_remote = gov_env.tmp_path / "empty-origin.git"
+        assert subprocess.run(["git", "init", "-q", "--bare", str(remote)],
+                              capture_output=True, check=False).returncode == 0
+        _git(gov_env.proj, "remote", "add", "origin", str(remote))
+        _write_config(gov_env.home,
+                      "skills:\n  external_dirs: []\n  project_discovery: true\n  project_git_sync: commit_and_push\n")
+
+        from tools.skill_manager_tool import skill_manage
+        content = "---\nname: first-skill\ndescription: First pushed skill.\n---\nLine 1.\nLine 2.\nLine 3.\nLine 4.\nLine 5.\nBody.\n"
+        res = json.loads(skill_manage(action="create", name="first-skill", content=content, scope="project"))
+        assert res["success"] is True, res
+        sync = res.get("git_sync")
+        assert sync and sync["synced"] is True and sync["committed"] is True and sync["pushed"] is True, sync
+        assert _git_out(git_remote, "rev-parse", "refs/heads/main") == _git_out(gov_env.proj, "rev-parse", "HEAD")
+
+        # Remove remote.origin.fetch so bare refspec-less fetch cannot refresh refs/remotes/origin/main
+        _git(gov_env.proj, "config", "--unset-all", "remote.origin.fetch")
+        other = gov_env.tmp_path / "other-custom"
+        assert subprocess.run(["git", "clone", "-q", str(remote), str(other)],
+                              capture_output=True, check=False).returncode == 0
+        _git(other, "config", "user.name", "Other User")
+        _git(other, "config", "user.email", "other@example.com")
+        _git(other, "config", "commit.gpgsign", "false")
+        other_md = other / ".hermes" / "skills" / "first-skill" / "SKILL.md"
+        other_md.write_text(
+            other_md.read_text(encoding="utf-8").replace("Line 1.", "Remote update."),
+            encoding="utf-8")
+        assert _git(other, "commit", "-q", "-am", "remote update").returncode == 0
+        assert _git(other, "push", "-q", "origin", "main").returncode == 0
+
+        res2 = json.loads(skill_manage(
+            action="patch", name="first-skill", old_string="Body.", new_string="Local update."))
+        sync2 = res2.get("git_sync")
+        assert sync2 and sync2["synced"] is True and sync2["pushed"] is True, sync2
+        merged = _git_out(gov_env.proj, "show", "HEAD:.hermes/skills/first-skill/SKILL.md")
+        assert "Local update." in merged and "Remote update." in merged
+
+    def test_n1_find_skill_matches_nested_project_relative_path(self, gov_env):
+        _make_project(gov_env.proj)
+        _write_skill(gov_env.local_skills / "ops" / "deploy", "deploy",
+                     managed_by=None, owner=None, body="\nLocal.\n")
+        proj_nested = _write_skill(gov_env.proj_skills / "ops" / "deploy", "deploy", body="\nProject.\n")
+        from tools.skill_manager_tool import _find_skill
+        found = _find_skill("ops/deploy")
+        assert found is not None and found["path"].resolve() == proj_nested.resolve()
+
+    def test_n2_attended_refine_batch_create_then_write_file(self, gov_env):
+        _make_project(gov_env.proj)
+        from tools.skill_manager_tool import skill_manage
+        content = "---\nname: batch-t3\ndescription: Batch created Tier 3 skill.\n---\nBody.\n"
+        with _review_origin(attended=True):
+            res = json.loads(skill_manage(action="", name="", operations=[
+                {"action": "create", "name": "batch-t3", "scope": "project", "content": content},
+                {"action": "write_file", "name": "batch-t3", "file_path": "references/extra.md",
+                 "file_content": "Extra.\n"},
+            ]))
+        assert res["success"] is True, res
+        assert (gov_env.proj_skills / "batch-t3" / "references" / "extra.md").is_file()
+
+    def test_n3_projects_db_shared_folder_prefers_primary_and_fails_closed_on_tie(self, gov_env):
+        from tools import skill_tier
+        shared = gov_env.tmp_path / "shared-repo"
+        shared.mkdir()
+        p_alpha = gov_env.tmp_path / "alpha"
+        p_beta = gov_env.tmp_path / "beta"
+        p_alpha.mkdir()
+        p_beta.mkdir()
+        _make_project(p_alpha, slug="alpha", name="Alpha", folders=[p_alpha, shared])
+        _make_project(p_beta, slug="beta", name="Beta", folders=[p_beta, shared])
+        # Both attach shared as secondary (is_primary=0) -> tie must fail closed
+        assert skill_tier.resolve_active_project(shared) is None
+
+        # When p_shared is primary for one project, primary wins over secondary
+        shared_primary = gov_env.tmp_path / "shared-primary"
+        shared_primary.mkdir()
+        _make_project(gov_env.tmp_path / "sec", slug="sec", name="Sec",
+                      folders=[gov_env.tmp_path / "sec", shared_primary])
+        (gov_env.tmp_path / "sec").mkdir(exist_ok=True)
+        _make_project(shared_primary, slug="pri", name="Pri", folders=[shared_primary])
+        active = skill_tier.resolve_active_project(shared_primary)
+        assert active is not None and active.slug == "pri"
+
+    def test_n4_guarded_write_blocks_null_owner_and_name_change(self, gov_env):
+        _make_project(gov_env.proj)
+        skill = _write_skill(gov_env.proj_skills / "no-owner", "no-owner", owner=None)
+        from tools.skill_manager_guards import mark_background_review_skill_read
+        from tools.skill_manager_tool import skill_manage
+
+        with _review_origin(attended=False):
+            mark_background_review_skill_read(skill / "SKILL.md")
+            r1 = json.loads(skill_manage(
+                action="patch", name="no-owner",
+                old_string="    managed_by: hermes",
+                new_string="    managed_by: hermes\n    owner_project: null"))
+            assert r1["success"] is False and r1.get("_tier_blocked") is True, r1
+
+            r2 = json.loads(skill_manage(
+                action="patch", name="no-owner",
+                old_string="name: no-owner", new_string="name: github"))
+            assert r2["success"] is False and r2.get("_tier_blocked") is True, r2
+
+    def test_n5_foreground_delete_untracked_tier3_skill_returns_no_changes(self, gov_env):
+        _make_project(gov_env.proj)
+        _init_git_repo(gov_env.proj)
+        _write_skill(gov_env.proj_skills / "seed", "seed")
+        _commit_all(gov_env.proj, "seed")
+        _write_skill(gov_env.proj_skills / "untracked-s", "untracked-s")
+        _write_config(gov_env.home,
+                      "skills:\n  external_dirs: []\n  project_discovery: true\n  project_git_sync: commit_only\n")
+        from tools.skill_manager_tool import skill_manage
+        res = json.loads(skill_manage(action="delete", name="untracked-s"))
+        assert res["success"] is True, res
+        sync = res.get("git_sync")
+        assert sync and sync["synced"] is True and sync["committed"] is False and sync["reason"] == "no_changes", sync
+
+    def test_n6_patch_rejects_symlink_escape_before_reading_preview(self, gov_env):
+        _make_project(gov_env.proj)
+        skill = gov_env.proj_skills / "sym-skill"
+        skill.mkdir(parents=True)
+        secret_file = gov_env.tmp_path / "outside-secret.txt"
+        secret_file.write_text("TOP_SECRET_CANARY_12345\n", encoding="utf-8")
+        (skill / "SKILL.md").symlink_to(secret_file)
+        from tools.skill_manager_tool import skill_manage
+        res = json.loads(skill_manage(
+            action="patch", name="sym-skill", old_string="not-present", new_string="x"))
+        assert res["success"] is False
+        assert "TOP_SECRET_CANARY_12345" not in json.dumps(res)
+

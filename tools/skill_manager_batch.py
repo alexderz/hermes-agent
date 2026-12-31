@@ -147,6 +147,7 @@ def _validate_batch_ops(operations, default_name, tool_error, smt):
     def fail(i, msg):
         return None, tool_error(f"operations[{i}]{msg}", success=False)
     names = []
+    created_project_skills: set[str] = set()
     for i, op in enumerate(operations):
         if not isinstance(op, dict) or not op.get("action"):
             return fail(i, " needs an 'action'.")
@@ -177,8 +178,11 @@ def _validate_batch_ops(operations, default_name, tool_error, smt):
         names.append(nm)
         if act == "create" and nm in names[:-1]:
             return fail(i, f": create for '{nm}' must precede that skill's other ops.")
-        if (preflight := _background_review_preflight(act, nm, scope=op_scope)) is not None:
-            return None, json.dumps(preflight, ensure_ascii=False)
+        if not (nm in created_project_skills and act in {"patch", "edit", "write_file", "remove_file"}):
+            if (preflight := _background_review_preflight(act, nm, scope=op_scope)) is not None:
+                return None, json.dumps(preflight, ensure_ascii=False)
+        if act == "create" and op_scope == "project":
+            created_project_skills.add(nm)
     # Clobber guard: a DESTRUCTIVE op (create/write_file/remove_file/full rewrite) on
     # a file an earlier op touched would SILENTLY discard its work — reject it.
     # Additive patches are always legal. Paths are normalized against spelling variants, and a skill

@@ -34,7 +34,7 @@ def ledger_env(tmp_path, monkeypatch):
     from agent import skill_utils
     from tools import skill_ledger, skill_usage
 
-    home = tmp_path / "home"
+    home = tmp_path / ".hermes"
     skills_dir = home / "skills"
     skills_dir.mkdir(parents=True)
 

@@ -678,12 +678,19 @@ def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwa
     return True, f"{action}d to {dest}"
 
 
-def archive_skill(skill_name: str) -> tuple[bool, str]:
+def archive_skill(skill_name: str, *, skill_dir: Optional[Path] = None) -> tuple[bool, str]:
     """Move a curator-eligible skill dir to ``.archive/`` (flattened; timestamp suffix on collision). Never hub;
-    bundled built-ins only with ``curator.prune_builtins`` (and then suppressed from re-seeding)."""
-    skill_dir = _find_skill_dir(skill_name)
-    if skill_dir is None and _find_external_skill_dir(skill_name) is not None:
-        return False, _external_read_only_message(skill_name)
+    bundled built-ins only with ``curator.prune_builtins`` (and then suppressed from re-seeding).
+    When *skill_dir* is provided, it must be a verified active-project Tier 3 skill directory and the
+    lookup never falls back to ``~/.hermes/skills/``."""
+    if skill_dir is not None:
+        skill_dir = Path(skill_dir)
+        if not _is_active_tier3(skill_name, skill_dir):
+            return False, f"skill '{skill_name}' at '{skill_dir}' is not a verified Tier 3 project skill"
+    else:
+        skill_dir = _find_skill_dir(skill_name)
+        if skill_dir is None and _find_external_skill_dir(skill_name) is not None:
+            return False, _external_read_only_message(skill_name)
     if not is_curation_eligible(skill_name, skill_dir):
         if is_protected_builtin(skill_name):
             return False, f"skill '{skill_name}' is a protected built-in; it backs load-bearing UX and is never archived or consolidated"

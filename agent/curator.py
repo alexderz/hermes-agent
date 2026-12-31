@@ -192,7 +192,7 @@ def _cron_referenced_skills() -> set[str]:
         return set()
 
 
-def _archive_as_curator(_u, name: str) -> bool:
+def _archive_as_curator(_u, name: str, *, skill_dir: Optional[Path] = None) -> bool:
     """Archive via skill_usage with the ledger actor tagged 'curator', so the ledger entry reads as an autonomous transition, not a foreground call."""
     try:
         from tools.skill_ledger import reset_ledger_actor, set_ledger_actor
@@ -200,7 +200,7 @@ def _archive_as_curator(_u, name: str) -> bool:
     except Exception:
         tok = reset_ledger_actor = None  # type: ignore[assignment]
     try:
-        return _u.archive_skill(name)[0]
+        return _u.archive_skill(name, skill_dir=skill_dir)[0]
     finally:
         if tok is not None and callable(reset_ledger_actor):
             with contextlib.suppress(Exception):
@@ -229,17 +229,18 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
     locked_names = _u.locked_skill_names()  # keyed by directory; rows carry the frontmatter name
     try:
         from tools.skill_tier import list_active_project_tier3_skills
-        tier3_names = {entry["name"] for entry in list_active_project_tier3_skills()}
+        tier3_by_name = {entry["name"]: Path(entry["path"]) for entry in list_active_project_tier3_skills()}
     except Exception:
         logger.debug("Curator Tier 3 active-project lookup failed; skipping all transitions", exc_info=True)
-        tier3_names = set()
+        tier3_by_name = {}
     for row in _u.curated_report():
         counts["checked"] += 1
         name = row["name"]
         # Tiered skill governance: only the active project's own Hermes-created Tier 3 skills
         # may transition. Tier 1 immutable and Tier 2 shared/global skills are never touched.
-        if name not in tier3_names:
+        if name not in tier3_by_name:
             continue
+        skill_dir = tier3_by_name[name]
         if row.get("pinned") or name in protected or (locked_names and is_locked_skill(name, locked_names)):
             continue
         # First sight with no persisted record: anchor its clock to now and defer.
@@ -265,7 +266,17 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
                 _set(name, _u.STATE_ACTIVE, "reactivated")
             continue
         if anchor <= archive_cutoff and current != _u.STATE_ARCHIVED:
-            if _archive_as_curator(_u, name):
+            # Never relocate a git-repo-backed Tier 3 skill into host-local ~/.hermes/skills/.archive/:
+            # that leaves an uncommitted deletion in the project repository and splits restore semantics.
+            try:
+                from tools.skill_git_sync import _repo_info
+                if _repo_info(skill_dir) is not None:
+                    logger.debug("Skipping automatic archive of git-backed Tier 3 skill '%s'", name)
+                    continue
+            except Exception:
+                logger.debug("Repo check failed for Tier 3 skill '%s'; skipping automatic archive", name, exc_info=True)
+                continue
+            if _archive_as_curator(_u, name, skill_dir=skill_dir):
                 counts["archived"] += 1
         elif anchor <= stale_cutoff and current == _u.STATE_ACTIVE:
             _set(name, _u.STATE_STALE, "marked_stale")
@@ -326,13 +337,15 @@ CURATOR_REVIEW_PROMPT = (
     "all of it into context for the rest of the session, so distill it to the "
     "always-on rules and push topic depth into references/.\n\n"
     "Hard rules — do not violate:\n"
-    "1. DO NOT touch bundled, hub-installed, or external-dir skills "
-    "(`skills.external_dirs`). The candidate list below is already filtered "
-    "to local curator-managed skills only; external skills are externally "
-    "owned and read-only to this background curator.\n"
-    "2. DO NOT delete any skill. Archiving (moving the skill's directory "
-    "into ~/.hermes/skills/.archive/) is the maximum destructive action. "
-    "Archives are recoverable; deletion is not.\n"
+    "1. DO NOT touch Tier 1 immutable skills (bundled, hub-installed, protected "
+    "built-ins, `.agents/skills`) or Tier 2 shared skills (`skills.external_dirs`, "
+    "global/profile skills, pinned/locked skills). Under tiered skill governance, "
+    "only the active project's Hermes-created Tier 3 skills are mutable; Tier 1 "
+    "and Tier 2 skills are read-only and refused in code.\n"
+    "2. DO NOT create or delete skills autonomously. Autonomous `create` and "
+    "`delete` are refused by tiered governance; only patch/edit/write_file/"
+    "remove_file on verified Tier 3 skills are permitted. Propose any new "
+    "umbrella skill or archival in your summary for the user to run.\n"
     "3. DO NOT touch skills shown as pinned=yes. Skip them entirely.\n"
     "3b. DO NOT archive, delete, consolidate, move, or otherwise modify any "
     "skill named in the protected built-ins list (currently: plan). These "
@@ -432,18 +445,13 @@ CURATOR_REVIEW_PROMPT = (
     "skill_view(name, file_path=...) for a supporting file — and build the "
     "write from the content it just returned. A write without that read is "
     "REFUSED and nothing is saved.\n"
-    "  - skill_manage action=patch      — add sections to the umbrella\n"
-    "  - skill_manage action=create     — create a new umbrella SKILL.md\n"
+    "  - skill_manage action=patch      — refine existing Tier 3 skills\n"
     "  - skill_manage action=write_file — add a references/, templates/, "
-    "or scripts/ file under an existing skill (the skill must already "
-    "exist)\n"
-    "  - skill_manage action=delete     — archive a skill. MUST pass "
-    "`absorbed_into=<umbrella>` naming the skill you merged its content "
-    "into (the umbrella must already exist). Deletes without a verified "
-    "forwarding target are refused — pruning with no absorption target is "
-    "the deterministic staleness pass's job, never this one's. "
-    "`absorbed_into` drives cron-job skill-reference migration — "
-    "guessing from your YAML summary after the fact is fragile.\n"
+    "or scripts/ file under an existing Tier 3 skill\n"
+    "  - skill_manage action=remove_file — drop a redundant support file "
+    "under an existing Tier 3 skill\n"
+    "  (Autonomous create and delete are blocked by tiered skill governance; "
+    "list any proposed creates or archives in your summary for the user.)\n"
     "  You have NO terminal access in this pass — every filesystem mutation "
     "goes through skill_manage above so it is ledgered and rollback-able "
     "(issue #96962). Reading files works through skill_view (including "

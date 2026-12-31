@@ -372,8 +372,9 @@ def _find_skill(name: str, labels: Optional[dict[Path, Optional[str]]] = None) -
     ``labels`` (batch preflight) gives folders the display name earlier ops will leave them,
     including folders those ops have yet to create."""
     from agent.skill_utils import get_all_skills_dirs, get_project_skills_dirs  # health: allow PLC0415 -- resolved at call time so tests can patch discovery
+    match_rel = "/" in name or "\\" in name
     local_root = None
-    if "/" in name or "\\" in name:
+    if match_rel:
         try:
             local_root = _skills_dir().resolve()
         except OSError:
@@ -382,10 +383,13 @@ def _find_skill(name: str, labels: Optional[dict[Path, Optional[str]]] = None) -
                 exc_info=True)
             local_root = _skills_dir()
     scanned: list[Path] = []
-    for skills_dir in (*get_project_skills_dirs(), *get_all_skills_dirs()):
+    proj_dirs = tuple(get_project_skills_dirs())
+    project_roots = set(proj_dirs)
+    for skills_dir in (*proj_dirs, *get_all_skills_dirs()):
         if not skills_dir.exists():
             continue
         is_local = False
+        is_project = skills_dir in project_roots
         if local_root is not None:
             try:
                 is_local = skills_dir.resolve() == local_root
@@ -395,9 +399,10 @@ def _find_skill(name: str, labels: Optional[dict[Path, Optional[str]]] = None) -
         for skill_dir in chain(_iter_skill_dirs(skills_dir), planned):
             if skill_dir.name == name:
                 return {"path": skill_dir}
-            if local_root is not None and (
-                (is_local and skill_dir.relative_to(skills_dir).as_posix() == name)
-                or ((resolved := skill_dir.resolve()).is_relative_to(local_root)
+            if match_rel and (
+                ((is_local or is_project) and skill_dir.relative_to(skills_dir).as_posix() == name)
+                or (local_root is not None
+                    and (resolved := skill_dir.resolve()).is_relative_to(local_root)
                     and resolved.relative_to(local_root).as_posix() == name)  # POSIX form
             ):
                 return {"path": skill_dir}
@@ -499,8 +504,9 @@ def _validate_file_path(file_path: str, *, writing: bool = True) -> Optional[str
     if writing and provenance._is_catalog_marker(file_path):
         return (f"'{provenance.MARKER}' is the skill catalog marker; only a catalog provider writes it, so no "
                 f"path part may carry that name. Got: '{file_path}'")
-    # SKILL.md lives at the skill root; accept 'SKILL.md' and '<skill>/SKILL.md'.
-    if parts and parts[-1] == "SKILL.md" and len(parts) in (1, 2):
+    # SKILL.md lives at the skill root; allow writing bare 'SKILL.md' only, never deleting it
+    # via remove_file and never writing '<arbitrary>/SKILL.md' outside ALLOWED_SUBDIRS.
+    if writing and parts == ("SKILL.md",):
         return None
     if not parts or parts[0] not in ALLOWED_SUBDIRS:
         allowed = ", ".join(sorted(ALLOWED_SUBDIRS))
@@ -565,13 +571,28 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
                 f"required Tier 3 provenance metadata.hermes.managed_by=hermes. A background rewrite "
                 f"may not orphan or declassify a project-owned skill.",
                 _tier_blocked=True)
-        if orig_has_owner or _new_has_owner:
-            if new_owner != orig_owner:
-                return _err(
-                    f"Refusing background curator {action} for skill '{name}': the edit would alter "
-                    f"metadata.hermes.owner_project from {orig_owner!r} to {new_owner!r}. Project "
-                    f"ownership provenance must be preserved by automated edits.",
-                    _tier_blocked=True)
+        if orig_has_owner != _new_has_owner:
+            return _err(
+                f"Refusing background curator {action} for skill '{name}': the edit would "
+                f"{'remove' if orig_has_owner else 'add'} metadata.hermes.owner_project. Project "
+                f"ownership provenance must be preserved by automated edits.",
+                _tier_blocked=True)
+        if _new_has_owner and (
+            not isinstance(new_owner, str) or not new_owner.strip() or new_owner != orig_owner
+        ):
+            return _err(
+                f"Refusing background curator {action} for skill '{name}': the edit would alter "
+                f"metadata.hermes.owner_project from {orig_owner!r} to {new_owner!r}. Project "
+                f"ownership provenance must be preserved by automated edits.",
+                _tier_blocked=True)
+        orig_name = _frontmatter_name(original)
+        new_name = _frontmatter_name(content)
+        if orig_name != new_name:
+            return _err(
+                f"Refusing background curator {action} for skill '{name}': the edit would change "
+                f"frontmatter name from {orig_name!r} to {new_name!r}. Background edits may not "
+                f"rename or reclassify skills.",
+                _tier_blocked=True)
     if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
         return _err(err)
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
@@ -737,6 +758,8 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
             return err
     else:
         target = skill_dir / "SKILL.md"
+    if escape := _symlink_escape_error(skill_dir, target):
+        return _err(escape)
     if not target.exists():
         return _err(f"File not found: {target.relative_to(skill_dir)}")
     if read_guard := _background_review_read_before_write_guard(name, target, "patch", target_label):

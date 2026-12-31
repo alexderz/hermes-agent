@@ -130,8 +130,8 @@ def _project_from_projects_db(cwd: Path) -> Optional[ActiveProject]:
         profile = _projects_profile()
         try:
             rows = conn.execute(
-                "SELECT pf.project_id AS pid, pf.path AS folder, p.archived AS archived, "
-                "p.slug AS slug, p.name AS name, p.primary_path AS primary_path "
+                "SELECT pf.project_id AS pid, pf.path AS folder, pf.is_primary AS is_primary, "
+                "p.archived AS archived, p.slug AS slug, p.name AS name, p.primary_path AS primary_path "
                 "FROM project_folders pf JOIN projects p ON p.id = pf.project_id "
                 "WHERE EXISTS (SELECT 1 FROM project_agents pa "
                 "WHERE pa.project_id = pf.project_id AND pa.profile = ?)",
@@ -142,7 +142,9 @@ def _project_from_projects_db(cwd: Path) -> Optional[ActiveProject]:
         targets = _path_variants(cwd)
         if not targets:
             return None
-        best: Optional[tuple[int, sqlite3.Row]] = None
+        best_key: Optional[tuple[int, int]] = None
+        best_rows: list[sqlite3.Row] = []
+        best_pids: set[str] = set()
         for row in rows:
             if row["archived"]:
                 continue
@@ -152,12 +154,17 @@ def _project_from_projects_db(cwd: Path) -> Optional[ActiveProject]:
             for target in targets:
                 for folder in folder_variants:
                     if _folder_matches(target, folder):
-                        score = len(folder)
-                        if best is None or score > best[0]:
-                            best = (score, row)
-        if best is None:
+                        key = (len(folder), 1 if row["is_primary"] else 0)
+                        if best_key is None or key > best_key:
+                            best_key = key
+                            best_rows = [row]
+                            best_pids = {str(row["pid"])}
+                        elif key == best_key and str(row["pid"]) not in best_pids:
+                            best_rows.append(row)
+                            best_pids.add(str(row["pid"]))
+        if len(best_rows) != 1:
             return None
-        row = best[1]
+        row = best_rows[0]
         primary_raw = _normalize_fs_path(row["primary_path"])
         if primary_raw is None:
             return None
@@ -210,6 +217,13 @@ def resolve_active_project(cwd: Optional[Path] = None) -> Optional[ActiveProject
     projects.db match and ``skills.project_discovery`` is not False) accepts a
     ``find_project_root()`` root listed in ``skills.trusted_project_dirs``.
     """
+    try:
+        from agent import skill_utils as su  # health: allow PLC0415 -- avoid import cycle with skill_utils
+        if su._skills_cfg_get("project_discovery") is False:
+            return None
+    except Exception:  # health: allow BLE001 -- unreadable config fails closed for project resolution
+        logger.debug("project_discovery config check failed", exc_info=True)
+        return None
     if cwd is None:
         try:
             from agent.runtime_cwd import resolve_agent_cwd  # health: allow PLC0415 -- avoid import cycle/startup cost
@@ -327,6 +341,43 @@ def _provenance_ok(hermes: dict[str, Any], active_project: ActiveProject) -> tup
     return True, "Hermes-created Tier 3 skill"
 
 
+def _project_tree_redirect_error(active: ActiveProject, target_dir: Optional[Path] = None) -> Optional[str]:
+    """Return a refusal reason if any project-skills ancestor or target directory is a symlink/junction."""
+    if _is_path_redirect(active.primary_path):
+        return "active project primary_path is a symlink/junction"
+    dot_hermes = active.primary_path / ".hermes"
+    if _is_path_redirect(dot_hermes):
+        return "project .hermes directory is a symlink/junction"
+    if _is_path_redirect(active.skills_dir):
+        return "project .hermes/skills directory is a symlink/junction"
+    expected_root = active.primary_path.resolve() / ".hermes" / "skills"
+    project_root = active.skills_dir.resolve()
+    if project_root != expected_root:
+        return "project .hermes/skills directory resolves outside the active project"
+    if target_dir is None:
+        return None
+    if _is_path_redirect(target_dir):
+        return "skill directory is a symlink/junction"
+    if target_dir.is_relative_to(active.skills_dir):
+        cur = target_dir
+        while cur != active.skills_dir:
+            if _is_path_redirect(cur):
+                return "intermediate directory under project .hermes/skills is a symlink/junction"
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    else:
+        resolved_dir = target_dir.resolve()
+        if resolved_dir.is_relative_to(project_root):
+            rel = resolved_dir.relative_to(project_root)
+            cur = active.skills_dir
+            for part in rel.parts:
+                cur = cur / part
+                if _is_path_redirect(cur):
+                    return "intermediate directory under project .hermes/skills is a symlink/junction"
+    return None
+
+
 def is_tier3_project_skill(
     name: str, skill_dir: Path, *, active_project: Optional[ActiveProject] = None,
 ) -> tuple[bool, str]:
@@ -339,8 +390,8 @@ def is_tier3_project_skill(
         return False, "no active project"
     try:
         target_dir = Path(skill_dir)
-        if _is_path_redirect(target_dir):
-            return False, "skill directory is a symlink/junction"
+        if redirect_err := _project_tree_redirect_error(active, target_dir):
+            return False, redirect_err
         resolved_dir = target_dir.resolve()
         project_root = active.skills_dir.resolve()
         if resolved_dir == project_root or not resolved_dir.is_relative_to(project_root):
@@ -451,7 +502,7 @@ def list_active_project_tier3_skills(cwd: Optional[Path] = None) -> list[dict[st
         return []
     root = active.skills_dir
     try:
-        if not root.is_dir():
+        if _project_tree_redirect_error(active) is not None or not root.is_dir():
             return []
     except OSError:
         return []

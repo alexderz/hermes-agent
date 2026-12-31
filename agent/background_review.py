@@ -1767,6 +1767,8 @@ def spawn_background_review_thread(
                              or getattr(agent, "_user_profile_enabled", False))
             if not review_memory or not memory_on:
                 # Zero mutable Tier 3 skills and no memory work: nothing for a fork to do.
+                if review_run is not None:
+                    finish_background_review_run(agent, review_run)
                 return (lambda: None), ""
     if task_cfg is None:
         task_cfg = _background_review_task_config()
