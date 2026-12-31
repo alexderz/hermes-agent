@@ -1,31 +1,33 @@
 /**
- * Local-checkout GitHub blob link card: `Preview in Hermes` opens the file in
- * the preview pane through the local blob resolver (C3); `Open on GitHub` keeps
- * the ordinary external link. Links with no local match stay plain links.
+ * Local-checkout GitHub blob link: stays inline in prose with primary click/tap
+ * opening Preview in Hermes directly (C3), paired with a quiet inline external
+ * link icon to open on GitHub. Links with no local match stay plain links.
  */
 
 import { useStore } from '@nanostores/react'
 import { type ComponentProps, type ReactNode, useMemo } from 'react'
 
 import { useComposerScope, useComposerSession } from '@/app/chat/composer/scope'
+import { resolveInlineFileLabel } from '@/components/chat/preview-attachment'
 import { useI18n } from '@/i18n'
 import { ExternalLink } from '@/lib/external-link'
 import { parseGithubBlobUrl, previewTargetFromLocalBlob, useLocalGithubBlob } from '@/lib/github-blob-links'
+import { ArrowUpRight } from '@/lib/icons'
 import { cn } from '@/lib/utils'
-import { openPreview } from '@/store/preview'
+import { $previewTabSources, openPreview } from '@/store/preview'
 import { $currentCwd } from '@/store/session'
+
+import { DirectiveIcon, refAttrs } from './directive-text'
 
 export interface GithubBlobLinkProps extends Omit<ComponentProps<'a'>, 'children' | 'href' | 'target'> {
   children?: ReactNode
   href: string
 }
 
-const ACTION_CLASS =
-  'inline-flex min-h-11 items-center justify-center gap-1 rounded-md border border-(--ui-stroke-tertiary) px-3 text-xs font-semibold transition-colors'
-
 export function GithubBlobLink({ children, className, href, ...rest }: GithubBlobLinkProps) {
   const { t } = useI18n()
   const cwd = useStore($currentCwd)
+  const openSources = useStore($previewTabSources)
   const composerScope = useComposerScope()
   const composerSession = useComposerSession()
   const sessionId = composerSession.storedSessionId ?? composerSession.sessionId
@@ -50,36 +52,40 @@ export function GithubBlobLink({ children, className, href, ...rest }: GithubBlo
     )
   }
 
-  const filename = blobRef.blobPath.split('/').filter(Boolean).pop() || blobRef.blobPath
+  const label = resolveInlineFileLabel(children, href)
+  const isActive = openSources.includes(target.source) || Boolean(target.path && openSources.includes(target.path))
 
   return (
-    <span
-      className={cn(
-        'my-1 flex w-full max-w-160 flex-wrap items-center gap-2 rounded-lg border border-(--ui-stroke-tertiary) bg-card/55 px-2.5 py-2 text-sm',
-        className
-      )}
-      data-github-blob-link=""
-      data-slot="github-blob-link"
-    >
-      <span className="min-w-0 flex-1 truncate text-[0.78rem] font-medium text-foreground/90" title={href}>
-        {filename}
-      </span>
-      <button
-        className={cn(ACTION_CLASS, 'bg-primary text-primary-foreground hover:opacity-90')}
+    <span className={cn('inline', className)} data-github-blob-link="" data-slot="github-blob-link">
+      <span
+        {...refAttrs('file', 'wrap-anywhere cursor-pointer')}
+        aria-pressed={isActive}
         data-github-blob-action="preview"
-        data-preview-attachment-action=""
+        data-inline-file-link=""
+        data-preview-active={isActive ? 'true' : undefined}
         onClick={() => openPreview(target)}
-        type="button"
+        onKeyDown={event => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            openPreview(target)
+          }
+        }}
+        role="button"
+        tabIndex={0}
+        title={`${t.preview.previewInHermes}: ${target.path || blobRef.blobPath}`}
       >
-        {t.preview.previewInHermes}
-      </button>
+        <span aria-hidden="true" data-inline-file-icon="">
+          <DirectiveIcon type="file" />
+        </span>
+        {label}
+      </span>
       <ExternalLink
-        className={cn(ACTION_CLASS, 'text-muted-foreground hover:bg-accent/55 hover:text-foreground')}
+        aria-label={t.preview.openOnGithub}
         data-github-blob-action="github"
-        data-preview-attachment-action=""
         href={href}
+        title={t.preview.openOnGithub}
       >
-        {t.preview.openOnGithub}
+        <ArrowUpRight aria-hidden="true" />
       </ExternalLink>
     </span>
   )

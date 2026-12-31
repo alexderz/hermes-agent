@@ -21,6 +21,7 @@ import { PreviewDocumentFrame } from '@/components/ui/preview-document-frame'
 import { useI18n } from '@/i18n'
 import { desktopFsSessionOwner } from '@/lib/desktop-fs'
 import { hostHas } from '@/lib/host-capabilities'
+import { downloadGatewayFileWithFeedback } from '@/lib/media'
 import { isBrowserHostedDesktop } from '@/lib/platform'
 import {
   forgetPreviewMountForTab,
@@ -45,6 +46,7 @@ import {
 } from '@/store/preview-shell'
 
 import { PreviewEmptyState } from './preview-file'
+import { previewDownloadPath } from './preview-file-views'
 import type { useRemoteHtmlPreviewData } from './preview-file-watch'
 import { type PreviewHeaderModeOption, type PreviewHeaderZoom, PreviewUnifiedHeader } from './preview-header'
 import { type PreviewHeaderSlotModel, usePreviewHeaderZoom, useReportPreviewHeaderSlots } from './preview-header-slots'
@@ -530,7 +532,8 @@ function paneHeaderActions(
   target: PreviewTarget,
   mount: PreviewMountActive | null,
   mountZoom: PreviewZoomController,
-  reloadPreview: () => void
+  reloadPreview: () => void,
+  sessionId?: string
 ) {
   const copyPath = target.path || target.source
   let onCopyPath: (() => void) | undefined
@@ -541,8 +544,16 @@ function paneHeaderActions(
     }
   }
 
+  const downloadPath = previewDownloadPath(target)
+  const onDownload = downloadPath
+    ? () => {
+        void downloadGatewayFileWithFeedback(downloadPath, sessionId ? { sessionId } : undefined)
+      }
+    : undefined
+
   return {
     onCopyPath,
+    onDownload,
     onReload: mount ? mountZoom.bumpReload : reloadPreview,
     standaloneUrl: mount?.preview_url
   }
@@ -668,7 +679,7 @@ export function usePreviewRuntime(options: {
     theaterPaneId,
     unfoldedFullScreen
   })
-  const actions = paneHeaderActions(target, mount, mountZoom, reloadPreview)
+  const actions = paneHeaderActions(target, mount, mountZoom, reloadPreview, sessionId)
   const header = showUnifiedHeader ? (
     <PreviewUnifiedHeader
       {...bindings}

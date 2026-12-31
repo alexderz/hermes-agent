@@ -15,7 +15,7 @@ import { LazyShiki as ShikiHighlighter } from '@/components/chat/shiki-highlight
 import { ShowInFolderFrom } from '@/components/chat/show-in-folder'
 import { PageLoader } from '@/components/page-loader'
 import { Tip } from '@/components/ui/tooltip'
-import { translateNow, useI18n } from '@/i18n'
+import { useI18n } from '@/i18n'
 import {
   desktopFileDiff,
   DesktopFileMissingError,
@@ -60,6 +60,7 @@ import { $connection } from '@/store/session'
 import { notifyWorkspaceChanged } from '@/store/workspace-events'
 
 import {
+  FilePreviewWarning,
   PreviewEmptyState,
   previewModeOptions,
   PreviewModeSwitcher,
@@ -138,23 +139,6 @@ function filePathForTarget(target: PreviewTarget) {
   }
 
   return fileUrlToNativePath(target.url) ?? target.url
-}
-
-function formatBytes(bytes: number | undefined) {
-  if (!bytes) {
-    return translateNow('preview.unknownSize')
-  }
-
-  const units = ['B', 'KB', 'MB', 'GB']
-  let value = bytes
-  let unit = 0
-
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit += 1
-  }
-
-  return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`
 }
 
 function looksBinaryBytes(bytes: Uint8Array) {
@@ -706,46 +690,6 @@ function PreviewTrailingActions({
         </Tip>
       )}
     </>
-  )
-}
-
-function FilePreviewWarning({
-  target,
-  state,
-  onSelectRendered,
-  showHistory,
-  showSource
-}: {
-  target: PreviewTarget
-  state: LocalPreviewState
-  onSelectRendered?: () => void
-  showHistory: () => void
-  showSource: () => void
-}) {
-  const { t } = useI18n()
-  const binary = target.binary || state.binary
-  const size = target.byteSize || state.byteSize
-
-  if (!binary && target.transient && !target.dataUrl && onSelectRendered) {
-    return (
-      <PreviewEmptyState
-        body={`${target.label} · ${formatBytes(size)}`}
-        primaryAction={{ label: t.preview.previewAnyway, onClick: onSelectRendered }}
-        secondaryAction={{ label: t.preview.source, onClick: showSource }}
-        title={t.preview.largeTitle}
-        tone="warning"
-      />
-    )
-  }
-
-  return (
-    <PreviewEmptyState
-      body={binary ? t.preview.binaryBody(target.label) : t.preview.largeBody(target.label, formatBytes(size))}
-      primaryAction={{ label: t.preview.previewAnyway, onClick: showSource }}
-      secondaryAction={{ label: t.preview.versionHistory.title, onClick: showHistory }}
-      title={binary ? t.preview.binaryTitle : t.preview.largeTitle}
-      tone="warning"
-    />
   )
 }
 
@@ -1925,6 +1869,7 @@ export function LocalFilePreview({
     return (
       <FilePreviewWarning
         onSelectRendered={onSelectRendered}
+        sessionId={sessionId}
         showHistory={() => openFileHistory({ path: filePath, storedId: sessionId })}
         showSource={() => setForcedPath(filePath)}
         state={state}

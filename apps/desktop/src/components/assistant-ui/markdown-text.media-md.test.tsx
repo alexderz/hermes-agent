@@ -22,31 +22,36 @@ describe('markdown documents delivered via MEDIA', () => {
     expect(isMarkdownDocumentPath('/tmp/README')).toBe(false)
   })
 
-  it('renders a MEDIA .md as a preview attachment, not a download link', async () => {
+  it('renders a MEDIA .md as a standalone preview-first attachment card, not a bare download link', async () => {
     const href = mediaMarkdownHref('/home/user/out/report.md')
 
-    render(<MarkdownTextContent isRunning={false} text={`[report.md](${href})`} />)
+    const { container } = render(<MarkdownTextContent isRunning={false} text={`[report.md](${href})`} />)
 
-    // PreviewAttachment renders an "open preview" toggle button; the old
-    // MediaAttachment 'file' fallback rendered a bare "Open ..." anchor.
-    // Two buttons now: Download + Open preview (maintainer-requested).
+    // Standalone PreviewAttachment renders a preview-first primary button carrying
+    // the filename + a compact icon-only Download button.
     const buttons = await screen.findAllByRole('button')
     expect(buttons.length).toBe(2)
-    expect(screen.getByText('Download')).toBeTruthy()
+    expect(container.querySelector('[data-preview-attachment]')).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Open preview: report.md' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Download' })).toBeTruthy()
     expect(screen.queryByText(/^Loading /)).toBeNull()
     expect(screen.getByText('report.md')).toBeTruthy()
   })
 
-  it('renders a MEDIA pdf as a prominent attachment card with a download action (#74564)', async () => {
+  it('renders a MEDIA pdf as a standalone preview-first attachment card with an icon-only download action (#74564)', async () => {
     // Acceptance for the attachment-card half of #74564: the reporter saw
     // pdf artifacts as a bare "Open report.pdf" link instead of a card.
     const href = mediaMarkdownHref('/home/user/out/report.pdf')
 
-    render(<MarkdownTextContent isRunning={false} text={`Wrote the deck: [report.pdf](${href})`} />)
+    const { container } = render(
+      <MarkdownTextContent isRunning={false} text={`Wrote the deck: [report.pdf](${href})`} />
+    )
 
     const buttons = await screen.findAllByRole('button')
     expect(buttons.length).toBe(2)
-    expect(screen.getByText('Download')).toBeTruthy()
+    expect(container.querySelector('[data-preview-attachment]')).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Open preview: report.pdf' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Download' })).toBeTruthy()
     expect(screen.getByText('report.pdf')).toBeTruthy()
     expect(screen.queryByText(/^Open report/)).toBeNull()
   })

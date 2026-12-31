@@ -6,10 +6,12 @@ import { droppedFileInlineRef } from '@/app/chat/composer/inline-refs'
 import { HERMES_PATHS_MIME } from '@/app/chat/hooks/use-composer-actions'
 import { chunkTextLines, useFixedRowWindow } from '@/components/chat/fixed-row-window'
 import { LazyShiki as ShikiHighlighter } from '@/components/chat/shiki-highlighter'
-import { useI18n } from '@/i18n'
+import { translateNow, useI18n } from '@/i18n'
 import { isComposerChord } from '@/lib/keybinds/chords'
 import { wrapsLongLines } from '@/lib/markdown-code'
+import { downloadGatewayFileWithFeedback } from '@/lib/media'
 import { cn } from '@/lib/utils'
+import type { PreviewTarget } from '@/store/preview'
 import { $currentCwd } from '@/store/session'
 
 import { type PreviewHeaderModeOption } from './preview-header'
@@ -56,11 +58,18 @@ function PreviewCubeIcon({ className }: { className?: string }) {
   )
 }
 
+interface PreviewEmptyStateAction {
+  disabled?: boolean
+  label: string
+  onClick: () => void
+}
+
 interface PreviewEmptyStateProps {
   body?: ReactNode
   consoleHeight?: number
-  primaryAction?: { disabled?: boolean; label: string; onClick: () => void }
-  secondaryAction?: { disabled?: boolean; label: string; onClick: () => void }
+  extraAction?: PreviewEmptyStateAction
+  primaryAction?: PreviewEmptyStateAction
+  secondaryAction?: PreviewEmptyStateAction
   title: string
   tone?: EmptyStateTone
 }
@@ -68,6 +77,7 @@ interface PreviewEmptyStateProps {
 export function PreviewEmptyState({
   body,
   consoleHeight = 0,
+  extraAction,
   primaryAction,
   secondaryAction,
   title,
@@ -86,7 +96,7 @@ export function PreviewEmptyState({
           <div className="text-sm font-medium text-foreground">{title}</div>
           {body && <div className="text-xs leading-relaxed text-muted-foreground">{body}</div>}
         </div>
-        {(primaryAction || secondaryAction) && (
+        {(primaryAction || secondaryAction || extraAction) && (
           <div className="grid justify-items-center gap-2">
             {primaryAction && (
               <button
@@ -101,20 +111,129 @@ export function PreviewEmptyState({
                 {primaryAction.label}
               </button>
             )}
-            {secondaryAction && (
-              <button
-                className="text-[0.6875rem] font-medium text-muted-foreground underline decoration-current/20 underline-offset-4 transition-colors hover:text-foreground disabled:cursor-default disabled:text-muted-foreground/55 disabled:no-underline"
-                disabled={secondaryAction.disabled}
-                onClick={secondaryAction.onClick}
-                type="button"
-              >
-                {secondaryAction.label}
-              </button>
+            {(secondaryAction || extraAction) && (
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                {secondaryAction && (
+                  <button
+                    className="text-[0.6875rem] font-medium text-muted-foreground underline decoration-current/20 underline-offset-4 transition-colors hover:text-foreground disabled:cursor-default disabled:text-muted-foreground/55 disabled:no-underline"
+                    disabled={secondaryAction.disabled}
+                    onClick={secondaryAction.onClick}
+                    type="button"
+                  >
+                    {secondaryAction.label}
+                  </button>
+                )}
+                {extraAction && (
+                  <button
+                    className="text-[0.6875rem] font-medium text-muted-foreground underline decoration-current/20 underline-offset-4 transition-colors hover:text-foreground disabled:cursor-default disabled:text-muted-foreground/55 disabled:no-underline"
+                    disabled={extraAction.disabled}
+                    onClick={extraAction.onClick}
+                    type="button"
+                  >
+                    {extraAction.label}
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}
       </div>
     </div>
+  )
+}
+
+function formatBytes(bytes: number | undefined): string {
+  if (!bytes) {
+    return translateNow('preview.unknownSize')
+  }
+
+  const units = ['B', 'KB', 'MB', 'GB']
+  let value = bytes
+  let unit = 0
+
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+
+  return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`
+}
+
+export function previewDownloadPath(target: PreviewTarget): string | null {
+  if (
+    target.kind !== 'file' ||
+    target.inlineText !== undefined ||
+    (target.transient && target.dataUrl && !target.path)
+  ) {
+    return null
+  }
+
+  const raw = target.path || target.source
+
+  return raw?.trim() ? raw.trim() : null
+}
+
+export function FilePreviewWarning({
+  target,
+  state,
+  onSelectRendered,
+  sessionId,
+  showHistory,
+  showSource
+}: {
+  target: PreviewTarget
+  state: { binary?: boolean; byteSize?: number }
+  onSelectRendered?: () => void
+  sessionId?: string
+  showHistory: () => void
+  showSource: () => void
+}) {
+  const { t } = useI18n()
+  const binary = target.binary || state.binary
+  const size = target.byteSize || state.byteSize
+  const downloadPath = previewDownloadPath(target)
+  const downloadAction = downloadPath
+    ? {
+        label: t.fileMenu.download,
+        onClick: () => void downloadGatewayFileWithFeedback(downloadPath, sessionId ? { sessionId } : undefined)
+      }
+    : undefined
+
+  if (!binary && target.transient && !target.dataUrl && onSelectRendered) {
+    return (
+      <PreviewEmptyState
+        body={`${target.label} · ${formatBytes(size)}`}
+        extraAction={downloadAction}
+        primaryAction={{ label: t.preview.previewAnyway, onClick: onSelectRendered }}
+        secondaryAction={{ label: t.preview.source, onClick: showSource }}
+        title={t.preview.largeTitle}
+        tone="warning"
+      />
+    )
+  }
+
+  if (binary && downloadAction) {
+    return (
+      <PreviewEmptyState
+        body={t.preview.binaryBody(target.label)}
+        extraAction={{ label: t.preview.versionHistory.title, onClick: showHistory }}
+        primaryAction={downloadAction}
+        secondaryAction={{ label: t.preview.previewAnyway, onClick: showSource }}
+        title={t.preview.binaryTitle}
+        tone="warning"
+      />
+    )
+  }
+
+  return (
+    <PreviewEmptyState
+      body={binary ? t.preview.binaryBody(target.label) : t.preview.largeBody(target.label, formatBytes(size))}
+      extraAction={downloadAction ? { label: t.preview.versionHistory.title, onClick: showHistory } : undefined}
+      primaryAction={{ label: t.preview.previewAnyway, onClick: showSource }}
+      secondaryAction={downloadAction ?? { label: t.preview.versionHistory.title, onClick: showHistory }}
+      title={binary ? t.preview.binaryTitle : t.preview.largeTitle}
+      tone="warning"
+    />
   )
 }
 

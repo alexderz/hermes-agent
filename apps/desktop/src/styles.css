@@ -1006,6 +1006,101 @@
   text-underline-offset: 0.15em;
 }
 
+/* Inline preview-first file links in assistant prose: keep the `.ref` inline
+   text contract (no card, no line breaks, wraps naturally with punctuation),
+   but lift them out of the dimmed `--ui-text-secondary` `@file:` chip tone so
+   touch and desktop readers immediately see tappable link affordance. */
+.ref[data-inline-file-link] {
+  --ref-color: color-mix(in srgb, var(--ui-accent-secondary) 82%, var(--foreground));
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: inherit;
+  text-decoration-line: underline;
+  text-decoration-color: color-mix(in srgb, var(--ref-color) 42%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.ref[data-inline-file-link]:hover,
+.ref[data-inline-file-link]:focus-visible {
+  text-decoration-color: currentColor;
+}
+
+.ref[data-inline-file-link]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 0.1875rem;
+}
+
+.ref[data-inline-file-link][data-preview-active='true'] {
+  text-decoration-color: currentColor;
+  background-color: color-mix(in srgb, var(--ref-color) 13%, transparent);
+  box-shadow: 0 0 0 0.14em color-mix(in srgb, var(--ref-color) 13%, transparent);
+  border-radius: 0.1875rem;
+}
+
+.ref[data-inline-file-link][aria-disabled='true'] {
+  opacity: 0.65;
+  cursor: progress;
+}
+
+.ref[data-inline-file-link] > code {
+  color: inherit;
+}
+
+/* Bind the leading file/folder glyph to the start of the link label with a
+   CSS Word Joiner (U+2060) so narrow paragraphs never strand the icon alone at
+   the end of a line, while keeping DOM textContent and accessible names clean. */
+.ref > [data-inline-file-icon] {
+  display: inline;
+  white-space: nowrap;
+}
+
+.ref > [data-inline-file-icon]::after {
+  content: '\2060';
+}
+
+.ref > [data-inline-file-icon] > svg {
+  display: inline-block;
+  width: 0.875em;
+  height: 0.875em;
+  vertical-align: -0.1em;
+  margin-inline-end: 0.25em;
+  opacity: 0.82;
+}
+
+/* Quiet inline GitHub external-link icon paired with a local-checkout
+   GithubBlobLink: stays inline with prose and drops `.ref > svg`'s trailing
+   spacer so adjacent punctuation hugs the icon cleanly. */
+.ref[data-github-blob-action='github'] {
+  --ref-color: color-mix(in srgb, var(--ui-accent-secondary) 65%, var(--ui-text-secondary));
+  display: inline;
+  margin-inline-start: 0.12em;
+  opacity: 0.88;
+  transition:
+    color 120ms ease,
+    opacity 120ms ease;
+}
+
+.ref[data-github-blob-action='github']:hover,
+.ref[data-github-blob-action='github']:focus-visible {
+  --ref-color: var(--foreground);
+  opacity: 1;
+  text-decoration: none;
+}
+
+.ref[data-github-blob-action='github'] > svg {
+  width: 0.92em;
+  height: 0.92em;
+  vertical-align: -0.06em;
+  margin-inline-end: 0;
+  opacity: 1;
+}
+
 /* The leading glyph. Sized in `em` so it tracks the text at any scale, and
    spaced with `margin` — not flex `gap` — so `.ref` stays an inline box whose
    label can wrap mid-word (a long URL has to break across lines like the prose

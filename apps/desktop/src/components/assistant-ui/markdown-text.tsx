@@ -28,7 +28,7 @@ import {
   OpenMediaFailedNote,
   useOpenMediaFile
 } from '@/components/chat/media-attachment'
-import { PreviewAttachment } from '@/components/chat/preview-attachment'
+import { InlineFileLink, PreviewAttachment } from '@/components/chat/preview-attachment'
 import { chunkByLines, SyntaxHighlighter } from '@/components/chat/shiki-highlighter'
 import { ShowInFolder } from '@/components/chat/show-in-folder'
 import { ZoomableImage } from '@/components/chat/zoomable-image'
@@ -290,7 +290,11 @@ function trackedLinkPreview({ children, className, props, target, text }: Tracke
   return null
 }
 
-function renderInternalMarkdownLink(href: string | undefined, children: ReactNode): ReactNode | null {
+function renderInternalMarkdownLink(
+  href: string | undefined,
+  children: ReactNode,
+  className?: string
+): ReactNode | null {
   const mediaImagePath = mediaImagePathFromMarkdownHref(href)
 
   if (mediaImagePath) {
@@ -325,7 +329,11 @@ function renderInternalMarkdownLink(href: string | undefined, children: ReactNod
   const previewTarget = previewTargetFromMarkdownHref(href)
 
   if (previewTarget) {
-    return <PreviewAttachment target={previewTarget} />
+    return (
+      <InlineFileLink className={className} target={previewTarget}>
+        {children}
+      </InlineFileLink>
+    )
   }
 
   const sessionRef = sessionRefFromMarkdownHref(href)
@@ -334,7 +342,7 @@ function renderInternalMarkdownLink(href: string | undefined, children: ReactNod
 }
 
 function MarkdownLink({ children, className, href, ...props }: ComponentProps<'a'>) {
-  const internalLink = renderInternalMarkdownLink(href, children)
+  const internalLink = renderInternalMarkdownLink(href, children, className)
 
   if (internalLink) {
     return internalLink
@@ -368,7 +376,9 @@ function MarkdownLink({ children, className, href, ...props }: ComponentProps<'a
       return (
         <ToolMediaSlot path={fileHref}>
           {mediaKind(fileHref) === 'file' ? (
-            <PreviewAttachment target={fileHref} />
+            <InlineFileLink className={className} target={fileHref}>
+              {children}
+            </InlineFileLink>
           ) : (
             <MediaAttachment path={fileHref} />
           )}

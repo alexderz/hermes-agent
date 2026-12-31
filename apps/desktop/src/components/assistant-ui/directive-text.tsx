@@ -91,8 +91,9 @@ export function slashIconElement(kind: SlashChipKind) {
 
 /** The glyph for a reference kind. Size, spacing, and opacity come from the
  *  `.ref > svg` rules — the icon only has to say which shape it is. */
-const DirectiveIcon: FC<{ type: string; className?: string }> = ({ type, className }) => (
+export const DirectiveIcon: FC<{ type: string; className?: string }> = ({ type, className }) => (
   <svg
+    aria-hidden="true"
     className={className}
     fill="none"
     stroke="currentColor"

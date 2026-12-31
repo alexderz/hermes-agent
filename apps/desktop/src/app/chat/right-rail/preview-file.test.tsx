@@ -1,10 +1,11 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { setAlwaysExternalLinks } from '@/store/external-links'
 import { $previewTabs } from '@/store/preview'
 
-import { MarkdownPreview } from './preview-file'
+import { LocalFilePreview, MarkdownPreview } from './preview-file'
+import { usePreviewRuntime } from './preview-mount-frame'
 
 // Behavior tests for the .md file preview renderer: input markdown goes
 // through normalizeFilePreviewMath -> Streamdown (+ KaTeX math plugin) and must
@@ -115,5 +116,131 @@ describe('MarkdownPreview', () => {
 
     expect(container.querySelector('a[href^="javascript:"]')).toBeNull()
     expect($previewTabs.get()).toEqual([])
+  })
+})
+
+function HeaderDownloadHarness({ sessionId }: { sessionId?: string }) {
+  const rt = usePreviewRuntime({
+    portal: true,
+    reload: () => undefined,
+    renderMode: undefined,
+    sessionId,
+    tabId: 'tab-download-1',
+    target: {
+      kind: 'file',
+      label: 'SCHEMA_V3_LIVE.md',
+      path: '/srv/docs/SCHEMA_V3_LIVE.md',
+      previewKind: 'text',
+      source: '/srv/docs/SCHEMA_V3_LIVE.md',
+      url: 'file:///srv/docs/SCHEMA_V3_LIVE.md'
+    }
+  })
+
+  return <>{rt.headerBar ?? rt.headerOverlay}</>
+}
+
+describe('Preview pane download wiring', () => {
+  const previousDesktop = window.hermesDesktop
+
+  afterEach(() => {
+    cleanup()
+    window.hermesDesktop = previousDesktop
+  })
+
+  it('wires Download into the unified preview header More menu with sessionId', async () => {
+    const saveGatewayFile = vi.fn(async () => ({ saved: true }))
+    window.hermesDesktop = { ...previousDesktop, saveGatewayFile } as never
+
+    const { container } = render(<HeaderDownloadHarness sessionId="sess-preview-1" />)
+    const more = container.querySelector<HTMLButtonElement>('[aria-label="More actions"]')
+    expect(more).not.toBeNull()
+
+    fireEvent.click(more!)
+    const download = container.querySelector<HTMLButtonElement>('[data-preview-more-item="download"]')
+    expect(download).not.toBeNull()
+
+    await act(async () => {
+      fireEvent.click(download!)
+    })
+
+    expect(saveGatewayFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: '/srv/docs/SCHEMA_V3_LIVE.md',
+        sessionId: 'sess-preview-1'
+      })
+    )
+  })
+
+  it('offers Download as the primary action on the binary file warning empty state', async () => {
+    const saveGatewayFile = vi.fn(async () => ({ saved: true }))
+    window.hermesDesktop = { ...previousDesktop, saveGatewayFile } as never
+
+    render(
+      <LocalFilePreview
+        reloadKey={0}
+        sessionId="sess-bin-1"
+        target={{
+          binary: true,
+          kind: 'file',
+          label: 'archive.parquet',
+          path: '/srv/data/archive.parquet',
+          previewKind: 'binary',
+          source: '/srv/data/archive.parquet',
+          url: 'file:///srv/data/archive.parquet'
+        }}
+      />
+    )
+
+    const download = await screen.findByRole('button', { name: 'Download' })
+    expect(screen.getByRole('button', { name: 'Preview anyway' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Version history' })).toBeTruthy()
+
+    await act(async () => {
+      fireEvent.click(download)
+    })
+
+    expect(saveGatewayFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: '/srv/data/archive.parquet',
+        sessionId: 'sess-bin-1'
+      })
+    )
+  })
+
+  it('offers Download alongside Preview anyway on the large file warning empty state', async () => {
+    const saveGatewayFile = vi.fn(async () => ({ saved: true }))
+    window.hermesDesktop = { ...previousDesktop, saveGatewayFile } as never
+
+    render(
+      <LocalFilePreview
+        reloadKey={0}
+        sessionId="sess-large-1"
+        target={{
+          byteSize: 12 * 1024 * 1024,
+          kind: 'file',
+          label: 'huge.log',
+          large: true,
+          path: '/srv/logs/huge.log',
+          previewKind: 'text',
+          source: '/srv/logs/huge.log',
+          url: 'file:///srv/logs/huge.log'
+        }}
+      />
+    )
+
+    expect(await screen.findByRole('button', { name: 'Preview anyway' })).toBeTruthy()
+    const download = screen.getByRole('button', { name: 'Download' })
+    expect(screen.getByRole('button', { name: 'Version history' })).toBeTruthy()
+
+    await act(async () => {
+      fireEvent.click(download)
+    })
+
+    expect(saveGatewayFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: '/srv/logs/huge.log',
+        sessionId: 'sess-large-1'
+      })
+    )
   })
 })

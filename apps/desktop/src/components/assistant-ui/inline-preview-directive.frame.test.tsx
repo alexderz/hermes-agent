@@ -102,7 +102,7 @@ describe('inline preview file source', () => {
     const container = await settle('card.html')
 
     expect(readFileText).not.toHaveBeenCalled()
-    expect(within(container).getByRole('button', { name: 'Open preview' })).toBeTruthy()
+    expect(within(container).getByRole('button', { name: /^Open preview:/ })).toBeTruthy()
   })
 
   it('requests a workspace check and offers the card when the native reader declines', async () => {
@@ -120,7 +120,7 @@ describe('inline preview file source', () => {
     expect(readFileText).toHaveBeenCalledWith('/work/linked.html', { automatic: true, workspaceRoot: '/work' })
     expect(normalizePreviewTarget).toHaveBeenCalledWith('linked.html', '/work', 'automatic')
     expect(container.querySelector('iframe')).toBeNull()
-    expect(within(container).getByRole('button', { name: 'Open preview' })).toBeTruthy()
+    expect(within(container).getByRole('button', { name: /^Open preview:/ })).toBeTruthy()
   })
 
   it('never reads or frames a file outside the session workspace', async () => {
@@ -134,7 +134,7 @@ describe('inline preview file source', () => {
       const container = await settle(file)
 
       expect.soft(container.querySelector('iframe'), file).toBeNull()
-      expect(within(container).getByRole('button', { name: 'Open preview' })).toBeTruthy()
+      expect(within(container).getByRole('button', { name: /^Open preview:/ })).toBeTruthy()
       cleanup()
     }
 
@@ -156,7 +156,7 @@ describe('inline preview file source', () => {
     const container = await settle('card.html')
 
     expect(container.querySelector('iframe')).toBeNull()
-    expect(within(container).getByRole('button', { name: 'Open preview' })).toBeTruthy()
+    expect(within(container).getByRole('button', { name: /^Open preview:/ })).toBeTruthy()
     expect(readFileText).not.toHaveBeenCalled()
   })
 })

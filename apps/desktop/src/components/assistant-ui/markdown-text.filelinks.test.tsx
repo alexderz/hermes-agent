@@ -1,38 +1,94 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { $previewTabs } from '@/store/preview'
 
 import { MarkdownTextContent } from './markdown-text'
 
-// Regression for #82140: a plain filesystem href in assistant markdown
-// (`[report](/home/user/report.md)`) rendered as a bare dead anchor —
-// file:// is blocked in the renderer, and on a remote gateway the path
-// isn't on this disk at all. Such links must route through the preview
-// pipeline (PreviewAttachment → normalizeOrLocalPreviewTarget), which
-// resolves the path at VIEW time against the session's backend: local
-// connections read the file directly, remote connections fetch it over the
-// authenticated /api/fs bridge. Media-extension paths keep their inline
-// player instead.
+const previousDesktop = window.hermesDesktop
+
+// Regression for #82140 and inline prose flow: a plain filesystem href in
+// assistant markdown (`[report](/home/user/report.md)`) must route through the
+// preview pipeline as a compact inline link inside prose — never a dead <a>
+// and never a full-width block card breaking sentences mid-line. Media-extension
+// paths keep their inline player instead.
 describe('MarkdownLink filesystem hrefs', () => {
-  afterEach(cleanup)
+  beforeEach(() => {
+    $previewTabs.set([])
+  })
 
-  it('routes an absolute file path link through the preview attachment', async () => {
-    render(<MarkdownTextContent isRunning={false} text="Wrote it: [report](/home/user/report.md)" />)
+  afterEach(() => {
+    cleanup()
+    $previewTabs.set([])
+    window.hermesDesktop = previousDesktop
+  })
 
-    // PreviewAttachment paints the filename + an Open preview button —
-    // that's the view-time door, not a dead <a>.
-    await screen.findByText('report.md')
-    expect(screen.getByRole('button', { name: 'Open preview' })).toBeTruthy()
+  it('routes an absolute file path link as an inline link preserving the authored label inside the paragraph', async () => {
+    const { container } = render(
+      <MarkdownTextContent isRunning={false} text="Wrote it: [report](/home/user/report.md)." />
+    )
+
+    const button = await screen.findByRole('button', { name: 'report' })
+    expect(button.getAttribute('data-inline-file-link')).toBe('')
+    expect(button.getAttribute('title')).toBe('/home/user/report.md')
+    expect(button.closest('p')?.textContent).toBe('Wrote it: report.')
+    expect(button.closest('p')?.querySelector('div')).toBeNull()
+    expect(container.querySelector('[data-preview-attachment]')).toBeNull()
     expect(document.querySelector('a[href="/home/user/report.md"]')).toBeNull()
   })
 
-  it('routes file:// and ~/ links the same way', async () => {
-    render(
-      <MarkdownTextContent isRunning={false} text={'See [notes](file:///srv/data/notes.txt) and [todo](~/todo.md)'} />
+  it('keeps multiple inline file links and punctuation flowing inside one paragraph with zero mount-time IPC', async () => {
+    const normalizePreviewTarget = vi.fn(async (target: string) => ({
+      kind: 'file' as const,
+      label: target.split('/').pop() || target,
+      path: target,
+      previewKind: 'text' as const,
+      source: target,
+      url: `file://${target}`
+    }))
+    window.hermesDesktop = { ...previousDesktop, normalizePreviewTarget } as never
+
+    const { container } = render(
+      <MarkdownTextContent
+        isRunning={false}
+        text="Shared pipeline specified in [SCHEMA_V3_LIVE.md](/srv/docs/SCHEMA_V3_LIVE.md) and [ORACLE_DESIGN.md](/srv/docs/ORACLE_DESIGN.md)."
+      />
     )
 
-    await screen.findByText('notes.txt')
-    await screen.findByText('todo.md')
-    expect(screen.getAllByRole('button', { name: 'Open preview' })).toHaveLength(2)
+    const schemaLink = await screen.findByRole('button', { name: 'SCHEMA_V3_LIVE.md' })
+    const oracleLink = screen.getByRole('button', { name: 'ORACLE_DESIGN.md' })
+    const paragraph = container.querySelector('p')
+
+    expect(paragraph?.contains(schemaLink)).toBe(true)
+    expect(paragraph?.contains(oracleLink)).toBe(true)
+    expect(paragraph?.textContent).toBe('Shared pipeline specified in SCHEMA_V3_LIVE.md and ORACLE_DESIGN.md.')
+    expect(paragraph?.querySelector('div')).toBeNull()
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+
+    await act(async () => {
+      fireEvent.click(schemaLink)
+    })
+
+    await waitFor(() => {
+      expect($previewTabs.get().some(tab => tab.target.path === '/srv/docs/SCHEMA_V3_LIVE.md')).toBe(true)
+    })
+  })
+
+  it('routes file:// and ~/ links inline and shortens raw-path labels to the filename', async () => {
+    render(
+      <MarkdownTextContent
+        isRunning={false}
+        text={'See [notes](file:///srv/data/notes.txt), [todo](~/todo.md), and [/srv/raw/spec.md](/srv/raw/spec.md).'}
+      />
+    )
+
+    const notes = await screen.findByRole('button', { name: 'notes' })
+    const todo = screen.getByRole('button', { name: 'todo' })
+    const spec = screen.getByRole('button', { name: 'spec.md' })
+
+    expect(notes.getAttribute('title')).toBe('file:///srv/data/notes.txt')
+    expect(todo.getAttribute('title')).toBe('~/todo.md')
+    expect(spec.getAttribute('title')).toBe('/srv/raw/spec.md')
   })
 
   it('routes angle-bracket file links whose path contains spaces', async () => {
@@ -41,19 +97,18 @@ describe('MarkdownLink filesystem hrefs', () => {
     // fell through to harden and rendered as "label [blocked]".
     render(<MarkdownTextContent isRunning={false} text={'See [notes](<~/My Notes/todo with spaces.md>)'} />)
 
-    await screen.findByText('todo with spaces.md')
-    expect(screen.getByRole('button', { name: 'Open preview' })).toBeTruthy()
+    const notes = await screen.findByRole('button', { name: 'notes' })
+    expect(notes.getAttribute('data-inline-file-link')).toBe('')
+    expect(notes.getAttribute('title')).toBe('~/My Notes/todo with spaces.md')
     expect(screen.queryByText(/blocked/)).toBeNull()
   })
 
-  it('routes percent-encoded file links through the same preview pipeline', async () => {
-    // Markdown renderers emit the href percent-encoded; the renderer keeps
-    // the encoded form in the card label, and the electron side retries the
-    // decoded on-disk path when the file is opened.
+  it('routes percent-encoded file links through the same inline preview pipeline', async () => {
     render(<MarkdownTextContent isRunning={false} text={'See [notes](~/My%20Notes/todo%20with%20spaces.md)'} />)
 
-    await screen.findByText('todo%20with%20spaces.md')
-    expect(screen.getByRole('button', { name: 'Open preview' })).toBeTruthy()
+    const notes = await screen.findByRole('button', { name: 'notes' })
+    expect(notes.getAttribute('data-inline-file-link')).toBe('')
+    expect(notes.getAttribute('title')).toBe('~/My%20Notes/todo%20with%20spaces.md')
   })
 
   it('renders a media player for a media-extension path link', async () => {
@@ -63,7 +118,7 @@ describe('MarkdownLink filesystem hrefs', () => {
     expect(container.querySelector('a[href="/tmp/demo.mp4"]')).toBeNull()
   })
 
-  it('routes workspace-relative links to preview cards and leaves anchors/bare domains alone', async () => {
+  it('routes workspace-relative links inline and leaves anchors/bare domains alone', async () => {
     render(
       <MarkdownTextContent
         isRunning={false}
@@ -71,19 +126,24 @@ describe('MarkdownLink filesystem hrefs', () => {
       />
     )
 
-    // Workspace-relative links with `/` or a known extension render as file
-    // cards; fragment anchors and bare domains stay plain links.
-    await screen.findByText('guide.md')
-    expect(screen.getAllByRole('button', { name: 'Open preview' })).toHaveLength(1)
+    // Workspace-relative links with `/` or a known extension render as inline
+    // file links; fragment anchors and bare domains stay plain links.
+    const rel = await screen.findByRole('button', { name: 'rel' })
+    expect(rel.getAttribute('data-inline-file-link')).toBe('')
+    expect(rel.getAttribute('title')).toBe('docs/guide.md')
     expect(document.querySelector('a[href="#section-2"]')).not.toBeNull()
-    const external = [...globalThis.document.querySelectorAll('a')].filter(anchor => anchor.textContent !== 'guide.md')
+    const external = [...globalThis.document.querySelectorAll('a')].filter(anchor => anchor.textContent !== 'rel')
     expect(external.some(anchor => (anchor.getAttribute('href') ?? '').includes('example.com'))).toBe(true)
     expect(external.some(anchor => (anchor.getAttribute('href') ?? '').startsWith('#preview'))).toBe(false)
   })
 
-  it('routes explicit ./ and ../ links through the preview attachment', async () => {
+  it('routes explicit ./ and ../ links through the inline preview link', async () => {
     render(<MarkdownTextContent isRunning={false} text={'[demo](./canvas-app.html) and [notes](../notes/plan.md)'} />)
 
-    expect(await screen.findAllByRole('button', { name: 'Open preview' })).toHaveLength(2)
+    const demo = await screen.findByRole('button', { name: 'demo' })
+    const notes = screen.getByRole('button', { name: 'notes' })
+
+    expect(demo.getAttribute('data-inline-file-link')).toBe('')
+    expect(notes.getAttribute('data-inline-file-link')).toBe('')
   })
 })
