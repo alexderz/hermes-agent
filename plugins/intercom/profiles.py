@@ -96,11 +96,25 @@ class Settings:
 # ── internals ────────────────────────────────────────────────────────────────
 
 
-def _config() -> dict:
-    try:
-        from hermes_cli.config import load_config_readonly
+_fast_config_reader = None  # optional callable set by the fast CLI launcher
 
-        config = load_config_readonly()
+
+def _config() -> dict:
+    """Read the active profile's config.
+
+    Uses ``_fast_config_reader`` when supplied by the CLI fast path and
+    ``hermes_cli.config`` is not yet imported; otherwise calls the published
+    ``hermes_cli.config.load_config_readonly()``.
+    """
+    import sys
+
+    try:
+        if _fast_config_reader is not None and "hermes_cli.config" not in sys.modules:
+            config = _fast_config_reader()
+        else:
+            from hermes_cli.config import load_config_readonly
+
+            config = load_config_readonly()
     except Exception:  # health: allow BLE001 -- an unreadable config reads as empty (intercom off)
         return {}
     return config if isinstance(config, dict) else {}

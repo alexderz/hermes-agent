@@ -31,6 +31,7 @@ __all__ = [
     "close_all_stores",
     "close_stores_under",
     "live_stores",
+    "open_fast_session_reader",
     "open_long_read",
     "open_persistence",
     "open_persistence_reader",
@@ -421,6 +422,46 @@ def close_stores_under(directory: str | Path) -> int:
     from persistence.sqlite import _registry
 
     return _registry.close_all_under(directory)
+
+
+def open_fast_session_reader(home: Path, *, config: Optional[Mapping[str, Any]] = None) -> Any | None:
+    """Open a lightweight read-only session reader when ``persistence.provider`` is ``sqlite``.
+
+    Returns ``None`` when a non-sqlite (or unknown) provider is configured, or when ``state.db``
+    cannot be read safely by the fast reader — callers then fall back to
+    :func:`open_persistence_reader`. Never imports ``SQLiteBackend`` or opens a writer.
+    """
+    import sys
+
+    if config is None:
+        try:
+            if "hermes_cli.config" in sys.modules:
+                from hermes_cli.config import load_config_readonly
+                from hermes_constants import get_hermes_home, hermes_home_key
+
+                if hermes_home_key(home) == hermes_home_key(get_hermes_home()):
+                    config = load_config_readonly()
+            if config is None:
+                from hermes_cli.config_backend import config_exists, read_config_doc
+
+                cfg_path = home / "config.yaml"
+                config = read_config_doc(cfg_path) if config_exists(cfg_path) else {}
+        except Exception:  # health: allow BLE001 -- unreadable config falls back to canonical reader
+            return None
+
+    section = config.get("persistence") if isinstance(config, Mapping) else None
+    provider = "sqlite"
+    if isinstance(section, Mapping) and section.get("provider"):
+        provider = str(section["provider"])
+    if provider != "sqlite":
+        return None
+
+    from persistence.sqlite._fast_reader import FastSqliteSessionReader
+
+    db_path = home / "state.db"
+    if not db_path.is_file():
+        return FastSqliteSessionReader.empty()
+    return FastSqliteSessionReader.open(db_path)
 
 
 def close_all_stores() -> int:

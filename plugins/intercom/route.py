@@ -370,9 +370,7 @@ def frame_stored(row: dict, ctx, *, body=None, reply_mode=None) -> str:
 def injection_allowed() -> bool:
     """``plugins.entries.intercom.allow_gateway_injection`` is ``true``, read from the config now."""
     try:
-        from hermes_cli.config import load_config_readonly
-
-        config = load_config_readonly()
+        config = profiles._config()
     except Exception:  # health: allow BLE001 -- a config failure leaves injection off
         return False
     plugins = config.get("plugins") if isinstance(config, dict) else None

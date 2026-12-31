@@ -283,17 +283,16 @@ def _resolve_slug(db, slug_text: str, lister) -> dict:
 def _unknown_titles(db, text: str, lister) -> dict:
     if db is None or not text:
         return _refusal("unknown", UNKNOWN_MESSAGE)
-    rows = _titled_rows(db)
     best: dict[str, dict] = {}
-    for row in rows:
-        title = row["title"]
+    for row in _iter_titled_rows(db):
+        title = row.get("title")
         if not isinstance(title, str) or not title:
             continue
         score = _score_text(text, title)
         if score is None:
             continue
         tip = _tip(db, row["id"])
-        started = row["started_at"] if isinstance(row["started_at"], (int, float)) else 0
+        started = row["started_at"] if isinstance(row.get("started_at"), (int, float)) else 0
         current = best.get(tip)
         candidate = {"id": tip, "title": db.get_session_title(tip) or title, "score": score, "started_at": started}
         if current is None or (score, -started) < (current["score"], -current["started_at"]):
@@ -677,9 +676,12 @@ def _project_label(name, slug) -> str:
 
 def _plugin_membership() -> tuple[str, set[str]]:
     """One config load. The id is ``plugins.entries.intercom.settings.project_plugin``."""
-    from hermes_cli.config import load_config_readonly
+    try:
+        from . import profiles
+    except ImportError:  # loaded as a top-level module (the unittest layout)
+        import profiles
 
-    config = load_config_readonly()
+    config = profiles._config()
     plugins = config.get("plugins") if isinstance(config, dict) else None
     if not isinstance(plugins, dict):
         return "", set()
@@ -758,15 +760,20 @@ def _open_state():
         return None
 
 
-def _titled_rows(db) -> list[dict]:
-    """Every titled session, through the published listing.
+def _iter_titled_rows(db):
+    """Yield titled sessions without buffering every full row in memory.
 
-    ``list_sessions_rich`` is one page and its search is a substring, so a typo
-    is ranked here after the pages are walked.
+    Uses ``db.titled_rows()`` (only ``id``, ``title``, ``started_at``) when the reader
+    supports it; otherwise streams ``list_sessions_rich`` page by page.
     """
+    fast = getattr(db, "titled_rows", None)
+    if callable(fast):
+        fast_rows = fast()
+        if fast_rows is not None:
+            yield from fast_rows
+            return
     offset = 0
     seen: set[str] = set()
-    titled = []
     while True:
         page = db.list_sessions_rich(
             include_children=True,
@@ -788,11 +795,15 @@ def _titled_rows(db) -> list[dict]:
             fresh += 1
             title = row.get("title")
             if isinstance(title, str) and title:
-                titled.append(row)
+                yield {"id": sid, "title": title, "started_at": row.get("started_at")}
         if len(page) < _PREFIX_PAGE or fresh == 0:
             break
         offset += len(page)
-    return titled
+
+
+def _titled_rows(db) -> list[dict]:
+    """Every titled session (compat wrapper around :func:`_iter_titled_rows`)."""
+    return list(_iter_titled_rows(db))
 
 
 def _prefix_matches(db, text: str) -> list[dict]:
@@ -801,6 +812,13 @@ def _prefix_matches(db, text: str) -> list[dict]:
     ``list_sessions_rich(id_query=)`` is a substring over the compression chain,
     one page at a time, so this keeps a real prefix and follows the offset.
     """
+    fast = getattr(db, "prefix_rows", None)
+    if callable(fast):
+        fast_rows = fast(text)
+        if fast_rows is not None:
+            matched = [row for row in fast_rows if isinstance(row.get("id"), str) and row["id"].startswith(text)]
+            matched.sort(key=_started_desc)
+            return matched
     offset = 0
     seen: set[str] = set()
     matched = []

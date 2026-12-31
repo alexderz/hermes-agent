@@ -22,14 +22,37 @@ import sys
 import time
 from pathlib import Path
 
-try:
-    from . import address, client, deadline, replies, route
-except ImportError:  # loaded as a top-level module (the unittest layout)
-    import address
-    import client
-    import deadline
-    import replies
-    import route
+def _import_sibling(name: str):
+    try:
+        import importlib
+
+        if __package__:
+            return importlib.import_module(f".{name}", __package__)
+    except ImportError:
+        pass
+    import importlib
+
+    return importlib.import_module(name)
+
+
+def _route():
+    return _import_sibling("route")
+
+
+def _address():
+    return _import_sibling("address")
+
+
+def _client():
+    return _import_sibling("client")
+
+
+def _deadline():
+    return _import_sibling("deadline")
+
+
+def _replies():
+    return _import_sibling("replies")
 
 # One sentence, word for word, in the tool text, the delivery parameter and --help,
 # so a model and a person read the same rule.
@@ -189,7 +212,11 @@ def register_parser(parser: argparse.ArgumentParser) -> None:
 
 def main(argv=None) -> int:
     """Parse ``argv`` (without the ``intercom`` word) and return the exit code."""
-    parser = argparse.ArgumentParser(prog="hermes intercom", formatter_class=_help_formatter)
+    parser = argparse.ArgumentParser(
+        prog="hermes intercom",
+        description="Message another Hermes session; never send an empty message.",
+        formatter_class=_help_formatter,
+    )
     register_parser(parser)
     try:
         args = parser.parse_args(list(argv) if argv is not None else None)
@@ -226,7 +253,12 @@ def intercom_command(args: argparse.Namespace) -> int:
 
 
 def _ctx():
-    return _state["ctx"] if _state["ctx"] is not None else _FallbackCtx()
+    if _state["ctx"] is not None:
+        return _state["ctx"]
+    try:
+        return _import_sibling("profiles").Settings()
+    except Exception:  # health: allow BLE001 -- fallback returns defaults if config reader unavailable
+        return _FallbackCtx()
 
 
 def _exit_for(receipt: dict) -> int:
@@ -250,7 +282,7 @@ def _cmd_send(args) -> int:
     if problem:
         print(problem, file=sys.stderr)
         return 2
-    receipt = route.send(
+    receipt = _route().send(
         args.from_label or "cli",
         args.to,
         text,
@@ -297,6 +329,7 @@ def _applied_phrase(receipt: dict) -> str:
     requested = receipt.get("requested")
     detail = receipt.get("applied_detail")
     message = receipt.get("message") or ""
+    route = _route()
     if requested == route.PASSIVE:
         key = receipt.get("key")
         keyed = f", key {key}" if key else ""
@@ -328,14 +361,14 @@ def _applied_phrase(receipt: dict) -> str:
 
 def _cmd_wake_due(_args) -> int:
     """One deadline sweep in the foreground (``deadline.sweep``). Silent; 1 only when it could not run."""
-    if deadline.sweep():
+    if _deadline().sweep():
         return 0
     print("The deadline sweep could not run; see the log.", file=sys.stderr)
     return 1
 
 
 def _cmd_list(args) -> int:
-    listed = address.list_sessions(
+    listed = _address().list_sessions(
         include_runs=bool(args.include_runs),
         query=args.query,
         limit=args.limit,
@@ -456,7 +489,7 @@ def _clock(stamp) -> str:
 
 
 def _is_all(row: dict) -> bool:
-    return row.get("address") == route.ALL and not row.get("target_session_id")
+    return row.get("address") == _route().ALL and not row.get("target_session_id")
 
 
 def _keyed_queue(row: dict) -> bool:
@@ -497,7 +530,7 @@ def _deadline_words(row: dict) -> str:
         return f" · woken {_stamp(row.get('woken_at'))} (turn {row['wake_turn']})"
     wake_at = row.get("wake_at")
     if row.get("result") == "pending" and isinstance(wake_at, (int, float)):
-        return f" · wakes by {route.wake_clock(wake_at)}"
+        return f" · wakes by {_route().wake_clock(wake_at)}"
     return ""
 
 
@@ -537,7 +570,7 @@ def _delivery_words(row: dict) -> str:
         return f"refused ({detail})" if detail else "refused"
     if result == "error":
         return f"error ({detail})" if detail else "error"
-    if row.get("requested") == route.PASSIVE or _keyed_queue(row):
+    if row.get("requested") == _route().PASSIVE or _keyed_queue(row):
         return _note_words(row)
     applied = row.get("applied")
     word = _APPLIED_WORD.get(applied, applied or "unknown")
@@ -564,7 +597,7 @@ def _status_check(row: dict):
 
 def _admitted_line(admission_id: str, session_id) -> str:
     try:
-        answer = client.receipt(admission_id, session_id=session_id or "")
+        answer = _client().receipt(admission_id, session_id=session_id or "")
     except Exception:  # health: allow BLE001 -- a receipt failure is reported as not admitted
         return "not admitted"
     if not isinstance(answer, dict) or answer.get("ok") is not True:
@@ -619,7 +652,7 @@ def _transcript_timestamp(session_id, header_sha):
         content = row["content"]
         if not isinstance(content, str):
             continue
-        for span in replies.find_spans(content):
+        for span in _replies().find_spans(content):
             if span.sha == header_sha:
                 stamp = row["timestamp"]
                 return stamp if isinstance(stamp, (int, float)) else 0
@@ -752,7 +785,7 @@ def _log_delivery(row: dict) -> str:
         return f"error ({detail})" if detail else "error"
     key = row.get("note_key")
     keyed = f" · key {key}" if key else ""
-    if row.get("requested") == route.PASSIVE:
+    if row.get("requested") == _route().PASSIVE:
         return f"passive: {_note_words(row)}{keyed}"
     if _keyed_queue(row):
         return f"queue: {_note_words(row)}{keyed}"
@@ -876,7 +909,7 @@ _AFTER_BOOT_SQL = (
 
 def _cmd_reboot_notice(args) -> int:
     reason = _clean_reason(getattr(args, "reason", None))
-    listed = address.list_sessions(include_runs=True, limit=_REBOOT_LIST_LIMIT)
+    listed = _address().list_sessions(include_runs=True, limit=_REBOOT_LIST_LIMIT)
     if not isinstance(listed, dict) or listed.get("ok") is not True:
         receipt = listed if isinstance(listed, dict) else {"ok": False, "error": "list-failed"}
         _print_failure(receipt)
@@ -990,7 +1023,7 @@ def _resolve_boot(override):
 
 def _btime_from_proc():
     try:
-        text = _PROC_STAT.read_text(encoding="utf-8", errors="replace")
+        text = _PROC_STAT.read_text(encoding="utf-8", errors="replace")  # windows-footgun: ok -- Linux /proc/stat
     except OSError:
         return None
     for line in text.splitlines():
@@ -1083,7 +1116,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
 
 def _read_json(path: Path):
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except OSError:
         return None
     try:
@@ -1161,7 +1194,7 @@ def _wait_for_owner():
     tries = (_OWNER_WAIT_S // _OWNER_POLL_S) + 1
     last = {"ok": False, "error": "no-owner"}
     for attempt in range(tries):
-        found = client.list_sessions("live")
+        found = _client().list_sessions("live")
         if isinstance(found, dict) and found.get("ok") is True:
             return found
         last = found if isinstance(found, dict) else {"ok": False, "error": "no-owner"}
@@ -1214,6 +1247,7 @@ def _id_title(row: dict):
 
 
 def _send_notice(targets, text) -> None:
+    route = _route()
     for item in targets:
         receipt = route.send(
             _NOTICE_SENDER, item["id"], text, ctx=_ctx(),
@@ -1223,6 +1257,7 @@ def _send_notice(targets, text) -> None:
 
 
 def _send_resume(targets, text, boot: int) -> None:
+    route = _route()
     conn = _open_state_ro()
     try:
         for item in targets:
@@ -1290,7 +1325,7 @@ def _unplanned_targets(boot: int):
     that row must not be a final assistant answer. Listing failure returns None
     and prints the error; nothing is sent and the done file is left untouched.
     """
-    listed = address.list_sessions(include_runs=True, limit=_REBOOT_LIST_LIMIT)
+    listed = _address().list_sessions(include_runs=True, limit=_REBOOT_LIST_LIMIT)
     if not isinstance(listed, dict) or listed.get("ok") is not True:
         receipt = listed if isinstance(listed, dict) else {"ok": False, "error": "list-failed"}
         _print_failure(receipt)

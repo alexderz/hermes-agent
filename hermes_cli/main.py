@@ -461,6 +461,8 @@ if sys.argv[1:2] == ["gateway"] and sys.argv[2:3] in (["ensure"], ["attach"]):  
 if sys.argv[1:2] == ["pm"]:
     from pm.cli import main as _pm_main
     raise SystemExit(_pm_main(sys.argv[2:]))
+if sys.argv[1:] and not sys.argv[1].startswith("-"):
+    __import__("hermes_cli._fast_plugin_cli", fromlist=["exit_if_handled"]).exit_if_handled(sys.argv[1:], __name__)
 
 # Windows launcher self-heal: the ``hermes`` command is a COPY of the venv console script staged into
 # the managed bin dir, outside the checkout because ``hermes update``'s autostash (``git stash push
@@ -3132,13 +3134,11 @@ def main():
         exec_in_container(container_info, sys.argv[1:], explicit_profile=explicit_cli_profile())
         sys.exit(1)  # unreachable: execve replaces the process or raises
 
-    if _try_termux_fast_tui_launch():
+    if _try_termux_fast_tui_launch() or _try_termux_fast_cli_launch():
         return
-    if _try_termux_fast_cli_launch():
+    if __import__("hermes_cli._fast_plugin_cli", fromlist=["run_in_main"]).run_in_main(sys.argv[1:]):
         return
-    if _try_fast_serve_launch():
-        return
-    if _try_fast_chat_launch():
+    if _try_fast_serve_launch() or _try_fast_chat_launch():
         return
 
     only_cmd = _single_subcommand_target(sys.argv[1:])

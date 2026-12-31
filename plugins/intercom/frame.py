@@ -226,7 +226,30 @@ def _compile_control_re(openers: tuple[str, ...]) -> re.Pattern[str]:
     return re.compile(r"\[(?=" + body + ")", re.IGNORECASE)
 
 
-_CONTROL_FRAME_RE = _compile_control_re(_resolve_openers())
+_CONTROL_FRAME_RE = _compile_control_re(_FALLBACK_CONTROL_FRAME_OPENERS)
+_LIVE_CONTROL_FRAME_RE: tuple[tuple[str, ...], re.Pattern[str]] | None = None
+
+
+def _active_control_re() -> re.Pattern[str]:
+    """Use ``agent.prompt_builder.CONTROL_FRAME_OPENERS`` if already loaded; never import it here.
+
+    Importing ``agent.prompt_builder`` pulls in ``agent.model_metadata``, ``providers``, and
+    ``hermes_cli.config`` (~30 MB, ~250 ms). ``test_frame.py`` keeps the fallback tuple equal
+    to the live constant.
+    """
+    global _LIVE_CONTROL_FRAME_RE
+    import sys
+
+    pb = sys.modules.get("agent.prompt_builder")
+    if pb is None:
+        return _CONTROL_FRAME_RE
+    openers = getattr(pb, "CONTROL_FRAME_OPENERS", None)
+    if openers is None:
+        return _CONTROL_FRAME_RE
+    key = tuple(openers)
+    if _LIVE_CONTROL_FRAME_RE is None or _LIVE_CONTROL_FRAME_RE[0] != key:
+        _LIVE_CONTROL_FRAME_RE = (key, _compile_control_re(key))
+    return _LIVE_CONTROL_FRAME_RE[1]
 
 
 # ``\bsays\b`` is applied after ``Not <user>``, from that match's end. One
@@ -245,6 +268,7 @@ def relabel(body: str, user_name: str) -> str:
     Zs, Mn) do not hide either.
     """
     not_user = re.compile(rf"Not\s+{re.escape(user_name)}\b")
+    control_re = _active_control_re()
     lines = []
     for line in str(body or "").splitlines():
         head = _visible_start(line)
@@ -252,7 +276,7 @@ def relabel(body: str, user_name: str) -> str:
         if head.startswith(("📡", NOTICE)) or (found and _SAYS_RE.search(head, found.end())):
             line = "[quoted] " + line
         lines.append(line)
-    return _CONTROL_FRAME_RE.sub("[peer-quoted ", "\n".join(lines))
+    return control_re.sub("[peer-quoted ", "\n".join(lines))
 
 
 def _strip_echo_headers(message: str) -> str:
