@@ -4,9 +4,10 @@ import { useStore } from '@nanostores/react'
 import { atom, computed } from 'nanostores'
 import type { CSSProperties, ReactElement, PointerEvent as ReactPointerEvent } from 'react'
 
+import { ChatTabIdentityLead } from '@/app/chat/chat-visual-identity'
 import { SessionDraftTitle } from '@/app/chat/session-draft-title'
 import { SessionStatusDot } from '@/app/chat/session-status-dot'
-import { PortalChatTabMark, PortalChatTabStatus } from '@/app/chat/sidebar/portal/portal-live-mark'
+import { PortalChatTabStatus } from '@/app/chat/sidebar/portal/portal-live-mark'
 import { PALETTE_AREA, type PaletteContribution, paletteToggle } from '@/app/command-palette/contrib'
 import { closeFilesPane } from '@/app/contrib/close-files-pane'
 import { bindChatToolPanels, bindChatToolRouteCollapse } from '@/app/redesign/chat-tool-panel'
@@ -15,7 +16,7 @@ import { OverviewPane } from '@/app/redesign/overview-pane'
 import { usePortalZoneHeader } from '@/app/redesign/portal-conversation-header'
 import { type StatusbarItem } from '@/app/shell/statusbar-controls'
 import { InlinePreviewDirective } from '@/components/assistant-ui/inline-preview-directive'
-import { BotChatTabLead, isCanonicalBotChatSession } from '@/components/chat-agent-tab'
+import { isCanonicalBotChatSession } from '@/components/chat-agent-tab'
 import { IdleMount } from '@/components/idle-mount'
 import { $layoutEditMode, toggleLayoutEditMode } from '@/components/pane-shell/edit-mode'
 import { allPaneIds } from '@/components/pane-shell/tree/model'
@@ -583,22 +584,21 @@ const syncWorkspaceTitle = () => {
       // leads the tab then, and idle tabs keep their icon-less width. A
       // bot-mode agent chat's tab is the exception: its face replaces the
       // floating identity pill so Advanced mode names the agent once.
-      tabLead: $portalShell.get()
-        ? botChatTab && selected
-          ? () => (
-              <BotChatTabLead
-                sessionId={selected}
-                title={
-                  stored
-                    ? storedSessionTitle(stored)
-                    : ($botChatScopes.get()[selected]?.workspaceTabTitle ?? NEW_SESSION_TITLE)
-                }
-              />
-            )
-          : selected
-            ? () => <PortalChatTabMark storedSessionId={selected} />
-            : undefined
-        : () => <SessionStatusDot botChatTab={botChatTab} session={stored} storedSessionId={selected} />,
+      tabLead: selected
+        ? () => (
+            <ChatTabIdentityLead
+              session={stored}
+              storedSessionId={selected}
+              title={
+                stored
+                  ? storedSessionTitle(stored)
+                  : ($botChatScopes.get()[selected]?.workspaceTabTitle ?? NEW_SESSION_TITLE)
+              }
+            />
+          )
+        : $portalShell.get()
+          ? undefined
+          : () => <SessionStatusDot botChatTab={false} session={stored} storedSessionId={selected} />,
       // The spoken twin of that mark: a screen reader hears working /
       // needs-input / unread from the tab itself, not just the sidebar row.
       tabDescription:

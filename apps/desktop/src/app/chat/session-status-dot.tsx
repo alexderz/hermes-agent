@@ -138,6 +138,8 @@ export interface SessionStatusDotProps {
   /** Applied to the OUTER wrapper (stem + dot) — e.g. hover-fade on the
    *  reorder handle. */
   className?: string
+  /** Set false to render the live dot itself without delegating to `SESSION_ROW_AREAS.lead`. */
+  showLeadSlot?: boolean
 }
 
 /**
@@ -261,7 +263,8 @@ export function SessionStatusDot({
   className,
   botChatTab,
   ownerMarker: rosterMarker,
-  remoteStatus
+  remoteStatus,
+  showLeadSlot = true
 }: SessionStatusDotProps) {
   // Subscribe to the shared color map for reactivity; sessionColorFor falls
   // back to the resolver for a session outside the recents page.
@@ -329,6 +332,7 @@ export function SessionStatusDot({
       className={className}
       color={color}
       sessionId={durableSessionId}
+      showLeadSlot={showLeadSlot}
       state={marked && (state === 'idle' || state === 'draft') ? 'unread' : state}
     />
   )
@@ -340,6 +344,8 @@ export interface SessionStatusDotViewProps extends Pick<SessionStatusDotProps, '
   color?: null | string
   /** Optional durable session id so `SESSION_ROW_AREAS.lead` contributions can replace the dot. */
   sessionId?: null | string
+  /** Set false to render the live dot itself without delegating to `SESSION_ROW_AREAS.lead`. */
+  showLeadSlot?: boolean
 }
 
 /** The dot for a state the caller already resolved — what `SessionStatusDot` paints, for a
@@ -349,7 +355,8 @@ export function SessionStatusDotView({
   color,
   branchStem,
   className,
-  sessionId
+  sessionId,
+  showLeadSlot = true
 }: SessionStatusDotViewProps) {
   const { t } = useI18n()
   const r = t.sidebar.row
@@ -366,7 +373,7 @@ export function SessionStatusDotView({
       <span aria-label={statusLabel} className={variant.className} role={variant.role} title={variant.title?.(r)} />
     )
 
-  const glyph = (
+  const glyph = showLeadSlot ? (
     <SessionRowLeadSlot
       dotState={dotState}
       fallback={defaultDot}
@@ -374,6 +381,8 @@ export function SessionStatusDotView({
       sessionId={sessionId}
       statusLabel={statusLabel}
     />
+  ) : (
+    defaultDot
   )
 
   return (

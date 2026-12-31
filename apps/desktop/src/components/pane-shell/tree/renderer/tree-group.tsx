@@ -1172,7 +1172,12 @@ export function TreeGroup({
                 node={node}
                 portal={portal}
                 tabActions={paneId => paneChrome(paneFor(paneId)).tabActions?.()}
-                tabs={shown.map(id => ({ id, label: tabLabel(id), title: tabText(id) }))}
+                tabs={shown.map(id => ({
+                  id,
+                  label: tabLabel(id),
+                  lead: paneChrome(paneFor(id)).tabLead?.(),
+                  title: tabText(id)
+                }))}
               />
             ) : headerVisible && stripShown ? (
               <ZoneMenu {...zoneMenu}>

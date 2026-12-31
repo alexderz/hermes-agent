@@ -116,3 +116,55 @@ it('reserves a separate touch row for phone tabs even when the titlebar reports 
   expect(height()).toBeLessThan(touchHeader)
   expect(container.querySelector('[data-slot="compact-tab-picker"]')).toBeNull()
 })
+
+it('isolates per-tab lead icons and chat-tab surfaces across the trigger and dropdown rows', () => {
+  disposers.splice(0).forEach(dispose => dispose())
+  const colors = ['#3b82f6', '#10b981', '#f59e0b']
+
+  ids.forEach((id, i) =>
+    disposers.push(
+      registry.register({
+        area: 'panes',
+        data: {
+          placement: 'main',
+          tabLead: () => {
+            const setRef = (node: HTMLSpanElement | null) => {
+              const surface = node?.closest<HTMLElement>('[data-chat-tab-surface]')
+              if (!surface) {
+                return
+              }
+              surface.setAttribute('data-tab-identity', 'bold')
+              surface.style.setProperty('--cvi-tab-hex', colors[i]!)
+            }
+
+            return <span data-testid={`picker-lead-${i}`} ref={setRef} />
+          }
+        },
+        id,
+        render: () => <input aria-label={`Draft ${i + 1}`} defaultValue="" />,
+        title: `Session ${i + 1}`
+      })
+    )
+  )
+  $layoutTree.set({ ...group(ids), active: ids[1], tabStrip: 'always' })
+
+  render(<Host />)
+  const trigger = screen.getByRole('button', { name: '3 tabs Session 2' })
+
+  expect(trigger.hasAttribute('data-chat-tab-surface')).toBe(true)
+  expect(trigger.getAttribute('data-tab-identity')).toBe('bold')
+  expect(trigger.style.getPropertyValue('--cvi-tab-hex')).toBe('#10b981')
+  expect(trigger.querySelector('[data-testid="picker-lead-1"]')).not.toBeNull()
+  expect(trigger.querySelector('[data-testid="picker-lead-0"]')).toBeNull()
+
+  fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse', ctrlKey: false })
+  const items = screen.getAllByRole('menuitemradio')
+
+  expect(items).toHaveLength(3)
+  items.forEach((item, i) => {
+    expect(item.hasAttribute('data-chat-tab-surface')).toBe(true)
+    expect(item.getAttribute('data-tab-identity')).toBe('bold')
+    expect(item.style.getPropertyValue('--cvi-tab-hex')).toBe(colors[i])
+    expect(item.querySelector(`[data-testid="picker-lead-${i}"]`)).not.toBeNull()
+  })
+})

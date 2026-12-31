@@ -480,3 +480,156 @@
       box-shadow var(--portal-motion-fast) var(--portal-ease);
   }
 }
+
+/* ── Multi-chat tab identity (color fill/border + role-or-motif icon) ────────────────────────
+   Synced per tab by useSyncTabChatVisualIdentity onto [role='tab'] / [data-chat-tab-surface].
+   When Chat visual identity is 'off', [data-tab-identity] and --cvi-tab-* are absent and stock
+   tab styling applies untouched. */
+
+.chat-tab-identity-lead {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.25rem;
+  line-height: 1;
+}
+
+.chat-tab-motif-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  inline-size: 0.875rem;
+  block-size: 0.875rem;
+  line-height: 1;
+}
+
+.chat-tab-motif-icon > svg,
+.chat-tab-identity-lead [role='img'] > svg,
+.chat-tab-identity-lead [role='status'] > svg {
+  display: block;
+  inline-size: 0.875rem;
+  block-size: 0.875rem;
+  flex-shrink: 0;
+}
+
+:root[data-shell='portal'] .portal-tab-overflow-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+/* Portal multi-chat tabs: crisp colored fill + border on both inactive and active tabs,
+   legible over dark, light, and custom skins (e.g. green/emerald themes). */
+:root[data-shell='portal']
+  :is([data-zone-tabstrip], [data-narrow-overlay])
+  [role='tab'][data-tab-identity]:not([data-hud-shell] *) {
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-fill-pct), transparent);
+  box-shadow: none;
+  color: var(--portal-text-primary);
+}
+
+:root[data-shell='portal']
+  :is([data-zone-tabstrip], [data-narrow-overlay])
+  [role='tab'][data-tab-identity]:not([data-active='true'], [data-hud-shell] *):hover {
+  border-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-hover-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-hover-fill-pct), transparent);
+  color: var(--portal-text-primary);
+}
+
+:root[data-shell='portal']
+  :is([data-zone-tabstrip], [data-narrow-overlay])
+  [role='tab'][data-tab-identity][data-active='true']:not([data-hud-shell] *) {
+  border-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-fill-pct), transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-border-pct), transparent);
+  color: var(--portal-text-primary);
+}
+
+:root[data-shell='portal']
+  :is([data-zone-tabstrip], [data-narrow-overlay])
+  [role='tab'][data-tab-identity][data-active='true']:hover:not([data-hud-shell] *) {
+  border-color: var(--cvi-tab-hex);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-fill-pct), transparent);
+}
+
+/* Drop the redundant neutral divider between adjacent bordered identity tabs. */
+:root[data-shell='portal']
+  :is([data-zone-tabstrip], [data-narrow-overlay])
+  [role='tab'][data-tab-identity]:not([data-active='true'])
+  + [role='tab'][data-tab-identity]:not([data-active='true'])::before {
+  content: none;
+}
+
+/* Portal overflow menu rows and compact tab picker rows/trigger with chat identity. */
+:root[data-shell='portal'] .portal-tab-overflow-row[data-tab-identity],
+:root[data-shell='portal'] [data-chat-tab-surface][data-tab-identity] {
+  border: 1px solid color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-fill-pct), transparent);
+}
+
+:root[data-shell='portal'] .portal-tab-overflow-row[data-tab-identity][data-highlighted='true'],
+:root[data-shell='portal'] [data-chat-tab-surface][data-tab-identity]:hover {
+  border-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-hover-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-hover-fill-pct), transparent);
+}
+
+:root[data-shell='portal'] .portal-tab-overflow-row[data-tab-identity][data-active='true'],
+:root[data-shell='portal'] [data-chat-tab-surface][data-tab-identity][data-state='checked'] {
+  border-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-fill-pct), transparent);
+}
+
+/* Classic multi-tab strips: keep the bottom active accent bar tinted in the chat's color. */
+:root:not([data-shell='portal']) :is([data-zone-tabstrip], [data-narrow-overlay]) [role='tab'][data-tab-identity] {
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-fill-pct), transparent);
+  color: var(--foreground);
+}
+
+:root:not([data-shell='portal'])
+  :is([data-zone-tabstrip], [data-narrow-overlay])
+  [role='tab'][data-tab-identity]:not([data-active='true']):hover {
+  border-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-hover-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-hover-fill-pct), transparent);
+  color: var(--foreground);
+}
+
+:root:not([data-shell='portal'])
+  :is([data-zone-tabstrip], [data-narrow-overlay])
+  [role='tab'][data-tab-identity][data-active='true'] {
+  --pane-tab-active-accent: var(--cvi-tab-hex);
+  border-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-fill-pct), transparent);
+  box-shadow: inset 0 -2px 0 var(--cvi-tab-hex);
+  color: var(--foreground);
+}
+
+:root:not([data-shell='portal']) [data-chat-tab-surface][data-tab-identity] {
+  border: 1px solid color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-fill-pct), transparent);
+}
+
+:root:not([data-shell='portal']) [data-chat-tab-surface][data-tab-identity]:hover {
+  border-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-hover-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-hover-fill-pct), transparent);
+}
+
+:root:not([data-shell='portal']) [data-chat-tab-surface][data-tab-identity][data-state='checked'] {
+  border-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-border-pct), transparent);
+  background-color: color-mix(in srgb, var(--cvi-tab-hex) var(--cvi-tab-active-fill-pct), transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-shell='portal'] :is([data-zone-tabstrip], [data-narrow-overlay]) [role='tab'][data-tab-identity] {
+    transition:
+      background-color var(--portal-motion-fast) var(--portal-ease),
+      border-color var(--portal-motion-fast) var(--portal-ease),
+      box-shadow var(--portal-motion-fast) var(--portal-ease);
+  }
+}

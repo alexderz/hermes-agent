@@ -449,6 +449,68 @@ export const CHAT_VISUAL_IDENTITY_SIDEBAR_PRESETS: Record<
   }
 }
 
+/** Tab-strip visual identity calibration: slightly stronger than sidebar rows so inactive tabs
+ *  remain distinct against tinted headers/custom skins while active tabs pop cleanly. */
+export const CHAT_VISUAL_IDENTITY_TAB_PRESETS: Record<
+  ActiveChatVisualIdentityStrength,
+  Record<ChatVisualIdentityMode, SessionRowVisualIdentityPresetTokens>
+> = {
+  subtle: {
+    dark: {
+      fill: 0.09,
+      border: 0.34,
+      hoverFill: 0.15,
+      hoverBorder: 0.52,
+      activeFill: 0.24,
+      activeBorder: 0.72
+    },
+    light: {
+      fill: 0.07,
+      border: 0.28,
+      hoverFill: 0.13,
+      hoverBorder: 0.44,
+      activeFill: 0.19,
+      activeBorder: 0.64
+    }
+  },
+  bold: {
+    dark: {
+      fill: 0.15,
+      border: 0.48,
+      hoverFill: 0.22,
+      hoverBorder: 0.66,
+      activeFill: 0.32,
+      activeBorder: 0.88
+    },
+    light: {
+      fill: 0.12,
+      border: 0.4,
+      hoverFill: 0.18,
+      hoverBorder: 0.58,
+      activeFill: 0.26,
+      activeBorder: 0.8
+    }
+  },
+  vivid: {
+    dark: {
+      fill: 0.23,
+      border: 0.66,
+      hoverFill: 0.3,
+      hoverBorder: 0.84,
+      activeFill: 0.42,
+      activeBorder: 0.96
+    },
+    light: {
+      fill: 0.17,
+      border: 0.54,
+      hoverFill: 0.24,
+      hoverBorder: 0.72,
+      activeFill: 0.33,
+      activeBorder: 0.9
+    }
+  }
+}
+
 export interface ProjectShadeOffset {
   readonly deltaH: number
   readonly deltaL: number
@@ -823,6 +885,27 @@ export function sessionRowVisualIdentityCssVars(
     '--cvi-row-active-fill-pct': pct(preset.activeFill),
     '--cvi-row-active-border-pct': pct(preset.activeBorder)
   }
+}
+
+/** Derive CSS custom properties for multi-chat tabs, overflow rows, and compact tab pickers. */
+export function chatTabVisualIdentityCssVars(
+  hex: string,
+  preset: SessionRowVisualIdentityPresetTokens
+): Readonly<Record<string, string>> {
+  return {
+    '--cvi-tab-hex': hex,
+    '--cvi-tab-fill-pct': pct(preset.fill),
+    '--cvi-tab-border-pct': pct(preset.border),
+    '--cvi-tab-hover-fill-pct': pct(preset.hoverFill),
+    '--cvi-tab-hover-border-pct': pct(preset.hoverBorder),
+    '--cvi-tab-active-fill-pct': pct(preset.activeFill),
+    '--cvi-tab-active-border-pct': pct(preset.activeBorder)
+  }
+}
+
+/** Derive `--cvi-tab-*` CSS custom properties straight from a resolved chat visual identity. */
+export function chatTabIdentityCssVars(identity: ResolvedChatVisualIdentity): Readonly<Record<string, string>> {
+  return chatTabVisualIdentityCssVars(identity.hex, CHAT_VISUAL_IDENTITY_TAB_PRESETS[identity.strength][identity.mode])
 }
 
 interface ResolvedSessionColorCore {

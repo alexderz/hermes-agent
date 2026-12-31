@@ -17,7 +17,7 @@ import type { TabActionsMenu } from './track-model'
 
 interface CompactTabPickerProps {
   activeId: string
-  tabs: { id: string; title: string; label?: ReactNode }[]
+  tabs: { id: string; title: string; label?: ReactNode; lead?: ReactNode }[]
   onSelect: (id: string) => void
   onClose?: () => void
   newTab: { label: string; onSelect: () => void } | null
@@ -42,7 +42,8 @@ function PickerRow({ hasActions, onActions, tab }: PickerRowProps) {
 
   return (
     <div className="flex items-stretch">
-      <DropdownMenuRadioItem className="min-h-11 min-w-0 flex-1" value={tab.id}>
+      <DropdownMenuRadioItem className="min-h-11 min-w-0 flex-1 gap-2" data-chat-tab-surface="" value={tab.id}>
+        {tab.lead ? <span className="flex shrink-0 items-center empty:hidden">{tab.lead}</span> : null}
         <span className="min-w-0 whitespace-normal break-words">{tab.label ?? tab.title}</span>
       </DropdownMenuRadioItem>
       {hasActions() && (
@@ -84,12 +85,18 @@ export function CompactTabPicker({ activeId, tabs, onSelect, onClose, newTab, po
           <Button
             aria-labelledby={showCount ? `${countId} ${labelId}` : labelId}
             className="min-w-0 flex-1 justify-between"
+            data-chat-tab-surface=""
             data-slot="compact-tab-picker"
             ref={pickerRef}
             size="touch"
             variant="ghost"
           >
-            <span className="truncate" id={labelId}>{active?.label ?? active?.title}</span>
+            <span className="flex min-w-0 items-center gap-1.5">
+              {active?.lead ? <span className="flex shrink-0 items-center empty:hidden">{active.lead}</span> : null}
+              <span className="truncate" id={labelId}>
+                {active?.label ?? active?.title}
+              </span>
+            </span>
             {showCount &&
               (portal ? (
                 <>

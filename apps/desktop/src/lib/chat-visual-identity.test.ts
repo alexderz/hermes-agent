@@ -7,6 +7,8 @@ import {
   CHAT_VISUAL_IDENTITY_PRESETS,
   CHAT_VISUAL_IDENTITY_PROJECT_SHADES,
   CHAT_VISUAL_IDENTITY_SIDEBAR_PRESETS,
+  CHAT_VISUAL_IDENTITY_TAB_PRESETS,
+  chatTabIdentityCssVars,
   clearChatIdentityTileCache,
   fnv1a32,
   getContrastInk,
@@ -393,5 +395,31 @@ describe('chat-visual-identity core resolver', () => {
       hoverBorder: 0.4,
       hoverFill: 0.09
     })
+  })
+
+  it('derives multi-chat tab CSS custom properties matching the resolved chat hex and strength ladder', () => {
+    for (const strength of ['subtle', 'bold', 'vivid'] as const) {
+      for (const mode of ['dark', 'light'] as const) {
+        const expectedPreset = CHAT_VISUAL_IDENTITY_TAB_PRESETS[strength][mode]
+        const chat = resolveChatVisualIdentity({
+          isCanonicalProjectSession: true,
+          mode,
+          projectColor: '#14b8a6',
+          sessionId: 'sess_tab_identity',
+          strength
+        })!
+        const tabVars = chatTabIdentityCssVars(chat)
+
+        expect(tabVars['--cvi-tab-hex']).toBe(chat.hex)
+        expect(tabVars['--cvi-tab-fill-pct']).toBe(`${Number((expectedPreset.fill * 100).toFixed(2))}%`)
+        expect(tabVars['--cvi-tab-border-pct']).toBe(`${Number((expectedPreset.border * 100).toFixed(2))}%`)
+        expect(tabVars['--cvi-tab-hover-fill-pct']).toBe(`${Number((expectedPreset.hoverFill * 100).toFixed(2))}%`)
+        expect(tabVars['--cvi-tab-hover-border-pct']).toBe(`${Number((expectedPreset.hoverBorder * 100).toFixed(2))}%`)
+        expect(tabVars['--cvi-tab-active-fill-pct']).toBe(`${Number((expectedPreset.activeFill * 100).toFixed(2))}%`)
+        expect(tabVars['--cvi-tab-active-border-pct']).toBe(
+          `${Number((expectedPreset.activeBorder * 100).toFixed(2))}%`
+        )
+      }
+    }
   })
 })

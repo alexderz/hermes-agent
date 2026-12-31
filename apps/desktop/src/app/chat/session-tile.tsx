@@ -27,7 +27,7 @@ import { probeStoredSession, resolveStoredSession } from '@/app/session/hooks/us
 import { ModelMenuPanel } from '@/app/shell/model-menu-panel'
 import { ReasoningMenuPanel } from '@/app/shell/reasoning-menu-panel'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
-import { BotChatTabLead, botChatTabMenuItems, useCanonicalBotChatSession } from '@/components/chat-agent-tab'
+import { botChatTabMenuItems, useCanonicalBotChatSession } from '@/components/chat-agent-tab'
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { findGroupOfPane } from '@/components/pane-shell/tree/model'
 import type { TabActionsMenu, TabActionsMenuProps } from '@/components/pane-shell/tree/renderer/track-model'
@@ -86,6 +86,7 @@ import { $portalShell, usePortalShell } from '@/store/shell-variant'
 import { $provisionalTileMessages, clearProvisionalTileMessages } from '@/store/tile-provisional-transcript'
 import type { SessionInfo } from '@/types/hermes'
 
+import { ChatTabIdentityLead } from './chat-visual-identity'
 import type { SessionDragPayload } from './composer/inline-refs'
 import { type ComposerScope, ComposerScopeProvider } from './composer/scope'
 import { transcribeVoiceClip } from './composer/transcribe-voice-clip'
@@ -93,11 +94,10 @@ import { useComposerActions } from './hooks/use-composer-actions'
 import { paneMirror } from './pane-mirror'
 import { SessionDraftTitle } from './session-draft-title'
 import { startSessionDrag } from './session-drag'
-import { SessionStatusDot } from './session-status-dot'
 import { useSessionTileActions } from './session-tile-actions'
 import { tileOwnerRoute } from './session-tile-owner'
 import { reasoningEffortPending, type SessionView, SessionViewProvider } from './session-view'
-import { PortalChatTabMark, PortalChatTabStatus } from './sidebar/portal/portal-live-mark'
+import { PortalChatTabStatus } from './sidebar/portal/portal-live-mark'
 import { SessionActionsMenu, SessionContextMenu } from './sidebar/session-actions-menu'
 import { lastVisibleMessageIsUser } from './thread-loading'
 
@@ -1395,24 +1395,9 @@ const tileTabTarget = (storedSessionId: string): SessionTabMenuTarget => ({
 
 export function SessionTileTabLead({ storedSessionId }: { storedSessionId: string }) {
   const portal = usePortalShell()
-  const canonicalBotChat = useCanonicalBotChatSession(storedSessionId)
   const session = useStoresSelector(TILE_ROW_STORES, () => (portal ? undefined : tileStoredRow(storedSessionId)))
 
-  if (portal) {
-    return canonicalBotChat ? (
-      <BotChatTabLead sessionId={storedSessionId} title={tileTitle(storedSessionId)} />
-    ) : (
-      <PortalChatTabMark storedSessionId={storedSessionId} />
-    )
-  }
-
-  return (
-    <SessionStatusDot
-      botChatTab={canonicalBotChat}
-      session={session}
-      storedSessionId={storedSessionId}
-    />
-  )
+  return <ChatTabIdentityLead session={session} storedSessionId={storedSessionId} title={tileTitle(storedSessionId)} />
 }
 
 /** The spoken twin of `SessionTileTabLead` — only a Portal chat's tab, never a

@@ -18,6 +18,7 @@ import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { useKeybindHint } from '@/lib/keybinds/use-keybind-hint'
 import { cn } from '@/lib/utils'
+import { $chatVisualIdentity } from '@/store/chat-visual-identity'
 import { $rightRailActiveTabId, setFileBrowserOpen } from '@/store/layout'
 import { OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import { $visiblePreviewTabs, browserTabFor, newBrowserTab, openBrowserTab } from '@/store/preview'
@@ -55,6 +56,7 @@ export function PortalTabOverflowChip({
   searchable = false,
   tabs
 }: PortalTabOverflowChipProps) {
+  const showIdentityIcon = useStore($chatVisualIdentity) !== 'off'
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [highlight, setHighlight] = useState(0)
@@ -147,6 +149,7 @@ export function PortalTabOverflowChip({
               aria-selected={entry.active}
               className="portal-tab-overflow-row"
               data-active={entry.active || undefined}
+              data-chat-tab-surface={searchable ? '' : undefined}
               data-highlighted={idx === highlight || undefined}
               key={entry.id}
               onClick={() => pick(entry)}
@@ -154,7 +157,11 @@ export function PortalTabOverflowChip({
               role="option"
             >
               {searchable ? (
-                <span className="portal-tab-overflow-dot" data-current={entry.active || undefined} />
+                showIdentityIcon && entry.icon ? (
+                  <span className="portal-tab-overflow-icon empty:hidden">{entry.icon}</span>
+                ) : (
+                  <span className="portal-tab-overflow-dot" data-current={entry.active || undefined} />
+                )
               ) : (
                 entry.icon && <span className="portal-tab-overflow-icon">{entry.icon}</span>
               )}

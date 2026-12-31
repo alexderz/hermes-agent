@@ -8,9 +8,8 @@ import type { ReactElement, ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 
+import { ChatTabIdentityLead } from '@/app/chat/chat-visual-identity'
 import { SessionStatusDot } from '@/app/chat/session-status-dot'
-import { PortalChatTabMark } from '@/app/chat/sidebar/portal/portal-live-mark'
-import { BotChatTabLead } from '@/components/chat-agent-tab'
 import { I18nProvider, setRuntimeI18nLocale } from '@/i18n'
 import { $selectedStoredSessionId } from '@/store/session'
 import { $botChatScopes, $sessionTiles } from '@/store/session-states'
@@ -71,7 +70,7 @@ describe('the Sessions pane tab label', () => {
 })
 
 describe('the workspace tab lead', () => {
-  it('follows the runtime shell and the bot scope', () => {
+  it('routes selected sessions through ChatTabIdentityLead across shell and bot scopes', () => {
     const leadType = () => {
       const data = registry.getArea('panes').find(candidate => candidate.id === 'workspace')!.data as {
         tabLead?: () => ReactNode
@@ -88,13 +87,19 @@ describe('the workspace tab lead', () => {
     $selectedStoredSessionId.set('bot-chat')
 
     try {
-      expect(leadType()).toBe(SessionStatusDot)
+      expect(leadType()).toBe(ChatTabIdentityLead)
 
       setPortalPreferred(true)
-      expect(leadType()).toBe(BotChatTabLead)
+      expect(leadType()).toBe(ChatTabIdentityLead)
 
       $botChatScopes.set({})
-      expect(leadType()).toBe(PortalChatTabMark)
+      expect(leadType()).toBe(ChatTabIdentityLead)
+
+      $selectedStoredSessionId.set(null)
+      expect(leadType()).toBeUndefined()
+
+      setPortalPreferred(false)
+      expect(leadType()).toBe(SessionStatusDot)
     } finally {
       $botChatScopes.set({})
       $selectedStoredSessionId.set(null)

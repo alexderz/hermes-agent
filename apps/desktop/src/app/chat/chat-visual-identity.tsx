@@ -1,13 +1,15 @@
 import { useStore } from '@nanostores/react'
-import { type CSSProperties, type RefObject, useLayoutEffect, useMemo } from 'react'
+import { type CSSProperties, type RefObject, useLayoutEffect, useMemo, useRef } from 'react'
 
+import { BotChatTabLead, useCanonicalBotChatSession } from '@/components/chat-agent-tab'
 import {
+  chatTabIdentityCssVars,
   type ChatVisualIdentityMotif,
   resolveChatVisualIdentity,
   type ResolvedChatVisualIdentity
 } from '@/lib/chat-visual-identity'
 import { useProjectSessionPriority } from '@/lib/project-session-order'
-import { useStoresSelector } from '@/lib/use-session-slice'
+import { useStoreSelector, useStoresSelector } from '@/lib/use-session-slice'
 import { $chatVisualIdentity } from '@/store/chat-visual-identity'
 import {
   $sessionColorById,
@@ -17,7 +19,13 @@ import {
   SESSION_COLOR_SUBSCRIPTION_STORES,
   sessionColorResolutionFor
 } from '@/store/session-color'
+import { $sessionDotStateById, hasLiveTurn, type SessionDotState } from '@/store/session-dot-state'
+import { usePortalShell } from '@/store/shell-variant'
 import { useTheme } from '@/themes/context'
+import type { SessionInfo } from '@/types/hermes'
+
+import { SessionRowLeadSlot, SessionStatusDot } from './session-status-dot'
+import { PortalChatTabMark, PortalRowMark } from './sidebar/portal/portal-live-mark'
 
 export function ChatIdentityMotifSvg({
   motif,
@@ -187,4 +195,144 @@ export function useSyncZoneChatVisualIdentity(
       }
     }
   }, [active, identity, surfaceRef])
+}
+
+/** Mirror a chat tab's `--cvi-tab-*` vars & `data-tab-identity` attribute onto its enclosing
+ *  tab surface (`[role="tab"]` or `[data-chat-tab-surface]`). Removes everything when off. */
+export function useSyncTabChatVisualIdentity(
+  anchorRef: RefObject<HTMLElement | null>,
+  identity: ResolvedChatVisualIdentity | null
+): void {
+  useLayoutEffect(() => {
+    if (!identity) {
+      return
+    }
+
+    const tab = anchorRef.current?.closest<HTMLElement>('[role="tab"], [data-chat-tab-surface]')
+
+    if (!tab) {
+      return
+    }
+
+    const entries = Object.entries(chatTabIdentityCssVars(identity))
+    tab.setAttribute('data-tab-identity', identity.strength)
+
+    for (const [key, value] of entries) {
+      tab.style.setProperty(key, value)
+    }
+
+    return () => {
+      tab.removeAttribute('data-tab-identity')
+
+      for (const [key] of entries) {
+        tab.style.removeProperty(key)
+      }
+    }
+  }, [anchorRef, identity])
+}
+
+/** Decorative background motif icon for a chat tab when no session role icon is assigned. */
+export function ChatTabMotifIcon({ identity }: { identity: ResolvedChatVisualIdentity }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="chat-tab-motif-icon"
+      data-motif={identity.motif.id}
+      style={{ color: identity.hex }}
+    >
+      <ChatIdentityMotifSvg motif={identity.motif} strokeWidth={2.8} />
+    </span>
+  )
+}
+
+function ChatTabLiveIndicator({
+  botChatTab,
+  portal,
+  session,
+  state,
+  storedSessionId
+}: {
+  botChatTab: boolean
+  portal: boolean
+  session?: null | SessionInfo
+  state: SessionDotState
+  storedSessionId: string
+}) {
+  if (portal) {
+    return hasLiveTurn(state) || state === 'unread' ? <PortalRowMark slot="session-status" state={state} /> : null
+  }
+
+  if (!botChatTab && (state === 'idle' || state === 'draft')) {
+    return null
+  }
+
+  return (
+    <SessionStatusDot
+      botChatTab={botChatTab}
+      session={session}
+      showLeadSlot={false}
+      storedSessionId={storedSessionId}
+    />
+  )
+}
+
+/** Shared tab lead for multi-chat tab strips (`workspace` and `session-tile:<id>`):
+ *  syncs per-tab chat color, shows the session role icon when assigned (or the chat's
+ *  background motif icon otherwise — mutually exclusive), preserves Bot Chat's own lead,
+ *  and keeps live working/unread status indicators visible. Renders stock when CVI is off. */
+export function ChatTabIdentityLead({
+  session,
+  storedSessionId,
+  title
+}: {
+  session?: null | SessionInfo
+  storedSessionId: string
+  title: string
+}) {
+  const portal = usePortalShell()
+  const canonicalBotChat = useCanonicalBotChatSession(storedSessionId)
+  const identity = useChatVisualIdentity(storedSessionId)
+  const dotState = useStoreSelector($sessionDotStateById, states => states[storedSessionId] ?? 'idle')
+  const anchorRef = useRef<HTMLSpanElement | null>(null)
+
+  useSyncTabChatVisualIdentity(anchorRef, identity)
+
+  if (!identity) {
+    if (portal) {
+      return canonicalBotChat ? (
+        <BotChatTabLead sessionId={storedSessionId} title={title} />
+      ) : (
+        <PortalChatTabMark storedSessionId={storedSessionId} />
+      )
+    }
+
+    return <SessionStatusDot botChatTab={canonicalBotChat} session={session} storedSessionId={storedSessionId} />
+  }
+
+  if (portal && canonicalBotChat) {
+    return (
+      <span className="chat-tab-identity-lead" ref={anchorRef}>
+        <BotChatTabLead sessionId={storedSessionId} title={title} />
+      </span>
+    )
+  }
+
+  return (
+    <span className="chat-tab-identity-lead" ref={anchorRef}>
+      <SessionRowLeadSlot
+        dotState="idle"
+        fallback={<ChatTabMotifIcon identity={identity} />}
+        projectColor={identity.hex}
+        sessionId={identity.durableId}
+        statusLabel={undefined}
+      />
+      <ChatTabLiveIndicator
+        botChatTab={canonicalBotChat}
+        portal={portal}
+        session={session}
+        state={dotState}
+        storedSessionId={storedSessionId}
+      />
+    </span>
+  )
 }

@@ -11,6 +11,7 @@ import { $developerToolShown } from '@/app/redesign/developer-tool-panel'
 import {
   PortalPanelMoreContextMenu,
   PortalPanelMoreMenu,
+  PortalTabOverflowChip,
   usePortalPanelMoreItems
 } from '@/app/redesign/portal-tab-overflow'
 import { group, split } from '@/components/pane-shell/tree/model'
@@ -19,6 +20,7 @@ import { provideZoneHeader } from '@/components/pane-shell/tree/renderer/zone-he
 import { $hiddenTreePanes, $layoutTree } from '@/components/pane-shell/tree/store'
 import { registry } from '@/contrib/registry'
 import { formatCombo } from '@/lib/keybinds/combo'
+import { $chatVisualIdentity, setChatVisualIdentityStrength } from '@/store/chat-visual-identity'
 import { $bindings } from '@/store/keybinds'
 import { OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import { $shellChoice } from '@/store/shell-variant'
@@ -224,5 +226,55 @@ describe('the side panel header\u2019s empty areas', () => {
     // The tab's menu, not the panel's: the shared rows are absent.
     expect(rows.some(row => /Hide right sidebar/.test(row.label))).toBe(false)
     expect(rows.some(row => /Close/.test(row.label))).toBe(true)
+  })
+})
+
+describe('PortalTabOverflowChip searchable chat rows under CVI off vs bold', () => {
+  const initialStrength = $chatVisualIdentity.get()
+
+  afterEach(() => {
+    setChatVisualIdentityStrength(initialStrength)
+  })
+
+  it('keeps the stock active dot when CVI is off and switches to the lead icon when CVI is bold', async () => {
+    const tabs = [
+      {
+        active: true,
+        closeable: false,
+        icon: <span data-testid="overflow-lead-active" />,
+        id: 'workspace',
+        label: 'Owner chat',
+        onSelect: vi.fn()
+      },
+      {
+        active: false,
+        closeable: true,
+        icon: <span data-testid="overflow-lead-other" />,
+        id: 'session-tile:other',
+        label: 'Worker chat',
+        onSelect: vi.fn()
+      }
+    ]
+
+    setChatVisualIdentityStrength('off')
+    const offView = render(<PortalTabOverflowChip hiddenCount={2} searchable tabs={tabs} />)
+    fireEvent.pointerDown(screen.getByRole('button', { name: '2 more tabs' }), { button: 0, pointerType: 'mouse' })
+    const offRows = await screen.findAllByRole('option')
+
+    expect(offRows[0]!.querySelector('.portal-tab-overflow-dot[data-current="true"]')).not.toBeNull()
+    expect(offRows[0]!.querySelector('.portal-tab-overflow-icon')).toBeNull()
+    expect(offRows[1]!.querySelector('.portal-tab-overflow-dot')).not.toBeNull()
+    expect(offRows[1]!.querySelector('.portal-tab-overflow-icon')).toBeNull()
+    offView.unmount()
+
+    setChatVisualIdentityStrength('bold')
+    render(<PortalTabOverflowChip hiddenCount={2} searchable tabs={tabs} />)
+    fireEvent.pointerDown(screen.getByRole('button', { name: '2 more tabs' }), { button: 0, pointerType: 'mouse' })
+    const boldRows = await screen.findAllByRole('option')
+
+    expect(boldRows[0]!.querySelector('.portal-tab-overflow-dot')).toBeNull()
+    expect(boldRows[0]!.querySelector('[data-testid="overflow-lead-active"]')).not.toBeNull()
+    expect(boldRows[1]!.querySelector('.portal-tab-overflow-dot')).toBeNull()
+    expect(boldRows[1]!.querySelector('[data-testid="overflow-lead-other"]')).not.toBeNull()
   })
 })
