@@ -1358,7 +1358,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
                     {"provider": "openrouter", "model": "deepseek/deepseek-v4-pro"},
                 ],
                 "aggregator": {"provider": "openrouter", "model": "anthropic/claude-opus-4.8"},
-
                 "enabled": True,
             }
         },
@@ -1367,6 +1366,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # and resolved; read-only — creation goes to ~/.hermes/skills/ unless create_dir redirects it.
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
+        "project_git_sync": "commit_and_push",  # "commit_and_push" | "commit_only" | "off"
         "index_desc_limit": 60,  # skill-index description chars (60..1024); wider routes better, costs tokens
         # Where skill_manage-created skills go (empty = profile-local dir). When set, new skills land here
         # AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to HERMES_HOME.

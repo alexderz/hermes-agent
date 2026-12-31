@@ -804,22 +804,23 @@ class TestSkillManageDispatcher:
             set_current_write_origin,
         )
 
-        token = set_current_write_origin(BACKGROUND_REVIEW)
-        try:
-            with _skill_dir(tmp_path), \
-                 patch("tools.skill_usage.is_protected_builtin", return_value=False), \
-                 patch("tools.skill_usage.is_hub_installed", return_value=False), \
-                 patch("tools.skill_usage.is_bundled",
-                       side_effect=lambda skill_name: skill_name == "bundled"):
-                skill_manage(action="create", name="umbrella", content=VALID_SKILL_CONTENT)
-                skill_manage(action="create", name="bundled", content=VALID_SKILL_CONTENT)
+        with _skill_dir(tmp_path), \
+             patch("tools.skill_usage.is_protected_builtin", return_value=False), \
+             patch("tools.skill_usage.is_hub_installed", return_value=False), \
+             patch("tools.skill_usage.is_bundled",
+                   side_effect=lambda skill_name: skill_name == "bundled"):
+            # Create as a foreground user turn; the autonomous review may not create skills.
+            skill_manage(action="create", name="umbrella", content=VALID_SKILL_CONTENT)
+            skill_manage(action="create", name="bundled", content=VALID_SKILL_CONTENT)
+            token = set_current_write_origin(BACKGROUND_REVIEW)
+            try:
                 raw = skill_manage(
                     action="delete",
                     name="bundled",
                     absorbed_into="umbrella",
                 )
-        finally:
-            reset_current_write_origin(token)
+            finally:
+                reset_current_write_origin(token)
 
         result = json.loads(raw)
         assert result["success"] is False
@@ -1030,8 +1031,9 @@ class TestExternalSkillMutations:
 
 
     def test_background_review_improves_any_skill_but_deletes_only_managed_ones(self, tmp_path):
-        """#134289: the review fork improves every skill it learns from (user-owned with no usage
-        record, pinned, bundled, hub-installed), while delete keeps the ownership/pin guard."""
+        """Tiered governance supersedes #134289: the review fork may ONLY mutate the active
+        project's Hermes-created Tier 3 skills. A non-Tier-3 bundled/hub/pinned skill refuses
+        patch, write_file and delete alike."""
         from tools.skill_manager_guards import mark_background_review_skill_read
         from tools.skill_provenance import (
             BACKGROUND_REVIEW,
@@ -1059,9 +1061,11 @@ class TestExternalSkillMutations:
             finally:
                 reset_current_write_origin(token)
 
-        assert patched["success"] is True, patched
-        assert written["success"] is True, written
-        assert "Do the new thing." in (tmp_path / "my-skill" / "SKILL.md").read_text(encoding="utf-8")
+        assert patched["success"] is False, patched
+        assert patched.get("_tier_blocked") is True
+        assert written["success"] is False, written
+        assert written.get("_tier_blocked") is True
+        assert "Do the new thing." not in (tmp_path / "my-skill" / "SKILL.md").read_text(encoding="utf-8")
         assert deleted["success"] is False
         assert "Refusing background curator delete" in deleted["error"]
         assert (tmp_path / "my-skill" / "SKILL.md").exists()
@@ -1304,10 +1308,16 @@ def _curator_pass(tmp_path, *, monkeypatch):
     skills_root = hermes_home / "skills"
     skills_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    from tools.skill_tier import ActiveProject
+    project = ActiveProject(
+        id="p_test", slug="test-project", name="Test Project",
+        primary_path=tmp_path, skills_dir=skills_root,
+    )
     with patch("tools.skills_tool.SKILLS_DIR", skills_root), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[skills_root]), \
          patch("tools.skill_usage._is_curator_managed_record", return_value=True), \
-         patch("tools.skill_provenance.is_background_review", return_value=True):
+         patch("tools.skill_provenance.is_background_review", return_value=True), \
+         patch("tools.skill_tier.resolve_active_project", return_value=project):
         yield skills_root
 
 
@@ -1322,6 +1332,10 @@ def _skill_content(name: str) -> str:
         "---\n"
         f"name: {name}\n"
         "description: A test skill for unit testing.\n"
+        "metadata:\n"
+        "  hermes:\n"
+        "    managed_by: hermes\n"
+        "    owner_project: test-project\n"
         "---\n\n"
         f"# {name}\n\n"
         "Step 1: Do the thing.\n"
@@ -1482,16 +1496,25 @@ class TestLockedGuard:
     @staticmethod
     def _profile(tmp_path, monkeypatch, name="default"):
         """Isolated HERMES_HOME whose skills/ dir doubles as the patched SKILLS_DIR, so the lock
-        sidecar (<home>/skills/.usage.json) and the skill files share one profile root."""
+        sidecar (<home>/skills/.usage.json) and the skill files share one profile root.
+        Also pins the active project to that skills tree so Tier 3 guards can allow unlocked
+        Tier 3 fixtures."""
         skills = tmp_path / name / ".hermes" / "skills"
         skills.mkdir(parents=True)
         monkeypatch.setenv("HERMES_HOME", str(skills.parent))
+        from tools.skill_tier import ActiveProject
+        project = ActiveProject(
+            id="p_test", slug="test-project", name="Test Project",
+            primary_path=tmp_path / name, skills_dir=skills,
+        )
+        monkeypatch.setattr("tools.skill_tier.resolve_active_project", lambda cwd=None: project)
         return skills
 
     @staticmethod
     def _make(skills, name, category=None):
-        from tools.skill_manager_tool import _write_file
-        assert _create_skill(name, VALID_SKILL_CONTENT, category)["success"]
+        from tools.skill_manager_tool import _with_tier3_provenance, _write_file
+        content = _with_tier3_provenance(VALID_SKILL_CONTENT, "test-project")
+        assert _create_skill(name, content, category)["success"]
         assert _write_file(name, "references/notes.md", "# Notes\n\nKeep this.\n")["success"]
         return skills / (f"{category}/{name}" if category else name)
 
@@ -1564,23 +1587,25 @@ class TestLockedGuard:
             d = self._make(skills, "locked-skill")
             assert skill_usage.set_locked("locked-skill", True)
             res = self._bg(d, action="", name="", operations=[
-                {"name": "sibling", "action": "create", "content": VALID_SKILL_CONTENT},
-                {"name": "locked-skill", **self._PATCH}])
+                {"name": "locked-skill", **self._PATCH},
+                {"name": "sibling", "action": "create", "content": VALID_SKILL_CONTENT}])
             sibling_created = _find_skill("sibling") is not None
         assert res["success"] is False and "locked" in res["error"], res
         assert not sibling_created
         assert "Do the thing." in (d / "SKILL.md").read_text()
 
-    def test_create_is_not_gated_and_cannot_shadow_a_locked_name(self, tmp_path, monkeypatch):
+    def test_unattended_create_is_tier_blocked_and_foreground_create_cannot_shadow(self, tmp_path, monkeypatch):
         from tools import skill_usage
         skills = self._profile(tmp_path, monkeypatch)
         with _skill_dir(skills):
             d = self._make(skills, "locked-skill")
             assert skill_usage.set_locked("locked-skill", True)
             fresh = self._bg(d, action="create", name="brand-new", content=VALID_SKILL_CONTENT)
-            shadow = self._bg(d, action="create", name="locked-skill", content=VALID_SKILL_CONTENT_2)
-        assert fresh["success"] is True, fresh
+            shadow = json.loads(skill_manage(action="create", name="locked-skill", content=VALID_SKILL_CONTENT_2))
+            fg_fresh = json.loads(skill_manage(action="create", name="brand-new", content=VALID_SKILL_CONTENT))
+        assert fresh["success"] is False and fresh.get("_tier_blocked") is True, fresh
         assert shadow["success"] is False and "already exists" in shadow["error"], shadow
+        assert fg_fresh["success"] is True, fg_fresh
         assert "Do the thing." in (d / "SKILL.md").read_text()
 
     def test_categorized_and_frontmatter_names_resolve_to_the_lock(self, tmp_path, monkeypatch):
@@ -1869,8 +1894,8 @@ def test_failed_batch_leaves_unrelated_external_links_and_unwritten_skill_md_alo
 
 
 @pytest.mark.require_symlinks
-def test_external_skill_md_rollback_preserves_mode_and_owner(tmp_path, monkeypatch):
-    """Rollback rewrites an external SKILL.md the way the forward edit did: mode and owner kept."""
+def test_external_skill_md_symlink_write_is_rejected(tmp_path, monkeypatch):
+    """A SKILL.md symlink escaping the skill directory is refused before any write."""
     import tools.skill_manager_batch as batch
     outside, skills = _external_skill_with_linked_note(tmp_path)
     (outside / "SKILL.md").chmod(0o640)
@@ -1886,6 +1911,6 @@ def test_external_skill_md_rollback_preserves_mode_and_owner(tmp_path, monkeypat
     with _skill_dir(skills):
         failed = json.loads(skill_manage(action="", name="", operations=_failing_patch_batch()))
     assert failed["success"] is False and "rolled back" in failed["error"], failed
-    assert calls == [{"preserve_owner": True}]
+    assert calls == []
     assert (outside / "SKILL.md").read_bytes() == original
     assert stat.S_IMODE((outside / "SKILL.md").stat().st_mode) == 0o640

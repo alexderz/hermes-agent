@@ -40,8 +40,9 @@ from agent.skill_utils import (
 from tools import skill_ledger, skill_provenance, skill_usage
 from tools.skill_manager_guards import (
     _background_review_delete_guard, _background_review_preflight, _background_review_read_before_write_guard,
-    _containing_skills_root, _curator_consolidation_delete_guard, _is_path_redirect, _pinned_guard,
-    _validate_delete_target, _is_background_review, _refusal as _err)
+    _background_review_tier_guard, _containing_skills_root, _curator_consolidation_delete_guard,
+    _is_path_redirect, _pinned_guard, _readonly_external_dir_guard, _validate_delete_target,
+    _is_background_review, _refusal as _err)
 from tools.skill_manager_batch import (
     _PATCH_EITHER_OR, _PATCH_NEEDS_NEW_STRING, _PATCH_NEEDS_OLD_STRING, _op_shape_error,
     _batch_history, _provider_changed, _provider_claim, _skill_manage_batch, _stale_match_error)
@@ -237,8 +238,20 @@ def _description_preview(content: str) -> str:
     return ""
 
 
-def _resolve_skill_dir(name: str, category: str | None = None) -> Path:
-    """New-skill dir; honors ``skills.create_dir`` (e.g. a shared fleet dir)."""
+def _validate_scope(scope: Optional[str]) -> Optional[str]:
+    if scope is None or scope in ("", "local", "project"):
+        return None
+    return f"Invalid scope '{scope}'. Use 'local' (default) or 'project'."
+
+
+def _resolve_skill_dir(name: str, category: str | None = None, scope: Optional[str] = None) -> Path:
+    """New-skill dir; honors ``scope='project'`` and ``skills.create_dir``."""
+    if scope == "project":
+        from tools import skill_tier  # health: allow PLC0415 -- avoid import cycle with project skill discovery
+        active = skill_tier.resolve_active_project()
+        if active is None:
+            raise ValueError("No active project is resolved for this session.")
+        return active.skills_dir / (category or "") / name
     base = _skills_dir()
     try:
         from agent.skill_utils import get_skill_create_dir
@@ -246,6 +259,66 @@ def _resolve_skill_dir(name: str, category: str | None = None) -> Path:
     except Exception:
         logger.debug("skills.create_dir lookup failed", exc_info=True)
     return base / (category or "") / name
+
+
+def _split_skill_frontmatter(content: str) -> tuple[Optional[str], str]:
+    content = content.removeprefix("\ufeff")
+    if not content.startswith("---"):
+        return None, content
+    end_match = _FRONTMATTER_END_RE.search(content[3:])
+    if not end_match:
+        return None, content
+    return content[3:end_match.start() + 3], content[end_match.end() + 3:]
+
+
+def _with_tier3_provenance(content: str, slug: str) -> str:
+    """Return *content* with ``metadata.hermes.managed_by``/``owner_project`` set."""
+    fm_text, body = _split_skill_frontmatter(content)
+    if fm_text is None:
+        return content
+    parsed = yaml.safe_load(fm_text)
+    if not isinstance(parsed, dict):
+        return content
+    metadata = parsed.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    hermes = metadata.get("hermes")
+    if not isinstance(hermes, dict):
+        hermes = {}
+    hermes["managed_by"] = "hermes"
+    hermes["owner_project"] = slug
+    metadata["hermes"] = hermes
+    parsed["metadata"] = metadata
+    dumped = yaml.safe_dump(parsed, sort_keys=False).rstrip("\n")
+    return f"---\n{dumped}\n---\n{body}"
+
+
+def _provenance_tokens(content: str) -> tuple[Optional[str], bool, Any]:
+    """``(managed_by, owner_present, owner_project)`` from frontmatter; ``(None, False, None)`` on error."""
+    try:
+        frontmatter, _body = _parse_frontmatter(content or "")
+        metadata = frontmatter.get("metadata") if isinstance(frontmatter, dict) else None
+        hermes = metadata.get("hermes") if isinstance(metadata, dict) else None
+        if not isinstance(hermes, dict):
+            return None, False, None
+        managed = hermes.get("managed_by")
+        managed = managed.strip().casefold() if isinstance(managed, str) else None
+        return managed, "owner_project" in hermes, hermes.get("owner_project")
+    except Exception:  # health: allow BLE001 -- unparseable provenance fails closed to "no provenance"
+        return None, False, None
+
+
+def _symlink_escape_error(skill_dir: Path, target: Path) -> Optional[str]:
+    """Refusal when *target* resolves outside *skill_dir* through a symlink."""
+    try:
+        root = skill_dir.resolve()
+        real_target = Path(os.path.realpath(target))
+        if not real_target.is_relative_to(root):
+            return (f"Refusing to write '{target.name}': the target resolves outside the skill "
+                    f"directory via a symlink.")
+    except OSError as exc:
+        return f"Refusing to write '{target.name}': could not resolve the target ({exc})."
+    return None
 
 
 def _iter_skill_dirs(root: Path):
@@ -298,7 +371,7 @@ def _find_skill(name: str, labels: Optional[dict[Path, Optional[str]]] = None) -
 
     ``labels`` (batch preflight) gives folders the display name earlier ops will leave them,
     including folders those ops have yet to create."""
-    from agent.skill_utils import get_all_skills_dirs
+    from agent.skill_utils import get_all_skills_dirs, get_project_skills_dirs  # health: allow PLC0415 -- resolved at call time so tests can patch discovery
     local_root = None
     if "/" in name or "\\" in name:
         try:
@@ -309,7 +382,7 @@ def _find_skill(name: str, labels: Optional[dict[Path, Optional[str]]] = None) -
                 exc_info=True)
             local_root = _skills_dir()
     scanned: list[Path] = []
-    for skills_dir in get_all_skills_dirs():
+    for skills_dir in (*get_project_skills_dirs(), *get_all_skills_dirs()):
         if not skills_dir.exists():
             continue
         is_local = False
@@ -443,17 +516,31 @@ def _resolve_supporting_file(skill_dir: Path, file_path: str, *, writing: bool =
     from utils.path_safety import validate_within_dir
     target = skill_dir / (file_path or "")
     err = _validate_file_path(file_path, writing=writing) or validate_within_dir(target, skill_dir)
+    if not err:
+        if escape := _symlink_escape_error(skill_dir, target):
+            return None, _err(escape)
     return (None, _err(err)) if err else (target, None)
 
 
 def _locate_for_write(name: str, action: str, not_found_suffix: str = ""):
-    """Find the skill; a delete also runs the background-review delete guard -> ``(skill_dir, None)``
+    """Find the skill and re-run the write guards inside the mutation lock -> ``(skill_dir, None)``
     | ``(None, error_dict)``."""
     existing = _find_skill(name)
     if not existing:
         return None, _err(_skill_not_found_error(name, not_found_suffix))
     skill_dir = existing["path"]
-    guard = _background_review_delete_guard(name, skill_dir) if action == "delete" else None
+    guard = _readonly_external_dir_guard(name, skill_dir, action)
+    if guard is None and action == "delete":
+        is_tier3 = False
+        try:
+            from tools import skill_tier  # health: allow PLC0415 -- avoid import cycle with project skill discovery
+            is_tier3 = skill_tier.is_tier3_project_skill(name, skill_dir)[0]
+        except Exception:  # health: allow BLE001 -- fail-closed: treat lookup error as not Tier 3
+            is_tier3 = False
+        if not is_tier3:
+            guard = _background_review_delete_guard(name, skill_dir)
+    if guard is None:
+        guard = _background_review_tier_guard(action, name, skill_dir)
     return (None, guard) if guard else (skill_dir, None)
 
 
@@ -462,11 +549,29 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
     """Read-before-write guard (existing targets only), the description budget for the root SKILL.md
     (whichever action and file_path reach it), atomic write, then the security scan; a blocked scan
     restores the original (or unlinks a new file). Error dict or None."""
+    if escape := _symlink_escape_error(skill_dir, target):
+        return _err(escape)
     original = None
     if target.exists():
         if read_guard := _background_review_read_before_write_guard(name, target, action, label):
             return read_guard
         original = target.read_text(encoding="utf-8-sig")
+    if target == skill_dir / "SKILL.md" and original is not None and _is_background_review():
+        orig_managed, orig_has_owner, orig_owner = _provenance_tokens(original)
+        new_managed, _new_has_owner, new_owner = _provenance_tokens(content)
+        if orig_managed == "hermes" and new_managed != "hermes":
+            return _err(
+                f"Refusing background curator {action} for skill '{name}': the edit would strip "
+                f"required Tier 3 provenance metadata.hermes.managed_by=hermes. A background rewrite "
+                f"may not orphan or declassify a project-owned skill.",
+                _tier_blocked=True)
+        if orig_has_owner or _new_has_owner:
+            if new_owner != orig_owner:
+                return _err(
+                    f"Refusing background curator {action} for skill '{name}': the edit would alter "
+                    f"metadata.hermes.owner_project from {orig_owner!r} to {new_owner!r}. Project "
+                    f"ownership provenance must be preserved by automated edits.",
+                    _tier_blocked=True)
     if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
         return _err(err)
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
@@ -537,13 +642,28 @@ def _clip(text: str, n: int, ellipsis: str) -> str:
 
 # --- Core actions -------------------------------------------------------------
 
-def _create_skill(name: str, content: str, category: str | None = None) -> dict[str, Any]:
-    if err := (_validate_name(name) or _validate_category(category)
+def _create_skill(name: str, content: str, category: str | None = None,
+                  scope: Optional[str] = None) -> dict[str, Any]:
+    if err := (_validate_scope(scope) or _validate_name(name) or _validate_category(category)
                or _validate_frontmatter(content) or _validate_content_size(content)):
         return _err(err)
     if existing := _find_skill(name):
         return _err(f"A skill named '{name}' already exists at {existing['path']}.")
-    skill_dir = _resolve_skill_dir(name, category)
+    active = None
+    if scope == "project":
+        from tools import skill_tier  # health: allow PLC0415 -- avoid import cycle with project skill discovery
+        active = skill_tier.resolve_active_project()
+        if active is None:
+            return _err("Cannot create project skill: no active project is resolved for this session.")
+        content = _with_tier3_provenance(content, active.slug)
+        if err := (_validate_frontmatter(content) or _validate_content_size(content)):
+            return _err(err)
+    try:
+        skill_dir = _resolve_skill_dir(name, category, scope=scope)
+    except ValueError as exc:
+        return _err(str(exc))
+    if guard := _readonly_external_dir_guard(name, skill_dir, "create"):
+        return guard
     from hermes_constants import mkdir_under_hermes_home
     mkdir_under_hermes_home(skill_dir.parent)
     try:
@@ -551,7 +671,7 @@ def _create_skill(name: str, content: str, category: str | None = None) -> dict[
     except FileExistsError:
         # mkdir raised EEXIST for a file, symlink (live or dangling) or dir alike; only an EMPTY
         # real directory (leftover of an earlier create whose SKILL.md write failed) may be used.
-        # Anything else — or anything unstat-able/unlistable — is someone else's: never adopt.
+        # Anything else — or anything un-stat-able/unlistable — is someone else's: never adopt.
         try:
             usable = (not _is_path_redirect(skill_dir) and skill_dir.is_dir()
                       and not any(skill_dir.iterdir()))
@@ -559,18 +679,19 @@ def _create_skill(name: str, content: str, category: str | None = None) -> dict[
             usable = False
         if not usable:
             return _err(f"Cannot create skill '{name}': {skill_dir} already exists (not an empty "
-                        "directory, or unreadable). Choose another name, or move/remove that path and retry.")
+                        f"directory, or unreadable). Choose another name, or move/remove that path and retry.")
     skill_md = skill_dir / "SKILL.md"
     if guard := _guarded_write(name, skill_dir, skill_md, "create", "SKILL.md", content):
         with suppress(OSError):  # rmdir, not rmtree: only an empty dir goes, anything foreign stays
             skill_dir.rmdir()
         return guard
-    root = _skills_dir()  # display relative under the profile dir; absolute under skills.create_dir
+    root = active.primary_path if active is not None else _skills_dir()
     display = skill_dir.relative_to(root) if skill_dir.is_relative_to(root) else skill_dir
     result = {
         "success": True, "message": f"Skill '{name}' created.", "path": str(display),
         "skill_md": str(skill_md), "_change": {"description": _description_preview(content)},
         **({"category": category} if category else {}),
+        **({"scope": scope} if scope else {}),
         "hint": "To add reference files, templates, or scripts, use "
                 f"skill_manage(action='write_file', name='{name}', file_path='references/example.md', "
                 "file_content='...')"}
@@ -798,7 +919,7 @@ def _apply_skill_write_gate(action, name, **payload_kwargs):
 
 
 _FLAT_OP_KEYS = ("content", "category", "file_path", "file_content", "old_string", "new_string",
-                 "absorbed_into", "operations")
+                 "absorbed_into", "operations", "scope")
 
 
 def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
@@ -836,7 +957,7 @@ def _act_patch(a):
 # action -> handler(args dict) returning a result dict, or a tool_error JSON string for
 # argument-shape errors. "edit" is a legacy alias for a full rewrite (not in the schema).
 _ACTION_HANDLERS = {
-    "create": lambda a: _create_skill(a["name"], a["content"], a["category"]),
+    "create": lambda a: _create_skill(a["name"], a["content"], a["category"], a["scope"]),
     "edit": lambda a: _edit_skill(a["name"], a["content"]),
     "patch": _act_patch,
     "delete": lambda a: _delete_skill(a["name"], absorbed_into=a["absorbed_into"]),
@@ -898,11 +1019,40 @@ def _publish_success(action, name, result, *, file_path, absorbed_into, task_id,
             skill_usage.forget(name)
 
 
+def _is_tier3_dir(name: str, skill_dir: Any) -> bool:
+    try:
+        from tools import skill_tier  # health: allow PLC0415 -- avoid import cycle with project skill discovery
+        ok, _reason = skill_tier.is_tier3_project_skill(name, Path(skill_dir))
+        return bool(ok)
+    except Exception:  # health: allow BLE001 -- fail-closed: not provably Tier 3
+        return False
+
+
+def _run_tier3_git_sync(action: str, name: str, skill_dir: Optional[Path], pre_tier3: bool = False) -> Optional[dict]:
+    """Schedule (batch) or run (single-op) git persistence for a Tier 3 mutation."""
+    if skill_dir is None:
+        return None
+    try:
+        should_sync = pre_tier3 or _is_tier3_dir(name, skill_dir)
+        if not should_sync:
+            return None
+        from tools import skill_git_sync  # health: allow PLC0415 -- git sync is optional and only needed on a Tier 3 write
+        sync = skill_git_sync.schedule_git_sync(skill_dir, action=action, skill_name=name)
+        if sync is not None and not sync.get("synced"):
+            logger.warning("Skill git sync did not complete for %s (%s): %s",
+                           name, sync.get("reason"), sync.get("message", ""))
+        return sync
+    except Exception as exc:
+        logger.warning("Skill git sync scheduling failed for %s: %s", name, exc, exc_info=True)
+        return {"synced": False, "committed": False, "pushed": False,
+                "reason": "error", "message": str(exc)}
+
+
 def skill_manage(
     action: str, name: str, content: str | None = None, category: str | None = None, file_path: str | None = None,
     file_content: str | None = None, old_string: str | None = None, new_string: str | None = None,
     replace_all: bool = False, absorbed_into: str | None = None, task_id: str | None = None,
-    session_id: str | None = None, operations=None, _pending: list | None = None,
+    session_id: str | None = None, operations=None, scope: str | None = None, _pending: list | None = None,
     _folders: set | None = None) -> str:
     """Dispatch to the action handler -> JSON string. ``operations`` (atomic batch shape,
     see _skill_manage_batch) overrides the flat fields. A batch passes ``_pending`` to collect each
@@ -911,13 +1061,13 @@ def skill_manage(
     if operations is not None:
         return _skill_manage_batch(
             operations, default_name=name or None, task_id=task_id, session_id=session_id)
-    if (preflight := _background_review_preflight(action, name)) is not None:
+    if (preflight := _background_review_preflight(action, name, scope=scope)) is not None:
         return json.dumps(preflight, ensure_ascii=False)
     # Approval gate: skills are too large to review inline, so they always stage regardless
     # of origin; bypassed when replaying an approved staged write.
     args = dict(content=content, category=category, file_path=file_path, file_content=file_content,
                 old_string=old_string, new_string=new_string, replace_all=replace_all,
-                absorbed_into=absorbed_into)
+                absorbed_into=absorbed_into, scope=scope)
     if (gate_result := _apply_skill_write_gate(action, name, **args)) is not None:
         return gate_result
     if (shape_err := _op_shape_error(action, args)) is not None:
@@ -944,6 +1094,7 @@ def skill_manage(
             return json.dumps(_err(
                 f"'{name}' now means the skill in {_pre['path']}, because an earlier operation changed a display "
                 "name. This batch has no copy of that skill to undo to. Name it by its folder and retry."))
+        pre_tier3 = bool(action == "delete" and _pre and _is_tier3_dir(name, _pre["path"]))
         handler = _ACTION_HANDLERS.get(action, lambda a: _err(
             f"Unknown action '{action}'. Use: create, edit, patch, delete, write_file, remove_file"))
         result = handler({"name": name, **args})
@@ -956,8 +1107,12 @@ def skill_manage(
                 task_id=task_id, session_id=session_id, ledger_before=_ledger_before, folder=folder)
             if _pending is None:
                 publish()
+                sync = _run_tier3_git_sync(action, name, folder, pre_tier3=pre_tier3)
+                if sync is not None:
+                    result["git_sync"] = sync
             else:
                 _pending.append((folder, publish))
+                _run_tier3_git_sync(action, name, folder, pre_tier3=pre_tier3)
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -1032,6 +1187,8 @@ SKILL_MANAGE_SCHEMA = {
                                     "description": "Full SKILL.md text (YAML frontmatter + markdown body)."},
                         "category": {"type": "string",
                                      "description": "Optional category subdir (e.g. 'devops')."},
+                        "scope": {"type": "string", "enum": ["local", "project"],
+                                  "description": "Optional creation scope: 'local' (default profile skills dir) or 'project' (active project's .hermes/skills tier, stamped with Tier 3 provenance)."},
                     }, ("content",)),
                     _op_schema("patch", {
                         "old_string": _OLD_STRING, "new_string": _NEW_STRING,
@@ -1078,4 +1235,4 @@ registry.register(
         args, task_id=kw.get("task_id"), session_id=kw.get("session_id")),
     # The flat single-op shape old transcripts replay, and the batch's top-level default name.
     compat_args=("action", "name", "content", "category", "file_path", "file_content", "old_string",
-                 "new_string", "replace_all", "absorbed_into"))
+                 "new_string", "replace_all", "absorbed_into", "scope"))

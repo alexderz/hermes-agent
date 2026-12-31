@@ -20,18 +20,20 @@ def _bare_agent():
 
 def test_no_focus_prompt_is_byte_identical():
     agent = _bare_agent()
+    # Unattended with zero Tier 3 skills downgrades to the memory-only prompt.
     _target, prompt = spawn_background_review_thread(
         agent, [], review_memory=True, review_skills=True
     )
-    assert prompt == _COMBINED_REVIEW_PROMPT
+    assert prompt == _MEMORY_REVIEW_PROMPT
 
+    # Explicit /refine keeps the combined prompt unchanged when no Tier 3 header applies.
     _target, prompt = spawn_background_review_thread(
-        agent, [], review_memory=True, review_skills=True, focus=None
+        agent, [], review_memory=True, review_skills=True, explicit=True
     )
     assert prompt == _COMBINED_REVIEW_PROMPT
 
     _target, prompt = spawn_background_review_thread(
-        agent, [], review_memory=True, review_skills=True, focus="   "
+        agent, [], review_memory=True, review_skills=True, focus="   ", explicit=True
     )
     assert prompt == _COMBINED_REVIEW_PROMPT
 

@@ -281,16 +281,30 @@ def _external_read_only_message(skill_name: str) -> str:
     return f"skill '{skill_name}' lives in skills.external_dirs; external skills are read-only to the curator"
 
 
+def _is_active_tier3(skill_name: str, skill_path: Optional[Path]) -> bool:
+    """True when ``(skill_name, skill_path)`` is the active project's Hermes-created Tier 3 skill."""
+    if skill_path is None:
+        return False
+    try:
+        from tools.skill_tier import is_tier3_project_skill  # health: allow PLC0415 -- avoid import cycle with skill_tier
+        return bool(is_tier3_project_skill(skill_name, Path(skill_path))[0])
+    except Exception:  # health: allow BLE001 -- tier lookup failure fails closed to not Tier 3
+        return False
+
+
 def is_curation_eligible(skill_name: str, skill_path: Optional[Path] = None) -> bool:
     """Agent-created: yes. Bundled: only with ``curator.prune_builtins``. Hub / external-dir / protected built-ins:
-    never (external owner)."""
-    if ((skill_path is not None and is_external_skill_path(skill_path)) or is_protected_builtin(skill_name)
-            or is_hub_installed(skill_name)):
+    never (external owner). Active-project Hermes-created Tier 3 skills are eligible."""
+    if is_protected_builtin(skill_name) or is_hub_installed(skill_name):
+        return False
+    if skill_path is not None and is_external_skill_path(skill_path) and not _is_active_tier3(skill_name, skill_path):
         return False
     if is_bundled(skill_name):
         return _prune_builtins_enabled()
     local_dir = _find_skill_dir(skill_name)
-    return not is_external_skill_path(local_dir) if local_dir else _find_external_skill_dir(skill_name) is None
+    if local_dir:
+        return not is_external_skill_path(local_dir) or _is_active_tier3(skill_name, local_dir)
+    return _find_external_skill_dir(skill_name) is None
 
 
 def _is_curator_managed_record(record: Any) -> bool:
@@ -678,7 +692,7 @@ def archive_skill(skill_name: str) -> tuple[bool, str]:
         return False, f"skill '{skill_name}' is a bundled built-in; enable curator.prune_builtins to allow pruning it"
     if skill_dir is None:
         return False, f"skill '{skill_name}' not found"
-    if is_external_skill_path(skill_dir):
+    if is_external_skill_path(skill_dir) and not _is_active_tier3(skill_name, skill_dir):
         return False, _external_read_only_message(skill_name)
     # Flatten under the skill NAME, not the directory name: `mlops/training/accelerate` is the skill
     # `huggingface-accelerate`, and restore/list/purge all key on the name.
@@ -726,11 +740,26 @@ def _match_skill_dir(skill_mds: Iterable[Path], skill_name: str) -> Optional[Pat
 
 
 def _find_skill_dir(skill_name: str) -> Optional[Path]:
-    """Skill dir by frontmatter ``name`` (flat or nested)."""
+    """Skill dir by frontmatter ``name`` (flat or nested); falls back to the active project's
+    Hermes-created Tier 3 skills vault."""
     from agent.skill_utils import iter_skill_index_files
     base = _skills_dir()
-    return _match_skill_dir((p for p in iter_skill_index_files(base, "SKILL.md") if not is_external_skill_path(p)),
-                            skill_name) if base.exists() else None
+    found = _match_skill_dir(
+        (p for p in iter_skill_index_files(base, "SKILL.md") if not is_external_skill_path(p)),
+        skill_name) if base.exists() else None
+    if found is not None:
+        return found
+    try:
+        from tools.skill_tier import resolve_active_project  # health: allow PLC0415 -- avoid import cycle with skill_tier
+        active = resolve_active_project()
+        if active is not None and active.skills_dir.is_dir():
+            return _match_skill_dir(
+                (p for p in iter_skill_index_files(active.skills_dir, "SKILL.md")
+                 if _is_active_tier3(skill_name, p.parent)),
+                skill_name)
+    except Exception:  # health: allow BLE001 -- active project lookup failure falls back to not found
+        logger.debug("active project skill lookup failed for %s", skill_name, exc_info=True)
+    return None
 
 
 def _find_external_skill_dir(skill_name: str) -> Optional[Path]:
@@ -747,6 +776,13 @@ def curated_report() -> list[dict[str, Any]]:
     backfills get their inactivity clock seeded instead of counting as ancient)."""
     data = load_usage()
     names = set(list_agent_created_skill_names())
+    # Active-project Tier 3 skills live in the project's own .hermes/skills vault (not the
+    # profile-local tree the local scan walks); include them so curator/transitions can see them.
+    try:
+        from tools.skill_tier import list_active_project_tier3_skills  # health: allow PLC0415 -- avoid import cycle with skill_tier
+        names.update(entry["name"] for entry in list_active_project_tier3_skills())
+    except Exception:  # health: allow BLE001 -- tier lookup failure leaves local names only
+        logger.debug("active project Tier 3 names lookup failed", exc_info=True)
     # Pinned-but-unmanaged skills stay visible or their pin silently vanishes from `curator status`; the local-dir
     # guard keeps stale records for deleted dirs from rendering as ghost rows.
     names.update(name for name, rec in data.items()

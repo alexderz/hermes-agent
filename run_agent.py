@@ -839,6 +839,20 @@ class AIAgent(
             enabled, task_cfg = load_background_review_settings()
             if not enabled:
                 return
+            if review_skills:
+                try:
+                    from tools.skill_tier import list_active_project_tier3_skills  # health: allow PLC0415 -- avoid import cycle/startup cost
+                    has_tier3 = bool(list_active_project_tier3_skills())
+                except Exception:  # health: allow BLE001 -- fail-closed: any lookup error short-circuits skill work
+                    has_tier3 = False
+                if not has_tier3:
+                    # No mutable Tier 3 skills: downgrade to a memory-only review (or stop
+                    # entirely when memory is also off/disabled) without spending any tokens.
+                    review_skills = False
+                    memory_on = bool(getattr(self, "_memory_enabled", False)
+                                     or getattr(self, "_user_profile_enabled", False))
+                    if not review_memory or not memory_on:
+                        return
 
         # Structural clone at the single chokepoint: the fork sanitizes in place, and a shallow copy would
         # alias the live history's nested tool_calls/content.

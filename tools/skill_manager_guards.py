@@ -77,13 +77,13 @@ def _reset_background_review_read_marks() -> None:
 
 def _resolved_roots(skill_path: Path):
     """``(resolved skill_path, [(root, resolved_root), ...])`` over every resolvable skills root."""
-    from agent.skill_utils import get_all_skills_dirs
+    from agent.skill_utils import get_all_skills_dirs, get_project_skills_dirs  # health: allow PLC0415 -- skill_utils imports the tool lazily; avoid import cycle
     try:
         resolved = skill_path.resolve()
     except OSError:
         resolved = skill_path
     roots = []
-    for root in get_all_skills_dirs():
+    for root in (*get_project_skills_dirs(), *get_all_skills_dirs()):
         with suppress(OSError):
             roots.append((root, root.resolve()))
     return resolved, roots
@@ -174,14 +174,14 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict
         return _refusal(
             f"{refuse} pinned skill '{name}': pinned skills "
             f"are off-limits to autonomous maintenance. Ask the user to run `hermes curator "
-            f"unpin {name}` if they want it changed.")
+            f"unpin {name}` if they want it changed.", _tier_blocked=True)
     try:
-        from agent.skill_utils import is_external_skill_path
-        if is_external_skill_path(skill_dir):
+        from agent.skill_utils import is_configured_external_dir_path  # health: allow PLC0415 -- avoid import cycle with skill_utils
+        if is_configured_external_dir_path(skill_dir):
             return _refusal(
                 f"{refuse} skill '{name}': the skill lives in skills.external_dirs, which are "
-                f"externally owned and read-only to autonomous curation.")
-    except Exception:
+                f"externally owned and read-only to autonomous curation.", _tier_blocked=True)
+    except Exception:  # health: allow BLE001 -- guard lookup failure falls through to fail-closed demotion below
         logger.debug("external skill guard lookup failed for %s", name, exc_info=True)
     try:
         from tools import skill_usage
@@ -190,7 +190,7 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict
             (skill_usage.is_hub_installed, "hub-installed"),
             (skill_usage.is_bundled, "bundled")):
             if predicate(name):
-                return _refusal(f"{refuse} {label} skill '{name}'.")
+                return _refusal(f"{refuse} {label} skill '{name}'.", _tier_blocked=True)
         # Not curator-managed (no `created_by: "agent"`) => user-owned, never archived
         # autonomously. A MISSING record and `created_by: null` must resolve identically:
         # keying on presence let the guard's own bookkeeping flip the verdict (#67140).
@@ -201,12 +201,14 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict
             return _refusal(
                 f"{refuse} skill '{name}': the skill is not "
                 f"curator-managed ({_detail}). Only curator-managed skills may be archived "
-                f"autonomously. Run `hermes curator adopt {name}` to opt it in.")
+                f"autonomously. Run `hermes curator adopt {name}` to opt it in.",
+                _tier_blocked=True)
     except Exception:
         logger.warning("owned skill guard lookup failed for %s", name, exc_info=True)
         return _refusal(
             f"{refuse} skill '{name}': agent ownership could not "
-            f"be verified because the provenance record is unavailable or unreadable.")
+            f"be verified because the provenance record is unavailable or unreadable.",
+            _tier_blocked=True)
     return None
 
 
@@ -253,16 +255,120 @@ def _locked_guard(name: str, action: str) -> Optional[dict[str, Any]]:
         return _refusal(f"Refusing {action}: {skill_refusal(locked)}", _locked=True)
     return None
 
-def _background_review_preflight(action: str, name: str) -> Optional[dict[str, Any]]:
+def _readonly_external_dir_guard(name: str, skill_dir: Optional[Path], action: str) -> Optional[dict[str, Any]]:
+    """Refuse mutations inside a ``skills.external_dirs`` entry marked ``read_only: true``.
+
+    Enforced for every caller (foreground, background review and curator): a read-only
+    external tier is a visibility contract, not just an autonomous-maintenance rule.
+    """
+    if skill_dir is None:
+        return None
+    try:
+        from agent.skill_utils import is_readonly_external_skill_path  # health: allow PLC0415 -- avoid import cycle with skill_utils
+        if is_readonly_external_skill_path(skill_dir):
+            return _refusal(
+                f"Refusing {action} for skill '{name}': the skill lives in a read-only "
+                f"skills.external_dirs directory (read_only: true) and cannot be modified.",
+                _read_only_tier=True)
+    except Exception:
+        logger.warning("read-only external dir guard lookup failed for %s", name, exc_info=True)
+        return _refusal(
+            f"Refusing {action} for skill '{name}': read-only external-dir state could not be verified.",
+            _read_only_tier=True)
+    return None
+
+
+def _background_review_tier_guard(
+    action: str, name: str, skill_dir: Optional[Path] = None, *, scope: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Fail-closed three-tier governance guard for background review / curator passes.
+
+    Unattended review: deny create and delete; allow patch/edit/write_file/remove_file
+    ONLY on the active project's Hermes-created Tier 3 skill. Explicit ``/refine``:
+    additionally allow ``create`` with ``scope='project'``; still deny Tier 1/2 and delete.
+    """
+    if not _is_background_review():
+        return None
+    try:
+        from tools.skill_provenance import is_unattended_review  # health: allow PLC0415 -- provenance helper resolved at call time
+        unattended = bool(is_unattended_review())
+    except Exception:  # health: allow BLE001 -- unknown attendedness gets the stricter unattended guard
+        logger.warning("attendedness lookup failed; applying unattended tier guard", exc_info=True)
+        unattended = True
+    try:
+        from tools import skill_tier  # health: allow PLC0415 -- skill_tier imports skill_utils lazily; avoid cycle
+        if action == "create":
+            if unattended:
+                return _refusal(
+                    f"Refusing background curator create for skill '{name}': unattended background "
+                    f"review may not create skills. Only the active project's Hermes-created Tier 3 "
+                    f"skills are mutable, and only via patch/edit/write_file/remove_file.",
+                    _tier_blocked=True)
+            if scope != "project":
+                return _refusal(
+                    f"Refusing background curator create for skill '{name}': background review may "
+                    f"not create global skills; pass scope='project' to create inside the active "
+                    f"project's Tier 3 skills directory.",
+                    _tier_blocked=True)
+            active = skill_tier.resolve_active_project()
+            if active is None:
+                return _refusal(
+                    f"Refusing background curator create for skill '{name}': no active project is "
+                    f"resolved for this session.",
+                    _tier_blocked=True)
+            return None
+        if action == "delete":
+            return _refusal(
+                f"Refusing background curator delete for skill '{name}': tiered skill governance "
+                f"never allows background review or the curator pass to delete skills. Only "
+                f"foreground user-directed skill_manage may delete.",
+                _tier_blocked=True, _fail_closed=True)
+        if action not in {"patch", "edit", "write_file", "remove_file"}:
+            return None
+        if skill_dir is None:
+            return _refusal(
+                f"Refusing background curator {action} for skill '{name}': the skill directory "
+                f"could not be resolved, so Tier 3 provenance cannot be verified.",
+                _tier_blocked=True)
+        allowed, reason = skill_tier.is_tier3_project_skill(name, skill_dir)
+        if allowed:
+            return None
+        return _refusal(
+            f"Refusing background curator {action} for skill '{name}': tiered skill governance only "
+            f"allows background review to modify the active project's own Hermes-created Tier 3 "
+            f"skills ({reason}). Tier 1 immutable and Tier 2 shared skills are read-only to "
+            f"autonomous review; do not retry and do not recreate the skill under another name.",
+            _tier_blocked=True)
+    except Exception:  # health: allow BLE001 -- tier guard fails closed on any lookup error
+        logger.warning("background-review tier guard lookup failed for %s", name, exc_info=True)
+        return _refusal(
+            f"Refusing background curator {action} for skill '{name}': tier governance state could "
+            f"not be verified (fail closed).",
+            _tier_blocked=True)
+
+
+def _background_review_preflight(
+    action: str, name: str, *, scope: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
     """Guards that run on the bare action/name before any handler, for the single-op AND the
-    batch path: the content lock (every mutating action) and the ownership delete guard."""
+    batch path: content lock, read-only external dirs, ownership delete guard and tier governance."""
     if (locked := _locked_guard(name, action)) is not None:
         return locked
-    if action != "delete":
-        return None
-    from tools import skill_manager_tool as _smt
-    existing = _smt._find_skill(name)
-    return _background_review_delete_guard(name, existing["path"]) if existing else None
+    from tools import skill_manager_tool as _smt  # health: allow PLC0415 -- origin-owned state is reached lazily (test patches)
+    existing = _smt._find_skill(name) if action != "create" else None
+    skill_dir = existing["path"] if existing else None
+    if (readonly := _readonly_external_dir_guard(name, skill_dir, action)) is not None:
+        return readonly
+    if action == "delete" and skill_dir is not None:
+        is_tier3 = False
+        try:
+            from tools import skill_tier  # health: allow PLC0415 -- skill_tier imports skill_utils lazily; avoid cycle
+            is_tier3 = skill_tier.is_tier3_project_skill(name, skill_dir)[0]
+        except Exception:  # health: allow BLE001 -- fail-closed: treat lookup error as not Tier 3
+            is_tier3 = False
+        if not is_tier3 and (delete_guard := _background_review_delete_guard(name, skill_dir)) is not None:
+            return delete_guard
+    return _background_review_tier_guard(action, name, skill_dir, scope=scope)
 
 
 def _curator_consolidation_delete_guard(

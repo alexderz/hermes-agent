@@ -524,7 +524,12 @@ _LESSON_LAYER_BLOCK = (
     "'<date>-<incident>.md'. Prefer extending an existing references/ file over creating one; "
     "a skill with dozens of one-off references is the failure shape, not the goal.\n"
     "  • Fix the skill in place when it is wrong: edit the sentence that misled, do not append "
-    "'UPDATE: actually...' underneath it.\n\n"
+    "'UPDATE: actually...' underneath it.\n"
+    "  • Every edit MUST simplify overall: consolidate and generalize repeated narrow exceptions or "
+    "incident workarounds into one cleaner, shorter rule instead of appending incident lists or "
+    "growing SKILL.md toward the 100 KB cap. At all points when reviewing or updating a skill, "
+    "actively look for useless guardrails, stale restrictions, or accumulated ceremony to strip "
+    "away as part of simplifying and generalizing it.\n\n"
 )
 
 # Shared tail of the skill and combined prompts: what NOT to persist as a skill.
@@ -554,42 +559,50 @@ _DO_NOT_CAPTURE_BLOCK = (
 )
 
 _SKILL_REVIEW_PROMPT = (
-    "Review the conversation above and update the skill library. Be ACTIVE — most sessions produce "
-    "at least one skill update, even if small. A pass that does nothing is a missed learning "
-    "opportunity, not a neutral outcome.\n\n"
+    "Review the conversation above and consider updating the active project's own Hermes-created "
+    "Tier 3 skills if there is genuinely durable, generalizable workflow knowledge or process "
+    "improvement to capture.\n\n"
+    "Default to a quiet no-op: if the session produced nothing generalizable and durable for one "
+    "of the active project's Tier 3 skills, say 'Nothing to save.' and stop. A pass that does "
+    "nothing is a normal, neutral outcome — not a missed opportunity.\n\n"
+    "Hard tier boundary (enforced in code): you may ONLY update the active project's Hermes-created "
+    "Tier 3 skills listed in this review's scope header. Never attempt to mutate bundled, "
+    "optional-bundled, hub-installed, manually copied third-party, external-dir "
+    "(`skills.external_dirs`), global/house-level, or other-project skills — skill_manage refuses "
+    "them; do not retry on refusal and do not recreate the skill under another name. Never create "
+    "new global skills and never delete skills during background review. If a skill is LOCKED "
+    "(`hermes curator lock`), skill_manage refuses it — do not retry; put the suggested change in "
+    "your summary instead.\n\n"
     "Target shape of the library: CLASS-LEVEL skills, each with a SKILL.md of always-on rules and a "
     "small `references/` set of topical depth. Not a flat list of narrow one-session skills, and "
-    "not an umbrella hoarding a references/ file per session. This shapes HOW you update, not "
-    "WHETHER you update. Keep project- or domain-specific procedures in a domain-scoped skill; "
-    "never append single-project rules to a general cross-project workflow skill.\n\n"
+    "not an umbrella hoarding a references/ file per session. Keep project- or domain-specific "
+    "procedures in a domain-scoped skill; never append single-project rules to a general "
+    "cross-project workflow skill.\n\n"
     + _LESSON_LAYER_BLOCK +
-    "Signals to look for (any one of these warrants action):\n"
+    "Signals to look for (only for an active project Tier 3 skill):\n"
     "  • User corrected your style, tone, format, legibility, or verbosity. Frustration signals "
     "like 'stop doing X', 'this is too verbose', 'don't format like this', 'why are you "
     "explaining', 'just give me the answer', 'you always do Y and I hate it', or an explicit "
     "'remember this' are FIRST-CLASS skill signals, not just memory signals. Update the relevant "
-    "skill(s) to embed the preference so the next session starts already knowing.\n"
+    "Tier 3 skill(s) to embed the preference so the next session starts already knowing.\n"
     "  • User corrected your workflow, approach, or sequence of steps. Encode the correction as a "
     "pitfall or explicit step in the skill that governs that class of task.\n"
     "  • Non-trivial technique, fix, workaround, debugging path, or tool-usage pattern emerged "
     "that a future session would benefit from. Capture it.\n"
-    "  • A skill that got loaded or consulted this session turned out to be wrong, missing a step, "
-    "or outdated. Patch it NOW.\n\n"
-    "Preference order — prefer the earliest action that fits, but do pick one when a signal above "
+    "  • A Tier 3 skill that got loaded or consulted this session turned out to be wrong, missing a "
+    "step, or outdated. Patch it NOW.\n\n"
+    "Preference order — prefer the earliest action that fits, and act only when a signal above "
     "fired:\n"
-    "  1. UPDATE A CURRENTLY-LOADED SKILL. Look back through the conversation for skills the user "
-    "loaded via /skill-name or you read via skill_view. If any of them covers the territory of the "
-    "new learning, PATCH that one first (re-load it with skill_view during this review — see "
-    "Read-before-write below). It is the skill that was in play, so it's the right one to extend — "
-    "whoever wrote it: hand-written, installed, bundled, and pinned skills are all yours to "
-    "improve. The one exception is a skill the user LOCKED (`hermes curator lock`): skill_manage "
-    "refuses it — do not retry and do not recreate it under another name; put the suggested "
-    "change in your summary instead.\n"
-    "  2. UPDATE AN EXISTING UMBRELLA (via skills_list + skill_view). If no loaded skill fits but "
-    "an existing class-level skill does, patch it. Add a subsection, a pitfall, or broaden a "
-    "trigger.\n"
-    "  3. ADD A SUPPORT FILE under an existing umbrella. Skills can be packaged with three kinds "
-    "of support files — use the right directory per kind:\n"
+    "  1. UPDATE A CURRENTLY-LOADED TIER 3 SKILL. Look back through the conversation for active "
+    "project Tier 3 skills the user loaded via /skill-name or you read via skill_view. If one "
+    "covers the territory of the new learning, PATCH that one first (re-load it with skill_view "
+    "during this review — see Read-before-write below). A Tier 1/2 skill that was in play is NOT "
+    "yours to edit; note any suggested change in your summary instead.\n"
+    "  2. UPDATE AN EXISTING TIER 3 UMBRELLA (via skills_list + skill_view). If no loaded skill "
+    "fits but an existing class-level Tier 3 skill does, patch it. Add a subsection, a pitfall, "
+    "or broaden a trigger — while simplifying overall.\n"
+    "  3. ADD A SUPPORT FILE under an existing Tier 3 umbrella. Skills can be packaged with three "
+    "kinds of support files — use the right directory per kind:\n"
     "     • `references/<topic>.md` — topical depth needed only sometimes: a decision table, a "
     "reproduction recipe, provider quirks, condensed domain notes or API excerpts. Name it by "
     "TOPIC and extend an existing file when one covers the topic; do not create a per-session or "
@@ -602,74 +615,78 @@ _SKILL_REVIEW_PROMPT = (
     "     Add support files via skill_manage action=write_file with file_path starting "
     "'references/', 'templates/', or 'scripts/'. The umbrella's SKILL.md should gain a one-line "
     "pointer to any new support file so future agents know it exists.\n"
-    "  4. CREATE A NEW CLASS-LEVEL UMBRELLA SKILL when no existing skill covers the class. The "
-    "name MUST be at the class level. The name MUST NOT be a specific PR number, error string, "
-    "feature codename, library-alone name, or 'fix-X / debug-Y / audit-Z-today' session artifact. "
-    "If the proposed name only makes sense for today's task, it's wrong — fall back to (1), (2), "
-    "or (3).\n\n"
+    "  4. Creating new skills is not permitted during unattended background review; an explicit "
+    "/refine may create a project-scoped Tier 3 skill only via scope='project'.\n\n"
     "Read-before-write (ENFORCED — skill_manage refuses otherwise): before you patch or edit an "
     "existing skill's SKILL.md, call skill_view(name) for that skill during this review. Before "
     "you overwrite or remove an EXISTING supporting file, call skill_view(name, file_path=...) for "
     "that exact file. Content quoted earlier in the conversation transcript does NOT count — the "
     "guard requires a fresh load within this review, and your write must be based on what "
-    "skill_view just returned. Creating a brand-new skill or adding a NEW supporting file needs no "
-    "prior read. If a write is refused with a read-before-write error, call skill_view for the "
-    "named target once and retry the write once; do not loop.\n\n"
+    "skill_view just returned. Adding a NEW supporting file needs no prior read. If a write is "
+    "refused with a read-before-write error, call skill_view for the named target once and retry "
+    "the write once; do not loop.\n\n"
     "User-preference embedding (important): when the user expressed a style/format/workflow "
-    "preference, the update belongs in the SKILL.md body, not just in memory. Memory captures 'who "
-    "the user is and what the current situation and state of your operations are'; skills capture "
-    "'how to do this class of task for this user'. When they complain about how you handled a "
-    "task, the skill that governs that task needs to carry the lesson.\n\n"
+    "preference, the update belongs in a Tier 3 SKILL.md body, not just in memory. Memory captures "
+    "'who the user is and what the current situation and state of your operations are'; skills "
+    "capture 'how to do this class of task for this user'. When they complain about how you "
+    "handled a task, the Tier 3 skill that governs that task needs to carry the lesson.\n\n"
     "If you notice two existing skills that overlap, note it in your reply — the background "
     "curator handles consolidation at scale. Never delete a skill here.\n\n"
     "Do NOT capture" + _DO_NOT_CAPTURE_BLOCK +
-    "'Nothing to save.' is a real option but should NOT be the default. If the session ran "
-    "smoothly with no corrections and produced no new technique, just say 'Nothing to save.' and "
-    "stop. Otherwise, act."
+    "If nothing durable and generalizable was learned for the active project's Tier 3 skills, "
+    "simply say 'Nothing to save.' and stop."
 )
 
 _COMBINED_REVIEW_PROMPT = (
-    "Review the conversation above and update two things:\n\n"
+    "Review the conversation above and consider two things:\n\n"
     "**Memory**: " + _MEMORY_ROUTING_BLOCK +
-    "**Skills**: how to do this class of task. Be ACTIVE — most sessions produce at least one "
-    "skill update. A pass that does nothing is a missed learning opportunity, not a neutral "
-    "outcome.\n\n"
+    "**Skills**: durable, generalizable workflow knowledge or process improvements for the active "
+    "project's own Hermes-created Tier 3 skills. Default to a quiet no-op: if there is no such "
+    "signal, say 'Nothing to save.' for skills (and for memory if nothing stands out). A pass "
+    "that does nothing is a normal, neutral outcome — not a missed opportunity.\n\n"
+    "Hard tier boundary (enforced in code): you may ONLY update the active project's Hermes-created "
+    "Tier 3 skills listed in this review's scope header. Never attempt to mutate bundled, "
+    "optional-bundled, hub-installed, manually copied third-party, external-dir "
+    "(`skills.external_dirs`), global/house-level, or other-project skills — skill_manage refuses "
+    "them; do not retry on refusal and do not recreate the skill under another name. Never create "
+    "new global skills and never delete skills during background review.\n\n"
     "Target shape of the skill library: CLASS-LEVEL skills with a SKILL.md of always-on rules and a "
     "small `references/` set of topical depth — not narrow one-session skills, and not an umbrella "
     "hoarding a references/ file per session. Keep project- or domain-specific procedures in a "
     "domain-scoped skill; never append single-project rules to a general cross-project workflow "
     "skill.\n\n" + _LESSON_LAYER_BLOCK +
-    "Signals that warrant a skill update (any one is enough):\n"
+    "Signals that warrant a Tier 3 skill update (any one is enough):\n"
     "  • User corrected your style, tone, format, legibility, verbosity, or approach. Frustration "
     "is a FIRST-CLASS skill signal, not just a memory signal. 'stop doing X', 'don't format like "
-    "this', 'I hate when you Y' — embed the lesson in the skill that governs that task so the next "
-    "session starts fixed.\n"
+    "this', 'I hate when you Y' — embed the lesson in the Tier 3 skill that governs that task so "
+    "the next session starts fixed.\n"
     "  • Non-trivial technique, fix, workaround, or debugging path emerged.\n"
-    "  • A skill that was loaded or consulted turned out wrong, missing, or outdated — patch it "
-    "now.\n\n"
-    "Preference order for skills — pick the earliest that fits:\n"
-    "  1. UPDATE A CURRENTLY-LOADED SKILL. Check what skills were loaded via /skill-name or "
-    "skill_view in the conversation. If one of them covers the learning, PATCH it first (re-load "
-    "it with skill_view during this review — see Read-before-write below). It was in play; it's "
-    "the right place, whoever wrote it.\n"
-    "  2. UPDATE AN EXISTING UMBRELLA (skills_list + skill_view to find the right one). Patch it.\n"
-    "  3. ADD A SUPPORT FILE under an existing umbrella via skill_manage action=write_file. Three "
-    "kinds: `references/<topic>.md` for topical depth (decision tables, recipes, quirks, condensed "
-    "domain notes) — extend an existing topical file before creating one, never a per-session file; "
-    "`templates/<name>.<ext>` for starter files meant to be copied and modified; "
+    "  • A Tier 3 skill that was loaded or consulted turned out wrong, missing, or outdated — patch "
+    "it now.\n\n"
+    "Preference order for skills — pick the earliest that fits, and only act when a signal above "
+    "fired:\n"
+    "  1. UPDATE A CURRENTLY-LOADED TIER 3 SKILL. Check which active project Tier 3 skills were "
+    "loaded via /skill-name or skill_view in the conversation. If one covers the learning, PATCH "
+    "it first (re-load it with skill_view during this review — see Read-before-write below). A "
+    "Tier 1/2 skill that was in play is NOT yours to edit; note the suggested change instead.\n"
+    "  2. UPDATE AN EXISTING TIER 3 UMBRELLA (skills_list + skill_view to find the right one). "
+    "Patch it — while simplifying overall.\n"
+    "  3. ADD A SUPPORT FILE under an existing Tier 3 umbrella via skill_manage action=write_file. "
+    "Three kinds: `references/<topic>.md` for topical depth (decision tables, recipes, quirks, "
+    "condensed domain notes) — extend an existing topical file before creating one, never a "
+    "per-session file; `templates/<name>.<ext>` for starter files meant to be copied and modified; "
     "`scripts/<name>.<ext>` for statically re-runnable actions (verification, fixture generators, "
     "probes). Add a one-line pointer in SKILL.md so future agents find them.\n"
-    "  4. CREATE A NEW CLASS-LEVEL UMBRELLA when nothing exists. Name at the class level — NOT a "
-    "PR number, error string, codename, library-alone name, or 'fix-X / debug-Y' session artifact. "
-    "If the name only fits today's task, fall back to (1), (2), or (3).\n\n"
+    "  4. Creating new skills is not permitted during unattended background review; an explicit "
+    "/refine may create a project-scoped Tier 3 skill only via scope='project'.\n\n"
     "Read-before-write (ENFORCED — skill_manage refuses otherwise): before patching or editing an "
     "existing skill's SKILL.md, call skill_view(name) during this review; before overwriting or "
     "removing an EXISTING supporting file, call skill_view(name, file_path=...) for that exact "
     "file. Content quoted earlier in the transcript does NOT count — base the write on what "
-    "skill_view just returned. New skills and NEW supporting files need no prior read. On a "
-    "read-before-write refusal: view the named target once, retry the write once, do not loop.\n\n"
+    "skill_view just returned. NEW supporting files need no prior read. On a read-before-write "
+    "refusal: view the named target once, retry the write once, do not loop.\n\n"
     "User-preference embedding: when the user complains about how you handled a task, update the "
-    "skill that governs that task rather than memory. Memory says 'who the user is and "
+    "Tier 3 skill that governs that task rather than memory. Memory says 'who the user is and "
     "what the current situation and state of your operations are'; skills say 'how to do this "
     "class of task for this user'. A user-preference lesson lives in exactly ONE place: the skill "
     "that governs the task when one exists, USER.md only for cross-cutting preferences no skill "
@@ -678,8 +695,8 @@ _COMBINED_REVIEW_PROMPT = (
     "If you notice overlapping existing skills, mention it — the background curator handles "
     "consolidation. Never delete a skill here.\n\n"
     "Do NOT capture as skills" + _DO_NOT_CAPTURE_BLOCK +
-    "Act on whichever of the two dimensions has real signal. If genuinely nothing stands out on "
-    "either, say 'Nothing to save.' and stop — but don't reach for that conclusion as a default."
+    "Act only on real signal. If genuinely nothing durable and generalizable stands out on either "
+    "dimension, say 'Nothing to save.' and stop."
 )
 
 
@@ -1262,6 +1279,7 @@ def _track_review_fork(agent: Any, review_agent: Any, *, register: bool) -> None
 
 def _review_tool_whitelist(
     review_agent: Any, task_cfg: Optional[dict[str, Any]], review_memory: bool = False,
+    review_skills: bool = True,
 ) -> tuple[set, set]:
     """``(whitelist, configured_extra_tools)`` for the review fork — DISPATCH-side only, so the
     advertised ``tools[]`` stays byte-identical to the parent's (prompt-cache parity)."""
@@ -1300,6 +1318,11 @@ def _review_tool_whitelist(
             configured_extra_tools = {name.strip() for name in extra_raw if isinstance(name, str) and name.strip()}
     except Exception:
         logger.debug("background_review extra_tools parse failed", exc_info=True)
+    if not review_skills:
+        # Read-only skill tools (skill_view/skills_list) stay available for context, but a
+        # memory-only review must not hold skill_manage — not even via configured extra_tools.
+        whitelist.discard("skill_manage")
+        configured_extra_tools.discard("skill_manage")
     return whitelist | configured_extra_tools, configured_extra_tools
 
 
@@ -1497,6 +1520,7 @@ def _run_review_fork(
     agent: Any, messages_snapshot: list[dict], prompt: str, task_cfg: Optional[dict[str, Any]],
     review_run: Optional[_BackgroundReviewRun], st: _ReviewForkState, review_memory: bool = False,
     explicit: bool = False, media: Optional[list[tuple[str, str]]] = None,
+    review_skills: bool = True,
 ) -> None:
     """Fork phase (inside thread-scoped silence): build the fork, run the prompt under the tool
     whitelist, snapshot its messages/usage, release its clients. Partial progress lands on ``st``
@@ -1517,12 +1541,11 @@ def _run_review_fork(
         return
     if skip_skills:
         prompt = getattr(agent, "_MEMORY_REVIEW_PROMPT", _MEMORY_REVIEW_PROMPT)
+    review_skills = bool(review_skills) and not skip_skills
     _track_review_fork(agent, st.review_agent, register=True)
     from hermes_cli.plugins import set_thread_tool_whitelist, clear_thread_tool_whitelist
-    review_whitelist, configured_extra_tools = _review_tool_whitelist(st.review_agent, task_cfg, review_memory)
-    if skip_skills:  # dispatch-side only: the advertised tools[] (and prompt cache) are unchanged
-        review_whitelist.discard("skill_manage")
-        configured_extra_tools.discard("skill_manage")
+    review_whitelist, configured_extra_tools = _review_tool_whitelist(
+        st.review_agent, task_cfg, review_memory, review_skills)
     extra_list = ", ".join(sorted(configured_extra_tools))
     # The dispatcher formats {tool_name} later. Configured names must remain literal
     # or a stray brace can raise during denial and the caller will fail open.
@@ -1532,9 +1555,14 @@ def _run_review_fork(
     # Keep the deny/prompt wording in sync with the whitelist: a memory-less review must not
     # tell the model that memory is available, or it will burn iterations on denied calls.
     memory_phrase_deny = " and memory for notes (add only)" if "memory" in review_whitelist else ""
-    memory_phrase_prompt = "memory and skill " if "memory" in review_whitelist else "skill "
-    if skip_skills:
-        memory_phrase_prompt = "memory "
+    has_memory = "memory" in review_whitelist
+    has_skill_manage = "skill_manage" in review_whitelist
+    if has_memory and has_skill_manage:
+        memory_phrase_prompt = "memory and skill "
+    elif has_skill_manage:
+        memory_phrase_prompt = "skill "
+    else:
+        memory_phrase_prompt = "memory " if has_memory else ""
     set_thread_tool_whitelist(
         review_whitelist,
         deny_msg_fmt=(
@@ -1590,6 +1618,7 @@ def _run_review_in_thread(
     agent: Any, messages_snapshot: list[dict], prompt: str,
     task_cfg: Optional[dict[str, Any]] = None, review_run: Optional[_BackgroundReviewRun] = None,
     review_memory: bool = False, explicit: bool = False, media: Optional[list[tuple[str, str]]] = None,
+    review_skills: bool = True,
 ) -> None:
     """Daemon-thread worker: build the fork, run the prompt, surface the action summary via
     ``agent._safe_print`` / ``background_review_callback``. ``review_run`` (from
@@ -1633,7 +1662,7 @@ def _run_review_in_thread(
         from tools.skills_tool import bind_turn_secret_capture
         with thread_scoped_silence(), bind_turn_secret_capture(_bg_review_skip_secret):
             _run_review_fork(agent, messages_snapshot, prompt, task_cfg, review_run, st, review_memory, explicit,
-                             media=media)
+                             media=media, review_skills=review_skills)
         # A buggy/legacy tool response shape must NOT take down the whole review (the outer
         # except would discard every action the fork DID complete), so coerce to an empty list.
         try:
@@ -1689,6 +1718,32 @@ _PROMPT_NAME_BY_SCOPE = {
 }
 
 
+def _active_project_tier3_skills() -> tuple[Any, list[dict[str, Any]]]:
+    """``(active_project, tier3_skill_entries)``; fail-closed to ``(None, [])``."""
+    try:
+        from tools import skill_tier
+        active = skill_tier.resolve_active_project()
+        if active is None:
+            return None, []
+        entries = skill_tier.list_active_project_tier3_skills()
+        return active, entries
+    except Exception:
+        logger.debug("active project Tier 3 skill lookup failed (treating as none)", exc_info=True)
+        return None, []
+
+
+def _tier3_scope_header(active: Any, entries: list[dict[str, Any]]) -> str:
+    if active is None or not entries:
+        return ""
+    names = ", ".join(entry["name"] for entry in entries)
+    return (
+        f"\n\nActive project: {active.name} (slug: {active.slug}). "
+        f"The ONLY mutable Tier 3 skills for this review are: {names}. "
+        f"skill_manage accepts changes to these exact skills only; never attempt to modify "
+        f"any other skill (Tier 1/2 are refused in code — do not retry on refusal)."
+    )
+
+
 def spawn_background_review_thread(
     agent: Any, messages_snapshot: list[dict], review_memory: bool = False,
     review_skills: bool = False, focus: Optional[str] = None,
@@ -1702,11 +1757,26 @@ def spawn_background_review_thread(
     (/refine) propagates to the fork's write origin so user-requested reviews keep the full
     memory operation set. ``media`` (/refine evidence, ``(path, mime)`` pairs) rides the fork's
     request as native parts; callers check it first with :func:`check_review_media`."""
+    active = None
+    tier3_entries: list[dict[str, Any]] = []
+    if not explicit and focus is None and review_skills:
+        active, tier3_entries = _active_project_tier3_skills()
+        if not tier3_entries:
+            review_skills = False
+            memory_on = bool(getattr(agent, "_memory_enabled", False)
+                             or getattr(agent, "_user_profile_enabled", False))
+            if not review_memory or not memory_on:
+                # Zero mutable Tier 3 skills and no memory work: nothing for a fork to do.
+                return (lambda: None), ""
     if task_cfg is None:
         task_cfg = _background_review_task_config()
-    # Per-agent overrides (agent._MEMORY_REVIEW_PROMPT etc.) keep working.
+    # Per-agent overrides (agent._MEMORY_REVIEW_PROMPT etc) keep working.
     name = _PROMPT_NAME_BY_SCOPE[(review_memory, review_skills)]
     prompt = getattr(agent, name, globals()[name])
+    if review_skills:
+        if active is None and not tier3_entries:
+            active, tier3_entries = _active_project_tier3_skills()
+        prompt = prompt + _tier3_scope_header(active, tier3_entries)
     if focus := (focus or "").strip():
         prompt = (
             f"{prompt}\n\nThe user explicitly requested this review with the following "
@@ -1715,6 +1785,8 @@ def spawn_background_review_thread(
 
     def _target() -> None:  # resolves _run_review_in_thread at call time (tests patch it)
         kwargs = {"media": _media_arg(media)} if media else {}  # (tests patch with the historical signature)
+        if not review_skills:
+            kwargs["review_skills"] = False
         _run_review_in_thread(
             agent, messages_snapshot, prompt, task_cfg=task_cfg, review_run=review_run,
             review_memory=review_memory, explicit=explicit, **kwargs)

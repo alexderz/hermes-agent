@@ -40,7 +40,8 @@ def _run_review_that_opens_skill(monkeypatch):
     monkeypatch.setattr(run_agent_module, "AIAgent", SkillOpeningReviewAgent)
     monkeypatch.setattr(run_agent_module.threading, "Thread", ImmediateThread)
     AIAgent._spawn_background_review(
-        _bare_agent(), messages_snapshot=[{"role": "user", "content": "hello"}], review_skills=True)
+        _bare_agent(), messages_snapshot=[{"role": "user", "content": "hello"}],
+        review_memory=True, review_skills=True)
     assert len(results) == 1, "the review fork did not run"
     return results[0]
 

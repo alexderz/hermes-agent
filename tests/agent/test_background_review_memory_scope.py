@@ -55,20 +55,25 @@ class TestSpawnForwardsScope:
         captured = {}
 
         def fake_worker(agent, messages_snapshot, prompt, task_cfg=None, review_run=None,
-                        review_memory=False, explicit=False):
+                        review_memory=False, explicit=False, review_skills=True):
             captured["review_memory"] = review_memory
+            captured["review_skills"] = review_skills
 
         agent = SimpleNamespace()
-        with patch.object(bg, "_run_review_in_thread", fake_worker):
+        with patch.object(bg, "_active_project_tier3_skills",
+                          lambda: (SimpleNamespace(name="Demo", slug="demo"), [{"name": "skill-a"}])), \
+                patch.object(bg, "_run_review_in_thread", fake_worker):
             target, _prompt = bg.spawn_background_review_thread(
                 agent, [], review_memory=False, review_skills=True)
             target()
             assert captured["review_memory"] is False
+            assert captured["review_skills"] is True
 
             target, _prompt = bg.spawn_background_review_thread(
                 agent, [], review_memory=True, review_skills=False)
             target()
             assert captured["review_memory"] is True
+            assert captured["review_skills"] is False
 
 
 class TestExplicitRefineOrigin:
@@ -80,8 +85,9 @@ class TestExplicitRefineOrigin:
         captured = {}
 
         def fake_worker(agent, messages_snapshot, prompt, task_cfg=None, review_run=None,
-                        review_memory=False, explicit=False):
+                        review_memory=False, explicit=False, review_skills=True):
             captured["explicit"] = explicit
+            captured["review_skills"] = review_skills
 
         with patch.object(bg, "_run_review_in_thread", fake_worker):
             target, _prompt = bg.spawn_background_review_thread(

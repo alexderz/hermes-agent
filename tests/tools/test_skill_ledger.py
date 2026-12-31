@@ -38,10 +38,17 @@ def ledger_env(tmp_path, monkeypatch):
     skills_dir = home / "skills"
     skills_dir.mkdir(parents=True)
 
+    monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(skill_ledger, "get_hermes_home", lambda: home)
     monkeypatch.setattr(skill_usage, "get_hermes_home", lambda: home)
     monkeypatch.setattr("tools.skills_tool.SKILLS_DIR", skills_dir)
     monkeypatch.setattr(skill_utils, "get_all_skills_dirs", lambda: [skills_dir])
+    from tools.skill_tier import ActiveProject
+    project = ActiveProject(
+        id="p_ledger", slug="ledger-project", name="Ledger Project",
+        primary_path=tmp_path, skills_dir=skills_dir,
+    )
+    monkeypatch.setattr("tools.skill_tier.resolve_active_project", lambda cwd=None: project)
     return {"home": home, "skills": skills_dir}
 
 
@@ -68,13 +75,18 @@ def test_background_review_patch_ledgers_and_rolls_back(ledger_env, monkeypatch)
     )
     from tools.skill_manager_guards import mark_background_review_skill_read
 
+    # Tier 3 skill created foreground with Hermes project provenance, then patched by the
+    # autonomous review fork (which may patch Tier 3 but never create).
+    content = VALID_SKILL_CONTENT.replace(
+        "description: test skill\n",
+        "description: test skill\n"
+        "metadata:\n  hermes:\n    managed_by: hermes\n    owner_project: ledger-project\n",
+    )
+    assert _create(content=content)["success"] is True
+    skill_md = ledger_env["skills"] / "my-skill" / "SKILL.md"
+    original = skill_md.read_text(encoding="utf-8")
     token = set_current_write_origin(BACKGROUND_REVIEW)
     try:
-        # Created under the review fork → marked created_by: agent, so the
-        # curator pass is allowed to patch it (curator invariant unchanged).
-        assert _create()["success"] is True
-        skill_md = ledger_env["skills"] / "my-skill" / "SKILL.md"
-        original = skill_md.read_text(encoding="utf-8")
         mark_background_review_skill_read(skill_md)
         patched = json.loads(
             skill_manage(

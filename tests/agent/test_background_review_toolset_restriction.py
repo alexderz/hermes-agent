@@ -122,9 +122,9 @@ def test_background_review_installs_thread_local_whitelist():
 
     assert "whitelist" in captured, "set_thread_tool_whitelist was not called"
     whitelist = captured["whitelist"]
-    # memory + skills tools must be allowed
+    # memory + read-only skill tools must be allowed; a memory-only review gets no skill_manage
     assert "memory" in whitelist
-    assert "skill_manage" in whitelist
+    assert "skill_manage" not in whitelist
     assert "skill_view" in whitelist
     assert "skills_list" in whitelist
     # read-only file tools are allowed too (#61521): the model reaches for
@@ -143,7 +143,7 @@ def test_background_review_installs_thread_local_whitelist():
     # The deny message must name the correct substitutes so a single denial
     # redirects the model instead of a 142-denial storm (#61521).
     deny = captured.get("deny_msg_fmt") or ""
-    assert "skill_manage" in deny
+    assert "skill_manage" not in deny
     assert "skill_view" in deny
 
 

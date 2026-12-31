@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 
 from agent.skill_utils import DIST_SWAP_DIR
+from tools import skill_git_sync
 from tools.builtin.files.fuzzy import (
     _PRECISE_STRATEGIES, _SIMILARITY_TIER, fuzzy_find_and_replace)
 from tools.skill_manager_guards import _is_path_redirect
@@ -125,7 +126,7 @@ def _op_file(smt, op, name, target, texts, labels):
     the op then reports its own error."""
     with suppress(Exception):
         if op["action"] == "create":
-            folder = smt._resolve_skill_dir(name, op.get("category"))
+            folder = smt._resolve_skill_dir(name, op.get("category"), scope=op.get("scope"))
         else:
             folder = Path(smt._find_skill(name, labels)["path"])
         if target == "SKILL.md":
@@ -164,10 +165,19 @@ def _validate_batch_ops(operations, default_name, tool_error, smt):
         # so it returns a JSON error (not a TypeError) and never leaks the snapshot tempdir.
         if act == "create" and (cat_err := smt._validate_category(op.get("category"))) is not None:
             return fail(i, f" ({act} on '{nm}'): {cat_err}")
+        op_scope = op.get("scope") if act == "create" else None
+        if act == "create":
+            if (scope_err := smt._validate_scope(op_scope)) is not None:
+                return fail(i, f" ({act} on '{nm}'): {scope_err}")
+            if op_scope == "project":
+                try:
+                    smt._resolve_skill_dir(nm, op.get("category"), scope="project")
+                except ValueError as exc:
+                    return fail(i, f" ({act} on '{nm}'): {exc}")
         names.append(nm)
         if act == "create" and nm in names[:-1]:
             return fail(i, f": create for '{nm}' must precede that skill's other ops.")
-        if (preflight := _background_review_preflight(act, nm)) is not None:
+        if (preflight := _background_review_preflight(act, nm, scope=op_scope)) is not None:
             return None, json.dumps(preflight, ensure_ascii=False)
     # Clobber guard: a DESTRUCTIVE op (create/write_file/remove_file/full rewrite) on
     # a file an earlier op touched would SILENTLY discard its work — reject it.
@@ -352,6 +362,47 @@ def _rollback(snapshots, results, folders, claims):
 _ADVISORY_KEYS = ("lint_warnings", "lint_hint")
 
 
+def _batch_failure_json(index, op, names, parsed, snapshots, results, pending, claims):
+    note, rollback_failed = _rollback(snapshots, results, [f for f, _ in pending], claims)
+    pending.clear()
+    fail = {  # key order is wire-visible
+        "success": False,
+        "error": (f"operations[{index}] ({op['action']} on '{names[index]}') failed: "
+                  f"{parsed.get('error', 'unknown error')} — batch aborted, {note}."),
+        "failed_index": index, "completed_before_failure": index}
+    # Carry the failing op's teaching payload (patch's file_preview /
+    # fuzzy-match hints) through — without it the model recovers blind.
+    for k, v in parsed.items():
+        if k not in ("success", "error") and v is not None:
+            fail.setdefault(k, v)
+    return json.dumps(fail, ensure_ascii=False), rollback_failed
+
+
+def _apply_batch_ops(smt, operations, names, claims, snapshots, task_id, session_id, pending, results):
+    """Run each op in order -> ``(failure_json | None, rollback_failed)``."""
+    rollback_failed = False
+    for i, op in enumerate(operations):
+        try:
+            parsed = json.loads(smt._skill_manage_from(
+                {**op, "name": names[i], "operations": None},
+                task_id=task_id, session_id=session_id, _pending=pending,
+                _folders={claim[2] for claim in claims.values()}))
+        except Exception as exc:  # e.g. a file name the filesystem refuses
+            logger.exception("skill_manage batch operation raised; undoing the batch")
+            parsed = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+        if not parsed.get("success"):
+            failure, rollback_failed = _batch_failure_json(
+                i, op, names, parsed, snapshots, results, pending, claims)
+            return failure, rollback_failed
+        entry = {"name": names[i], "action": op["action"],
+                 "file_path": op.get("file_path"), "success": True}
+        # Advisory payloads (linter findings, org-sharing note) ride on the op result; the
+        # compact success row otherwise hides them and the model never sees a finding.
+        entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
+        results.append(entry)
+    return None, rollback_failed
+
+
 def _skill_manage_batch(operations, default_name: str | None = None, task_id: str | None = None,
                         session_id: str | None = None) -> str:
     """Apply operations atomically: every touched skill is snapshotted first and any
@@ -398,7 +449,9 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
             with skill_file_lock(provenance.lock_path()):
                 for i, name in enumerate(names):
                     existing = _smt._find_skill(name)
-                    target = existing['path'] if existing else _smt._resolve_skill_dir(name, operations[i].get('category'))
+                    op = operations[i]
+                    target = existing['path'] if existing else _smt._resolve_skill_dir(
+                        name, op.get('category'), scope=op.get('scope'))
                     provenance.refuse(target, name=name if operations[i]['action'] == 'create' else None)
                     if name not in claims:
                         directory = Path(existing['path']) if existing else Path(target)
@@ -406,8 +459,13 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         except provenance.CatalogError as exc:
             return tool_error(str(exc), success=False)
         snap_root = Path(tempfile.mkdtemp(prefix="skill_batch_"))
-        create_targets = {names[i]: _smt._resolve_skill_dir(names[i], op.get("category"))
-                          for i, op in enumerate(operations) if op.get("action") == "create"}
+        try:
+            create_targets = {names[i]: _smt._resolve_skill_dir(
+                names[i], op.get("category"), scope=op.get("scope"))
+                for i, op in enumerate(operations) if op.get("action") == "create"}
+        except ValueError as exc:
+            shutil.rmtree(snap_root, ignore_errors=True)
+            return tool_error(str(exc), success=False)
         snapshots, snap_err = _snapshot_skills(names, snap_root, _smt._find_skill, create_targets)
         if snap_err is not None:
             shutil.rmtree(snap_root, ignore_errors=True)
@@ -415,53 +473,32 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         # Single-op path with the gate bypassed (the batch already cleared/staged it).
         results = []
         pending = []  # (folder, publish) per applied op: history and usage are written only on commit
-        rollback_failed = False
+        git_sync_result = None
         token = _smt._skill_gate_bypass.set(True)
         history_token = _batch_history.set({})
-        try:
-            for i, op in enumerate(operations):
-                try:
-                    parsed = json.loads(_smt._skill_manage_from(
-                        {**op, "name": names[i], "operations": None},
-                        task_id=task_id, session_id=session_id, _pending=pending,
-                        _folders={claim[2] for claim in claims.values()}))
-                except Exception as exc:  # e.g. a file name the filesystem refuses
-                    logger.exception("skill_manage batch operation raised; undoing the batch")
-                    parsed = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
-                if not parsed.get("success"):
-                    note, rollback_failed = _rollback(snapshots, results, [f for f, _ in pending], claims)
-                    pending.clear()
-                    fail = {  # key order is wire-visible
-                        "success": False,
-                        "error": (f"operations[{i}] ({op['action']} on '{names[i]}') failed: "
-                                  f"{parsed.get('error', 'unknown error')} — batch aborted, {note}."),
-                        "failed_index": i, "completed_before_failure": i}
-                    # Carry the failing op's teaching payload (patch's file_preview /
-                    # fuzzy-match hints) through — without it the model recovers blind.
-                    for k, v in parsed.items():
-                        if k not in ("success", "error") and v is not None:
-                            fail.setdefault(k, v)
-                    return json.dumps(fail, ensure_ascii=False)
-                entry = {"name": names[i], "action": op["action"],
-                         "file_path": op.get("file_path"), "success": True}
-                # Advisory payloads (linter findings, org-sharing note) ride on the op result; the
-                # compact success row otherwise hides them and the model never sees a finding.
-                entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
-                results.append(entry)
-        finally:
-            _batch_history.reset(history_token)
-            _smt._skill_gate_bypass.reset(token)
-            for _, publish in pending:
-                publish()
-            if rollback_failed:
-                # Keep the snapshots so the operator can still recover by hand.
-                logger.warning("skill_manage batch rollback failed, snapshots kept at %s", snap_root)
-            else:
-                shutil.rmtree(snap_root, ignore_errors=True)
+        with skill_git_sync.defer_git_sync() as git_jobs:
+            rollback_failed = False
+            try:
+                failure, rollback_failed = _apply_batch_ops(
+                    _smt, operations, names, claims, snapshots, task_id, session_id, pending, results)
+                if failure is not None:
+                    return failure
+                git_sync_result = skill_git_sync.run_deferred_git_sync(git_jobs)
+            finally:
+                _batch_history.reset(history_token)
+                _smt._skill_gate_bypass.reset(token)
+                for _, publish in pending:
+                    publish()
+                if rollback_failed:
+                    # Keep the snapshots so the operator can still recover by hand.
+                    logger.warning("skill_manage batch rollback failed, snapshots kept at %s", snap_root)
+                else:
+                    shutil.rmtree(snap_root, ignore_errors=True)
     # utf-8-sig + errors="replace": SKILL.md files are user-authored and sometimes carry a Notepad BOM or
     # stray non-UTF-8 bytes. Pinning UTF-8 with replacement keeps skill_view deterministic across platforms
     # — falling back to the machine locale (cp1252/GBK) would make the same skill render differently per
     # host (see PR #51701).
-    return json.dumps(
-        {"success": True, "operations_applied": len(results), "results": results},
-        ensure_ascii=False)
+    response = {"success": True, "operations_applied": len(results), "results": results}
+    if git_sync_result is not None:
+        response["git_sync"] = git_sync_result
+    return json.dumps(response, ensure_ascii=False)

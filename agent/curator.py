@@ -227,9 +227,19 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
 
     from tools.skill_lock import is_locked_skill
     locked_names = _u.locked_skill_names()  # keyed by directory; rows carry the frontmatter name
+    try:
+        from tools.skill_tier import list_active_project_tier3_skills
+        tier3_names = {entry["name"] for entry in list_active_project_tier3_skills()}
+    except Exception:
+        logger.debug("Curator Tier 3 active-project lookup failed; skipping all transitions", exc_info=True)
+        tier3_names = set()
     for row in _u.curated_report():
         counts["checked"] += 1
         name = row["name"]
+        # Tiered skill governance: only the active project's own Hermes-created Tier 3 skills
+        # may transition. Tier 1 immutable and Tier 2 shared/global skills are never touched.
+        if name not in tier3_names:
+            continue
         if row.get("pinned") or name in protected or (locked_names and is_locked_skill(name, locked_names)):
             continue
         # First sight with no persisted record: anchor its clock to now and defer.
@@ -862,9 +872,15 @@ def _render_candidate_list() -> str:
     the same-tool-failure halt ends the run with zero findings.
     """
     disabled = get_disabled_skill_names()
+    try:
+        from tools.skill_tier import list_active_project_tier3_skills
+        tier3_names = {entry["name"] for entry in list_active_project_tier3_skills()}
+    except Exception:
+        logger.debug("Curator Tier 3 active-project lookup failed; no candidates", exc_info=True)
+        tier3_names = set()
     rows = [
         r for r in skill_usage.curated_report()
-        if not skill_usage.is_bundled(r["name"]) and r["name"] not in disabled
+        if r["name"] in tier3_names and not skill_usage.is_bundled(r["name"]) and r["name"] not in disabled
     ]
     if not rows:
         return "No agent-created skills to review."
@@ -1145,9 +1161,10 @@ def _run_llm_review(prompt: str) -> dict[str, Any]:
         review_agent._memory_nudge_interval = 0
         review_agent._skill_nudge_interval = 0
         # Tag as autonomous background curation so skill_manage's background-review
-        # write guards (external/bundled/hub) fire; turn_context binds this onto
-        # the write-origin ContextVar at turn start.
+        # write guards (three-tier governance: fail-closed Tier 1/2 immunity) fire;
+        # turn_context binds this onto the write-origin ContextVar at turn start.
         review_agent._memory_write_origin = "background_review"
+        review_agent._review_attended = False
         # Seed a shared read-before-write marks store in THIS context before any
         # tool worker spawns: workers run on copied contexts, so a store
         # auto-created later stays private to one worker and every patch is

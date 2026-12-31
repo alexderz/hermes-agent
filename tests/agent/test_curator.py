@@ -28,6 +28,16 @@ def curator_env(tmp_path, monkeypatch):
     from agent import curator
     importlib.reload(curator)
 
+    # Tiered governance: curator only sees the active project's Hermes-created Tier 3 skills.
+    # These fixture skills live under the profile's .hermes/skills tree, so treat that tree as
+    # the active project's skills dir with matching owner provenance.
+    from tools.skill_tier import ActiveProject
+    project = ActiveProject(
+        id="p_test", slug="test-project", name="Test Project",
+        primary_path=tmp_path, skills_dir=home / "skills",
+    )
+    monkeypatch.setattr("tools.skill_tier.resolve_active_project", lambda cwd=None: project)
+
     # Neutralize the real LLM pass by default — tests opt in per-case.
     monkeypatch.setattr(curator, "_run_llm_review", lambda prompt: "llm-stub")
 
@@ -60,7 +70,9 @@ def _write_skill(skills_dir: Path, name: str):
     d = skills_dir / name
     d.mkdir(parents=True, exist_ok=True)
     (d / "SKILL.md").write_text(
-        f"---\nname: {name}\ndescription: x\n---\n", encoding="utf-8",
+        f"---\nname: {name}\ndescription: x\n"
+        "metadata:\n  hermes:\n    managed_by: hermes\n    owner_project: test-project\n"
+        "---\n", encoding="utf-8",
     )
     return d
 
@@ -422,7 +434,8 @@ def test_llm_prompt_does_not_invite_bundled_writes_when_prune_builtins_on(
 def test_prune_builtins_still_archives_bundled_via_deterministic_pass(
     curator_env, monkeypatch,
 ):
-    """Flag on: a long-idle bundled skill is archived without the LLM list."""
+    """Tiered governance: Tier 1 bundled skills are immutable to the curator even with
+    ``curator.prune_builtins`` on — neither the deterministic pass nor the LLM pass touches them."""
     c = curator_env["curator"]
     u = curator_env["usage"]
     skills_dir = _write_bundled_and_agent(curator_env, u)
@@ -436,16 +449,15 @@ def test_prune_builtins_still_archives_bundled_via_deterministic_pass(
     data["bundled-fixture"]["use_count"] = 1
     u.save_usage(data)
 
-    # Eligible for the deterministic walk...
+    # Still visible to aging scanners, but never a candidate or transition target.
     names = set(u.list_agent_created_skill_names())
     assert "bundled-fixture" in names
-    # ...but not for the LLM rewrite pass.
     assert "bundled-fixture" not in c._render_candidate_list()
 
     counts = c.apply_automatic_transitions()
-    assert counts["archived"] >= 1
-    assert not (skills_dir / "bundled-fixture").exists()
-    assert "bundled-fixture" in u.read_suppressed_names()
+    assert counts["archived"] == 0
+    assert (skills_dir / "bundled-fixture").exists()
+    assert "bundled-fixture" not in u.read_suppressed_names()
 
 
 
@@ -492,10 +504,8 @@ def test_protected_builtin_never_archived_even_when_stale(curator_env, monkeypat
 
 
 def test_preseeded_never_used_builtin_is_reanchored_not_staled(curator_env, monkeypatch):
-    """Telemetry records a bundled skill the moment it is seeded, months before the curator's first
-    sight; anchoring on that created_at marked 71 built-ins stale on one first run (#79295). First
-    sight re-anchors the clock (and reactivates a record the bug already staled); the skill then
-    ages normally and still goes stale after a full window of non-use."""
+    """Tiered governance: bundled skills are Tier 1 immutable, so the curator never re-anchors,
+    stales or archives them even with ``curator.prune_builtins`` enabled."""
     u, c = curator_env["usage"], curator_env["curator"]
     skills_dir = curator_env["home"] / "skills"
     _write_skill(skills_dir, "bundled-helper")
@@ -508,14 +518,12 @@ def test_preseeded_never_used_builtin_is_reanchored_not_staled(curator_env, monk
 
     t0 = datetime.now(UTC)
     counts = c.apply_automatic_transitions(now=t0)
-    assert (counts["marked_stale"], counts["archived"], counts["seeded"]) == (0, 0, 1)
+    assert (counts["marked_stale"], counts["archived"], counts["seeded"]) == (0, 0, 0)
     rec = u.get_record("bundled-helper")
-    assert rec["state"] == "active" and rec["first_seen_at"] is not None
-    assert datetime.fromisoformat(rec["created_at"]) > datetime.fromisoformat(super_old)
-
-    # One-shot: 15 days of continued non-use (past stale_after_days=14) → stale, not deferred forever.
+    assert rec["state"] == u.STATE_STALE
+    assert datetime.fromisoformat(rec["created_at"]) == datetime.fromisoformat(super_old)
     counts = c.apply_automatic_transitions(now=t0 + timedelta(days=15))
-    assert counts["marked_stale"] == 1 and u.get_record("bundled-helper")["state"] == "stale"
+    assert counts["marked_stale"] == 0 and u.get_record("bundled-helper")["state"] == u.STATE_STALE
 
 
 def test_prune_builtins_never_touches_hub_skills(curator_env, monkeypatch):

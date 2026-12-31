@@ -379,9 +379,9 @@ def _normalize_string_set(values) -> set[str]:
     return {name.strip() for name in parse_config_string_list(values) if name.strip()}
 
 
-# config identity -> resolved external dirs. Called once per skill during
-# banner / tool-registry scans; re-resolving each time dominated cold-start.
-_EXTERNAL_DIRS_CACHE: dict[tuple[str, int, int, int, int], list[Path]] = {}
+# config identity -> parsed external dir entries ``(resolved_path, read_only)``. Called once per
+# skill during banner / tool-registry scans; re-resolving each time dominated cold-start.
+_EXTERNAL_DIRS_CACHE: dict[tuple[str, int, int, int, int], list[tuple[Path, bool]]] = {}
 
 
 def _external_dirs_cache_clear() -> None:
@@ -398,34 +398,129 @@ def _config_str_list(raw) -> list[str]:
     return [e for e in (str(entry).strip() for entry in raw) if e]
 
 
-def get_external_skills_dirs() -> list[Path]:
-    """Validated, deduplicated ``skills.external_dirs`` (existing dirs only). Entries
-    are ``~``/``${VAR}`` expanded, relative to HERMES_HOME; the local skills dir is skipped."""
+def _truthy_flag(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _parse_external_dir_entries(raw) -> list[tuple[Path, bool]]:
+    """Backward-compatible ``skills.external_dirs`` parser.
+
+    Each entry is either a path string or a mapping ``{"path": ..., "read_only": true}``
+    (``readonly`` is tolerated too). Returns ``(resolved_path, read_only)`` in config order.
+    """
+    if isinstance(raw, (str, os.PathLike)):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    try:
+        local_skills = get_skills_dir().resolve()
+    except OSError:
+        local_skills = get_skills_dir()
+    entries: list[tuple[Path, bool]] = []
+    for item in raw:
+        read_only = False
+        if isinstance(item, dict):
+            path_value = item.get("path")
+            if path_value is None:
+                continue
+            if "read_only" in item:
+                read_only = _truthy_flag(item.get("read_only"))
+            else:
+                read_only = _truthy_flag(item.get("readonly", False))
+            entry = str(path_value).strip()
+        elif isinstance(item, (str, os.PathLike)):
+            entry = str(item).strip()
+        else:
+            continue
+        if not entry:
+            continue
+        try:
+            p = _home_relative(_expand_path(entry)).resolve()
+        except OSError:
+            continue
+        if p == local_skills:
+            continue
+        entries.append((p, read_only))
+    return entries
+
+
+def _external_dir_entries() -> list[tuple[Path, bool]]:
     from hermes_cli.config_backend import config_exists
     config_path = get_config_path()
     if not config_exists(config_path):
         return []
-    full_key = _config_cache_key(config_path)
-    cache_key = full_key
+    cache_key = _config_cache_key(config_path)
     cached = _EXTERNAL_DIRS_CACHE.get(cache_key) if cache_key is not None else None
     if cached is not None:
         return list(cached)  # copy so callers can't mutate the cache
     skills_cfg = _skills_cfg()
     if skills_cfg is None:
         return []
-    local_skills = get_skills_dir().resolve()
+    entries = _parse_external_dir_entries(skills_cfg.get("external_dirs"))
+    if cache_key is not None:
+        _EXTERNAL_DIRS_CACHE[cache_key] = list(entries)
+    return entries
+
+
+def _existing_dir_entries(read_only: Optional[bool] = None) -> list[Path]:
     result: list[Path] = []
-    for entry in _config_str_list(skills_cfg.get("external_dirs")):
-        p = _home_relative(_expand_path(entry)).resolve()
-        if p == local_skills or p in result:
+    for p, ro in _external_dir_entries():
+        if read_only is not None and ro != read_only:
+            continue
+        if p in result:
             continue
         if p.is_dir():
             result.append(p)
         else:
             logger.debug("External skills dir does not exist, skipping: %s", p)
-    if cache_key is not None:
-        _EXTERNAL_DIRS_CACHE[cache_key] = list(result)
     return result
+
+
+def get_external_skills_dirs() -> list[Path]:
+    """Validated, deduplicated ``skills.external_dirs`` (existing dirs only). Entries
+    are ``~``/``${VAR}`` expanded, relative to HERMES_HOME; the local skills dir is skipped."""
+    return _existing_dir_entries()
+
+
+def get_readonly_external_skills_dirs() -> list[Path]:
+    """Existing ``skills.external_dirs`` entries marked ``read_only: true``."""
+    return _existing_dir_entries(read_only=True)
+
+
+def _resolved_query_path(path) -> Optional[Path]:
+    try:
+        return Path(path).expanduser().resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _is_under_any(candidate: Path, roots) -> bool:
+    for root in roots:
+        try:
+            resolved_root = Path(root).resolve()
+        except OSError:
+            continue
+        if candidate == resolved_root or candidate.is_relative_to(resolved_root):
+            return True
+    return False
+
+
+def is_readonly_external_skill_path(path) -> bool:
+    """True when *path* lies inside any configured ``read_only: true`` external dir."""
+    candidate = _resolved_query_path(path)
+    if candidate is None:
+        return False
+    return _is_under_any(candidate, (p for p, ro in _external_dir_entries() if ro))
+
+
+def is_configured_external_dir_path(path) -> bool:
+    """True when *path* lies inside any configured ``skills.external_dirs`` entry."""
+    candidate = _resolved_query_path(path)
+    if candidate is None:
+        return False
+    return _is_under_any(candidate, (p for p, _ro in _external_dir_entries()))
 
 
 def get_skill_create_dir() -> Optional[Path]:
@@ -661,9 +756,43 @@ def _current_project_root(trusted: bool) -> Optional[Path]:
 
 
 def get_project_skills_dirs() -> list[Path]:
-    """Trusted project-local skill dirs for the current cwd (may be empty)."""
+    """Project-local skill dirs for the current cwd (may be empty).
+
+    When ``skills.project_discovery`` is not ``False``: the active projects.db project's
+    ``<primary_path>/.hermes/skills`` (if it exists and differs from the local skills dir)
+    comes first, followed by the existing trusted-project candidate dirs (deduplicated).
+    """
+    if _skills_cfg_get("project_discovery") is False:
+        return []
+    dirs: list[Path] = []
+    try:
+        local_skills = get_skills_dir().resolve()
+    except OSError:
+        local_skills = get_skills_dir()
+
+    def _add(candidate: Path) -> None:
+        try:
+            if not candidate.is_dir():
+                return
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if resolved == local_skills or resolved in dirs:
+            return
+        dirs.append(resolved)
+
+    try:
+        from tools.skill_tier import resolve_active_project
+        active = resolve_active_project()
+    except Exception:
+        logger.debug("projects.db active project lookup failed", exc_info=True)
+        active = None
+    if active is not None:
+        _add(active.skills_dir)
     root = _current_project_root(trusted=True)
-    return _candidate_project_skills_dirs(root) if root is not None else []
+    for candidate in _candidate_project_skills_dirs(root) if root is not None else ():
+        _add(Path(candidate))
+    return dirs
 
 
 def get_untrusted_project_skills_root() -> Optional[tuple[Path, int]]:
