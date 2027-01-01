@@ -1,0 +1,75 @@
+manifest_version: 2
+name: otel-observability
+version: "0.1.0"
+kind: standalone
+license: MIT
+author: "Alex Derzhi"
+description: "Content-free OpenTelemetry traces and bounded-cardinality metrics for Hermes execution lifecycles (turns, provider requests, auxiliary calls, tools, subagents, compaction, and prompt waits)."
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - on_session_end
+  - agent_loop_stopped
+  - pre_api_request
+  - post_api_request
+  - api_request_error
+  - pre_auxiliary_call
+  - post_auxiliary_call
+  - on_tool_start
+  - post_tool_call
+  - subagent_start
+  - subagent_stop
+  - post_compaction
+  - on_session_prompt
+  - on_session_prompt_settled
+optional_env:
+  - OTEL_EXPORTER_OTLP_ENDPOINT
+  - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+  - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+  - OTEL_EXPORTER_OTLP_PROTOCOL
+  - OTEL_EXPORTER_OTLP_HEADERS
+  - OTEL_TRACES_EXPORTER
+  - OTEL_METRICS_EXPORTER
+  - OTEL_SERVICE_NAME
+  - OTEL_RESOURCE_ATTRIBUTES
+  - OTEL_SDK_DISABLED
+  - OTEL_BSP_MAX_QUEUE_SIZE
+  - OTEL_BSP_EXPORT_TIMEOUT
+  - OTEL_BSP_SCHEDULE_DELAY
+  - OTEL_BSP_MAX_EXPORT_BATCH_SIZE
+  - OTEL_METRIC_EXPORT_INTERVAL
+  - OTEL_METRIC_EXPORT_TIMEOUT
+config_schema:
+  enabled:
+    type: bool
+    description: "Explicitly enable or disable the plugin regardless of endpoint settings."
+  endpoint:
+    type: str
+    description: "Base OTLP/HTTP endpoint (e.g. http://localhost:4318). /v1/traces and /v1/metrics are appended."
+  traces_endpoint:
+    type: str
+    description: "Explicit OTLP/HTTP traces endpoint, used verbatim."
+  metrics_endpoint:
+    type: str
+    description: "Explicit OTLP/HTTP metrics endpoint, used verbatim."
+  protocol:
+    type: str
+    description: "OTLP transport protocol. Only http/protobuf is supported."
+  service_name:
+    type: str
+    description: "Override OTEL_SERVICE_NAME (default: hermes-agent)."
+  traces_enabled:
+    type: bool
+    description: "Enable or disable trace export."
+  metrics_enabled:
+    type: bool
+    description: "Enable or disable metric export."
+  max_queue_size:
+    type: int
+    description: "BatchSpanProcessor maximum queue size (clamped to [16, 65536])."
+  export_timeout_ms:
+    type: int
+    description: "OTLP export timeout in milliseconds (clamped to [500, 30000])."
+  metric_export_interval_ms:
+    type: int
+    description: "Periodic metric export interval in milliseconds (clamped to [5000, 300000])."
