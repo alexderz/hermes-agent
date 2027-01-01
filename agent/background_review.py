@@ -416,6 +416,112 @@ def _parent_can_emit_tool_calls(agent: Any) -> bool:
     return True
 
 
+def _parent_supports_forked_background_review(agent: Any) -> bool:
+    """Opt-in native review check, separate from ``_parent_can_emit_tool_calls`` (side questions)."""
+    from agent.delegated_runtime import get_delegated_runtime
+    spec = get_delegated_runtime(getattr(agent, "api_mode", None))
+    return bool(spec is not None and spec.supports_forked_background_review)
+
+
+def _requires_native_delegated_review(review_agent: Any) -> bool:
+    """True when ``review_agent`` targets a delegated runtime with no fallback mode."""
+    from agent.delegated_runtime import get_delegated_runtime
+    spec = get_delegated_runtime(getattr(review_agent, "api_mode", None))
+    return bool(spec is not None and spec.background_review_fallback_mode is None)
+
+
+def _is_native_delegated_review(parent_agent: Any, review_agent: Any, routed: bool) -> bool:
+    """True only for an unrouted same-model review fork on an opted-in delegated runtime."""
+    if (routed or getattr(review_agent, "_memory_write_origin", None) != "background_review"
+            or getattr(review_agent, "_persist_disabled", False) is not True
+            or getattr(review_agent, "provider", None) != getattr(parent_agent, "provider", None)
+            or getattr(review_agent, "model", None) != getattr(parent_agent, "model", None)):
+        return False
+    from agent.delegated_runtime import get_delegated_runtime
+    parent_spec = get_delegated_runtime(getattr(parent_agent, "api_mode", None))
+    review_spec = get_delegated_runtime(getattr(review_agent, "api_mode", None))
+    return bool(parent_spec is not None and review_spec is not None
+                and parent_spec.api_mode == review_spec.api_mode
+                and review_spec.supports_forked_background_review
+                and review_spec.background_review_fallback_mode is None)
+
+
+def _effective_delegated_review_tools(
+    parent_agent: Any, review_agent: Any, review_whitelist: set[str],
+) -> frozenset[str]:
+    """Intersect ``review_whitelist`` with effective host tool policy (never advertised MCP schema)."""
+    if not review_whitelist:
+        return frozenset()
+    from agent.oneshot_footprint import agent_is_oneshot
+    from agent.transports.background_review_mcp import BACKGROUND_REVIEW_TOOL_NAMES
+    from tools.context import host_feature_enabled, hosted_tool_refusal
+    from tools.schemas import get_tool_definitions
+    from tools.toolsets import _select_tool_names, agent_tool_drops, session_disabled_toolsets
+    if not host_feature_enabled("background_review"):
+        return frozenset()
+    enabled = getattr(parent_agent, "enabled_toolsets", None)
+    disabled = session_disabled_toolsets(
+        getattr(parent_agent, "disabled_toolsets", None), getattr(parent_agent, "platform", None),
+        oneshot=agent_is_oneshot(parent_agent))
+    selected = _select_tool_names(enabled, disabled, quiet_mode=True)
+    available = {
+        t["function"]["name"] for t in get_tool_definitions(
+            enabled_toolsets=enabled, disabled_toolsets=disabled,
+            quiet_mode=True, skip_tool_search_assembly=True)
+        if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+    }
+    drops = agent_tool_drops(parent_agent)
+    permitted = {
+        n for n in review_whitelist
+        if isinstance(n, str) and n in BACKGROUND_REVIEW_TOOL_NAMES and n in selected
+        and n in available and n not in drops and hosted_tool_refusal(n) is None
+    }
+    if not (getattr(review_agent, "_memory_enabled", False) or getattr(review_agent, "_user_profile_enabled", False)):
+        permitted.discard("memory")
+    return frozenset(permitted)
+
+
+def _clear_delegated_review_markers(review_agent: Any) -> None:
+    """Detach parent reference and tool grant from a delegated review fork."""
+    if review_agent is None:
+        return
+    for attr, cleared in (("_delegated_review_parent", None), ("_delegated_review_tools", frozenset())):
+        if hasattr(review_agent, attr):
+            with suppress(Exception):
+                setattr(review_agent, attr, cleared)
+
+
+def _release_and_clear_review_fork(review_agent: Any) -> None:
+    """Tear down fork clients while review markers are intact, then clear markers."""
+    if review_agent is None:
+        return
+    try:
+        _release_fork_clients(review_agent)
+    finally:
+        _clear_delegated_review_markers(review_agent)
+
+
+def _extract_review_messages(review_agent: Any, result: Any) -> list[dict]:
+    """Prefer non-empty ``result["messages"]`` (delegated runtimes may leave pre-turn ``_session_messages``)."""
+    if isinstance(result, dict):
+        result_messages = result.get("messages")
+        if isinstance(result_messages, list) and result_messages:
+            return list(result_messages)
+    session_messages = getattr(review_agent, "_session_messages", None)
+    return list(session_messages) if isinstance(session_messages, list) else []
+
+
+def _review_result_examined(result: Any) -> bool:
+    """True only when a review fork finished cleanly with a real model call."""
+    if (not isinstance(result, dict) or result.get("completed") is not True
+            or any(result.get(k) for k in ("error", "failed", "interrupted", "partial", "aborted"))):
+        return False
+    api_calls = result.get("api_calls")
+    if api_calls is None:
+        return True
+    return isinstance(api_calls, int) and not isinstance(api_calls, bool) and api_calls > 0
+
+
 def _msg_text(m: dict) -> str:
     c = m.get("content")
     if isinstance(c, list):
@@ -1080,24 +1186,25 @@ def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iteratio
         "request_overrides": rt.get("request_overrides") or {}, "parent_session_id": agent.session_id,
         "enabled_toolsets": getattr(agent, "enabled_toolsets", None),
         "disabled_toolsets": getattr(agent, "disabled_toolsets", None), "skip_memory": True,
+        "skip_background_review": True,
     }
     if isinstance(rt.get("max_tokens"), int):
         kwargs["max_tokens"] = rt["max_tokens"]
     if isinstance(rt.get("command"), str) and rt["command"]:
         kwargs.update(acp_command=rt["command"], acp_args=rt.get("args") or [])
-    if not routed:
-        kwargs.update(_same_model_parity_kwargs(agent, voice))
-    else:
-        # A routed fork builds its own system prompt, so give it the parent session's workspace
-        # to resolve the same project context files (AGENTS.md, ...) the parent loaded. A
-        # launch-artifact session cwd (desktop default home pin) is not a chosen workspace:
-        # leave it off so the fork keeps TERMINAL_CWD and install-tree suppression (#64590).
+    # Forward parent workspace on routed and opted-in native delegated forks (skip launch-artifact pins).
+    from agent.delegated_runtime import get_delegated_runtime
+    rt_spec = get_delegated_runtime(rt.get("api_mode"))
+    if routed or (rt_spec is not None and rt_spec.supports_forked_background_review
+                  and rt_spec.background_review_fallback_mode is None):
         session_cwd = getattr(agent, "session_cwd", None)
         if (not getattr(agent, "_context_cwd_is_launch_artifact", False)
                 and isinstance(session_cwd, str) and session_cwd.strip()):
             kwargs["cwd"] = session_cwd.strip()
-        if (routed_cfg := _routed_reasoning_config(task_cfg)) is not None:
-            kwargs["reasoning_config"] = routed_cfg
+    if not routed:
+        kwargs.update(_same_model_parity_kwargs(agent, voice))
+    elif (routed_cfg := _routed_reasoning_config(task_cfg)) is not None:
+        kwargs["reasoning_config"] = routed_cfg
     return kwargs
 
 
@@ -1323,6 +1430,10 @@ def _review_tool_whitelist(
         # memory-only review must not hold skill_manage — not even via configured extra_tools.
         whitelist.discard("skill_manage")
         configured_extra_tools.discard("skill_manage")
+    if not review_memory:
+        # A skill-only review must not hold memory — not even via configured extra_tools.
+        whitelist.discard("memory")
+        configured_extra_tools.discard("memory")
     return whitelist | configured_extra_tools, configured_extra_tools
 
 
@@ -1530,13 +1641,22 @@ def _run_review_fork(
     st.review_agent, _rt, _routed = build_cache_parity_fork(
         agent, task_cfg, max_iterations=_REVIEW_MAX_ITERATIONS)
     st.review_agent._review_attended = explicit
+    native_delegated_review = _is_native_delegated_review(agent, st.review_agent, _routed)
+    if not native_delegated_review and _requires_native_delegated_review(st.review_agent):
+        logger.warning("Background review skipped: runtime %r (%s/%s) requires an unrouted same-model native "
+                       "review fork; refusing dispatch.", getattr(st.review_agent, "api_mode", None),
+                       getattr(st.review_agent, "provider", None), getattr(st.review_agent, "model", None))
+        review_agent, st.review_agent = st.review_agent, None
+        _release_and_clear_review_fork(review_agent)
+        finish_background_review_run(agent, review_run)
+        return
     skip_skills = not explicit and _plugin_skips_skill_review(agent, st.review_agent, _routed, review_memory)
     if skip_skills and not review_memory:
         # Skill-only automatic review vetoed: no provider request is ever made.
         logger.info("Background skill review skipped by a pre_background_review plugin hook (model %s/%s)",
                     getattr(st.review_agent, "provider", None), getattr(st.review_agent, "model", None))
-        _release_fork_clients(st.review_agent)
-        st.review_agent = None
+        review_agent, st.review_agent = st.review_agent, None
+        _release_and_clear_review_fork(review_agent)
         finish_background_review_run(agent, review_run)
         return
     if skip_skills:
@@ -1546,6 +1666,20 @@ def _run_review_fork(
     from hermes_cli.plugins import set_thread_tool_whitelist, clear_thread_tool_whitelist
     review_whitelist, configured_extra_tools = _review_tool_whitelist(
         st.review_agent, task_cfg, review_memory, review_skills)
+    delegated_review_tools: frozenset[str] = frozenset()
+    if native_delegated_review:
+        delegated_review_tools = _effective_delegated_review_tools(agent, st.review_agent, review_whitelist)
+        if not (delegated_review_tools & {"memory", "skill_manage"}):
+            logger.info("Background review skipped: no actionable review tools permitted for session %s on %s/%s",
+                        getattr(agent, "session_id", None), getattr(st.review_agent, "provider", None),
+                        getattr(st.review_agent, "model", None))
+            review_agent, st.review_agent = st.review_agent, None
+            _track_review_fork(agent, review_agent, register=False)
+            _release_and_clear_review_fork(review_agent)
+            finish_background_review_run(agent, review_run)
+            return
+        review_whitelist = set(delegated_review_tools)
+        configured_extra_tools = configured_extra_tools & review_whitelist
     extra_list = ", ".join(sorted(configured_extra_tools))
     # The dispatcher formats {tool_name} later. Configured names must remain literal
     # or a stray brace can raise during denial and the caller will fail open.
@@ -1563,11 +1697,15 @@ def _run_review_fork(
         memory_phrase_prompt = "skill "
     else:
         memory_phrase_prompt = "memory " if has_memory else ""
+    read_tools_deny = "/".join(
+        name for name in ("skill_view", "skills_list", "read_file", "search_files") if name in review_whitelist
+    )
     set_thread_tool_whitelist(
         review_whitelist,
         deny_msg_fmt=(
             "Background review denied non-whitelisted tool: "
-            "{tool_name}. Allowed here: skill_view/skills_list/read_file/search_files to read"
+            "{tool_name}. Allowed here: "
+            + (f"{read_tools_deny} to read" if read_tools_deny else "no read tools")
             + (", skill_manage(action='patch'|...) to change skills" if "skill_manage" in review_whitelist else "")
             + memory_phrase_deny + "." + deny_extra + " Do not retry {tool_name}."
         ),
@@ -1576,6 +1714,10 @@ def _run_review_fork(
         from tools.skill_manager_guards import _reset_background_review_read_marks
 
         _reset_background_review_read_marks()
+    if native_delegated_review:
+        st.review_agent._delegated_review_parent = agent
+        st.review_agent._delegated_review_tools = delegated_review_tools
+    result = None
     try:
         if review_run is None or review_run.begin_request(st.review_agent):
             # Routed -> digest (cache cold anyway); same model -> full snapshot (warm cache reads).
@@ -1587,7 +1729,7 @@ def _run_review_fork(
                 ), media),
                 conversation_history=_digest_history(messages_snapshot) if _routed else messages_snapshot,
             )
-            if review_run is not None and isinstance(result, dict) and result.get("completed"):
+            if review_run is not None and _review_result_examined(result):
                 review_run.examined = True
     finally:
         clear_thread_tool_whitelist()
@@ -1601,9 +1743,10 @@ def _run_review_fork(
         # cancellation has fenced it out (unregister + finish are identity-scoped and idempotent).
         _track_review_fork(agent, st.review_agent, register=False)
         finish_background_review_run(agent, review_run)
-    st.review_messages = list(getattr(st.review_agent, "_session_messages", []))
-    _release_fork_clients(st.review_agent)
+    st.review_messages = _extract_review_messages(st.review_agent, result)
+    review_agent = st.review_agent
     st.review_agent = None
+    _release_and_clear_review_fork(review_agent)
 
 
 def _publish_review_summary(agent: Any, actions: list[str]) -> None:
@@ -1630,11 +1773,21 @@ def _run_review_in_thread(
     if review_run is not None and review_run.cancel_requested.is_set():
         finish_background_review_run(agent, review_run)
         return
+    from tools.context import host_feature_enabled
+
+    if not host_feature_enabled("background_review"):
+        logger.info("Background review skipped: host_feature_enabled('background_review') is False")
+        finish_background_review_run(agent, review_run)
+        return
     _set_thread_approval_callback(_bg_review_auto_deny)
     # A client that can't carry Hermes tool calls back would spawn a fork that cannot write
     # anything. Checked BEFORE the thread-scoped silence so the warning is not swallowed; cheap
     # check first so the normal path never resolves the runtime twice.
-    if not _parent_can_emit_tool_calls(agent) and not _resolve_review_runtime(agent, task_cfg).get("routed"):
+    if (
+        not _parent_can_emit_tool_calls(agent)
+        and not _parent_supports_forked_background_review(agent)
+        and not _resolve_review_runtime(agent, task_cfg).get("routed")
+    ):
         logger.warning(
             "Background review skipped: provider %r cannot emit Hermes tool calls, "
             "so the review fork could not write memories or skills. Set "
@@ -1642,6 +1795,7 @@ def _run_review_in_thread(
             getattr(agent, "provider", "?"),
         )
         _set_thread_approval_callback(None)
+        finish_background_review_run(agent, review_run)
         return
     st = _ReviewForkState()
     # The gateway's stop may close the parent's handle while the review runs: the fork records its usage through its
@@ -1699,11 +1853,16 @@ def _run_review_in_thread(
         # Safety net for the exception path (setup failures before the request-phase finally).
         # Both cleanups are identity-scoped and idempotent; re-enter thread-scoped silence so
         # cleanup output stays quiet without blanking other threads.
-        _track_review_fork(agent, st.review_agent, register=False)
+        review_agent = st.review_agent
+        st.review_agent = None
+        _track_review_fork(agent, review_agent, register=False)
         finish_background_review_run(agent, review_run)
-        if st.review_agent is not None:
-            with suppress(Exception), thread_scoped_silence():
-                _release_fork_clients(st.review_agent)
+        if review_agent is not None:
+            try:
+                with suppress(Exception), thread_scoped_silence():
+                    _release_fork_clients(review_agent)
+            finally:
+                _clear_delegated_review_markers(review_agent)
         if st.store is not None:
             with suppress(Exception):
                 st.store.close()

@@ -24,6 +24,7 @@ import logging
 import math
 import os
 import re
+import stat
 import sys
 import asyncio
 import threading
@@ -94,6 +95,12 @@ EXPOSED_TOOLS: tuple[str, ...] = (
 _STATELESS_INSTRUCTIONS = (
     "Hermes tools exposed inside a Codex session: web search and extract, "
     "vision, image generation, skills, speech, and kanban handoff."
+)
+_REVIEW_UNAVAILABLE_INSTRUCTIONS = (
+    "Background review tools are unavailable until the authenticated Hermes bridge authorizes them."
+)
+_REVIEW_REFUSED_INSTRUCTIONS = (
+    "Background review session requires --background-review; default and session tools are disabled."
 )
 
 _BRIDGE_CLIENT = None
@@ -506,6 +513,15 @@ def _attach_session_tools(server: Any) -> None:
             client.close()
             return
         _BRIDGE_CLIENT = client
+    if getattr(client, "background_review", False) is True:
+        client.close()
+        if _BRIDGE_CLIENT is client:
+            _BRIDGE_CLIENT = None
+        server._tool_manager._tools.clear()
+        server._lowlevel_server.instructions = _REVIEW_REFUSED_INSTRUCTIONS
+        server._background_review_refused = True
+        server._session_tools_attached = True
+        return
     specs = {
         name: (description, parameters)
         for name, description, parameters in delegated._tool_specs()
@@ -624,8 +640,169 @@ def _unavailable(tool_name: str) -> Any:
     return CallToolResult(content=[TextContent(type="text", text=payload)])
 
 
-def _build_server() -> Any:
+def _review_refused(tool_name: str, *, code: str) -> Any:
+    from mcp.types import CallToolResult, TextContent
+
+    payload = json.dumps({"error": code, "tool": tool_name})
+    return CallToolResult(content=[TextContent(type="text", text=payload)])
+
+
+def _review_session_handler(tool_name: str):
+    async def _dispatch(**arguments: Any) -> Any:
+        client = _BRIDGE_CLIENT
+        if client is None or getattr(client, "_sock", None) is None:
+            return json.dumps({"error": "session_tool_unavailable", "tool": tool_name})
+        timeout = float(_session_tool_client_timeout_s(client, tool_name))
+        call_state = None
+        begin = getattr(client, "begin_tool_call", None)
+        if callable(begin):
+            call_state = begin()
+            if call_state is None:
+                return json.dumps({"error": "session_tool_unavailable", "tool": tool_name})
+        call_id: dict[str, str | None] = {
+            "value": call_state.get("id") if isinstance(call_state, dict) else None,
+        }
+
+        def _started(cid: str) -> None:
+            call_id["value"] = cid
+
+        def _cancel_active() -> None:
+            cid = call_id["value"]
+            if isinstance(cid, str):
+                with contextlib.suppress(Exception):
+                    client.cancel_tool_call(cid)
+
+        kwargs: dict[str, Any] = {
+            "timeout": timeout,
+            "on_started": _started,
+            "cancel_on_timeout": True,
+        }
+        if call_state is not None:
+            kwargs["call_state"] = call_state
+        try:
+            result = await asyncio.to_thread(client.tool_call, tool_name, dict(arguments), **kwargs)
+        except asyncio.CancelledError:
+            _cancel_active()
+            raise
+        except Exception:  # health: allow BLE001 -- mirrors session handler unavailable reply
+            logger.exception("review tool %s failed", tool_name)
+            _cancel_active()
+            return json.dumps({"error": "session_tool_unavailable", "tool": tool_name})
+        if _is_timeout_result(result):
+            _cancel_active()
+        return result
+
+    _dispatch.__name__ = tool_name
+    return _dispatch
+
+
+def _attach_background_review_tools(server: Any) -> None:
+    """Attach only host-authorized review tools over the authenticated stdio bridge."""
+    global _BRIDGE_CLIENT
+    if getattr(server, "_background_review_tools_attached", False):
+        return
+    socket_path = os.environ.get("HERMES_DELEGATED_MCP_SOCKET") or ""
+    bootstrap = os.environ.get("HERMES_DELEGATED_MCP_BOOTSTRAP") or ""
+    if not socket_path or not bootstrap:
+        return
+    import agent.transports.delegated_mcp_uds as uds
+    from agent.transports import mcp_schema
+    from agent.transports.background_review_mcp import BACKGROUND_REVIEW_TOOL_NAMES
+
+    client = _BRIDGE_CLIENT
+    if (
+        client is None
+        or getattr(client, "_sock", None) is None
+        or getattr(client, "background_review", False) is not True
+    ):
+        if client is not None and getattr(client, "background_review", False) is not True:
+            with contextlib.suppress(Exception):
+                client.close()
+            _BRIDGE_CLIENT = None
+        client = uds.StdioBridgeClient()
+        if not client.connect(uds.LIST_CONNECT_BUDGET_S, background_review=True):
+            client.close()
+            return
+        if getattr(client, "background_review", False) is not True:
+            client.close()
+            return
+        _BRIDGE_CLIENT = client
+
+    allowed = {
+        name for name in (getattr(client, "background_review_tools", ()) or ())
+        if isinstance(name, str) and name in BACKGROUND_REVIEW_TOOL_NAMES
+    }
+    attached: list[str] = []
+    for spec in (getattr(client, "background_review_tool_specs", ()) or ()):
+        if not isinstance(spec, dict):
+            continue
+        name = spec.get("name")
+        description = spec.get("description")
+        parameters = spec.get("parameters")
+        if (
+            not isinstance(name, str)
+            or name not in allowed
+            or name in attached
+            or not isinstance(description, str)
+            or not isinstance(parameters, dict)
+        ):
+            continue
+        mcp_schema.register_passthrough_tool(
+            server,
+            name=name,
+            description=description,
+            parameters=parameters,
+            handler=_review_session_handler(name),
+            is_async=True,
+        )
+        attached.append(name)
+
+    if not attached or not getattr(client, "lease_token", None):
+        server._tool_manager._tools.clear()
+        with contextlib.suppress(Exception):
+            client.close()
+        if _BRIDGE_CLIENT is client:
+            _BRIDGE_CLIENT = None
+        server._lowlevel_server.instructions = _REVIEW_UNAVAILABLE_INSTRUCTIONS
+        server._background_review_tools_attached = False
+        return
+    server._lowlevel_server.instructions = (
+        "Background review tools authorized by the Hermes host: " + ", ".join(attached) + "."
+    )
+    server._background_review_tools_attached = True
+
+
+def _build_background_review_server() -> Any:
+    """Create a review-only MCP server with zero default/stateless tools."""
+    try:
+        from mcp.server import MCPServer
+    except ImportError as exc:  # pragma: no cover - install hint
+        raise ImportError(f"hermes-tools MCP server requires the 'mcp' package: {exc}") from exc
+
+    from agent.transports.background_review_mcp import BACKGROUND_REVIEW_TOOL_NAMES
+
+    mcp = MCPServer(HERMES_TOOLS_MCP_SERVER_NAME, instructions=_REVIEW_UNAVAILABLE_INSTRUCTIONS)
+
+    async def list_tools():
+        _attach_background_review_tools(mcp)
+        return await MCPServer.list_tools(mcp)
+
+    async def call_tool(name, arguments=None, context=None):
+        _attach_background_review_tools(mcp)
+        if name not in BACKGROUND_REVIEW_TOOL_NAMES or name not in mcp._tool_manager._tools:
+            code = "caller_forbidden" if getattr(mcp, "_background_review_tools_attached", False) else "session_tool_unavailable"
+            return _review_refused(name if isinstance(name, str) else "unknown", code=code)
+        return await MCPServer.call_tool(mcp, name, arguments if isinstance(arguments, dict) else {}, context)
+
+    mcp.list_tools = list_tools
+    mcp.call_tool = call_tool
+    return mcp
+
+
+def _build_server(*, background_review: bool = False) -> Any:
     """Create the MCP server with Hermes tools attached (lazy imports: importable without ``mcp``)."""
+    if background_review:
+        return _build_background_review_server()
     try:
         # mcp 2.0 renamed `mcp.server.fastmcp` to `mcp.server.MCPServer` (same surface).
         from mcp.server import MCPServer
@@ -676,11 +853,25 @@ def _build_server() -> Any:
         )
         exposed_count += 1
 
+    def _has_live_bridge_socket() -> bool:
+        socket_path = os.environ.get("HERMES_DELEGATED_MCP_SOCKET") or ""
+        bootstrap = os.environ.get("HERMES_DELEGATED_MCP_BOOTSTRAP") or ""
+        if not socket_path or not bootstrap:
+            return False
+        try:
+            return stat.S_ISSOCK(os.lstat(socket_path).st_mode)
+        except OSError:
+            return False
+
     async def list_tools():
         _attach_session_tools(mcp)
         return await MCPServer.list_tools(mcp)
 
     async def call_tool(name, arguments=None, context=None):
+        if not getattr(mcp, "_session_tools_attached", False) and _has_live_bridge_socket():
+            _attach_session_tools(mcp)
+        if getattr(mcp, "_background_review_refused", False):
+            return _review_refused(name if isinstance(name, str) else "unknown", code="caller_forbidden")
         if name in session_names and name not in mcp._tool_manager._tools:
             return _unavailable(name)
         return await MCPServer.call_tool(mcp, name, arguments if isinstance(arguments, dict) else {}, context)
@@ -693,8 +884,11 @@ def _build_server() -> Any:
 
 def main(argv: Optional[list[str]] = None) -> int:
     """Entry point for `python -m agent.transports.hermes_tools_mcp_server`."""
-    argv = argv or sys.argv[1:]
+    from agent.transports.background_review_mcp import BACKGROUND_REVIEW_FLAG
+
+    argv = sys.argv[1:] if argv is None else argv
     verbose = "--verbose" in argv or "-v" in argv
+    background_review = BACKGROUND_REVIEW_FLAG in argv
     from hermes_logging import DisplayNameFormatter
     stderr_handler = logging.StreamHandler(sys.stderr)  # MCP uses stdio for protocol — logs MUST go to stderr
     stderr_handler.setFormatter(DisplayNameFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
@@ -705,7 +899,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            server = _build_server()
+            server = _build_server(background_review=True) if background_review else _build_server()
     except ImportError as exc:
         sys.stderr.write(f"hermes-tools MCP server cannot start: {exc}\n")
         return 2

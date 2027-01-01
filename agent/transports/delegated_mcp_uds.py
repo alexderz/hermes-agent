@@ -25,6 +25,7 @@ import select
 import socket
 import stat
 import struct
+import sys
 import threading
 import time
 import weakref
@@ -128,6 +129,7 @@ logger = logging.getLogger(__name__)
 
 _SOCK_NAME = "bridge.sock"
 _LOCK_NAME = ".bridge.lock"
+_LINUX_UNIX_PATH_MAX_BYTES = 107  # sockaddr_un.sun_path (108 bytes) minus trailing NUL.
 _DUMMY_BOOTSTRAP = secrets.token_urlsafe(32)
 
 _state = threading.Lock()
@@ -167,6 +169,9 @@ class _Conn:
         self.outbox: queue.Queue[bytes] = queue.Queue(maxsize=WRITER_QUEUE_MAX)
         self._agent: weakref.ref | None = None
         self.profile_home: str | None = None
+        self.background_review = False
+        self.background_review_authorized = False
+        self.unregistered = False
         self.ready = False
         self.closed = False
         self.rejected = False
@@ -695,9 +700,42 @@ def register_child(agent: Any) -> str:
     return secret
 
 
+def _is_child_registered(agent: Any) -> bool:
+    with _state:
+        return any(row[2] is agent for row in _children)
+
+
 def unregister_child(agent: Any) -> None:
+    stale: Any = None
+    # Strict lock order: _state -> _worker_lock (matches _enqueue_worker_item and _ensure_worker).
+    # Keep only O(1) non-blocking memory operations under these locks.
     with _state:
         _children[:] = [row for row in _children if row[2] is not agent]
+        with _worker_lock:
+            worker = _workers.get(id(agent))
+            if worker is not None and worker.agent is agent:
+                _workers.pop(id(agent), None)
+                worker.stop.set()
+                try:
+                    stale = worker.queue.get_nowait()
+                except queue.Empty:
+                    stale = None
+                try:
+                    worker.queue.put_nowait(None)
+                except queue.Full:
+                    pass
+            else:
+                worker = None
+    if isinstance(stale, dict):
+        _abort_locked(stale)
+        stale_conn = stale.get("conn")
+        if stale_conn is not None:
+            _error(stale_conn, stale.get("id"), "lease_revoked")
+    with _conn_lock:
+        conns = [conn for conn in _conns if conn.agent() is agent]
+    for conn in conns:
+        conn.unregistered = True
+        _abort_conn_calls(conn)
 
 
 def _bootstrap_comparable(presented: Any) -> bool:
@@ -1008,7 +1046,61 @@ def _hello(conn: _Conn, frame: dict) -> None:
         _drop(conn)
         return
     conn.bind(agent, profile_home=profile_home)
-    _ensure_worker(agent)
+    requested_review = "background_review" in frame and frame.get("background_review") not in (False, None)
+    lease = getattr(agent, "_delegated_mcp_lease", None)
+    from agent.transports.background_review_mcp import (
+        background_review_hello_payload,
+        is_background_review_context,
+    )
+
+    if requested_review or is_background_review_context(agent, lease):
+        conn.background_review = True
+
+        def _build_review_hello(_home: Any) -> tuple[dict[str, Any], bool]:
+            expected_home_key = None
+            home_key_error = False
+            try:
+                expected_home_key = _expected_home_key_for_conn(conn, agent)
+            except Exception:  # health: allow BLE001 -- home key failure stays closed on review hello
+                home_key_error = True
+            return background_review_hello_payload(
+                agent,
+                lease,
+                expected_home_key=expected_home_key,
+                home_key_error=home_key_error,
+                server_id=secrets.token_hex(8),
+                call_timeout_s=DEFAULT_CALL_TIMEOUT_S,
+            )
+
+        scoped = _in_agent_scope(agent, profile_home, _build_review_hello)
+        if not isinstance(scoped, tuple) or len(scoped) != 2:
+            body, authorized = background_review_hello_payload(
+                agent,
+                None,
+                expected_home_key=None,
+                home_key_error=True,
+                server_id=secrets.token_hex(8),
+                call_timeout_s=DEFAULT_CALL_TIMEOUT_S,
+            )
+        else:
+            body, authorized = scoped
+        conn.background_review_authorized = bool(authorized)
+        if conn.background_review_authorized and _ensure_worker(agent, require_registered=True) is None:
+            conn.background_review_authorized = False
+            body, _ = background_review_hello_payload(
+                agent,
+                None,
+                expected_home_key=None,
+                home_key_error=True,
+                server_id=secrets.token_hex(8),
+                call_timeout_s=DEFAULT_CALL_TIMEOUT_S,
+            )
+        _write_direct(conn, body)
+        return
+    if _ensure_worker(agent, require_registered=True) is None:
+        _error(conn, None, "bootstrap_rejected", direct=True)
+        _drop(conn)
+        return
     body: dict[str, Any] = {"type": "hello_ok", "server_id": secrets.token_hex(8)}
     try:
         enabled = _inline_secret_capture_for_agent(agent, profile_home)
@@ -1042,15 +1134,49 @@ def _hello(conn: _Conn, frame: dict) -> None:
     _write_direct(conn, body)
 
 
-def _ensure_worker(agent: Any) -> _Worker:
-    with _worker_lock:
-        worker = _workers.get(id(agent))
-        if worker is not None and worker.thread.is_alive() and worker.agent is agent:
-            return worker
-        worker = _Worker(agent)
-        _workers[id(agent)] = worker
-        worker.thread.start()
+def _ensure_worker_locked(agent: Any) -> _Worker:
+    worker = _workers.get(id(agent))
+    if (
+        worker is not None
+        and worker.thread.is_alive()
+        and worker.agent is agent
+        and not worker.stop.is_set()
+    ):
         return worker
+    worker = _Worker(agent)
+    _workers[id(agent)] = worker
+    worker.thread.start()
+    return worker
+
+
+def _ensure_worker(agent: Any, *, require_registered: bool = False) -> _Worker | None:
+    if require_registered:
+        # Strict lock order: _state -> _worker_lock (matches unregister_child).
+        with _state:
+            if not any(row[2] is agent for row in _children):
+                return None
+            with _worker_lock:
+                return _ensure_worker_locked(agent)
+    with _worker_lock:
+        return _ensure_worker_locked(agent)
+
+
+def _enqueue_worker_item(agent: Any, conn: _Conn, item: dict) -> str | None:
+    """Atomically check registration, obtain/start a live worker, and enqueue *item*.
+
+    Returns ``None`` on success, else a public error code to send outside the locks.
+    Strict lock order: ``_state -> _worker_lock`` (matches ``unregister_child``).
+    """
+    with _state:
+        if conn.unregistered or not any(row[2] is agent for row in _children):
+            return "lease_revoked"
+        with _worker_lock:
+            worker = _ensure_worker_locked(agent)
+            try:
+                worker.queue.put_nowait(item)
+            except queue.Full:
+                return "session_tool_unavailable"
+    return None
 
 
 def _is_web_cua_tool(name: Any) -> bool:
@@ -1061,7 +1187,7 @@ def _is_web_cua_tool(name: Any) -> bool:
 
 def _enqueue_call(conn: _Conn, frame: dict) -> None:
     agent = conn.agent()
-    if agent is None:
+    if agent is None or conn.unregistered:
         _error(conn, frame.get("id"), "lease_revoked")
         return
     arguments = frame.get("arguments")
@@ -1083,20 +1209,30 @@ def _enqueue_call(conn: _Conn, frame: dict) -> None:
         ),
         "done": False,
     }
-    if name == "secret_capture":
-        _start_secret_capture(agent, item)
+    if conn.background_review and not conn.background_review_authorized:
+        from agent.transports.delegated_mcp_tools import tool_error
+
+        label = name if isinstance(name, str) else "unknown"
+        _result(conn, frame.get("id"), ok=True, text=tool_error(label, "caller_forbidden"))
         return
-    if name in REMOTE_NODE_MCP_TOOLS:
-        _enqueue_remote_call(agent, conn, item)
-        return
-    if _is_web_cua_tool(name):
-        _enqueue_web_call(agent, conn, item)
-        return
-    worker = _ensure_worker(agent)
-    try:
-        worker.queue.put_nowait(item)
-    except queue.Full:
-        _error(conn, frame.get("id"), "session_tool_unavailable")
+    from agent.transports.background_review_mcp import is_background_review_context
+
+    is_review = conn.background_review or is_background_review_context(
+        agent, getattr(agent, "_delegated_mcp_lease", None),
+    )
+    if not is_review:
+        if name == "secret_capture":
+            _start_secret_capture(agent, item)
+            return
+        if name in REMOTE_NODE_MCP_TOOLS:
+            _enqueue_remote_call(agent, conn, item)
+            return
+        if _is_web_cua_tool(name):
+            _enqueue_web_call(agent, conn, item)
+            return
+    err = _enqueue_worker_item(agent, conn, item)
+    if err is not None:
+        _error(conn, frame.get("id"), err)
 
 
 def _handle_line(conn: _Conn, line: bytes) -> None:
@@ -1688,14 +1824,25 @@ def _run_offlock_call(agent: Any, item: dict, lease: Any, *, thread_name: str) -
 
 
 def _worker_main(worker: _Worker) -> None:
-    while not worker.stop.is_set():
-        try:
-            item = worker.queue.get(timeout=0.2)
-        except queue.Empty:
-            continue
-        if item is None:
-            return
-        _run_call(worker.agent, item)
+    try:
+        while not worker.stop.is_set():
+            try:
+                item = worker.queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None:
+                return
+            agent = worker.agent
+            if agent is None:
+                return
+            _run_call(agent, item)
+    finally:
+        owner = worker.agent
+        if owner is not None:
+            with _worker_lock:
+                if _workers.get(id(owner)) is worker:
+                    _workers.pop(id(owner), None)
+        worker.agent = None
 
 
 def _run_call(agent: Any, item: dict) -> None:
@@ -1706,6 +1853,15 @@ def _run_call(agent: Any, item: dict) -> None:
     try:
         conn = item["conn"]
         call_id = item["id"]
+        if conn.unregistered or not _is_child_registered(agent):
+            _error(conn, call_id, "lease_revoked")
+            return
+        if conn.background_review and not conn.background_review_authorized:
+            from agent.transports.delegated_mcp_tools import tool_error
+
+            label = item["name"] if isinstance(item["name"], str) else "unknown"
+            _result(conn, call_id, ok=True, text=tool_error(label, "caller_forbidden"))
+            return
         try:
             from agent.delegated_mcp_scope import DelegatedMcpLeaseError, validate_lease
 
@@ -1731,6 +1887,12 @@ def _run_call(agent: Any, item: dict) -> None:
         # attribute afterward does not unset the Event it already holds.
         _publish_call_cancel(agent, lease, cancel)
         _track_call(conn, item)
+        # Re-check after tracking so an unregister between validate_lease and
+        # _track_call cannot dispatch against a still-live lease.
+        if conn.unregistered or not _is_child_registered(agent):
+            _abort_locked(item)
+            _error(conn, call_id, "lease_revoked")
+            return
 
         def _body() -> None:
             from tools.context import call_cancel_scope
@@ -1739,7 +1901,17 @@ def _run_call(agent: Any, item: dict) -> None:
                 if cancel.is_set():
                     return
                 with call_cancel_scope(cancel, commit_lock=commit_lock, state=item):
-                    box["text"] = _invoke_session_tool(lease, item["name"], item["arguments"])
+                    if conn.background_review:
+                        from agent.transports.background_review_mcp import invoke_background_review_tool
+
+                        box["text"] = invoke_background_review_tool(
+                            item["name"],
+                            item["arguments"],
+                            lease,
+                            expected_home_key=expected_home_key,
+                        )
+                    else:
+                        box["text"] = _invoke_session_tool(lease, item["name"], item["arguments"])
                 if cancel.is_set():
                     with commit_lock:
                         committed = bool(item.get("committed"))
@@ -1802,6 +1974,8 @@ def enqueue_lease_frame(agent: Any, lease: Any, *, clear: bool) -> None:
     for conn in conns:
         if conn.closed or conn.agent() is not agent:
             continue
+        if conn.background_review and not conn.background_review_authorized:
+            continue
         try:
             conn.outbox.put_nowait(data)
         except queue.Full:
@@ -1823,6 +1997,48 @@ class _ClientFrameTooLarge(Exception):
     """The serialized tool_call frame exceeds the client-side 512 KiB cap."""
 
 
+def _connect_unix_socket(sock: socket.socket, path: str) -> None:
+    """Connect ``sock`` to ``path``, using a dir-fd alias on Linux when ``sun_path`` overflows.
+
+    When the encoded pathname exceeds Linux's 107-byte ``sun_path`` limit, open
+    the parent directory with ``O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC``, verify
+    ownership and ``0o700`` mode, verify the exact basename is a ``0o600`` socket
+    we own via ``lstat``, and connect through ``/proc/self/fd/<dir_fd>/<basename>``.
+    """
+    encoded = os.fsencode(path)
+    if b"\x00" in encoded:
+        raise OSError(errno.EINVAL, "Invalid socket path")
+    if not sys.platform.startswith("linux") or len(encoded) <= _LINUX_UNIX_PATH_MAX_BYTES:
+        sock.connect(path)
+        return
+    if encoded.endswith(b"/"):
+        raise OSError(errno.EINVAL, "Invalid socket path")
+    parent_bytes, name_bytes = os.path.split(encoded)
+    if not parent_bytes or not name_bytes or name_bytes in (b".", b".."):
+        raise OSError(errno.EINVAL, "Invalid socket path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    if not (flags & os.O_NOFOLLOW) or not (flags & os.O_DIRECTORY):
+        raise OSError(errno.ENOTSUP, "Directory descriptor flags unavailable")
+    dir_fd = os.open(parent_bytes, flags)
+    try:
+        dir_st = os.fstat(dir_fd)
+        if (
+            not stat.S_ISDIR(dir_st.st_mode)
+            or dir_st.st_uid != os.geteuid()
+            or stat.S_IMODE(dir_st.st_mode) != 0o700
+        ):
+            raise OSError(errno.EACCES, "Invalid socket directory")
+        sock_st = os.lstat(name_bytes, dir_fd=dir_fd)
+        if not _socket_mode_ok(sock_st):
+            raise OSError(errno.EACCES, "Invalid socket entry")
+        alias = os.fsencode(f"/proc/self/fd/{dir_fd}/") + name_bytes
+        if len(alias) > _LINUX_UNIX_PATH_MAX_BYTES:
+            raise OSError(errno.ENAMETOOLONG, "Socket basename too long")
+        sock.connect(os.fsdecode(alias))
+    finally:
+        os.close(dir_fd)
+
+
 class StdioBridgeClient:
     """MCP child side. Connects out; never calls ``acquire_listener``."""
 
@@ -1834,6 +2050,9 @@ class StdioBridgeClient:
         self.browser_tools_enabled = False
         self.browser_cdp_enabled = False
         self.computer_use_enabled = False
+        self.background_review = False
+        self.background_review_tools: tuple[str, ...] = ()
+        self.background_review_tool_specs: tuple[dict[str, Any], ...] = ()
         self.tool_timeouts: dict[str, float] = {}
         # Recent frames only: this client outlives every individual call, and the
         # diagnostic history must not grow with the session.
@@ -1847,7 +2066,7 @@ class StdioBridgeClient:
         self._waiters: dict[str, dict[str, Any]] = {}
         self._seq = 0
 
-    def connect(self, timeout: float) -> bool:
+    def connect(self, timeout: float, *, background_review: bool = False) -> bool:
         global _stdio_client_for_tests
         path = os.environ.get(SOCKET_ENV) or ""
         secret = os.environ.get(BOOTSTRAP_ENV) or ""
@@ -1856,7 +2075,7 @@ class StdioBridgeClient:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(timeout)
         try:
-            sock.connect(path)
+            _connect_unix_socket(sock, path)
         except OSError:
             sock.close()
             return False
@@ -1864,7 +2083,10 @@ class StdioBridgeClient:
             self._sock = sock
             self._stop.clear()
         try:
-            self._write({"type": "hello", "bootstrap": secret, "pid": os.getpid()})
+            hello_frame: dict[str, Any] = {"type": "hello", "bootstrap": secret, "pid": os.getpid()}
+            if background_review:
+                hello_frame["background_review"] = True
+            self._write(hello_frame)
             frame = self._read_one()
         except (OSError, json.JSONDecodeError, UnicodeError, ValueError):
             self.close()
@@ -1872,6 +2094,23 @@ class StdioBridgeClient:
         if not isinstance(frame, dict) or frame.get("type") != "hello_ok":
             self.close()
             return False
+        self.background_review = frame.get("background_review") is True
+        raw_review_tools = frame.get("background_review_tools")
+        self.background_review_tools = (
+            tuple(name for name in raw_review_tools if isinstance(name, str))
+            if isinstance(raw_review_tools, list) else ()
+        )
+        raw_review_specs = frame.get("background_review_tool_specs")
+        self.background_review_tool_specs = (
+            tuple(
+                item for item in raw_review_specs
+                if isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and isinstance(item.get("description"), str)
+                and isinstance(item.get("parameters"), dict)
+            )
+            if isinstance(raw_review_specs, list) else ()
+        )
         self.inline_secret_capture = frame.get("inline_secret_capture") is True
         self.remote_nodes_enabled = frame.get("remote_nodes_enabled") is True
         self.browser_tools_enabled = frame.get("browser_tools_enabled") is True
@@ -1920,7 +2159,14 @@ class StdioBridgeClient:
             return state
 
     def tool_call(
-        self, name: str, arguments: dict, *, timeout: float, on_started=None, call_state=None,
+        self,
+        name: str,
+        arguments: dict,
+        *,
+        timeout: float,
+        on_started=None,
+        call_state=None,
+        cancel_on_timeout: bool = False,
     ) -> str:
         state = call_state if isinstance(call_state, dict) and isinstance(call_state.get("id"), str) else None
         if state is None:
@@ -1943,6 +2189,8 @@ class StdioBridgeClient:
             if not sent:
                 return json.dumps({"error": "tool_timeout", "tool": name})
             answered = state["event"].wait(timeout)
+            if cancel_on_timeout and not answered and state.get("frame") is None:
+                self._send_cancel_state(state, call_id)
             with self._wait_lock:
                 self._waiters.pop(call_id, None)
                 frame = state.get("frame")
@@ -1964,14 +2212,7 @@ class StdioBridgeClient:
         code = text if isinstance(text, str) and text else "session_tool_unavailable"
         return json.dumps({"error": code, "tool": name})
 
-    def cancel_tool_call(self, call_id: str) -> None:
-        """Cancel one call. ``tool_cancel`` is sent only after ``tool_call``, under ``_send_lock``."""
-        if not isinstance(call_id, str):
-            return
-        with self._wait_lock:
-            state = self._waiters.get(call_id)
-        if not isinstance(state, dict):
-            return
+    def _send_cancel_state(self, state: dict[str, Any], call_id: str) -> None:
         event = state.get("event")
         try:
             with self._send_lock:
@@ -1988,6 +2229,16 @@ class StdioBridgeClient:
         finally:
             if isinstance(event, threading.Event):
                 event.set()
+
+    def cancel_tool_call(self, call_id: str) -> None:
+        """Cancel one call. ``tool_cancel`` is sent only after ``tool_call``, under ``_send_lock``."""
+        if not isinstance(call_id, str):
+            return
+        with self._wait_lock:
+            state = self._waiters.get(call_id)
+        if not isinstance(state, dict):
+            return
+        self._send_cancel_state(state, call_id)
 
     def _transmit_tool_call(self, state: dict[str, Any], name: str, arguments: dict) -> bool:
         """Write ``tool_call`` unless cancellation already won. Caller does not hold ``_send_lock``."""

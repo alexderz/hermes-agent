@@ -16,6 +16,14 @@ logger = logging.getLogger(__name__)
 # Well under Python's recursion limit. A deeper callback result is dropped
 # instead of failing the local branch.
 MAX_FORK_PATCH_DEPTH = 32
+_RESERVED_FORK_KEYS = frozenset({
+    "_branched_from",
+    "_fork_after_row_id",
+    "_reset_from",
+    "_delegate_from",
+    "_delegated_compact_pending",
+    "_delegated_compact_reservations",
+})
 
 
 def merge_fork_model_config(
@@ -25,7 +33,7 @@ def merge_fork_model_config(
     merged = dict(base or {})
     if isinstance(patch, dict):
         for key, value in patch.items():
-            if key != "_branched_from":
+            if key not in _RESERVED_FORK_KEYS:
                 merged[key] = value
     merged["_branched_from"] = parent_session_id
     return merged
@@ -69,7 +77,7 @@ def _accept_fork_patch(patch: Any) -> Optional[dict[str, Any]]:
         if not isinstance(key, str):
             logger.warning("delegated runtime fork_session returned a non-string key")
             return None
-        if key != "_branched_from":
+        if key not in _RESERVED_FORK_KEYS:
             cleaned[key] = value
     if not cleaned:
         return None

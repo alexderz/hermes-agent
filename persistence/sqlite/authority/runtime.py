@@ -16,6 +16,7 @@ from persistence.authority.admissions import GateRefusal
 from persistence.authority.bindings import api_generation_id, generation_request_id, local_session_id, room_session_id
 from persistence.authority.runtime import (
     ApiGenerations,
+    BranchBoundary,
     ChatPickParams,
     DeferredPick,
     DeleteFootprint,
@@ -36,8 +37,8 @@ from persistence.authority.vocabulary import OwnerRule
 from persistence.core.identity import SessionId
 
 from .._backend import SQLiteStore, register_repository
-from . import _mutation, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement
-from ._runtime import refused
+from . import _mutation, _mutation_publish, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement
+from ._runtime import _epoch, refused
 
 __all__ = ["SQLiteSessionRuntimeRepository"]
 
@@ -223,6 +224,14 @@ class SQLiteSessionRuntimeRepository:
             targets, children = _runtime_guards.delete_footprint(self._store.holder(), session_id, owner)
         return DeleteFootprint(targets=tuple(SessionId(sid) for sid in targets),
                                children=tuple(SessionId(sid) for sid in children))
+
+    def branch_boundary(self, epoch: int, *, session_id: str, through_message_id: int | None = None) -> BranchBoundary:
+        holder = self._store.holder()
+        with refused(holder, session_id):
+            with holder._read_ctx() as conn:
+                _epoch(conn, epoch)
+                state = _mutation_publish.read_branch_boundary(holder, conn, session_id, through_message_id)
+        return BranchBoundary(**state)
 
 
 register_repository("runtime", SQLiteSessionRuntimeRepository, {"authority_fences": True})

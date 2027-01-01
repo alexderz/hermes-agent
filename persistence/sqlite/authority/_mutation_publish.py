@@ -486,10 +486,62 @@ def _branch_boundary(conn, target, through, *, rollback_active_turn=False, water
     return through
 
 
+def read_branch_boundary(holder, conn, session_id, through_message_id=None, *, target=None):
+    """Read authoritative branch boundary state on *conn* (shared by prepare and commit)."""
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local_lineage import validate_local_lineage
+    if through_message_id is not None and not (type(through_message_id) is int and through_message_id > 0):
+        raise AuthorityRefusal('invalid_params')
+    if target is None:
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?',
+                           (POLICY_PREFIX + session_id,)).fetchone()
+        if row is None:
+            raise AuthorityRefusal('runtime_coordination_required')
+        target = validate_local_lineage(conn, json.loads(row[0]))
+    session_ids = list({session_id, target})
+    require_branchable(holder, conn, session_ids)
+    rollback_active_turn = has_active_branch_turn(holder, conn, session_ids)
+    watermark = active_turn_transcript_mark(conn, session_ids) if rollback_active_turn else None
+    boundary = _branch_boundary(conn, target, through_message_id,
+                                rollback_active_turn=rollback_active_turn, watermark=watermark)
+    whole_tip = conn.execute('SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id=? AND active=1',
+                             (target,)).fetchone()[0]
+    return {
+        'target': target,
+        'through_message_id': through_message_id,
+        'boundary': int(boundary),
+        'whole_tip': int(whole_tip),
+        'rollback_active_turn': bool(rollback_active_turn),
+    }
+
+
 def child_model_config(prepared, target):
     """Runtime fork patch plus the branch marker. The marker always wins."""
     fork_mc = (prepared or {}).get('child_model_config') or {}
     return {**fork_mc, '_branched_from': target}
+
+
+def _safe_child_model_config(prepared, state):
+    """Keep a prepared runtime fork patch only when target, tip, and idle state still match."""
+    target = state['target']
+    base = {'_branched_from': target}
+    if not isinstance(prepared, dict) or not prepared.get('child_model_config'):
+        return base
+    if state['rollback_active_turn']:
+        return base
+    snapshot = prepared.get('snapshot')
+    if isinstance(snapshot, dict) and snapshot.get('target') != target:
+        return base
+    guard = prepared.get('fork_boundary')
+    if isinstance(guard, dict):
+        if (guard.get('target') != target
+                or guard.get('rollback_active_turn') is not False
+                or guard.get('boundary') != state['boundary']
+                or guard.get('whole_tip') != state['whole_tip']):
+            return base
+    elif state['through_message_id'] is not None and state['boundary'] < state['whole_tip']:
+        return base
+    return child_model_config(prepared, target)
 
 
 def _child_policy(policy, child, prepared):
@@ -519,11 +571,8 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
         raise AuthorityRefusal('runtime_coordination_required')
     saved = json.loads(row[0])
     target = validate_local_lineage(conn, saved)
-    session_ids = list({session_id, target})
-    require_branchable(holder, conn, session_ids)
-    rollback_active_turn = has_active_branch_turn(holder, conn, session_ids)
-    watermark = active_turn_transcript_mark(conn, session_ids) if rollback_active_turn else None
-    request_id = prepared['request_id'] if prepared else 'branch:' + uuid.uuid4().hex
+    boundary_state = read_branch_boundary(holder, conn, session_id, payload.get('through_message_id'), target=target)
+    request_id = (prepared or {}).get('request_id') or ('branch:' + uuid.uuid4().hex)
     child = local_session_id(saved['profile_id'], saved['principal_id'], request_id)
     policy = _child_policy(saved['policy'], child, prepared)
     # The child keeps the parent's owning profile: a served secondary's origin names it
@@ -535,7 +584,7 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
     entry = SessionEntry(route, child, now, now, origin=source, platform=Platform.LOCAL)
     parent = conn.execute('SELECT * FROM sessions WHERE id=?', (target,)).fetchone()
     from ..conversation._store.compression import _publish_child_session_row
-    child_mc = child_model_config(prepared, target)
+    child_mc = _safe_child_model_config(prepared, boundary_state)
     _publish_child_session_row(holder, conn, parent, parent_session_id=target,
         child_session_id=child, source=policy['source'], model=policy['model'],
         model_config=child_mc, system_prompt=None,
@@ -545,13 +594,13 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
     from ..conversation._store.messages import _clone_message_rows, _tail_rows_after_watermark
     ids, tools = _tail_rows_after_watermark(holder, conn,
         'SELECT id,tool_calls FROM messages WHERE session_id=? AND active=1 AND id<=? ORDER BY id',
-        [target, _branch_boundary(conn, target, payload.get('through_message_id'),
-                                  rollback_active_turn=rollback_active_turn, watermark=watermark)])
+        [target, boundary_state['boundary']])
     _clone_message_rows(holder, conn, ids, session_id=child)
     max_copied = conn.execute('SELECT MAX(id) FROM messages WHERE session_id=?', (child,)).fetchone()
     fork_after_row_id = int(max_copied[0]) if (max_copied and max_copied[0] is not None) else 0
+    final_mc = {**child_mc, '_branched_from': target, '_fork_after_row_id': fork_after_row_id}
     conn.execute('UPDATE sessions SET message_count=?,tool_call_count=?,model_config=? WHERE id=?',
-                 (len(ids), tools, _json({'_branched_from': target, '_fork_after_row_id': fork_after_row_id}), child))
+                 (len(ids), tools, _json(final_mc), child))
     from ..conversation._store.titles import _set_session_title_in_transaction
     if payload.get('title'):
         _set_session_title_in_transaction(holder, conn, child, payload['title'], source=TITLE_SOURCE_USER)

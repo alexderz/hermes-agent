@@ -11,6 +11,7 @@ from typing import Any, Mapping, Sequence
 from persistence.authority.bindings import api_generation_id, generation_request_id, local_session_id, room_session_id
 from persistence.authority.runtime import (
     ApiGenerations,
+    BranchBoundary,
     ChatPickParams,
     DeferredPick,
     DeleteFootprint,
@@ -25,7 +26,7 @@ from persistence.authority.runtime import (
     parse_mutation,
 )
 from persistence.core.canonical import canonical_json
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, CapabilityUnsupported
 from persistence.core.identity import SessionId
 from session_rules.state_compat import (
     STATE_FEATURES, StateRelease, assess_state_compatibility, declared_features, require_compatible,
@@ -317,6 +318,18 @@ class RuntimeMetaMixin:
         doomed = set(targets)
         children = [sid for sid, row in tables.get("sessions", {}).items() if row["parent_session_id"] in doomed]
         return DeleteFootprint(targets=tuple(SessionId(sid) for sid in targets), children=tuple(SessionId(sid) for sid in children))
+
+    def branch_boundary(self, epoch: int, *, session_id: str, through_message_id: int | None = None) -> BranchBoundary:
+        authority, tables = self._state().snapshot, self._tables()
+        if authority["epoch"] == 0 or authority["epoch"] != epoch:
+            raise AuthorityRefusal("stale_epoch")
+        if through_message_id is not None and not (type(through_message_id) is int and through_message_id > 0):
+            raise AuthorityRefusal("invalid_params")
+        if rows.local_receipt(authority, session_id) is None:
+            raise AuthorityRefusal("runtime_coordination_required")
+        target = rows.physical_target(self._backend, authority, tables, session_id)
+        guards.require_branchable(self._backend, authority, tables, list(dict.fromkeys([session_id, target])))
+        raise CapabilityUnsupported("runtime.branch_boundary")
 
     def end_after_settlement(self, epoch: int, *, session_id: str, admission_id: str, generation: int, admission_epoch: int, reason: str) -> bool:
         authority, tables = self._state().snapshot, self._tables()

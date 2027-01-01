@@ -80,6 +80,11 @@ class DelegatedRuntimeSpec:
             ``_branched_from`` is never overwritten by the patch.
         list_commands: Optional callback ``(agent) -> list[{"name", "description"}]``.
             Leading slashes are optional; callers normalize and drop collisions.
+        supports_forked_background_review: Whether this delegated runtime opts
+            into unrouted same-model background-review forks via the host
+            handoff markers (``_delegated_review_parent`` and
+            ``_delegated_review_tools``). Defaults to ``False``; does not widen
+            general ``_parent_can_emit_tool_calls`` or side-question checks.
 
     Note:
         Delegated runtimes that install interrupt/steer hooks via
@@ -100,6 +105,7 @@ class DelegatedRuntimeSpec:
     compact_session: Optional[Callable[..., dict[str, Any]]] = None
     fork_session: Optional[Callable[..., Optional[dict[str, Any]]]] = None
     list_commands: Optional[Callable[[Any], list[dict[str, Any]]]] = None
+    supports_forked_background_review: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.api_mode, str) or not self.api_mode.strip():
@@ -132,6 +138,8 @@ class DelegatedRuntimeSpec:
             callback = getattr(self, name)
             if callback is not None and not callable(callback):
                 raise TypeError(f"DelegatedRuntimeSpec.{name} must be callable or None")
+        if not isinstance(self.supports_forked_background_review, bool):
+            raise TypeError("DelegatedRuntimeSpec.supports_forked_background_review must be a bool")
 
 
 _LOCK = threading.RLock()

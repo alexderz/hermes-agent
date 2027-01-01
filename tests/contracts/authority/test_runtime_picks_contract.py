@@ -208,3 +208,56 @@ def test_policy_picks_read_committed_non_deferred_receipts_and_the_receipt_picks
                                    prepared=PreparedMutation(snapshot, {"policy": policy}), owner=None)
     assert outcome.result["effort"] == "high" and outcome.result["execution_generation"] == 1
     assert store.runtime.policy_picks(sid) == {"reasoning"}
+
+
+def test_branch_boundary_reports_whole_tip_and_active_rollback(backend, scope_a):
+    from persistence.conversation.messages import NewMessage
+    from persistence.core.errors import CapabilityUnsupported
+
+    store = backend.open(scope_a)
+    epoch = store.runtime.begin_epoch(instance_id="instance-pick")
+    sid = _local(store)
+    if getattr(backend, "refuses_rotating_publication", False):
+        with pytest.raises(CapabilityUnsupported):
+            store.runtime.branch_boundary(epoch, session_id=sid)
+        pytest.skip("backend does not implement branch_boundary publication semantics")
+    store.messages.append_batch(sid, [
+        NewMessage(role="user", content="q1"),
+        NewMessage(
+            role="assistant",
+            content="calling",
+            tool_calls=({"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},),
+        ),
+        NewMessage(role="tool", content="t1", tool_call_id="c1"),
+    ])
+    ids = [m.id for m in store.messages.read_transcript(sid)]
+    asst_id, tool_id = int(ids[1]), int(ids[2])
+    tip = store.runtime.branch_boundary(epoch, session_id=sid, through_message_id=asst_id)
+    assert tip.boundary == tool_id and tip.whole_tip == tool_id
+    assert tip.is_whole_tip and not tip.rollback_active_turn
+
+    store.messages.append_batch(sid, [NewMessage(role="user", content="q2")])
+    hist = store.runtime.branch_boundary(epoch, session_id=sid, through_message_id=asst_id)
+    assert hist.boundary == tool_id and hist.whole_tip > tool_id and not hist.is_whole_tip
+
+    assert store.coordination.try_acquire_turn_lease(session_id=sid, holder="turn-1")
+    try:
+        active = store.runtime.branch_boundary(epoch, session_id=sid)
+        assert active.rollback_active_turn and not active.is_whole_tip
+    finally:
+        store.coordination.release_turn_lease(session_id=sid, holder="turn-1")
+
+    # N4: bool and non-positive integers are refused even when row 1 exists.
+    from persistence.core.errors import AuthorityRefusal
+    for bad in (True, False, 0, -1):
+        with pytest.raises(AuthorityRefusal, match="^invalid_params$"):
+            store.runtime.branch_boundary(epoch, session_id=sid, through_message_id=bad)
+
+    # N2: compression lock refuses branch_boundary (matches reference require_branchable).
+    from persistence.core.errors import CompressionInProgress
+    assert store.coordination.try_acquire_compression_lock(session_id=sid, holder="compactor")
+    try:
+        with pytest.raises(CompressionInProgress):
+            store.runtime.branch_boundary(epoch, session_id=sid)
+    finally:
+        store.coordination.release_compression_lock(session_id=sid, holder="compactor")

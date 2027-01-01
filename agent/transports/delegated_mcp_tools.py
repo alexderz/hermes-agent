@@ -2360,6 +2360,14 @@ def web_cua_tool_specs() -> list[tuple[str, str, dict[str, Any]]]:
 
 def invoke_session_tool(name: str, arguments: Any, lease: Any, *, call_controls: Any = None) -> str:
     """Run one session tool against ``lease``. The client does not choose identity."""
+    if lease is not None:
+        from agent.transports.background_review_mcp import (
+            invoke_background_review_tool,
+            is_background_review_context,
+        )
+
+        if is_background_review_context(lease.agent_ref(), lease):
+            return invoke_background_review_tool(name, arguments, lease)
     if name == "secret_capture":
         return _invoke_secret_capture(arguments, lease, call_controls)
     if name in WEB_CUA_MCP_TOOLS:

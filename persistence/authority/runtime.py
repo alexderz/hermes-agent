@@ -24,6 +24,7 @@ __all__ = [
     "ApiGenerations",
     "Archive",
     "Branch",
+    "BranchBoundary",
     "ChatPickParams",
     "ClaimHistory",
     "Compress",
@@ -464,6 +465,30 @@ class SessionRuntimeState:
 
 
 @dataclass(frozen=True, slots=True)
+class BranchBoundary:
+    """Authoritative branch boundary read for a local session target."""
+
+    target: str
+    through_message_id: int | None
+    boundary: int
+    whole_tip: int
+    rollback_active_turn: bool
+
+    @property
+    def is_whole_tip(self) -> bool:
+        """True when copying through ``boundary`` equals the idle whole active transcript."""
+        return not self.rollback_active_turn and self.boundary == self.whole_tip
+
+    def to_guard(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "boundary": self.boundary,
+            "whole_tip": self.whole_tip,
+            "rollback_active_turn": self.rollback_active_turn,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class LocalSnapshot:
     """The local snapshot: the local policy receipt, its physical target and that target's revision."""
 
@@ -719,4 +744,8 @@ class SessionRuntimeRepository(Protocol):
 
     def delete_footprint(self, session_id: SessionId, owner: OwnerRule | None) -> DeleteFootprint:
         """In one read, the target walk ``mutate`` with ``Delete`` runs under ``owner`` (the id, its local conversation's segments, its compression chain in both directions within one history owner, delegate subtrees) and every row whose parent is one of the targets (gateway/session_history_mount.py:59-66). A missing row's targets are the id alone. Refuses ``AuthorityRefusal('storage_unavailable')`` when the walk's local receipt lineage does not validate."""
+        ...
+
+    def branch_boundary(self, epoch: int, *, session_id: str, through_message_id: int | None = None) -> BranchBoundary:
+        """Authoritative branch boundary and active-turn state for ``session_id``."""
         ...
