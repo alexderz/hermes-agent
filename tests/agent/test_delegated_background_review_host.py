@@ -18,6 +18,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextvars
 import datetime as dt
 import json
 import threading
@@ -38,6 +39,11 @@ from agent.delegated_runtime import (
 
 def _dummy_turn(_agent, **_kwargs):
     return {"final_response": "ok", "messages": [], "completed": True, "api_calls": 1}
+
+
+def _run_review_in_isolated_context(*args, **kwargs):
+    """Run ``br._run_review_in_thread`` in a copied ContextVar context, matching production's worker thread."""
+    return contextvars.copy_context().run(br._run_review_in_thread, *args, **kwargs)
 
 
 @pytest.fixture
@@ -369,7 +375,7 @@ class TestOptInAndSkipLatch:
         run1 = br.prepare_background_review_run(parent)
         assert run1 is not None
 
-        br._run_review_in_thread(parent, [], "review", task_cfg={}, review_run=run1)
+        _run_review_in_isolated_context(parent, [], "review", task_cfg={}, review_run=run1)
 
         assert run1.request_done.is_set()
         assert parent._background_review_run is None
@@ -395,7 +401,7 @@ class TestNativeReviewMarkersAndPermissions:
         forks: list[_FakeFork] = []
 
         with _patch_fake_fork(forks):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [{"role": "user", "content": "hi"}],
                 "review both",
@@ -450,7 +456,7 @@ class TestNativeReviewMarkersAndPermissions:
             raise RuntimeError("boom")
 
         with _patch_fake_fork(forks, run_fn=_boom):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review skills",
@@ -506,7 +512,7 @@ class TestNativeReviewMarkersAndPermissions:
         forks: list[_FakeFork] = []
 
         with _patch_fake_fork(forks):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review",
@@ -552,7 +558,7 @@ class TestNativeReviewMarkersAndPermissions:
             assert "memory" not in filtered
             assert "skill_manage" not in filtered
             assert "skill_view" in filtered
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review",
@@ -586,7 +592,7 @@ class TestNativeReviewMarkersAndPermissions:
         forks: list[_FakeFork] = []
 
         with _patch_fake_fork(forks):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review",
@@ -621,7 +627,7 @@ class TestNativeReviewMarkersAndPermissions:
         with _patch_fake_fork(forks), patch.object(
             br, "_plugin_skips_skill_review", return_value=True
         ):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review skills",
@@ -656,7 +662,7 @@ class TestNativeReviewMarkersAndPermissions:
         with _patch_fake_fork(forks), patch.object(
             br, "_plugin_skips_skill_review", return_value=True
         ):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review both",
@@ -697,7 +703,7 @@ class TestFailClosedRoutingAndIsolation:
                 "base_url": "https://example.test/v1",
             },
         ):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review",
@@ -735,7 +741,7 @@ class TestFailClosedRoutingAndIsolation:
                 "base_url": "",
             },
         ):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review",
@@ -776,7 +782,7 @@ class TestFailClosedRoutingAndIsolation:
             return fork, {"routed": False}, False
 
         with patch.object(br, "build_cache_parity_fork", side_effect=_build_mismatched):
-            br._run_review_in_thread(parent, [], "review", task_cfg={}, review_run=run)
+            _run_review_in_isolated_context(parent, [], "review", task_cfg={}, review_run=run)
 
         assert len(forks) == 1
         assert forks[0].run_called is False
@@ -857,7 +863,7 @@ class TestDelegatedSummariesAndExamined:
             }
 
         with _patch_fake_fork(forks, run_fn=_delegated_run):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review memory",
@@ -898,7 +904,7 @@ class TestDelegatedSummariesAndExamined:
         forks: list[_FakeFork] = []
 
         with _patch_fake_fork(forks, run_fn=lambda _f: result):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent, [], "review", task_cfg={}, review_run=run, review_memory=True
             )
 
@@ -919,7 +925,7 @@ class TestDelegatedSummariesAndExamined:
         forks: list[_FakeFork] = []
 
         with _patch_fake_fork(forks), patch.object(run, "begin_request", return_value=False):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent, [], "review", task_cfg={}, review_run=run, review_memory=True
             )
 
@@ -944,7 +950,7 @@ class TestDelegatedSummariesAndExamined:
         forks: list[_FakeFork] = []
 
         with _patch_fake_fork(forks, run_fn=lambda _f: {"completed": False, "error": "boom"}):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent, [], "review", task_cfg={}, review_run=run1, review_memory=True
             )
 
@@ -955,7 +961,7 @@ class TestDelegatedSummariesAndExamined:
         run2 = br.prepare_background_review_run(parent)
         assert run2 is not None
         with _patch_fake_fork(forks, run_fn=lambda _f: {"completed": True, "messages": []}):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent, [], "review", task_cfg={}, review_run=run2, review_memory=True
             )
 
@@ -1071,7 +1077,7 @@ class TestRealAgentR1Regressions:
         parent.background_review_callback = summaries.append
         try:
             run = br.prepare_background_review_run(parent)
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 prior_history,
                 "review memory",
@@ -1140,7 +1146,7 @@ class TestRealAgentR1Regressions:
         parent.background_review_callback = summaries.append
         try:
             run = br.prepare_background_review_run(parent)
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent, [], "review skills", task_cfg={}, review_run=run, review_memory=False, review_skills=True
             )
             assert run.examined is True
@@ -1188,7 +1194,7 @@ class TestRealAgentR1Regressions:
         parent = self._make_real_parent(isolated_home, api_mode="agy_real_b2", cwd=str(tmp_path))
         try:
             run = br.prepare_background_review_run(parent)
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent, [], "review", task_cfg={}, review_run=run, review_memory=True, review_skills=True
             )
             assert len(fork_refs) == 1
@@ -1245,7 +1251,7 @@ class TestRealAgentR1Regressions:
                     == frozenset()
                 )
                 run = br.prepare_background_review_run(side_parent)
-                br._run_review_in_thread(
+                _run_review_in_isolated_context(
                     side_parent, [], "review", task_cfg={}, review_run=run, review_memory=True, review_skills=True
                 )
                 assert dispatched == []
@@ -1273,7 +1279,7 @@ class TestRealAgentR1Regressions:
         )
         try:
             run = br.prepare_background_review_run(parent)
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent, [], "review skills", task_cfg={}, review_run=run, review_memory=False, review_skills=True
             )
             assert dispatched == []
@@ -1317,9 +1323,9 @@ class TestRealAgentR1Regressions:
         )
         try:
             r1 = br.prepare_background_review_run(p_real)
-            br._run_review_in_thread(p_real, [], "review", task_cfg={}, review_run=r1, review_memory=True)
+            _run_review_in_isolated_context(p_real, [], "review", task_cfg={}, review_run=r1, review_memory=True)
             r2 = br.prepare_background_review_run(p_launch)
-            br._run_review_in_thread(p_launch, [], "review", task_cfg={}, review_run=r2, review_memory=True)
+            _run_review_in_isolated_context(p_launch, [], "review", task_cfg={}, review_run=r2, review_memory=True)
             assert observed_cwds[0] == (False, str(workspace), str(workspace))
             assert observed_cwds[1][0] is True
             assert observed_cwds[1][1] != str(workspace)
@@ -1348,7 +1354,7 @@ class TestRealAgentR1Regressions:
         run = br.prepare_background_review_run(parent)
         forks: list[_FakeFork] = []
         with _patch_fake_fork(forks, run_fn=lambda _f: result):
-            br._run_review_in_thread(parent, [], "review", task_cfg={}, review_run=run, review_memory=True)
+            _run_review_in_isolated_context(parent, [], "review", task_cfg={}, review_run=run, review_memory=True)
         assert run.examined is False
         assert run.request_done.is_set()
 
@@ -1376,7 +1382,7 @@ class TestRealAgentR1Regressions:
                 "base_url": "",
             },
         ):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review",
@@ -1406,7 +1412,7 @@ class TestRealAgentR1Regressions:
         run = br.prepare_background_review_run(parent)
         forks: list[_FakeFork] = []
         with _patch_fake_fork(forks):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review skills",
@@ -1452,7 +1458,7 @@ class TestRealAgentR1Regressions:
         forks: list[_FakeFork] = []
         result = {"completed": True, "messages": [], "api_calls": api_calls}
         with _patch_fake_fork(forks, run_fn=lambda _f: result):
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent, [], "review", task_cfg={}, review_run=run, review_memory=True
             )
         assert run.examined is expected_examined
@@ -1481,7 +1487,7 @@ class TestRealAgentR1Regressions:
         )
         try:
             run = br.prepare_background_review_run(parent)
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review skills",
@@ -1524,7 +1530,7 @@ class TestRealAgentR1Regressions:
         )
         try:
             run = br.prepare_background_review_run(parent)
-            br._run_review_in_thread(
+            _run_review_in_isolated_context(
                 parent,
                 [],
                 "review skills",
@@ -1540,3 +1546,101 @@ class TestRealAgentR1Regressions:
             assert run.examined is True
         finally:
             parent.close()
+
+    def test_direct_review_worker_does_not_leak_write_origin_or_review_attended(
+        self, register_mode, isolated_home, tmp_path
+    ):
+        from tools import skill_provenance as sp
+
+        inside_states: list[tuple[str, bool, bool, bool]] = []
+
+        def _turn(_agent, **_kw):
+            inside_states.append(
+                (
+                    sp.get_current_write_origin(),
+                    sp.is_background_review(),
+                    sp.is_unattended_review(),
+                    sp._review_attended.get(),
+                )
+            )
+            return {"completed": True, "api_calls": 1, "messages": []}
+
+        register_mode(
+            DelegatedRuntimeSpec(
+                api_mode="agy_real_ctx_isolation",
+                run_turn=_turn,
+                background_review_fallback_mode=None,
+                supports_forked_background_review=True,
+            )
+        )
+
+        assert sp.get_current_write_origin() == "foreground"
+        assert sp.is_background_review() is False
+        assert sp.is_unattended_review() is False
+        assert sp._review_attended.get() is False
+
+        parent = self._make_real_parent(
+            isolated_home, api_mode="agy_real_ctx_isolation", cwd=str(tmp_path)
+        )
+        try:
+            run_unattended = br.prepare_background_review_run(parent)
+            _run_review_in_isolated_context(
+                parent,
+                [],
+                "review memory",
+                task_cfg={},
+                review_run=run_unattended,
+                review_memory=True,
+                review_skills=False,
+                explicit=False,
+            )
+            assert run_unattended.examined is True
+            assert sp.get_current_write_origin() == "foreground"
+            assert sp.is_background_review() is False
+            assert sp.is_unattended_review() is False
+            assert sp._review_attended.get() is False
+
+            run_attended = br.prepare_background_review_run(parent)
+            _run_review_in_isolated_context(
+                parent,
+                [],
+                "review memory",
+                task_cfg={},
+                review_run=run_attended,
+                review_memory=True,
+                review_skills=False,
+                explicit=True,
+            )
+            assert run_attended.examined is True
+            assert sp.get_current_write_origin() == "foreground"
+            assert sp.is_background_review() is False
+            assert sp.is_unattended_review() is False
+            assert sp._review_attended.get() is False
+
+            # Also verify a non-default caller review_attended value is not clobbered by an unattended worker.
+            caller_tok = sp.set_review_attended(True)
+            try:
+                run_preserve = br.prepare_background_review_run(parent)
+                _run_review_in_isolated_context(
+                    parent,
+                    [],
+                    "review memory",
+                    task_cfg={},
+                    review_run=run_preserve,
+                    review_memory=True,
+                    review_skills=False,
+                    explicit=False,
+                )
+                assert run_preserve.examined is True
+                assert sp.get_current_write_origin() == "foreground"
+                assert sp._review_attended.get() is True
+            finally:
+                sp.reset_review_attended(caller_tok)
+        finally:
+            parent.close()
+
+        assert inside_states == [
+            ("background_review", True, True, False),
+            ("background_review", True, False, True),
+            ("background_review", True, True, False),
+        ]

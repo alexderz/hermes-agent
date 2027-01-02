@@ -62,7 +62,6 @@ from agent.compaction.skills import (
     _strip_recovery_footer,
     carried_sections,
     regate_recovery_text,
-    without_code_built_sections,
 )
 from agent.compaction.stubs import (
     _MAX_PRUNED_SKILL_MARKERS,
@@ -1075,11 +1074,14 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         section: code carries them into this compaction's rebuild, so the summarizer neither rewrites nor copies them."""
         if not self._previous_summary:
             return ""
-        from agent.compaction.context_compressor import _strip_milestone_ledger_section
+        from agent.compaction.context_compressor import (
+            _strip_lean_mechanical_sections,
+            _strip_milestone_ledger_section,
+        )
 
         prev = _strip_milestone_ledger_section(self._previous_summary)
         if self.tail_mode == "lean":
-            return without_code_built_sections(prev)
+            return _strip_lean_mechanical_sections(prev)
         text, _ = _strip_recovery_footer(prev)
         return gate_anchor_trailer(text, self._session_search_available())
 

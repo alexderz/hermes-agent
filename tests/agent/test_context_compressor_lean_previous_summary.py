@@ -2,12 +2,15 @@
 
 from unittest.mock import patch
 
+import pytest
+
 from agent.compaction.context_compressor import (
     SUMMARY_PREFIX,
     ContextCompressor,
     _LEAN_ANCHOR_HEADING,
     _LEAN_RECOVERY_HEADING,
     _LEAN_USER_MESSAGES_HEADING,
+    _column0_headings as _fence_aware_headings,
 )
 from agent.compaction.modes.prepared import PreparedSummary, adopt
 
@@ -193,3 +196,82 @@ def test_resume_strips_each_handoff_body_before_joining():
     assert "second prose that must survive" in stored
     assert "keep this" in stored
     assert _LEAN_ANCHOR_HEADING not in _heading_lines(stored)
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_carried_previous_summary_keeps_fenced_headings_and_trailing_prose(fence):
+    compressor = _compressor()
+    compressor._previous_summary = (
+        "## Goal\nKeep fenced prose.\n\n"
+        f"{fence}markdown\n"
+        f"{_LEAN_ANCHOR_HEADING}\n"
+        "files: fenced.py\n"
+        f"{fence}\n\n"
+        "Trailing prose after the fence must survive.\n\n"
+        f"{fence}\n"
+        f"{_LEAN_USER_MESSAGES_HEADING}\n"
+        "> fenced quote\n"
+        f"{fence}\n\n"
+        "Second trailing prose survives too.\n\n"
+        f"{_LEAN_ANCHOR_HEADING}\n"
+        "files: real_generated.py\n\n"
+        "## Decisions\nKeep real section after generated heading.\n\n"
+        f"{_LEAN_USER_MESSAGES_HEADING}\n"
+        "> real generated quote\n\n"
+        f"{_LEAN_RECOVERY_HEADING}\n"
+        "Real generated recovery footer.\n"
+    )
+
+    carried = compressor._carried_previous_summary()
+    assert "Keep fenced prose." in carried
+    assert "files: fenced.py" in carried
+    assert "Trailing prose after the fence must survive." in carried
+    assert "> fenced quote" in carried
+    assert "Second trailing prose survives too." in carried
+    assert "## Decisions" in carried
+    assert "Keep real section after generated heading." in carried
+    assert "files: real_generated.py" not in carried
+    assert "> real generated quote" not in carried
+    assert "Real generated recovery footer." not in carried
+    assert not (_fence_aware_headings(carried) & set(_MECHANICAL))
+
+    prompt_text = "\n".join(
+        m.get("content") or ""
+        for m in compressor._build_summary_prompt("turn content", 2000, None, "", True)
+    )
+    assert "Trailing prose after the fence must survive." in prompt_text
+    assert "Second trailing prose survives too." in prompt_text
+    assert "files: fenced.py" in prompt_text
+    assert "files: real_generated.py" not in prompt_text
+    assert "Real generated recovery footer." not in prompt_text
+
+    fallback = compressor._build_static_fallback_summary(_turns(), reason="timeout")
+    assert "Trailing prose after the fence must survive." in fallback
+    assert "files: fenced.py" in fallback
+    assert "files: real_generated.py" not in fallback
+    assert "Real generated recovery footer." not in fallback
+
+
+def test_carried_previous_summary_preserves_non_lean_semantics():
+    compressor = _compressor()
+    compressor.tail_mode = "legacy"
+    compressor.available_tool_names = frozenset({"read_file"})
+    compressor._previous_summary = (
+        "## Goal\nLegacy prose.\n\n"
+        "## Milestone Ledger\n- 2027-01-01 old milestone\n\n"
+        f"{_LEAN_ANCHOR_HEADING}\n"
+        "files: keep_me.py\n"
+        "(Exact identifiers from the compacted region — use these verbatim, "
+        "and as session_search query anchors to recover their full context.)\n\n"
+        f"{_LEAN_RECOVERY_HEADING}\n"
+        "Older recovery footer.\n"
+    )
+
+    carried = compressor._carried_previous_summary()
+    assert "Legacy prose." in carried
+    assert "old milestone" not in carried
+    assert _LEAN_ANCHOR_HEADING in carried
+    assert "files: keep_me.py" in carried
+    assert "session_search" not in carried
+    assert _LEAN_RECOVERY_HEADING not in carried
+    assert "Older recovery footer." not in carried
