@@ -895,6 +895,14 @@ class SessionReader(Protocol):
         """The compression chain walked forward from this session to its tip, oldest first."""
         ...
 
+    def sibling_chains(self, profile_home: str | Path, session_ids: Sequence[str]) -> Mapping[str, str]:
+        """Map every compression-chain segment of `session_ids` in another profile to its root ID.
+
+        Read-only through the storage layer: a missing or unreadable sibling store answers empty,
+        never creating a database or directory.
+        """
+        ...
+
     def request_prompt_refresh(self, session_id: str) -> int:
         """Queue a rebuild of `session_id`'s stored system prompt on its next turn; returns the epoch."""
         ...

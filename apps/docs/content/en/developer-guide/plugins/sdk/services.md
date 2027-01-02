@@ -1548,6 +1548,17 @@ whether two IDs are one conversation.
 SessionReader.lineage(session_id: str) -> tuple[str, ...]
 ```
 
+### SessionReader.sibling_chains [#session-reader-sibling-chains]
+
+Map every compression-chain segment of `session_ids` in another profile to its root ID.
+
+Read-only through the storage layer: a missing or unreadable sibling store answers empty,
+never creating a database or directory.
+
+```python
+SessionReader.sibling_chains(profile_home: str | Path, session_ids: Sequence[str]) -> Mapping[str, str]
+```
+
 ### SessionReader.list [#session-reader-list]
 
 Sessions by last activity, newest first, skipping `offset` of them. `limit` is 1 to 100.

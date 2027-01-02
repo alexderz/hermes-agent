@@ -123,3 +123,34 @@ def test_bundled_request_prompt_refresh_requires_ownership(tmp_path, monkeypatch
     assert host.request_prompt_refresh("owned-session") == 7
     assert owned_store.refreshed == ["owned-session"]
     assert owned_store.closed is True
+
+
+def test_host_sessions_sibling_chains_reads_other_profile_readonly(tmp_path):
+    from persistence.conversation.sessions import NewSession
+    from persistence.core.identity import SessionId
+    from persistence_assembly import open_persistence, profile_scope
+
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    store = open_persistence(profile_scope(home=sibling), eager=True)
+    try:
+        store.sessions.create(NewSession(session_id=SessionId("root"), source="cli"))
+        store.sessions.end(SessionId("root"), "compression")
+        store.sessions.create(
+            NewSession(
+                session_id=SessionId("tip"),
+                parent_session_id=SessionId("root"),
+                source="cli",
+            )
+        )
+    finally:
+        store.close()
+    host = HostSessions(_ctx("bundled"), lambda: tmp_path)
+    assert host.sibling_chains(sibling, ["root"]) == {
+        "root": "root",
+        "tip": "root",
+    }
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    assert host.sibling_chains(missing, ["root"]) == {}
+    assert not (missing / "state.db").exists()

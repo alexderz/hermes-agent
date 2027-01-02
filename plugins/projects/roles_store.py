@@ -34,6 +34,7 @@ RESERVED_ROLE_NAMES = frozenset(
 )
 MAX_RENDERED_CHARS = 4000
 MAX_READ_BYTES = 256 * 1024
+MAX_JSON_BYTES = 16 * 1024 * 1024
 MARKER_START = "<!-- hermes-plugin-sections:start"
 MARKER_END = "<!-- hermes-plugin-sections:end -->"
 MIGRATION_KEY = "session_roles_migrated_v1"
@@ -83,6 +84,10 @@ class UnknownRoleError(RoleError):
 
 class RoleReadError(RoleError):
     """A role path was not a regular file we could read."""
+
+
+class MigrationError(RoleError):
+    """Legacy session-roles data could not be read, validated or copied safely."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,10 +178,15 @@ def set_fallback_scope(scope: RoleScope | None) -> None:
             _FALLBACK_SCOPES[_profile_scope_key(scope.profile_home)] = scope
 
 
-def remove_fallback_scope(profile_home: Path | str) -> None:
+def remove_fallback_scope(
+    profile_home: Path | str, expected: RoleScope | None = None
+) -> None:
     """Remove only one unloading profile's fallback scope; sibling profiles stay bound."""
     with _FALLBACK_LOCK:
-        _FALLBACK_SCOPES.pop(_profile_scope_key(profile_home), None)
+        key = _profile_scope_key(profile_home)
+        if expected is not None and _FALLBACK_SCOPES.get(key) is not expected:
+            return
+        _FALLBACK_SCOPES.pop(key, None)
 
 
 def scope_for_current_profile() -> RoleScope | None:
@@ -390,6 +400,26 @@ def ensure_layout() -> Path:
     return scope.data_dir
 
 
+def _migration_marker_present(scope: RoleScope) -> bool:
+    """Read-only MIGRATION_KEY check so a completed migration opens no writer."""
+    db_path = scope.data_dir / "projects.db"
+    uri = _readonly_projects_uri(db_path)
+    if uri is None:
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key=?", (MIGRATION_KEY,)
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+    return row is not None
+
+
 def ensure_migration(scope: RoleScope | None = None) -> None:
     """Run the one-shot legacy ``session-roles`` import when legacy data exists."""
     active = scope or active_scope()
@@ -405,13 +435,18 @@ def ensure_migration(scope: RoleScope | None = None) -> None:
             return
         _MIGRATING.add(key)
     try:
+        if _migration_marker_present(active):
+            return
         store = _open_store(active)
         if store.get_meta(MIGRATION_KEY) is not None:
             return
         _migrate_legacy(store, active, legacy)
         store.set_meta(MIGRATION_KEY, str(int(time.time())))
     except Exception:  # health: allow BLE001 -- a broken legacy backup must not block role use
-        logger.error("session-roles legacy migration failed", exc_info=True)
+        logger.error(
+            "session-roles legacy migration failed; migration marker left unset so the next call retries",
+            exc_info=True,
+        )
     finally:
         with _MIGRATING_GUARD:
             _MIGRATING.discard(key)
@@ -478,54 +513,87 @@ def _read_roles_map_readonly(db_path: Path) -> dict[str, dict[str, Any]]:
 
 def _read_legacy_assignments(legacy: Path) -> dict[str, Any]:
     path = legacy / "assignments.json"
-    if path.is_symlink() or not path.is_file():
+    kind = _regular_file_kind(path)
+    if kind == "missing":
         return {}
+    if kind != "regular":
+        raise MigrationError("legacy assignments.json is not a regular file")
     try:
-        loaded = json.loads(_read_regular(path))
-    except (OSError, RoleReadError, ValueError):
-        logger.warning("session-roles legacy assignments.json is unreadable; skipped")
-        return {}
+        loaded = json.loads(_read_regular(path, max_bytes=MAX_JSON_BYTES))
+    except (OSError, RoleReadError, ValueError) as exc:
+        raise MigrationError(
+            f"legacy assignments.json is unreadable or invalid: {exc}"
+        ) from exc
     if not isinstance(loaded, dict):
-        return {}
-    assignments = loaded.get("assignments")
-    return assignments if isinstance(assignments, dict) else {}
+        raise MigrationError("legacy assignments.json is not a JSON object")
+    assignments = loaded.get("assignments", {})
+    if not isinstance(assignments, dict):
+        raise MigrationError("legacy assignments.json has an invalid assignments mapping")
+    return assignments
 
 
 def _copy_legacy_role_files(legacy: Path, destination: Path) -> None:
     source_dir = legacy / "roles"
     roles_destination = destination / "roles"
     try:
-        if source_dir.is_symlink() or not source_dir.is_dir():
-            return
-        entries = sorted(source_dir.iterdir(), key=lambda path: path.name)
-    except OSError:
-        return
-    for entry in entries:
-        if entry.is_symlink() or not entry.is_file() or entry.suffix != ".md":
+        source_info = source_dir.lstat()
+    except FileNotFoundError:
+        entries = None
+    except OSError as exc:
+        raise MigrationError("legacy roles directory is unreadable") from exc
+    else:
+        if stat.S_ISLNK(source_info.st_mode) or not stat.S_ISDIR(source_info.st_mode):
+            raise MigrationError("legacy roles is not a real directory")
+        try:
+            entries = sorted(source_dir.iterdir(), key=lambda path: path.name)
+        except OSError as exc:
+            raise MigrationError("legacy roles directory could not be listed") from exc
+    for entry in entries or ():
+        if entry.suffix != ".md":
             continue
+        if entry.is_symlink() or not entry.is_file():
+            raise MigrationError(
+                f"legacy role file {entry.name} is not a regular file"
+            )
         try:
             clean = validate_role_name(entry.stem)
-        except RoleValidationError:
-            continue
+        except RoleValidationError as exc:
+            raise MigrationError(
+                f"legacy role file {entry.name} has an invalid name"
+            ) from exc
         target = roles_destination / f"{clean}.md"
         if target.exists() or target.is_symlink():
             continue
         try:
             text = _read_regular(entry)
-        except (OSError, RoleReadError):
-            continue
-        _atomic_text(target, text)
+        except (OSError, RoleReadError) as exc:
+            raise MigrationError(
+                f"legacy role file {entry.name} is unreadable"
+            ) from exc
+        try:
+            _atomic_text(target, text)
+        except Exception as exc:  # health: allow BLE001 -- any copy failure aborts the marker
+            raise MigrationError(
+                f"legacy role file {entry.name} could not be copied"
+            ) from exc
 
     folder = legacy / "role-meta.json"
-    if folder.is_symlink() or not folder.is_file():
+    kind = _regular_file_kind(folder)
+    if kind == "missing":
         return
+    if kind != "regular":
+        raise MigrationError("legacy role-meta.json is not a regular file")
     try:
-        loaded = json.loads(_read_regular(folder))
-    except (OSError, RoleReadError, ValueError):
-        return
-    icons = loaded.get("icons") if isinstance(loaded, dict) else None
+        loaded = json.loads(_read_regular(folder, max_bytes=MAX_JSON_BYTES))
+    except (OSError, RoleReadError, ValueError) as exc:
+        raise MigrationError(
+            f"legacy role-meta.json is unreadable or invalid: {exc}"
+        ) from exc
+    if not isinstance(loaded, dict):
+        raise MigrationError("legacy role-meta.json is not a JSON object")
+    icons = loaded.get("icons", {})
     if not isinstance(icons, dict):
-        return
+        raise MigrationError("legacy role-meta.json has an invalid icons mapping")
     meta = destination / "role-meta.json"
 
     def mutate(doc: dict[str, Any]) -> dict[str, Any]:
@@ -542,8 +610,10 @@ def _copy_legacy_role_files(legacy: Path, destination: Path) -> None:
 
     try:
         update_json(meta, mutate, {"schema_version": 1, "icons": {}})
-    except (StoreError, RoleError):
-        logger.warning("session-roles legacy role-meta.json could not be merged; skipped")
+    except Exception as exc:  # health: allow BLE001 -- merge failure aborts the marker
+        raise MigrationError(
+            f"legacy role-meta.json could not be merged: {exc}"
+        ) from exc
 
 
 def _migrate_legacy(store: ProjectStore, scope: RoleScope, legacy: Path) -> None:
@@ -551,18 +621,40 @@ def _migrate_legacy(store: ProjectStore, scope: RoleScope, legacy: Path) -> None
     assignments = _read_legacy_assignments(legacy)
     for root, entry in assignments.items():
         if not isinstance(root, str) or not root.strip() or not isinstance(entry, dict):
-            continue
+            raise MigrationError("legacy assignments.json has an invalid entry")
         role = entry.get("role")
-        role_text = str(role) if isinstance(role, str) and role.strip() else None
-        source = str(entry.get("source") or ("cleared" if role_text is None else "explicit"))
+        role_text: str | None = None
+        if role is not None:
+            if not isinstance(role, str) or not role.strip():
+                raise MigrationError(f"legacy assignment {root!r} has an invalid role")
+            try:
+                role_text = validate_role_name(role)
+            except RoleValidationError as exc:
+                raise MigrationError(
+                    f"legacy assignment {root!r} has an invalid role"
+                ) from exc
+        source_value = entry.get("source")
+        if source_value is not None and not isinstance(source_value, str):
+            raise MigrationError(f"legacy assignment {root!r} has an invalid source")
+        source = str(source_value or ("cleared" if role_text is None else "explicit"))
         updated = entry.get("updated_at")
-        try:
-            stamp = float(updated) if updated is not None else None
-        except (TypeError, ValueError):
+        if updated is None:
             stamp = None
-        store.put_role_if_absent(
-            root, role=role_text, source=source, updated_at=stamp
-        )
+        else:
+            try:
+                stamp = float(updated)
+            except (TypeError, ValueError) as exc:
+                raise MigrationError(
+                    f"legacy assignment {root!r} has an invalid updated_at"
+                ) from exc
+        try:
+            store.put_role_if_absent(
+                root, role=role_text, source=source, updated_at=stamp
+            )
+        except sqlite3.Error as exc:
+            raise MigrationError(
+                f"legacy assignment {root!r} could not be stored: {exc}"
+            ) from exc
     _ensure_real_dir(scope.data_dir / "roles")
     _copy_legacy_role_files(legacy, scope.data_dir)
 
@@ -576,7 +668,7 @@ def role_path(name: str) -> Path:
     return path
 
 
-def _read_regular(path: Path) -> str:
+def _read_regular(path: Path, *, max_bytes: int = MAX_READ_BYTES) -> str:
     flags = os.O_RDONLY
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if nofollow:
@@ -589,10 +681,10 @@ def _read_regular(path: Path) -> str:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise RoleReadError("not a regular file")
-        raw = os.read(fd, MAX_READ_BYTES + 1)
+        raw = os.read(fd, max_bytes + 1)
     finally:
         os.close(fd)
-    if len(raw) > MAX_READ_BYTES:
+    if len(raw) > max_bytes:
         raise RoleReadError("file exceeds the read cap")
     return raw.decode("utf-8", errors="replace")
 
@@ -772,7 +864,7 @@ def _read_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
     if not path.exists():
         return dict(default)
     try:
-        text = _read_regular(path)
+        text = _read_regular(path, max_bytes=MAX_JSON_BYTES)
         loaded = json.loads(text)
     except (OSError, RoleReadError, ValueError):
         logger.error(
@@ -803,7 +895,7 @@ def _load_json_for_update(path: Path, default: dict[str, Any]) -> dict[str, Any]
     if path.is_symlink() or not path.exists():
         return dict(default)
     try:
-        text = _read_regular(path)
+        text = _read_regular(path, max_bytes=MAX_JSON_BYTES)
     except (OSError, RoleReadError):
         _refuse_corrupt(path, "unreadable")
     try:
@@ -943,6 +1035,7 @@ __all__ = [
     "GATEWAY_DOWN",
     "MARKER_END",
     "MARKER_START",
+    "MAX_JSON_BYTES",
     "MAX_READ_BYTES",
     "MAX_RENDERED_CHARS",
     "MIGRATION_KEY",
@@ -951,6 +1044,7 @@ __all__ = [
     "RESERVED_ROLE_NAMES",
     "ROLE_NAME_RE_TEXT",
     "UNINITIALIZED",
+    "MigrationError",
     "RoleError",
     "RoleInspection",
     "RoleReadError",

@@ -62,12 +62,7 @@ logger = logging.getLogger(__name__)
 _PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 _PROFILE_IDENTITY_MARKERS = ("config.yaml", ".env", "SOUL.md", "profile.yaml", "auth.json", "state.db")
 _SIBLING_READ_CAP = 256 * 1024
-_CHAIN_CAP = 1000
-_EPOCH_WINDOW = "BETWEEN 0.0 AND 4200000000.0"
-_RESET_REASONS_SQL = (
-    "'session_reset', 'session_switch', 'idle', 'daily', 'suspended', "
-    "'resume_pending_expired'"
-)
+_SIBLING_JSON_CAP = 16 * 1024 * 1024
 
 
 def emit_roles(role: str) -> None:
@@ -372,175 +367,18 @@ def _same_home(left: Path, right: Path) -> bool:
         return str(left) == str(right)
 
 
-def _parse_bool_token(value: str) -> bool | None:
-    text = value.strip().lower()
-    if text in {"1", "true", "yes", "on"}:
-        return True
-    if text in {"0", "false", "no", "off"}:
-        return False
-    return None
-
-
-def _parse_config_scalar(value: str) -> bool | None:
-    text = value.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
-        text = text[1:-1].strip()
-    if not text:
-        return None
-    parsed = _parse_bool_token(text)
-    return parsed
-
-
-def _read_multiplex_flag_text(text: str) -> bool | None:
-    """Read top-level or ``gateway.multiplex_profiles`` from a small config document."""
-    in_gateway = False
-    try:
-        lines = text.splitlines()
-    except AttributeError:
-        return None
-    for raw in lines:
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        if "\t" in raw:
-            return None
-        indent = len(raw) - len(raw.lstrip(" "))
-        stripped = raw.strip()
-        if ":" not in stripped:
-            return None
-        key, _, value = stripped.partition(":")
-        key = key.strip()
-        value = value.strip()
-        if indent == 0:
-            if key == "gateway":
-                if value:
-                    return None
-                in_gateway = True
-                continue
-            in_gateway = False
-            if key == "multiplex_profiles":
-                return _parse_config_scalar(value)
-        elif in_gateway and key == "multiplex_profiles":
-            return _parse_config_scalar(value)
-    return None
-
-
-def _explicit_multiplex_flag(root: Path) -> bool | None:
-    env = os.environ.get("GATEWAY_MULTIPLEX_PROFILES")
-    if env is not None and env.strip():
-        parsed = _parse_bool_token(env)
-        if parsed is not None:
-            return parsed
-    path = root / "config.yaml"
-    try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        text = path.read_text(encoding="utf-8-sig")
-    except (OSError, ValueError):
-        return None
-    try:
-        return _read_multiplex_flag_text(text)
-    except Exception:  # health: allow BLE001 -- unreadable config reads as unset
-        return None
-
-
 def _multiplex_profiles_enabled(scope: Any = None) -> bool:
-    """Mirror of the host's settled multiplex flag for read-only sibling aggregation.
+    """Whether the host bound this scope as a multi-profile (multiplexed) activation.
 
-    An explicit value (including the retired ``false``) counts as enabled; an unset flag
-    stays off unless the caller bound the number of served profiles explicitly.
+    The multiplex verdict belongs to the host (``gateway_multiplex_mode``); the
+    plugin only mirrors it through ``RoleScope.multiplexed`` and never reads
+    ``config.yaml`` itself.
     """
-    if scope is not None and scope.multiplexed is not None:
-        return bool(scope.multiplexed)
-    active = scope.profile_home if scope is not None and scope.profile_home else active_scope().profile_home
-    try:
-        flag = _explicit_multiplex_flag(_canonical_host_root(active))
-    except Exception:
-        logger.debug("session roles multiplex flag unreadable", exc_info=True)
-        return False
-    return flag is not None
+    bound = scope if scope is not None else scope_or_none()
+    return bool(bound is not None and bound.multiplexed)
 
 
-def _json_extract(expression: str, path: str) -> str:
-    safe = (
-        f"(CASE WHEN json_valid({expression}) THEN {expression} "
-        f"ELSE json_object() END)"
-    )
-    return f"json_extract({safe}, '{path}')"
-
-
-def _reset_child_sql(alias: str) -> str:
-    marker = _json_extract(f"{alias}.model_config", "$._reset_from")
-    return (
-        f"{marker} IS NOT NULL OR EXISTS ("
-        f"SELECT 1 FROM sessions p WHERE p.id = {alias}.parent_session_id "
-        f"AND p.end_reason IN ({_RESET_REASONS_SQL}) "
-        f"AND {alias}.session_key IS NOT NULL AND {alias}.session_key != '' "
-        f"AND {alias}.session_key = p.session_key)"
-    )
-
-
-def _last_active(alias: str) -> str:
-    msg_max = (
-        f"(SELECT MAX(_act_m.timestamp) FROM messages _act_m "
-        f"INDEXED BY idx_messages_session "
-        f"WHERE _act_m.session_id = {alias}.id "
-        f"AND _act_m.timestamp {_EPOCH_WINDOW})"
-    )
-    return (
-        f"COALESCE((SELECT MAX(_act_v.v) FROM ("
-        f"SELECT {alias}.last_activity_at AS v UNION ALL SELECT {msg_max}"
-        f") _act_v WHERE _act_v.v {_EPOCH_WINDOW}), "
-        f"(SELECT _win.v FROM (SELECT {alias}.started_at AS v) _win "
-        f"WHERE _win.v {_EPOCH_WINDOW}))"
-    )
-
-
-def _chain_step_sql(*, exclude_markerless_subagents: bool) -> str:
-    worker_parent = (
-        f"((COALESCE(parent.created_source, '') = 'subagent' "
-        f"OR COALESCE(parent.source, '') = 'subagent' "
-        f"OR COALESCE({_json_extract('parent.model_config', '$._delegate_from')}, '') <> '') "
-        f"AND {_json_extract('parent.model_config', '$._chat_adopted')} IS NULL)"
-    )
-    delegate_child = (
-        f"((COALESCE({_json_extract('child.model_config', '$._delegate_from')}, '') <> '' "
-        f"OR COALESCE(child.created_source, '') = 'subagent') "
-        f"AND {_json_extract('child.model_config', '$._reset_from')} IS NULL "
-        f"AND {_json_extract('child.model_config', '$._chat_adopted')} IS NULL)"
-    )
-    subagent_clause = (
-        f"  AND NOT (NOT {worker_parent} AND {delegate_child})\n"
-        if exclude_markerless_subagents
-        else ""
-    )
-    return f"""
-SELECT child.id
-FROM sessions parent
-JOIN sessions child ON child.parent_session_id = parent.id
-WHERE parent.id = ?
-  AND parent.end_reason = 'compression'
-  AND {_json_extract('child.model_config', '$._branched_from')} IS NULL
-  AND {_json_extract('child.model_config', '$._delegate_from')} IS NULL
-  AND NOT ({_reset_child_sql('child')})
-  AND COALESCE(child.source, '') != 'tool'
-{subagent_clause}ORDER BY
-  CASE
-    WHEN child.end_reason = 'compression' THEN 0
-    WHEN child.ended_at IS NULL THEN 1
-    ELSE 2
-  END,
-  {_last_active('child')} DESC,
-  child.started_at DESC,
-  child.id DESC
-LIMIT 1
-"""
-
-
-_CHAIN_STEP_SQL = _chain_step_sql(exclude_markerless_subagents=True)
-_CHAIN_STEP_SQL_WITHOUT_CREATED = _chain_step_sql(exclude_markerless_subagents=False)
-
-
-def _read_regular_text(path: Path) -> str:
+def _read_regular_text(path: Path, max_bytes: int = _SIBLING_READ_CAP) -> str:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
@@ -550,19 +388,19 @@ def _read_regular_text(path: Path) -> str:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise OSError("not a regular file")
-        if info.st_size > _SIBLING_READ_CAP:
+        if info.st_size > max_bytes:
             raise OSError("file exceeds the read cap")
-        raw = os.read(fd, _SIBLING_READ_CAP + 1)
+        raw = os.read(fd, max_bytes + 1)
     finally:
         os.close(fd)
-    if len(raw) > _SIBLING_READ_CAP:
+    if len(raw) > max_bytes:
         raise OSError("file exceeds the read cap")
     return raw.decode("utf-8", errors="replace")
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:
     try:
-        loaded = json.loads(_read_regular_text(path))
+        loaded = json.loads(_read_regular_text(path, max_bytes=_SIBLING_JSON_CAP))
     except (OSError, ValueError):
         return None
     if not isinstance(loaded, dict):
@@ -655,59 +493,32 @@ def _sibling_db_uri(db_path: Path) -> str | None:
     return None
 
 
-def _compression_chain(conn: sqlite3.Connection, root: str) -> list[str]:
-    chain = [root] if root else []
-    seen = set(chain)
-    current = root
-    sql = _CHAIN_STEP_SQL
-    for _ in range(_CHAIN_CAP):
-        try:
-            row = conn.execute(sql, (current,)).fetchone()
-        except sqlite3.OperationalError as exc:
-            if sql is _CHAIN_STEP_SQL_WITHOUT_CREATED or "created_source" not in str(exc):
-                raise
-            sql = _CHAIN_STEP_SQL_WITHOUT_CREATED
-            row = conn.execute(sql, (current,)).fetchone()
-        child = row[0] if row else None
-        if not child or child in seen:
-            return chain
-        child = str(child)
-        seen.add(child)
-        chain.append(child)
-        current = child
-    return chain
+def _sibling_segments(
+    scope: Any, home: Path, roots: list[str]
+) -> dict[str, str]:
+    """Map sibling compression-chain segments through the sanitized SessionReader.
 
-
-def _sibling_segments(home: Path, roots: list[str]) -> dict[str, str]:
+    Reading another profile's ``state.db`` stays inside the host storage layer:
+    the active session service answers as a strictly read-only sibling lookup
+    and never creates a missing store.
+    """
     if not roots:
         return {}
-    uri = _sibling_db_uri(home / "state.db")
-    if uri is None:
+    sessions = scope.sessions if scope is not None else None
+    if sessions is None:
         return {}
-    mapping: dict[str, str] = {}
-    conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
-        for root in roots:
-            try:
-                chain = _compression_chain(conn, root) or [root]
-            except sqlite3.Error:
-                logger.debug(
-                    "session roles sibling segment chain failed for %s",
-                    root,
-                    exc_info=True,
-                )
-                chain = [root]
-            for sid in chain:
-                mapping[str(sid)] = str(root)
-            mapping[str(root)] = str(root)
-    except sqlite3.Error:
-        logger.debug("session roles sibling state.db unreadable", exc_info=True)
+        mapping = sessions.sibling_chains(str(home), list(roots))
+    except Exception:
+        logger.debug(
+            "session roles sibling segment chain failed for %s",
+            home,
+            exc_info=True,
+        )
         return {}
-    finally:
-        if conn is not None:
-            conn.close()
-    return mapping
+    if not isinstance(mapping, Mapping):
+        return {}
+    return {str(sid): str(root) for sid, root in mapping.items()}
 
 
 def _sibling_db_roles(data: Path) -> tuple[dict[str, dict[str, Any]], bool] | None:
@@ -765,7 +576,7 @@ def _legacy_sibling_assignments(legacy: Path) -> dict[str, Any]:
     return assignments if isinstance(assignments, dict) else {}
 
 
-def _read_sibling_state(home: Path) -> dict[str, Any]:
+def _read_sibling_state(home: Path, scope: Any = None) -> dict[str, Any]:
     """Read one sibling profile without creating locks or a writer database."""
     data = home / "plugin-data" / "projects"
     db_state = _sibling_db_roles(data)
@@ -806,7 +617,9 @@ def _read_sibling_state(home: Path) -> dict[str, Any]:
     return {
         "assignments": assignments,
         "roles": roles,
-        "active_segment_to_root": _sibling_segments(home, list(assignments)),
+        "active_segment_to_root": _sibling_segments(
+            scope, home, list(assignments)
+        ),
     }
 
 
@@ -878,11 +691,12 @@ def _merge_home(
     profiles: dict[str, Any],
     home: Path,
     profile_name: str,
+    scope: Any = None,
 ) -> None:
     try:
         if not _sibling_has_data(home):
             return
-        sibling = _read_sibling_state(home)
+        sibling = _read_sibling_state(home, scope)
         _absorb_sibling(assignments, segments, profile_name, sibling)
         profiles[profile_name] = {
             "assignments": dict(sibling.get("assignments") or {}),
@@ -941,7 +755,7 @@ def _merge_sibling_profile_states(state: dict[str, Any], scope: Any = None) -> N
     if not _multiplex_profiles_enabled(bound):
         return
     for home, name in _sibling_homes(active):
-        _merge_home(assignments, segments, profiles, home, name)
+        _merge_home(assignments, segments, profiles, home, name, bound)
 
 
 def build_state(multiplexed: bool | None = None) -> dict[str, Any]:

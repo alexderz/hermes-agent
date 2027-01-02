@@ -34,7 +34,11 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from hermes_cli.plugin_events import broadcast_plugin_event
-from hermes_cli.plugin_sdk.sessions import GatewayUnavailableError, gateway_session_create
+from hermes_cli.plugin_sdk.sessions import (
+    GatewayUnavailableError,
+    gateway_session_create,
+    sibling_chains,
+)
 from hermes_constants import get_hermes_home
 
 LOGGER = logging.getLogger(__name__)
@@ -116,35 +120,30 @@ def _session_rows(home: Path, session_ids: list[str]) -> dict[str, dict[str, Any
     wanted = [sid for sid in dict.fromkeys(str(s) for s in session_ids if str(s or "").strip())]
     if not wanted:
         return {}
-    uri = _readonly_uri(home / "state.db")
-    if uri is None:
-        return {}
-    placeholders = ",".join("?" for _ in wanted)
-    conn: sqlite3.Connection | None = None
     try:
-        from hermes_cli.sqlite_safe_read import connect_tracked
+        from persistence.core.identity import SessionId
+        from persistence_assembly import open_persistence_reader, profile_scope, store_exists
 
-        conn = connect_tracked(
-            uri, tracking_path=home / "state.db", uri=True, timeout=0.5
-        )
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            f"SELECT id, title, message_count FROM sessions WHERE id IN ({placeholders})",
-            wanted,
-        ).fetchall()
-    except sqlite3.Error:
-        LOGGER.debug("projects state.db session read skipped", exc_info=True)
+        scope = profile_scope(home=Path(home))
+        if not store_exists(scope):
+            return {}
+        rows: dict[str, dict[str, Any]] = {}
+        with open_persistence_reader(Path(home), patience_s=0.5) as db:
+            for sid in wanted:
+                target = SessionId(sid)
+                if not db.sessions.owns_session(target):
+                    continue
+                record = db.sessions.get(target)
+                if record is None:
+                    continue
+                rows[sid] = {
+                    "title": str(getattr(record, "title", None) or ""),
+                    "message_count": int(getattr(record, "message_count", 0) or 0),
+                }
+        return rows
+    except Exception:  # health: allow BLE001 -- a missing or unreadable store reads as no rows
+        LOGGER.debug("projects session row read skipped", exc_info=True)
         return {}
-    finally:
-        if conn is not None:
-            conn.close()
-    return {
-        str(row["id"]): {
-            "title": str(row["title"] or ""),
-            "message_count": int(row["message_count"] or 0),
-        }
-        for row in rows
-    }
 
 
 def _session_title(home: Path, session_id: str) -> str:
@@ -178,7 +177,7 @@ def _project_meta(home: Path, project_id: str) -> dict[str, Any]:
 
 
 class _DashboardSessions:
-    """Read-only SessionReader facade over the profile's state.db for role segments."""
+    """Read-only SessionReader facade over the profile's session store for role segments."""
 
     def __init__(self, home: Path) -> None:
         self._home = home
@@ -186,8 +185,10 @@ class _DashboardSessions:
     def chain(self, session_id: str) -> tuple[str, ...]:
         try:
             from persistence.core.identity import SessionId
-            from persistence_assembly import open_persistence_reader
+            from persistence_assembly import open_persistence_reader, profile_scope, store_exists
 
+            if not store_exists(profile_scope(home=self._home)):
+                return ()
             with open_persistence_reader(self._home, patience_s=0.5) as db:
                 target = SessionId(session_id)
                 if not db.sessions.owns_session(target):
@@ -196,6 +197,13 @@ class _DashboardSessions:
         except Exception:
             LOGGER.debug("projects role segment chain skipped", exc_info=True)
             return ()
+
+    def sibling_chains(self, profile_home: str, session_ids: list[str]) -> dict[str, str]:
+        try:
+            return dict(sibling_chains(profile_home, session_ids))
+        except Exception:
+            LOGGER.debug("projects sibling session chains skipped", exc_info=True)
+            return {}
 
     def get_meta(self, session_id: str) -> Any:
         return None
@@ -369,10 +377,12 @@ def _roles_state(home: Path, data_dir: Path, modules: dict[str, types.ModuleType
     roles_service = modules["roles_service"]
     roles_icons = modules["roles_icons"]
     try:
+        from hermes_cli.gateway_multiplex_mode import default_gateway_multiplexes
         from hermes_cli.profiles import list_profile_names
 
-        multiplexed = len(list_profile_names()) > 1
-    except Exception:  # health: allow BLE001 -- missing profile discovery falls back to config
+        root = home.parent.parent if home.parent.name == "profiles" else home
+        multiplexed = len(list_profile_names()) > 1 or default_gateway_multiplexes(root)
+    except Exception:  # health: allow BLE001 -- missing profile discovery leaves multiplex unset
         LOGGER.debug("projects profile discovery skipped", exc_info=True)
         multiplexed = None
     with roles_store.role_scope(

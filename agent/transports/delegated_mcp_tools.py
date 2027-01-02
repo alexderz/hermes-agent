@@ -342,7 +342,9 @@ def _plugin(slug: str) -> Any:
     cached = _PLUGINS.get(slug)
     if cached is not None:
         return cached
-    root = Path(__file__).resolve().parents[2] / "plugins"
+    from hermes_cli._startup_fast import project_root_str
+
+    root = Path(project_root_str()) / "plugins"
     if package not in sys.modules:
         shell = types.ModuleType(package)
         shell.__path__ = [str(root)]

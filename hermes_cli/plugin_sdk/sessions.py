@@ -108,6 +108,46 @@ def gateway_session_create(home: Path, payload: Mapping[str, object]) -> JsonRec
     return value if isinstance(value, dict) else {}
 
 
+def sibling_chains(profile_home: str | Path, session_ids: Sequence[str]) -> JsonRecord:
+    """Map every compression-chain segment of *session_ids* in another profile to its root.
+
+    Strictly read-only through the storage layer: a missing or unreadable sibling
+    store answers ``{}`` and never creates a database, directory or sidecar.
+    """
+    from persistence.core.identity import SessionId
+    from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+
+    roots = [str(sid) for sid in dict.fromkeys(session_ids) if str(sid or "").strip()]
+    if not roots:
+        return {}
+    home = Path(profile_home)
+    mapping: JsonRecord = {}
+    try:
+        scope = profile_scope(home=home)
+        if not store_exists(scope):
+            return {}
+        with open_persistence_reader(home, patience_s=1.0) as reader:
+            for root in roots:
+                try:
+                    target = SessionId(root)
+                    chain = (
+                        [str(sid) for sid in reader.lineage.chain(target)]
+                        if reader.sessions.owns_session(target)
+                        else []
+                    )
+                except Exception:  # health: allow BLE001 -- one broken chain keeps its own root
+                    chain = []
+                if not chain:
+                    chain = [root]
+                for sid in chain:
+                    mapping[sid] = root
+                mapping[root] = root
+    except Exception:  # health: allow BLE001 -- an unreadable sibling store answers no segments
+        logger.debug("plugin sibling session chain read failed for %s", home, exc_info=True)
+        return {}
+    return mapping
+
+
 def _session_meta(reader: "Persistence", target: "SessionId") -> JsonRecord | None:
     """One session's metadata row, or None when the profile does not own it."""
     record = reader.sessions.get(target) if reader.sessions.owns_session(target) else None
@@ -350,6 +390,9 @@ class HostSessions:
                 return [str(sid) for sid in reader.lineage.chain(target)]
 
         return _off_loop(work)  # type: ignore[return-value]
+
+    def sibling_chains(self, profile_home: str | Path, session_ids: Sequence[str]) -> JsonRecord:
+        return sibling_chains(profile_home, session_ids)
 
     def _require_bundled(self, action: str) -> None:
         manifest = getattr(self._ctx, "manifest", None)
@@ -786,6 +829,11 @@ class _Sessions:
         self._check()
         with _store_error():
             return tuple(self._ctx.sessions.chain(session_id))
+
+    def sibling_chains(self, profile_home: str | Path, session_ids: Sequence[str]) -> "dict[str, str]":
+        self._check()
+        with _store_error():
+            return dict(self._ctx.sessions.sibling_chains(str(profile_home), list(session_ids)))
 
     def request_prompt_refresh(self, session_id: str) -> int:
         self._check()

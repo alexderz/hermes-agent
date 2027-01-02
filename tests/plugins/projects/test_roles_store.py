@@ -630,10 +630,261 @@ def test_legacy_migration_is_idempotent_and_preserves_backup(tmp_path):
         handle.close()
 
 
+def test_legacy_migration_accepts_large_aggregate_assignments_json(tmp_path):
+    home = tmp_path / "large-help-home"
+    home.mkdir()
+    legacy = home / "plugin-data" / "session-roles"
+    (legacy / "roles").mkdir(parents=True)
+    assignments = {
+        f"chat-{index:04d}-" + "x" * 180: {
+            "role": "chief",
+            "source": "explicit",
+            "updated_at": index,
+        }
+        for index in range(1100)
+    }
+    raw = json.dumps({"schema_version": 1, "assignments": assignments})
+    assert len(raw.encode("utf-8")) > MAX_READ_BYTES
+    (legacy / "assignments.json").write_text(raw, encoding="utf-8")
+    (legacy / "roles" / "chief.md").write_text("Lead the legacy work.\n", encoding="utf-8")
+    before = {
+        path.relative_to(legacy): path.read_bytes()
+        for path in legacy.rglob("*")
+        if path.is_file()
+    }
+    data_dir = home / "plugin-data" / "projects"
+
+    handle = roles_support_open(home)
+    sessions = DbSessions(handle)
+    try:
+        with role_scope(data_dir, home, sessions=sessions):
+            ensure_migration()
+            assert len(assignment_map()) == len(assignments)
+            ordered = sorted(assignments)
+            for key in (ordered[0], ordered[len(ordered) // 2], ordered[-1]):
+                assert get_assignment(key)["role"] == "chief"
+            store = roles_store._open_store(roles_store.active_scope())
+            assert store.get_meta(MIGRATION_KEY) is not None
+            after = {
+                path.relative_to(legacy): path.read_bytes()
+                for path in legacy.rglob("*")
+                if path.is_file()
+            }
+            assert after == before
+    finally:
+        handle.close()
+
+
+def _prepare_migration_target(home):
+    data_dir = home / "plugin-data" / "projects"
+    (data_dir / "roles").mkdir(parents=True)
+    (data_dir / "roles" / "existing.md").write_text("Existing body.\n", encoding="utf-8")
+    handle = roles_support_open(home)
+    try:
+        store = roles_store.ProjectStore(data_dir / "projects.db")
+        store.put_role("kept-chat", role="existing", source="explicit", updated_at=1)
+        store.put_role("cleared-chat", role=None, source="cleared", updated_at=2)
+    finally:
+        handle.close()
+    return data_dir
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"{",
+        b"[]",
+        json.dumps({"assignments": []}).encode("utf-8"),
+        json.dumps({"assignments": {"bad-chat": []}}).encode("utf-8"),
+    ],
+)
+def test_legacy_migration_fails_closed_on_bad_assignments_json(tmp_path, payload):
+    home = tmp_path / "bad-assignments-home"
+    home.mkdir()
+    data_dir = _prepare_migration_target(home)
+    legacy = home / "plugin-data" / "session-roles"
+    (legacy / "roles").mkdir(parents=True)
+    (legacy / "assignments.json").write_bytes(payload)
+    (legacy / "roles" / "chief.md").write_text("Legacy chief.\n", encoding="utf-8")
+
+    handle = roles_support_open(home)
+    sessions = DbSessions(handle)
+    try:
+        with role_scope(data_dir, home, sessions=sessions):
+            ensure_migration()
+            store = roles_store.ProjectStore(data_dir / "projects.db")
+            assert store.get_meta(MIGRATION_KEY) is None
+            assert store.get_role("kept-chat")["role"] == "existing"
+            cleared = store.get_role("cleared-chat")
+            assert cleared["role"] is None and cleared["source"] == "cleared"
+            assert read_role("existing").body == "Existing body."
+    finally:
+        handle.close()
+
+
+def test_legacy_migration_fails_closed_on_oversize_assignments_json(tmp_path):
+    home = tmp_path / "oversize-assignments-home"
+    home.mkdir()
+    data_dir = _prepare_migration_target(home)
+    legacy = home / "plugin-data" / "session-roles"
+    (legacy / "roles").mkdir(parents=True)
+    padded = b'{"schema_version": 1, "assignments": {}}' + b" " * roles_store.MAX_JSON_BYTES
+    (legacy / "assignments.json").write_bytes(padded)
+    (legacy / "roles" / "chief.md").write_text("Legacy chief.\n", encoding="utf-8")
+
+    handle = roles_support_open(home)
+    sessions = DbSessions(handle)
+    try:
+        with role_scope(data_dir, home, sessions=sessions):
+            ensure_migration()
+            store = roles_store.ProjectStore(data_dir / "projects.db")
+            assert store.get_meta(MIGRATION_KEY) is None
+            assert store.get_role("kept-chat")["role"] == "existing"
+    finally:
+        handle.close()
+
+
+def test_legacy_migration_fails_closed_on_bad_role_artifact(tmp_path):
+    home = tmp_path / "bad-role-home"
+    home.mkdir()
+    data_dir = _prepare_migration_target(home)
+    legacy = home / "plugin-data" / "session-roles"
+    (legacy / "roles").mkdir(parents=True)
+    (legacy / "assignments.json").write_text(
+        json.dumps({"schema_version": 1, "assignments": {}}),
+        encoding="utf-8",
+    )
+    outside = tmp_path / "outside-role.md"
+    outside.write_text("stolen\n", encoding="utf-8")
+    (legacy / "roles" / "chief.md").symlink_to(outside)
+
+    handle = roles_support_open(home)
+    sessions = DbSessions(handle)
+    try:
+        with role_scope(data_dir, home, sessions=sessions):
+            ensure_migration()
+            store = roles_store.ProjectStore(data_dir / "projects.db")
+            assert store.get_meta(MIGRATION_KEY) is None
+            assert not (data_dir / "roles" / "chief.md").exists()
+            (legacy / "roles" / "chief.md").unlink()
+            (legacy / "roles" / "chief.md").write_text("Legacy chief.\n", encoding="utf-8")
+            (legacy / "role-meta.json").write_text("{", encoding="utf-8")
+            ensure_migration()
+            assert store.get_meta(MIGRATION_KEY) is None
+            (legacy / "role-meta.json").write_text(
+                json.dumps({"schema_version": 1, "icons": {}}), encoding="utf-8"
+            )
+            ensure_migration()
+            assert store.get_meta(MIGRATION_KEY) is not None
+            assert read_role("chief").body == "Legacy chief."
+            assert store.get_role("kept-chat")["role"] == "existing"
+    finally:
+        handle.close()
+
+
+def test_legacy_migration_transient_failure_retries_without_loss(tmp_path, monkeypatch):
+    home = tmp_path / "transient-home"
+    home.mkdir()
+    data_dir = _prepare_migration_target(home)
+    legacy = home / "plugin-data" / "session-roles"
+    (legacy / "roles").mkdir(parents=True)
+    (legacy / "assignments.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "assignments": {
+                    "root-1": {"role": "chief", "source": "explicit", "updated_at": 11},
+                    "cleared-1": {"role": None, "source": "cleared", "updated_at": 12},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (legacy / "roles" / "chief.md").write_text("Legacy chief.\n", encoding="utf-8")
+    (legacy / "roles" / "second.md").write_text("Second role.\n", encoding="utf-8")
+    before = {
+        path.relative_to(legacy): path.read_bytes()
+        for path in legacy.rglob("*")
+        if path.is_file()
+    }
+    real_atomic_text = roles_store._atomic_text
+    state = {"armed": True}
+
+    def transient_atomic_text(path, text):
+        if state["armed"] and path.name == "second.md":
+            state["armed"] = False
+            raise OSError("transient write failure")
+        return real_atomic_text(path, text)
+
+    monkeypatch.setattr(roles_store, "_atomic_text", transient_atomic_text)
+
+    handle = roles_support_open(home)
+    sessions = DbSessions(handle)
+    try:
+        with role_scope(data_dir, home, sessions=sessions):
+            ensure_migration()
+            store = roles_store.ProjectStore(data_dir / "projects.db")
+            assert store.get_meta(MIGRATION_KEY) is None
+            assert (data_dir / "roles" / "chief.md").is_file()
+            assert not (data_dir / "roles" / "second.md").exists()
+            assert store.get_role("kept-chat")["role"] == "existing"
+            assert store.get_role("cleared-chat")["role"] is None
+
+            ensure_migration()
+            assert store.get_meta(MIGRATION_KEY) is not None
+            assert read_role("chief").body == "Legacy chief."
+            assert read_role("second").body == "Second role."
+            assert read_role("existing").body == "Existing body."
+            assert store.get_role("root-1")["role"] == "chief"
+            cleared = store.get_role("cleared-1")
+            assert cleared["role"] is None and cleared["source"] == "cleared"
+            assert store.get_role("kept-chat")["role"] == "existing"
+            cleared_target = store.get_role("cleared-chat")
+            assert cleared_target["role"] is None and cleared_target["source"] == "cleared"
+
+            ensure_migration()
+            assert read_role("second").body == "Second role."
+            after = {
+                path.relative_to(legacy): path.read_bytes()
+                for path in legacy.rglob("*")
+                if path.is_file()
+            }
+            assert after == before
+    finally:
+        handle.close()
+
+
+def test_remove_fallback_scope_requires_matching_bound_scope(tmp_path):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from plugins.projects.roles_store import (
+        RoleScope,
+        remove_fallback_scope,
+        scope_for_current_profile,
+        set_fallback_scope,
+    )
+
+    home = tmp_path / "fallback-home"
+    home.mkdir()
+    first = RoleScope(data_dir=home / "plugin-data" / "projects", profile_home=home)
+    second = RoleScope(data_dir=home / "plugin-data" / "projects", profile_home=home)
+    token = set_hermes_home_override(home)
+    try:
+        set_fallback_scope(first)
+        remove_fallback_scope(home, expected=second)
+        assert scope_for_current_profile() is first
+        remove_fallback_scope(home, expected=first)
+        assert scope_for_current_profile() is None
+    finally:
+        set_fallback_scope(None)
+        reset_hermes_home_override(token)
+
+
 # ── multi-profile state ─────────────────────────────────────────────────────
 
 
 def test_multiplex_merges_sibling_icon_and_segments(hermes_home, tmp_path):
+    from hermes_cli.gateway_multiplex_mode import default_gateway_multiplexes
+
     (hermes_home / "config.yaml").write_text(
         "gateway:\n  multiplex_profiles: true\n", encoding="utf-8"
     )
@@ -659,7 +910,7 @@ def test_multiplex_merges_sibling_icon_and_segments(hermes_home, tmp_path):
         compression_pair(peer_sessions.db, root="peer-root", tip="peer-tip")
         put_assignment("peer-root", {"role": "chief", "source": "explicit", "updated_at": 1})
 
-    state = build_state()
+    state = build_state(multiplexed=default_gateway_multiplexes(hermes_home))
 
     peer_row = state["assignments"]["peer-root"]
     assert peer_row["role"] == "chief"
@@ -673,6 +924,8 @@ def test_multiplex_merges_sibling_icon_and_segments(hermes_home, tmp_path):
 
 
 def test_siblings_stay_local_unless_multiplex_is_on(hermes_home):
+    from hermes_cli.gateway_multiplex_mode import default_gateway_multiplexes
+
     write_role_file("chief", "Lead the work.")
     create_session_handle = roles_support_open(hermes_home)
     try:
@@ -687,13 +940,15 @@ def test_siblings_stay_local_unless_multiplex_is_on(hermes_home):
         write_role_file("chief", "Lead the work.")
         put_assignment("peer-root", {"role": "chief", "source": "explicit", "updated_at": 1})
 
-    state = build_state()
+    state = build_state(multiplexed=default_gateway_multiplexes(hermes_home))
 
     assert set(state["assignments"]) == {"launch-chat"}
     assert "peer-root" not in state["assignments"]
 
 
 def test_symlink_profile_is_not_merged(hermes_home, tmp_path):
+    from hermes_cli.gateway_multiplex_mode import default_gateway_multiplexes
+
     (hermes_home / "config.yaml").write_text(
         "gateway:\n  multiplex_profiles: true\n", encoding="utf-8"
     )
@@ -708,13 +963,15 @@ def test_symlink_profile_is_not_merged(hermes_home, tmp_path):
     profiles.mkdir()
     (profiles / "peer").symlink_to(outside, target_is_directory=True)
 
-    state = build_state()
+    state = build_state(multiplexed=default_gateway_multiplexes(hermes_home))
 
     assert "outside-chat" not in state["assignments"]
     assert set(state["assignments"]) == {"launch-chat"}
 
 
 def test_retired_explicit_false_still_merges(hermes_home):
+    from hermes_cli.gateway_multiplex_mode import default_gateway_multiplexes
+
     (hermes_home / "config.yaml").write_text(
         "gateway:\n  multiplex_profiles: false\n", encoding="utf-8"
     )
@@ -727,12 +984,14 @@ def test_retired_explicit_false_still_merges(hermes_home):
         write_role_file("chief", "Lead the work.")
         put_assignment("peer-root", {"role": "chief", "source": "explicit", "updated_at": 1})
 
-    state = build_state()
+    state = build_state(multiplexed=default_gateway_multiplexes(hermes_home))
 
     assert state["assignments"]["peer-root"]["profile"] == "peer"
 
 
 def test_named_profile_merges_default_root(hermes_home, tmp_path, monkeypatch):
+    from hermes_cli.gateway_multiplex_mode import default_gateway_multiplexes
+
     (hermes_home / "config.yaml").write_text(
         "gateway:\n  multiplex_profiles: true\n", encoding="utf-8"
     )
@@ -754,7 +1013,7 @@ def test_named_profile_merges_default_root(hermes_home, tmp_path, monkeypatch):
 
         token = set_hermes_home_override(peer)
         try:
-            state = build_state()
+            state = build_state(multiplexed=default_gateway_multiplexes(hermes_home))
         finally:
             reset_hermes_home_override(token)
     default = state["assignments"]["root-chat"]

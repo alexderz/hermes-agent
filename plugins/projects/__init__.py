@@ -92,7 +92,7 @@ def setup(ctx: SetupContext):
 
     def cleanup() -> None:
         if scope is not None:
-            remove_fallback_scope(scope.profile_home)
+            remove_fallback_scope(scope.profile_home, expected=scope)
         elif cleanup_home is not None:
             remove_fallback_scope(cleanup_home)
         runtime.cleanup_services(ctx.services)

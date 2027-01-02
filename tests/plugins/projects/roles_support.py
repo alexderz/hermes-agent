@@ -112,6 +112,11 @@ class DbSessions:
 
         return tuple(str(sid) for sid in self.db.lineage.chain(SessionId(session_id)))
 
+    def sibling_chains(self, profile_home: str, session_ids: list[str]) -> dict[str, str]:
+        from hermes_cli.plugin_sdk.sessions import sibling_chains
+
+        return dict(sibling_chains(profile_home, session_ids))
+
     def request_prompt_refresh(self, session_id: str) -> int:
         from persistence.core.identity import SessionId
 
