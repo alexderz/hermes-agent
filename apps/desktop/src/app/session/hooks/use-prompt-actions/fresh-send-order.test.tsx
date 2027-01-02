@@ -78,6 +78,7 @@ function mount() {
       getRoutedStoredSessionId: () => STORED,
       getRuntimeIdForStoredSession: () => SID,
       getRouteToken: () => 'fresh-route',
+      openPickedSession: noop,
       handleSkinCommand: () => '',
       openMemoryGraph: () => undefined,
       refreshSessions: noop,

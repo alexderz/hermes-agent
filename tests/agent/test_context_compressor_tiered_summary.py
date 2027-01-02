@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent.context_compressor import (
+from agent.compaction.context_compressor import (
     COMPRESSED_SUMMARY_METADATA_KEY,
     SUMMARY_PREFIX,
     ContextCompressor,
@@ -43,12 +43,12 @@ from agent.context_compressor import (
     _summary_size_caps,
     _user_quote_blocks,
 )
-from agent.context_compressor import (
+from agent.compaction.context_compressor import (
     HISTORICAL_TASK_HEADING as TASK_HEADING,
     _ANCHOR_NOTE,
     _USER_MESSAGES_NOTE,
 )
-from agent.conversation_compression import (
+from agent.compaction.conversation_compression import (
     _restore_compressor_attempt_state,
     _snapshot_compressor_attempt_state,
 )
@@ -59,7 +59,7 @@ DAY = "2026-12-06"
 
 
 def _compressor(*, tiered: bool = True, tail_mode: str = "lean") -> ContextCompressor:
-    with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
+    with patch("agent.compaction.context_compressor.get_model_context_length", return_value=100_000):
         compressor = ContextCompressor(model="test/model", quiet_mode=True, tiered_summary=tiered,
                                        tail_mode=tail_mode)
         _ = compressor.context_length
@@ -124,7 +124,7 @@ def test_config_default_is_on_while_a_direct_constructor_stays_flat() -> None:
     from hermes_cli.config import DEFAULT_CONFIG
 
     assert DEFAULT_CONFIG["compression"]["tiered_summary"] is True
-    with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
+    with patch("agent.compaction.context_compressor.get_model_context_length", return_value=100_000):
         bare = ContextCompressor(model="test/model", quiet_mode=True)
     assert bare.tiered_summary is False
     assert bare._tiered_active() is False
@@ -152,7 +152,7 @@ def test_flag_off_keeps_the_flat_summary_byte_identical() -> None:
     assert flat_prompts == explicit_prompts
     assert flat_outputs == explicit_outputs
     # The flat layout keeps its cumulative wording and never grows a ledger.
-    assert "PRESERVE all existing information" in flat_prompts[1][0]
+    assert "Keep the information that is still relevant" in flat_prompts[1][0]
     assert "continue numbering" in flat_prompts[1][0]
     assert "## Completed Actions" in flat_prompts[0][0]
     assert _TIERED_MILESTONE_HEADING not in flat_outputs[1]
@@ -188,6 +188,9 @@ def _engine_kwargs(agent, cfg):
             self.prepared_compaction = None
 
         def bind_session_state(self, **_kwargs):
+            pass
+
+        def bind_tool_names(self, *_args, **_kwargs):
             pass
 
     with patch("agent.agent_init.ContextCompressor", _Recorder):
@@ -236,7 +239,7 @@ def test_tiered_layout_requires_the_lean_tail_mode() -> None:
     seen: list[str] = []
     _run(legacy, _turns("first ask"), _flat_reply())
     _run(legacy, _turns("second ask"), _flat_reply(), seen=seen)
-    assert "PRESERVE all existing information" in seen[0]
+    assert "Keep the information that is still relevant" in seen[0]
     assert _TIERED_MILESTONE_HEADING not in legacy._carried_lean_sections()
     assert legacy._carried_milestone_lines() == []
 
@@ -469,7 +472,7 @@ def test_session_reset_forgets_the_ledger() -> None:
 
 def test_attempt_state_allow_list_covers_the_carried_ledger() -> None:
     """The ledger rides in the carried-sections dict, which the rollback allow-list already snapshots."""
-    from agent.conversation_compression import _COMPRESSOR_ATTEMPT_STATE_FIELDS
+    from agent.compaction.conversation_compression import _COMPRESSOR_ATTEMPT_STATE_FIELDS
 
     assert "_carried_lean_sections_state" in _COMPRESSOR_ATTEMPT_STATE_FIELDS
     assert "_summary_success_seq" in _COMPRESSOR_ATTEMPT_STATE_FIELDS
@@ -519,12 +522,12 @@ def test_handoff_scan_recovers_a_stored_tiered_summary() -> None:
 
 
 def test_prepared_summary_adoption_merges_the_ledger_monotonically() -> None:
-    from agent.compaction.prepared_compaction import (
-        _SUMMARY_CALL_STATE,
+    from agent.compaction.modes.prepared import (
         PreparedSummary,
         _worker_copy,
         adopt,
     )
+    from agent.compaction.modes.summary_call_state import SummaryCallState
 
     live = _compressor()
     _seed_ledger(
@@ -542,7 +545,9 @@ def test_prepared_summary_adoption_merges_the_ledger_monotonically() -> None:
     )
     prepared = PreparedSummary(
         "sess-tiered", 0, 1, (), f"{SUMMARY_PREFIX}\n{worker._previous_summary}", worker._previous_summary,
-        call_state={name: getattr(worker, name, None) for name in _SUMMARY_CALL_STATE}, base_seq=live_seq - 1,
+        call_state=SummaryCallState.of(worker),
+        carried_lean_sections=dict(worker._carried_lean_sections()),
+        base_seq=live_seq - 1,
     )
 
     adopt(live, prepared)
@@ -609,7 +614,7 @@ TODAY = "2026-12-06"
 def test_turn_timestamps_accept_seconds_milliseconds_and_iso_strings() -> None:
     from datetime import datetime
 
-    from agent.context_compressor import _turn_date_range, _turn_local_stamp
+    from agent.compaction.context_compressor import _turn_date_range, _turn_local_stamp
 
     stamp = _epoch("2026-11-23", 9)
     expected = _turn_local_stamp({"timestamp": stamp})
@@ -631,7 +636,7 @@ def test_single_day_historical_window_restamps_generation_day_and_undated_entrie
         "- relevant undated outcome",
     )
     seen: list[str] = []
-    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+    with patch("agent.compaction.context_compressor._today_for_prompt", return_value=TODAY):
         summary = _run(compressor, turns, reply, seen=seen)
 
     assert _ledger(summary) == [
@@ -655,7 +660,7 @@ def test_multi_day_window_keeps_per_turn_dates_and_clamps_only_the_generation_da
         f"- {TODAY} · leak · stamped with the generation day",
     )
     seen: list[str] = []
-    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+    with patch("agent.compaction.context_compressor._today_for_prompt", return_value=TODAY):
         summary = _run(compressor, turns, reply, seen=seen)
 
     ledger = _ledger(summary)
@@ -677,7 +682,7 @@ def test_undated_turns_keep_the_previous_prompt_and_ledger_behaviour() -> None:
     dated_stamped = _stamped_turns(_epoch("2026-11-23"))
     seen_plain: list[str] = []
     seen_stamped: list[str] = []
-    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+    with patch("agent.compaction.context_compressor._today_for_prompt", return_value=TODAY):
         _run(_compressor(), plain, _reply("- 2026-11-23 · x · y · [a]"), seen=seen_plain)
         stamped_summary = _run(compressor, dated_stamped, _reply("- 2026-11-23 · x · y · [a]"),
                                seen=seen_stamped)
@@ -689,7 +694,7 @@ def test_undated_turns_keep_the_previous_prompt_and_ledger_behaviour() -> None:
 
     # A truly undated compressor leaves a generation-day stamp alone (nothing to correct it with).
     undated = _compressor()
-    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+    with patch("agent.compaction.context_compressor._today_for_prompt", return_value=TODAY):
         summary = _run(undated, plain, _reply(f"- {TODAY} · x · y · [a]"))
     assert _ledger(summary) == [f"- {TODAY} · x · y · [a]"]
 
@@ -699,7 +704,7 @@ def test_flat_layout_is_byte_identical_when_turns_carry_timestamps() -> None:
     stamped = [dict(message, timestamp=_epoch("2026-11-22")) for message in _turns("first ask")]
     seen_plain: list[str] = []
     seen_stamped: list[str] = []
-    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+    with patch("agent.compaction.context_compressor._today_for_prompt", return_value=TODAY):
         flat = _run(_compressor(tiered=False), _turns("first ask"), _flat_reply("Flat."), seen=seen_plain)
         flat_stamped = _run(_compressor(tiered=False), stamped, _flat_reply("Flat."), seen=seen_stamped)
 
@@ -877,7 +882,7 @@ def test_flat_compaction_strips_a_stale_ledger_from_the_previous_summary() -> No
 def test_generate_summary_bounds_a_runaway_body_under_the_tiered_hard_cap(reply: str) -> None:
     compressor = _compressor()
 
-    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+    with patch("agent.compaction.context_compressor._today_for_prompt", return_value=TODAY):
         summary = _run(compressor, _turns("do the big thing"), reply)
 
     assert len(summary) <= _TIERED_HARD_CHARS
@@ -1097,7 +1102,7 @@ def test_undated_entries_take_the_windows_last_day_in_a_multi_day_window() -> No
     compressor = _compressor()
     turns = _stamped_turns(_epoch("2026-11-22", 9), _epoch("2026-11-24", 16))
     reply = _reply("- undated outcome from the middle of the window")
-    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+    with patch("agent.compaction.context_compressor._today_for_prompt", return_value=TODAY):
         summary = _run(compressor, turns, reply)
 
     assert _ledger(summary) == ["- 2026-11-24 · undated outcome from the middle of the window"]
@@ -1117,7 +1122,7 @@ def test_a_date_only_line_is_not_a_milestone() -> None:
         "- 2026-12-06",
         "- 2026-12-06 · real · landed the parser",
     )
-    with patch("agent.context_compressor._today_for_prompt", return_value=TODAY):
+    with patch("agent.compaction.context_compressor._today_for_prompt", return_value=TODAY):
         summary = _run(compressor, turns, reply)
 
     assert _ledger(summary) == ["- 2026-11-23 · real · landed the parser"]
@@ -1151,3 +1156,30 @@ def test_a_tiered_summary_under_the_soft_cap_passes_through_byte_identical() -> 
 
     assert guarded is summary
     assert guarded == summary
+
+
+def test_rollback_restores_the_summary_success_sequence() -> None:
+    """A rolled-back attempt must not leave its success sequence advanced: a prepared pass compares
+    against it to decide whether newer fallback-adopted anchors may be overwritten."""
+    from types import SimpleNamespace
+
+    from agent.compaction.attempt import (
+        _claim_compressor_attempt,
+        _restore_compressor_attempt_state,
+        _snapshot_compressor_attempt_state,
+    )
+
+    compressor = SimpleNamespace(
+        _summary_success_seq=7,
+        _carried_lean_sections_state={"## Anchor Index": "PRs/issues: #111"},
+    )
+    snapshot = _snapshot_compressor_attempt_state(compressor)
+    gen = _claim_compressor_attempt(compressor)
+
+    compressor._summary_success_seq = 8
+    compressor._carried_lean_sections_state = {"## Anchor Index": "PRs/issues: #222"}
+
+    _restore_compressor_attempt_state(compressor, snapshot, attempt_generation=gen)
+
+    assert compressor._summary_success_seq == 7
+    assert compressor._carried_lean_sections_state == {"## Anchor Index": "PRs/issues: #111"}

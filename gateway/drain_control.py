@@ -100,7 +100,7 @@ RESTART_WAIT_WS_METHODS = frozenset({
     "session.info", "session.list", "prompt.submit", "prompt.receipt", "prompt.lookup_admission",
     "session.interrupt",
     "approval.pending", "approval.received", "approval.respond", "clarify.respond", "clarify.lock",
-    "secret.capture",
+    "clarify.activity", "secret.capture",
     # The folded handshake a reconnecting interactive client opens with: it reads replay and applies
     # the connection's capabilities, what ``session.events.since`` above may already do in the wait.
     "client.hello",

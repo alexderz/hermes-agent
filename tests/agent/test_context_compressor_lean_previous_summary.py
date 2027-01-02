@@ -2,20 +2,20 @@
 
 from unittest.mock import patch
 
-from agent.context_compressor import (
+from agent.compaction.context_compressor import (
     SUMMARY_PREFIX,
     ContextCompressor,
     _LEAN_ANCHOR_HEADING,
     _LEAN_RECOVERY_HEADING,
     _LEAN_USER_MESSAGES_HEADING,
 )
-from agent.compaction.prepared_compaction import PreparedSummary, adopt
+from agent.compaction.modes.prepared import PreparedSummary, adopt
 
 _MECHANICAL = (_LEAN_ANCHOR_HEADING, _LEAN_USER_MESSAGES_HEADING, _LEAN_RECOVERY_HEADING)
 
 
 def _compressor():
-    with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+    with patch("agent.compaction.context_compressor.get_model_context_length", return_value=100000):
         compressor = ContextCompressor(model="test/model", quiet_mode=True)
         _ = compressor.context_length
     compressor._session_id = "sess-lean"

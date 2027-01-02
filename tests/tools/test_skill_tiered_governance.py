@@ -711,7 +711,8 @@ class TestCuratorTierImmunity:
         class _StubAgent:
             def __init__(self, *args, **kwargs):
                 captured["kwargs"] = kwargs
-                self._memory_write_origin = "assistant_tool"
+                child_identity = kwargs.get("child_identity")
+                self._memory_write_origin = getattr(child_identity, "write_origin", None) or "assistant_tool"
                 self._memory_nudge_interval = 0
                 self._skill_nudge_interval = 0
                 self._session_messages = []

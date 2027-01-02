@@ -15,12 +15,11 @@ import { useFreeTierNoticeOwner } from '@/components/free-tier/notice-strip'
 import { useSharedMetricsStripShown } from '@/components/shared-metrics/consent-strip'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
-import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { useContributions } from '@/contrib/react/use-contributions'
 import { type Translations, useI18n } from '@/i18n'
 import { useSessionSlice, useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
-import { $billingBlock } from '@/store/billing-block'
+import { $billingBlocks } from '@/store/billing-block'
 import {
   type ComposerStatusItem,
   dismissBackgroundProcess,
@@ -53,6 +52,7 @@ import {
 } from './sections'
 import { SessionControlSections } from './session-control'
 import { useSessionValue } from './session-control-utils'
+import { SnapshotRetry } from './snapshot-retry'
 import { backgroundStatusPhrase, lastBackgroundOutputLine, StatusItemRow } from './status-row'
 import { SeededSubagentSection } from './subagent-section'
 import { insertTasksLine, useSimpleTasks } from './tasks-running-line'
@@ -180,9 +180,6 @@ const groupLabel = (group: StatusGroup, s: Translations['statusStack']) => {
   return group.type === 'subagent' ? s.subagents(group.items.length) : s.background(group.items.length)
 }
 
-const hasRunningTodo = (group: StatusGroup) =>
-  group.type === 'todo' && group.items.some(item => item.todoStatus === 'in_progress' && item.state === 'running')
-
 function backgroundClockLive(item: ComposerStatusItem | undefined): boolean {
   return Boolean(
     item && (item.state === 'waiting' || item.state === 'running') && typeof item.startedEpochMs === 'number'
@@ -245,7 +242,7 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   const controlEntry = useSessionValue($sessionControlBySession, displaySessionId)
   const goalOwnerKey = useGoalDialogOwner(binding.goalStoredId, actionSessionId, binding.ownerRouteKey).ownerKey
 
-  const billing = useStore($billingBlock)
+  const billing = useSessionValue($billingBlocks, sessionId)
   const freeTierStatus = useStore($freeTierStatus)
   const freeTierRoute = useStore($freeTierRoute)
   // One claimed owner across every mounted composer, so a split view shows the
@@ -301,7 +298,7 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
 
   // Hydrate always (delegate cards and session dots read the same store after
   // a reload); keep POLLING only while live subagents exist for this session.
-  useSubagentSnapshot(sessionId, tasks.pollSubagents, storedSessionId)
+  const snapshotRetry = useSubagentSnapshot(sessionId, tasks.pollSubagents, storedSessionId)
 
   useBackgroundProcessSync(sessionId, hasOpenBackground, storedSessionId)
 
@@ -339,7 +336,7 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   const drawableControlEntry = drawableControl(controlEntry)
   const sections = [
     ...statusStackChromeSections({
-      billing: Boolean(billing && sessionId && billing.sessionId === sessionId),
+      billing: Boolean(billing && sessionId),
       control: undefined,
       freeTierNotice,
       onSubmit,
@@ -390,6 +387,23 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
 
     const showAttentionHeader = group.type === 'background' && hasAttentionBackground
     const elapsed = showAttentionHeader ? backgroundClockSeconds(group.items[0], backgroundTicking) : null
+    // One row element serves the open list and the folded plan's preview alike, so the task that
+    // shows through a folded checklist keeps the same glyph and actions as when the plan is open.
+    const row = (item: ComposerStatusItem) => (
+      <StatusItemRow
+        interactive={Boolean(actionSessionId)}
+        item={item}
+        key={item.id}
+        onDismiss={onDismissStatus}
+        onOpen={() => openSubagent(item)}
+        onStop={onStopStatus}
+      />
+    )
+    // The only row the folded plan keeps is the one running. Only todo items carry a
+    // `todoStatus`, so nothing else in this group can match. A parent step and its
+    // active subtask can both be running; list order is depth-first, so the last one
+    // is the deepest active task and the single row the folded plan should show.
+    const running = group.items.filter(item => item.todoStatus === 'in_progress' && item.state === 'running')
 
     sections.push({
       key: group.type,
@@ -397,13 +411,7 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
         <StatusSection
           accessory={showAttentionHeader ? backgroundStopButton(group, actionSessionId, t.statusStack.stop) : undefined}
           collapsedIndicator={
-            hasRunningTodo(group) ? (
-              <GlyphSpinner
-                ariaLabel={t.statusStack.running}
-                className="text-[0.8rem] leading-none text-muted-foreground/80"
-                spinner="braille"
-              />
-            ) : elapsed !== null ? (
+            elapsed !== null ? (
               <span className="text-[0.62rem] text-muted-foreground/80 tabular-nums">{formatElapsed(elapsed)}</span>
             ) : undefined
           }
@@ -412,25 +420,23 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
           label={
             showAttentionHeader ? backgroundGroupLabel(group.items, t.statusStack) : groupLabel(group, t.statusStack)
           }
+          // Pressing the header is the only way to open the rest of the plan.
           preview={
             showAttentionHeader && group.items[0] ? (
               <BackgroundPreview item={group.items[0]} s={t.statusStack} />
+            ) : running.length > 0 ? (
+              running.slice(-1).map(row)
             ) : undefined
           }
         >
-          {group.items.map(item => (
-            <StatusItemRow
-              interactive={Boolean(actionSessionId)}
-              item={item}
-              key={item.id}
-              onDismiss={onDismissStatus}
-              onOpen={() => openSubagent(item)}
-              onStop={onStopStatus}
-            />
-          ))}
+          {group.items.map(row)}
         </StatusSection>
       )
     })
+  }
+
+  if (snapshotRetry) {
+    sections.push({ key: 'snapshot-retry', node: <SnapshotRetry {...snapshotRetry} /> })
   }
 
   insertTasksLine(sections, tasks)

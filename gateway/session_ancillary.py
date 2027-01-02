@@ -17,6 +17,7 @@ from gateway.session_busy_controls import authorize
 from gateway.session_contract import SUBSCRIPTION_REQUIRED
 from persistence.core.answering import answers_client, to_thread
 from persistence.core.errors import AuthorityRefusal
+from terminal_backends.process_owner import profile_record, started_in_profile
 
 
 _SUBAGENT_FIELDS = (
@@ -411,8 +412,9 @@ async def _owned_targets(connection, ref, params, *, select):
             return None, []
         registry = module.process_registry
         keys, owners = _ownership(authority, ref, agent, records, lineage)
+        home = profile_record(authority.profile_id)
         with registry._lock:
-            return registry, [p.id for p in _owned_locked(registry, keys, owners) if select(p)]
+            return registry, [p.id for p in _owned_locked(registry, keys, owners, home) if select(p)]
 
     def lookup():
         return _while_live(
@@ -834,11 +836,12 @@ def _ownership(authority, ref, agent, records, lineage):
     return keys, owners
 
 
-def _owned_locked(registry, keys, owners):
-    """Matching process objects; the caller holds ``registry._lock``. Read directly:
-    ``list_sessions`` refreshes recovered processes and writes checkpoints."""
+def _owned_locked(registry, keys, owners, home):
+    """Matching process objects started in the profile *home* records (a handed-over job is keyed by the
+    parent's bare session id, which an API client can have used in two profiles); the caller holds
+    ``registry._lock``. Read directly: ``list_sessions`` refreshes recovered processes and writes checkpoints."""
     return [p for p in (*registry._running.values(), *registry._finished.values())
-            if p.session_key in keys and (p.owner_task_id or p.task_id) in owners]
+            if p.session_key in keys and (p.owner_task_id or p.task_id) in owners and started_in_profile(p, home)]
 
 
 def _authority_profile_dir(authority):
@@ -861,25 +864,36 @@ def process_snapshot(authority, ref, agent, records, lineage):
     refresh_service_sessions(registry)
     reconcile_service_admissions(authority)
     keys, owners = _ownership(authority, ref, agent, records, lineage)
+    home = profile_record(authority.profile_id)
+    # Keep ownership and output together.
     with registry._lock:
-        owned = list(_owned_locked(registry, keys, owners))
-    seen = {p.id for p in owned}
+        owned = list(_owned_locked(registry, keys, owners, home))
+        seen = {p.id for p in owned}
+        rows = []
+        for p in owned:
+            row = {'session_id': p.id, 'command': p.command[:200],
+                   'status': 'exited' if p.exited else 'running', 'exit_code': p.exit_code,
+                   # The classic CLI dock's elapsed / exit-age / verdict and its 32k tail view.
+                   'started_epoch': p.started_at, 'exited_at': p.exited_at or None,
+                   'completion_reason': p.completion_reason if p.exited else None,
+                   'output_tail': p.output_buffer[-_PROCESS_TAIL_CHARS:]}
+            row.update(service_projection(p))
+            rows.append(row)
     try:
         target = physical_target(authority, ref)
         targets = {item for item in (target, ref.session_id) if isinstance(item, str) and item}
-        owned.extend(snapshot_pending_services(
+        pending = snapshot_pending_services(
             _authority_profile_dir(authority), keys, targets, seen,
-        ))
+        )
+        for p in pending:
+            row = {'session_id': p.id, 'command': p.command[:200],
+                   'status': 'exited' if p.exited else 'running', 'exit_code': p.exit_code,
+                   # The classic CLI dock's elapsed / exit-age / verdict and its 32k tail view.
+                   'started_epoch': p.started_at, 'exited_at': p.exited_at or None,
+                   'completion_reason': p.completion_reason if p.exited else None,
+                   'output_tail': p.output_buffer[-_PROCESS_TAIL_CHARS:]}
+            row.update(service_projection(p))
+            rows.append(row)
     except Exception:  # health: allow BLE001 -- a receipt scan must not hide the live processes already collected
         logger.warning("Could not merge pending service receipts", exc_info=True)
-    rows = []
-    for p in owned:
-        row = {'session_id': p.id, 'command': p.command[:200],
-               'status': 'exited' if p.exited else 'running', 'exit_code': p.exit_code,
-               # The classic CLI dock's elapsed / exit-age / verdict and its 32k tail view.
-               'started_epoch': p.started_at, 'exited_at': p.exited_at or None,
-               'completion_reason': p.completion_reason if p.exited else None,
-               'output_tail': p.output_buffer[-_PROCESS_TAIL_CHARS:]}
-        row.update(service_projection(p))
-        rows.append(row)
     return rows

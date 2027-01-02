@@ -11,6 +11,7 @@ import re
 from contextlib import suppress
 
 from hermes_constants import hermes_home_key
+from terminal_backends.process_owner import started_in_this_profile
 
 _PROCESS_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -53,7 +54,11 @@ def session_action_allowed(session, task_id: str, session_key: str) -> bool:
     A caller carrying no identity at all is trusted internal plumbing rather
     than a model call (model calls always pass task_id); a session carrying no
     identity (unowned/detached) has no owner to violate.
+
+    The ids only count within the profile that started the process (``process_owner``).
     """
+    if (task_id or session_key) and not started_in_this_profile(session):
+        return False
     owner = session.owner_task_id or session.task_id
     # Profile-qualified ownership: a same-named session or task in ANOTHER profile (or on
     # another machine) is not this caller's process.

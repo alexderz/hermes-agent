@@ -26,6 +26,14 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "scope": {
+                  "description": "Optional creation scope: 'local' (default profile skills dir) or 'project' (active project's .hermes/skills tier, stamped with Tier 3 provenance).",
+                  "enum": [
+                    "local",
+                    "project"
+                  ],
+                  "type": "string"
                 }
               },
               "required": [

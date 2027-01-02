@@ -14,8 +14,8 @@ from unittest.mock import patch
 
 import pytest
 
-from agent.compaction import prepared_compaction as pc
-from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
+from agent.compaction.modes import prepared as pc
+from agent.compaction.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
 from tests.agent.test_prepared_compaction import _grow, _messages
 from tests.agent.test_prepared_compaction_would_grow import _agent
 from tests.fixtures.storage_seed import seed_session
@@ -119,7 +119,7 @@ def test_new_chat_deletes_the_saved_summary_and_a_changed_transcript_refuses_it(
 def test_saved_summary_round_trip_preserves_carried_milestone_ledger_and_anchors(tmp_path, monkeypatch):
     """Save -> close -> reopen -> splice preserves carried mechanical sections (milestone ledger,
     anchor index, user messages) while still dropping the closed agent's per-call summary state."""
-    from agent.context_compressor import (
+    from agent.compaction.context_compressor import (
         _ANCHOR_NOTE,
         _LEAN_ANCHOR_HEADING,
         _LEAN_USER_MESSAGES_HEADING,
@@ -203,7 +203,7 @@ def test_restored_stale_pass_does_not_clobber_newer_compaction_carried_ledger(tm
     """A restored pass whose base_seq is older than a live compaction — or restored onto an agent that
     already ran a newer compaction — never clobbers the live compaction's carried ledger/anchors; and a
     committed newer compaction rejects the stale pass at take() time."""
-    from agent.context_compressor import (
+    from agent.compaction.context_compressor import (
         SUMMARY_PREFIX,
         _ANCHOR_NOTE,
         _LEAN_ANCHOR_HEADING,
@@ -218,7 +218,7 @@ def test_restored_stale_pass_does_not_clobber_newer_compaction_carried_ledger(tm
 
     # Case 1: Same-generation / lower base_seq (base_seq=0, live_seq=1) -> live wins first, merged monotonically.
     saved_older = pc._saved_row(pc.PreparedSummary(
-        "S-SAVED", 0, 1, (), f"{SUMMARY_PREFIX}\nPrepared.", "Prepared.",
+        "S-SAVED", 0, 1, (("user", None, "d"),), f"{SUMMARY_PREFIX}\nPrepared.", "Prepared.",
         call_state={"_carried_lean_sections_state": {
             _TIERED_MILESTONE_HEADING: old_milestone,
             _LEAN_ANCHOR_HEADING: f"PRs/issues: #111{_ANCHOR_NOTE}",
@@ -244,7 +244,7 @@ def test_restored_stale_pass_does_not_clobber_newer_compaction_carried_ledger(tm
 
     # Case 2: Cross-agent restart where closed agent had higher base_seq=5, new agent ran 1 newer compaction (live_seq=1).
     saved_high_seq = pc._saved_row(pc.PreparedSummary(
-        "S-SAVED", 0, 1, (), f"{SUMMARY_PREFIX}\nPrepared.", "Prepared.",
+        "S-SAVED", 0, 1, (("user", None, "d"),), f"{SUMMARY_PREFIX}\nPrepared.", "Prepared.",
         call_state={"_carried_lean_sections_state": {
             _TIERED_MILESTONE_HEADING: old_milestone,
             _LEAN_ANCHOR_HEADING: f"PRs/issues: #222{_ANCHOR_NOTE}",
@@ -284,7 +284,7 @@ def test_restored_stale_pass_does_not_clobber_newer_compaction_carried_ledger(tm
 def test_legacy_saved_row_without_carried_sections_or_base_seq_deserializes_safely(tmp_path):
     """Legacy v1 saved rows lacking carried_lean_sections/base_seq — and malformed optional fields —
     deserialize without crashing, recover mechanical sections from summary text when present, and stay bounded."""
-    from agent.context_compressor import (
+    from agent.compaction.context_compressor import (
         SUMMARY_PREFIX,
         _ANCHOR_NOTE,
         _LEAN_ANCHOR_HEADING,

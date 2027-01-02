@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent.context_compressor import (
+from agent.compaction.context_compressor import (
     SUMMARY_PREFIX,
     ContextCompressor,
     _ANCHOR_NOTE,
@@ -25,13 +25,13 @@ from agent.context_compressor import (
     _split_lean_sections,
     _summary_size_caps,
 )
-from agent.context_compressor import HISTORICAL_TASK_HEADING
+from agent.compaction.context_compressor import HISTORICAL_TASK_HEADING
 
 MECHANICAL = (_LEAN_ANCHOR_HEADING, _LEAN_USER_MESSAGES_HEADING, _LEAN_RECOVERY_HEADING)
 
 
 def _compressor():
-    with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
+    with patch("agent.compaction.context_compressor.get_model_context_length", return_value=100_000):
         compressor = ContextCompressor(model="test/model", quiet_mode=True)
         _ = compressor.context_length
     compressor._session_id = "sess-cumulative"
@@ -178,7 +178,8 @@ def test_the_previous_summary_handed_to_the_llm_is_still_stripped():
 
 
 def test_a_spliced_prepared_summary_keeps_the_carried_sections():
-    from agent.compaction.prepared_compaction import _SUMMARY_CALL_STATE, PreparedSummary, _worker_copy, adopt
+    from agent.compaction.modes.prepared import PreparedSummary, _worker_copy, adopt
+    from agent.compaction.modes.summary_call_state import SummaryCallState
 
     compressor = _compressor()
     worker = _worker_copy(compressor)
@@ -186,7 +187,8 @@ def test_a_spliced_prepared_summary_keeps_the_carried_sections():
         f"## Goal\nPrepared prose.\n\n{_LEAN_ANCHOR_HEADING}\nPRs/issues: #111{_ANCHOR_NOTE}")
     prepared = PreparedSummary(
         "sess-cumulative", 0, 1, (), f"{SUMMARY_PREFIX}\n{worker._previous_summary}", worker._previous_summary,
-        call_state={name: getattr(worker, name, None) for name in _SUMMARY_CALL_STATE})
+        call_state=SummaryCallState.of(worker),
+        carried_lean_sections=dict(worker._carried_lean_sections()))
 
     adopt(compressor, prepared)
 
@@ -215,7 +217,7 @@ def test_three_epochs_keep_the_first_epoch_anchors_and_order_the_user_quotes():
 
 # ── post-call size guard ────────────────────────────────────────────────────
 
-def _runaway_summary(*, user_blocks=20, log_lines=100, anchor_lines=10):
+def _runaway_summary(*, user_blocks=21, log_lines=100, anchor_lines=10):
     user = "\n\n".join("> user-" + str(n) + " " + "u" * 3_000 for n in range(user_blocks))
     anchors = "\n".join("files: " + ", ".join(f"src/pkg/module_{n}_{m}.py" for m in range(20))
                         for n in range(anchor_lines))
@@ -542,7 +544,7 @@ def test_the_deterministic_fallback_carries_its_anchors_into_the_next_epoch():
 
 
 def test_adopting_a_prepared_pass_merges_newer_carried_sections():
-    from agent.compaction.prepared_compaction import PreparedSummary, adopt
+    from agent.compaction.modes.prepared import PreparedSummary, adopt
 
     compressor = _compressor()
     pass_state = f"PRs/issues: #222{_ANCHOR_NOTE}"

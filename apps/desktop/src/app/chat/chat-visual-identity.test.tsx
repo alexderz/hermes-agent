@@ -21,7 +21,7 @@ import { SETTING_IDS, settingElementId } from '@/app/settings/settings-manifest'
 import { StableNavigateProvider } from '@/app/stable-navigate'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
 import { registry } from '@/contrib/registry'
-import { TRANSLATIONS } from '@/i18n'
+import { TEST_CATALOGS } from '@/i18n/catalogs.test-util'
 import { CHAT_VISUAL_IDENTITY_SIDEBAR_PRESETS, resolveSessionRowVisualIdentity } from '@/lib/chat-visual-identity'
 import { PROJECT_SESSION_ORDER_AREA, type ProjectSessionPriorityTarget } from '@/lib/project-session-order'
 import { SESSION_ROW_AREAS, type SessionRowLeadProps } from '@/lib/session-row-slots'
@@ -152,8 +152,8 @@ describe('Settings → Appearance Chat visual identity control', () => {
   })
 
   it('is searchable in Portal Appearance settings and excluded from Classic search', () => {
-    const portalEntries = appearanceSearchEntries(TRANSLATIONS.en, 'en', true)
-    const classicEntries = appearanceSearchEntries(TRANSLATIONS.en, 'en', false)
+    const portalEntries = appearanceSearchEntries(TEST_CATALOGS.en, 'en', true)
+    const classicEntries = appearanceSearchEntries(TEST_CATALOGS.en, 'en', false)
     const entry = portalEntries.find(item => item.target.setting === SETTING_IDS.appearance.chatVisualIdentity)
 
     expect(entry).toBeDefined()

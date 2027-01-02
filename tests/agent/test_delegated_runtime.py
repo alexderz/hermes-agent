@@ -302,7 +302,7 @@ class TestAgentInitIntegration:
         assert _parse_api_mode("custom_delegated_v1") == "custom_delegated_v1"
 
     def test_refuse_checkpoint_required_honors_spec_trait(self, cleanup_modes):
-        from agent.compaction.conversation_compression_checkpoint import (
+        from agent.compaction.persistence.store import (
             _refuse_checkpoint_required_on_codex_app_server,
             _refuse_checkpoint_required_on_delegated_runtime,
         )
@@ -388,10 +388,8 @@ class TestConversationLoopDispatch:
         assert seen["kwargs"]["should_review_memory"] is True
         assert seen["kwargs"]["turn_id"] == "turn-42"
 
-    def test_turn_without_loop_returns_none_when_fallback_activates(self, cleanup_modes, monkeypatch):
+    def test_turn_without_loop_returns_none_when_fallback_activates(self, cleanup_modes):
         from agent import conversation_loop as cl
-
-        monkeypatch.setattr(cl, "_sync_failover_system_message", lambda a, s, active: "sys-fallback")
 
         def _run_turn(agent, **kwargs):
             return {
@@ -424,8 +422,8 @@ class TestConversationLoopDispatch:
         res = cl._turn_without_loop(agent, state, "")
         assert res is None
         assert fallback_calls == ["429 Too Many Requests"]
+        assert agent.api_mode == "chat_completions"
         assert state.api_call_count == 1
-        assert state.active_system_prompt == "sys-fallback"
 
     def test_turn_without_loop_codex_app_server_parity(self):
         from agent.conversation_loop import _turn_without_loop
@@ -514,8 +512,8 @@ class TestConversationLoopDispatch:
 
 class TestTraitsAndLifecycle:
     def test_compress_context_honors_delegated_traits(self, cleanup_modes):
-        from agent.conversation_compression import compress_context
-        from agent.compaction.conversation_compression_checkpoint import CompressionCheckpointUnavailable
+        from agent.compaction.conversation_compression import compress_context
+        from agent.compaction.persistence.store import CompressionCheckpointUnavailable
 
         cleanup_modes(
             DelegatedRuntimeSpec(
@@ -577,15 +575,22 @@ class TestTraitsAndLifecycle:
         assert _delegated_runtime_skips_auto_compaction(SimpleNamespace(api_mode="delegated_hermes_compact")) is False
 
         # Prepared compaction uses the exact same supports_hermes_compaction trait.
-        from agent.compaction.prepared_compaction import PreparedCompaction
+        from agent.compaction.modes.prepared import PreparedCompaction
+        from agent.compaction.policy import CompactionPolicy
+
+        from dataclasses import replace
 
         mgr = PreparedCompaction()
+        policy = replace(CompactionPolicy.from_config(None, 2000), threshold=1000)
         comp = SimpleNamespace(
             _micro_compact_enabled=False,
             awaiting_real_usage_after_compression=False,
             _fallback_compression_streak=0,
             last_prompt_tokens=900,
+            context_length=2000,
+            threshold_percent=0.5,
             threshold_tokens=1000,
+            policy=policy,
             _summary_failure_cooldown_until=0.0,
         )
         blocked_agent = SimpleNamespace(
@@ -674,8 +679,8 @@ class TestTraitsAndLifecycle:
         agent._session_messages = []
         agent._custom_session = object()
 
-        monkeypatch.setattr("run_agent.cleanup_vm", lambda _task_id: None)
-        monkeypatch.setattr("run_agent.cleanup_browser", lambda _task_id: None)
+        monkeypatch.setattr("agent.client_lifecycle.cleanup_vm", lambda _task_id: None)
+        monkeypatch.setattr("agent.client_lifecycle.cleanup_browser", lambda _task_id: None)
 
         agent.release_clients()
         assert "raising" in closed and "custom" in closed

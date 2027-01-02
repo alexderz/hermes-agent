@@ -26,11 +26,13 @@ const resolved = new Map<string, string>()
 export function Favicon({
   className,
   fallback,
+  showSpinner = true,
   title,
   url
 }: {
   className?: string
   fallback: ReactNode
+  showSpinner?: boolean
   title?: string
   url: null | string | undefined
 }) {
@@ -86,7 +88,7 @@ export function Favicon({
     <span className={cn('inline-grid size-full place-items-center', className)} title={title}>
       {icon ? (
         <img alt="" aria-hidden className="size-full object-contain" ref={markLogoImage} src={icon} />
-      ) : pending ? (
+      ) : pending && showSpinner ? (
         <Loader2 aria-hidden className="h-1/2 w-1/2 animate-spin opacity-60" />
       ) : (
         fallback

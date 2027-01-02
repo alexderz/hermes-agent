@@ -85,7 +85,8 @@ function loginRecoveryCardText(
 
 /** Copy for a credential-side failure: a pinned-login recovery (names the login,
  *  its limit/expiry and the wait/renew-or-choose-model choice, never a default
- *  sign-in) or an auth-layer rejection worded by HOW the provider is credentialed. */
+ *  sign-in) or an auth-layer rejection worded by what the provider lacks (any
+ *  setup, a sign-in, a working key). Null when the backend did not say. */
 function credentialCardText(
   thread: Translations['assistant']['thread'],
   surface: ErrorSurface | null | undefined,
@@ -102,6 +103,10 @@ function credentialCardText(
 
   if (surface.layer !== 'auth') {
     return null
+  }
+
+  if (surface.providerMissing) {
+    return { body: thread.errorProviderMissing.body, title: thread.errorProviderMissing.title }
   }
 
   if (surface.authKind === 'oauth') {

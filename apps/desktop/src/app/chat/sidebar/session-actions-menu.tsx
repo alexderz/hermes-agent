@@ -87,6 +87,8 @@ import { canOpenSessionInTerminal, canOpenSessionWindow, openSessionInTerminal }
 
 import type { SessionTitleResponse } from '../../types'
 
+import { DeleteChatDescription } from './delete-chat-description'
+
 // Rename a session, preferring the gateway's session.title RPC over REST.
 //
 // A freshly *branched* session (and any brand-new chat) lives only in the
@@ -215,6 +217,8 @@ interface SessionActions {
   archived?: boolean
   profile?: string
   ownerRoute?: SessionOwnerRoute
+  /** Two machines hold this chat and the tab cannot say whose it shows, so no move is offered. */
+  ownerUnknown?: boolean
   onPin?: () => void
   /** Toggle the persisted read-state watermark for this row. */
   onToggleUnread?: () => void
@@ -278,7 +282,9 @@ function MoveToProjectItems({ kit, sessionId, profile }: { kit: MenuKit; session
   const session = useStore($sessions).find(s => sessionMatchesStoredId(s, sessionId))
   const cwd = session?.cwd?.trim() || ''
   const currentProjectId = cwd ? projectIdForCwd(cwd) : null
-  const targets = tree.filter(node => node.id !== currentProjectId && !node.isNoProject && projectRootCwd(node))
+  const targets = tree.filter(
+    node => node.id !== currentProjectId && !node.isNoProject && !node.inArchivedProject && projectRootCwd(node)
+  )
 
   // The flat (non-grouped) sidebar view only warms $projectTree on a
   // background timer (PROJECT_TREE_WARM_MS in sidebar/index.tsx), so opening
@@ -598,6 +604,7 @@ function useSessionActions({
   archived = false,
   profile,
   ownerRoute,
+  ownerUnknown = false,
   onPin,
   onToggleUnread,
   onBranch,
@@ -895,7 +902,7 @@ function useSessionActions({
           void confirm({
             busyLabel: r.deleting,
             confirmLabel: t.common.delete,
-            description: r.deleteDesc(title),
+            description: <DeleteChatDescription sessionId={sessionId} text={r.deleteDesc(title)} />,
             destructive: true,
             doneLabel: r.deleted,
             onConfirm: async () => onDelete(),
@@ -937,7 +944,7 @@ function useSessionActions({
         <kit.Separator />
         {workItems.map(item => renderActionItem(kit, item))}
         <kit.Sub>
-          <kit.SubTrigger disabled={!sessionId || (!portal && !actionScope.ambient)}>
+          <kit.SubTrigger disabled={!sessionId || ownerUnknown || (!portal && !actionScope.ambient)}>
             <Codicon name="folder" size="0.875rem" />
             <span>{t.sidebar.projects.moveToProject}</span>
           </kit.SubTrigger>

@@ -1,4 +1,4 @@
-import { fileUrlToNativePath } from '@hermes/shared'
+import { fileUrlToNativePath, withoutLineReference } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { isValidElement, type ReactNode, useEffect, useRef, useState } from 'react'
 
@@ -7,9 +7,10 @@ import { DirectiveIcon, refAttrs } from '@/components/assistant-ui/directive-tex
 import { useRevealLabel } from '@/components/chat/show-in-folder'
 import { useTranscriptOrigin } from '@/hooks/use-local-file'
 import { useI18n } from '@/i18n'
+import { resolveAgentHostPath } from '@/lib/agent-path'
 import { openExternalLink } from '@/lib/external-link'
 import { Check, Download, FileText, FolderOpen } from '@/lib/icons'
-import { fileBelongsHere, type FileOrigin, findLocalFile, isUserDeviceFile } from '@/lib/local-file'
+import { fileBelongsHere, type FileOrigin, findLocalFile, isUserDeviceFile, settledOrigin } from '@/lib/local-file'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { deferNetworkPreview, downloadGatewayMediaFile } from '@/lib/media'
 import { previewName } from '@/lib/preview-targets'
@@ -24,13 +25,19 @@ type LocalTargetState =
   /** `reached`: an agent on another machine put it here, so its gateway cannot preview or download it. */
   { path: string; reached?: boolean; type: 'directory' | 'file' } | { type: 'missing' } | null
 
-async function classifyLocalTarget(rawTarget: string, origin: FileOrigin): Promise<LocalTargetState> {
+async function classifyLocalTarget(rawTarget: string, from: FileOrigin, sessionId: string): Promise<LocalTargetState> {
   const bridge = window.hermesDesktop
 
   // Only files on this computer are knowable here; another machine's paths keep
   // the gateway-backed actions, unless its agent put the file here itself.
   // As with inline media, defer network shares to an explicit action.
-  if (!bridge?.normalizePreviewTarget || !fileBelongsHere(rawTarget, origin) || deferNetworkPreview(rawTarget)) {
+  if (!bridge?.normalizePreviewTarget || deferNetworkPreview(rawTarget)) {
+    return null
+  }
+
+  const origin = await settledOrigin(from)
+
+  if (!fileBelongsHere(rawTarget, origin)) {
     return null
   }
 
@@ -50,7 +57,14 @@ async function classifyLocalTarget(rawTarget: string, origin: FileOrigin): Promi
     }
 
     if (resolved.previewKind === 'missing') {
-      return { type: 'missing' }
+      // A docker agent's container path: the gateway knows the host file behind it (#143098).
+      const file = withoutLineReference(rawTarget)
+
+      const hostPath =
+        (await resolveAgentHostPath(rawTarget, { sessionId })) ??
+        (file && (await resolveAgentHostPath(file, { sessionId })))
+
+      return hostPath ? { path: hostPath, type: 'file' } : { type: 'missing' }
     }
 
     if (resolved.previewKind === 'directory' && resolved.path) {
@@ -213,7 +227,7 @@ function usePreviewAttachment(target: string, options: { deferClassify: boolean 
 
     let current = true
 
-    void classifyLocalTarget(target, origin).then(state => {
+    void classifyLocalTarget(target, origin, sessionId).then(state => {
       if (current) {
         setLocalTarget(state)
       }
@@ -222,7 +236,7 @@ function usePreviewAttachment(target: string, options: { deferClassify: boolean 
     return () => {
       current = false
     }
-  }, [busy, deferClassify, origin, target])
+  }, [busy, deferClassify, origin, sessionId, target])
 
   function isStale(requestToken: number, requestTarget: string, requestCwd: string): boolean {
     return (
@@ -333,7 +347,7 @@ function usePreviewAttachment(target: string, options: { deferClassify: boolean 
 
     try {
       if (deferClassify) {
-        const classified = await classifyLocalTarget(requestTarget, origin)
+        const classified = await classifyLocalTarget(requestTarget, origin, sessionId)
 
         if (isStale(requestToken, requestTarget, requestCwd)) {
           return
@@ -392,7 +406,7 @@ function usePreviewAttachment(target: string, options: { deferClassify: boolean 
       // Works in both modes: the Electron main process fetches the bytes
       // through the session's backend connection (local gateway or remote)
       // and prompts for a save location.
-      const result = await downloadGatewayMediaFile(target, sessionId ? { sessionId } : undefined)
+      const result = await downloadGatewayMediaFile(withoutLineReference(target) ?? target, sessionId ? { sessionId } : undefined)
 
       if (mountedRef.current && result.saved) {
         setDownloaded(true)
@@ -400,7 +414,7 @@ function usePreviewAttachment(target: string, options: { deferClassify: boolean 
       }
     } catch (error) {
       if (mountedRef.current) {
-        notifyError(error, t.fileMenu.downloadFailed)
+        notifyError(error, t.fileMenu.downloadFailed, { durationMs: 0 })
       }
     } finally {
       if (mountedRef.current) {

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $widthClass } from '@/app/redesign/breakpoints'
+import { readKey } from '@/lib/storage'
 import { $touchPointer } from '@/lib/touch-interaction'
 import { $promptPinned } from '@/store/prompt-pin'
 import { $portalShell, $shellChoice } from '@/store/shell-variant'
@@ -104,6 +105,7 @@ const expandButton = () => screen.queryByRole('button', { name: 'Expand message'
 
 beforeEach(() => {
   window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+  $promptPinned.set(null)
   $shellChoice.set(true)
   $widthClass.set('compact')
   $touchPointer.set(true)
@@ -112,7 +114,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
-  $promptPinned.set(true)
+  $promptPinned.set(null)
   $shellChoice.set(null)
   $touchPointer.set(false)
   $widthClass.set('wide')
@@ -123,6 +125,7 @@ afterEach(() => {
 describe('the prompt pin', () => {
   it('replaces the sticky prompt and hides the pin on a compact touch phone', async () => {
     expect($portalShell.get()).toBe(true)
+    expect($promptPinned.get()).toBeNull()
     const root = await renderThread()
     const body = layOutPrompt(68)
 
@@ -133,40 +136,40 @@ describe('the prompt pin', () => {
     expect(body.dataset.clamped).toBeUndefined()
     expect(pinButton()).toBeNull()
     expect(expandButton()).toBeNull()
+    expect(readKey('hermes.desktop.promptPinned')).toBeNull()
   })
 
-  it('keeps the sticky prompt on a wide fine-pointer desktop', async () => {
-    $widthClass.set('wide')
-    $touchPointer.set(false)
-    expect($portalShell.get()).toBe(true)
-    const root = await renderThread()
-    const body = layOutPrompt(68)
+  it.each(['medium', 'wide'] as const)(
+    'keeps prompts pinned on a %s fine-pointer viewport until the user unpins them',
+    async width => {
+      $widthClass.set(width)
+      $touchPointer.set(false)
+      const root = await renderThread()
+      const body = layOutPrompt(68)
 
-    expect(root().classList.contains('sticky')).toBe(true)
-    expect(body.dataset.clamped).toBe('true')
-    // Wide and pinned: the pin stays in the hover corner only after an unpin.
-    expect(pinButton()).toBeNull()
-  })
+      expect($promptPinned.get()).toBeNull()
+      expect(root().classList.contains('sticky')).toBe(true)
+      expect(root().hasAttribute('data-prompt-unpinned')).toBe(false)
+      expect(body.dataset.clamped).toBe('true')
+      expect(pinButton()).toBeNull()
 
-  it('offers the pin at wider widths only while prompts are unpinned, so the way back stays on screen', async () => {
-    $widthClass.set('medium')
-    $touchPointer.set(false)
-    await renderThread()
-    layOutPrompt(68)
+      act(() => {
+        $promptPinned.set(false)
+      })
 
-    expect(pinButton()).toBeNull()
+      // Unpinned, the way back stays on screen.
+      expect(root().classList.contains('sticky')).toBe(false)
+      expect(root().hasAttribute('data-prompt-unpinned')).toBe(true)
+      expect(body.dataset.clamped).toBeUndefined()
+      expect(pinButton()?.getAttribute('aria-pressed')).toBe('false')
 
-    act(() => {
-      $promptPinned.set(false)
-    })
+      fireEvent.click(pinButton()!)
 
-    expect(pinButton()?.getAttribute('aria-pressed')).toBe('false')
-
-    fireEvent.click(pinButton()!)
-
-    expect($promptPinned.get()).toBe(true)
-    expect(pinButton()).toBeNull()
-  })
+      expect($promptPinned.get()).toBe(true)
+      expect(readKey('hermes.desktop.promptPinned')).toBe('true')
+      expect(pinButton()).toBeNull()
+    }
+  )
 
   it('leaves the classic shell pinned and offers no pin there', async () => {
     $shellChoice.set(false)
@@ -178,6 +181,7 @@ describe('the prompt pin', () => {
 
     expect($portalShell.get()).toBe(false)
     expect(root().classList.contains('sticky')).toBe(true)
+    expect(root().hasAttribute('data-prompt-unpinned')).toBe(false)
     expect(body.dataset.clamped).toBe('true')
     expect(pinButton()).toBeNull()
   })

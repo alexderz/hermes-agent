@@ -1,12 +1,13 @@
 import { useStore } from '@nanostores/react'
-import { useCallback } from 'react'
+import { type ReactNode, useCallback } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
 import { ChatIdentityMedallion, useChatVisualIdentity } from '@/app/chat/chat-visual-identity'
 import { useTitlebarToolContributions } from '@/app/contrib/panes'
 import { hudTargetSessionId } from '@/app/hud/handoff'
 import { toggleTerminalPane } from '@/app/right-sidebar/terminal/reveal-focus'
-import { $workspaceIsPage, appViewForPath, isOverlayView, routeSessionId, SETTINGS_ROUTE } from '@/app/routes'
+import { $workspaceIsPage, appViewForPath, isOverlayView, routeSessionId } from '@/app/routes'
+import { settingsEntryRoute } from '@/app/settings/last-page'
 import { CompactNavButton, CompactNavRow } from '@/app/shell/compact-nav'
 import { type TitlebarTool, TitlebarToolButton, useSidebarEdges, withCountBadge } from '@/app/shell/titlebar-controls'
 import { TitlebarIcon } from '@/app/shell/titlebar-icon'
@@ -16,6 +17,7 @@ import type { GroupNode } from '@/components/pane-shell/tree/model'
 import { tabStripVisibleForZone } from '@/components/pane-shell/tree/renderer/strip-visibility'
 import { paneChrome } from '@/components/pane-shell/tree/renderer/track-model'
 import type { ZoneHeaderChrome, ZoneHeaderHook } from '@/components/pane-shell/tree/renderer/zone-header-provider'
+import { showTreePane } from '@/components/pane-shell/tree/show-pane'
 import {
   $layoutTree,
   $narrowViewport,
@@ -26,7 +28,7 @@ import {
   moveTreePanes,
   noteActiveTreeGroup
 } from '@/components/pane-shell/tree/store'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import {
   DropdownMenu,
@@ -37,8 +39,9 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { PaneStripGlyph } from '@/components/ui/pane-tab'
-import { Tip } from '@/components/ui/tooltip'
+import { Tip, TipHintLabel } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
+import { formatCombo } from '@/lib/keybinds/combo'
 import {
   publishSimpleChatChipHost,
   SIMPLE_CHAT_CHIP_HOST_SLOT,
@@ -46,8 +49,10 @@ import {
 } from '@/lib/simple-chat-chip-host'
 import { cn } from '@/lib/utils'
 import { recordAction } from '@/store/desktop-metrics'
+import { enterPane } from '@/store/fronted-chat'
 import { canUseHud, toggleHud } from '@/store/hud'
 import { $interfaceMode, $showsAdvancedChrome, shownInMode } from '@/store/interface-mode'
+import { $bindings } from '@/store/keybinds'
 import { $sidebarOpen, CHAT_SIDEBAR_PANE_ID, toggleSidebarOpen } from '@/store/layout'
 import { OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
@@ -68,6 +73,7 @@ import { usePortalTouchDrawer } from './portal-touch-drawer'
 import {
   $portalConversationZones,
   classifyPortalZone,
+  conversationZonesWithChatIn,
   isConversationPane,
   isPageTabPane,
   type PortalConversationZones,
@@ -114,6 +120,15 @@ function CloseConversationPane({ groupId }: { groupId: string }) {
   )
 }
 
+interface ChatRow {
+  active: string
+  isAdvanced: boolean
+  node: GroupNode
+  overflowTabs: () => OverflowTabEntry[]
+  shown: readonly string[]
+  touchDrawer: boolean
+}
+
 /** Conversation-zone chrome for one panel of the (possibly split) chat canvas.
  *
  *  A split puts several conversations on the same canvas: each needs its own tab chrome —
@@ -121,21 +136,17 @@ function CloseConversationPane({ groupId }: { groupId: string }) {
  *  is the top-left zone (compact nav), `trailingId` the top-right zone (chats / side panel /
  *  View menu); an unsplit zone is both. A column split's TOP child owns both corners, so a
  *  stacked right column never buries the controls halfway down the window. */
-function conversationZoneChrome(opts: {
-  active: string
-  isAdvanced: boolean
-  node: GroupNode
-  overflowTabs: () => OverflowTabEntry[]
-  shown: readonly string[]
-  touchDrawer: boolean
+function conversationZoneChrome(opts: ChatRow & {
+  /** In place of the trailing controls. */
+  controls?: ReactNode
   zones: PortalConversationZones
 }): ZoneHeaderChrome {
-  const { active, isAdvanced, node, overflowTabs, shown, touchDrawer, zones } = opts
+  const { active, controls, isAdvanced, node, overflowTabs, shown, touchDrawer, zones } = opts
   const isSplit = zones.count > 1
-  const isLeading = !isSplit || zones.leadingId === node.id
+  const isLeading = !zones.leadingId || zones.leadingId === node.id
   const isTrailing = !isSplit || zones.trailingId === node.id
   // Outside the scroller: a single tab, overflow and the compact picker all keep the same exit.
-  const conversationHeader = (
+  const conversationHeader = controls ?? (
     <>
       {isSplit && <CloseConversationPane groupId={node.id} />}
       {isTrailing &&
@@ -215,6 +226,7 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
   const { pathname } = useLocation()
   const page = useStore($workspaceIsPage)
   const conversationZones = useStore($portalConversationZones)
+  const narrow = useStore($narrowViewport)
   useStore($tabStripDefault)
   const strip = tabStripVisibleForZone({ ...options, mode: node.tabStrip })
   const tree = $layoutTree.get()
@@ -241,7 +253,17 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
         id,
         label,
         onClose: closeable ? () => closeTabPane(id) : undefined,
-        onSelect: () => activateTreePane(node.id, id)
+        // The sheet lists tabs of other zones too, and has to move to the one picked.
+        onSelect: () => {
+          if (narrow && zoneKind === 'side-panel') {
+            showTreePane(id)
+
+            return
+          }
+
+          activateTreePane(node.id, id)
+          enterPane(node.id, id)
+        }
       }
     })
 
@@ -296,16 +318,17 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
     }
   }
 
+  const row: ChatRow = {
+    active: options.active,
+    isAdvanced: advanced,
+    node,
+    overflowTabs: toOverflowEntries,
+    shown: options.shown,
+    touchDrawer
+  }
+
   if (zoneKind === 'conversation') {
-    return conversationZoneChrome({
-      isAdvanced: advanced,
-      node,
-      overflowTabs: toOverflowEntries,
-      shown: options.shown,
-      active: options.active,
-      touchDrawer,
-      zones: conversationZones
-    })
+    return conversationZoneChrome({ ...row, zones: conversationZones })
   }
 
   if (zoneKind === 'page') {
@@ -321,6 +344,10 @@ export const usePortalZoneHeader: ZoneHeaderHook = (node, options) => {
       stripless: true,
       stripVisible: strip
     }
+  }
+
+  if (portal && tree && strip && isMainChatRow(row)) {
+    return toolInChatRowChrome(row, conversationZonesWithChatIn(tree, node), conversationZones.count > 0)
   }
 
   const pageTab = simplePageTabChrome({ active: options.active, advanced, minimized: node.minimized, portal, strip })
@@ -365,6 +392,102 @@ function PortalRightTitlebarTools() {
         />
       ))}
     </>
+  )
+}
+
+const isMainChatRow = ({ node, shown }: ChatRow) => !node.minimized && shown.includes('workspace')
+
+/** A tool or plugin tab in front of the main chat's row: the chat's bar, with room for its controls. */
+function toolInChatRowChrome(row: ChatRow, zones: PortalConversationZones, chatBeside: boolean): ZoneHeaderChrome {
+  const { active, isAdvanced, node, touchDrawer } = row
+
+  const controls = (
+    <ChatControlsRoom
+      advanced={isAdvanced}
+      // Simple's one door to the right sidebar, unless a chat beside this row has it.
+      sidePanelToggle={!isAdvanced && isPageTabPane(active) && !chatBeside}
+      split={zones.count > 1}
+      tools={zones.trailingId === node.id ? chatBarTools(isAdvanced, touchDrawer) : []}
+    />
+  )
+
+  return { ...conversationZoneChrome({ ...row, controls, zones }), hideNewTab: false, stripless: false }
+}
+
+/** The controls at the end of a chat bar, first to last. */
+function chatBarTools(advanced: boolean, touchDrawer: boolean) {
+  const chats = touchDrawer ? [] : [PortalChatsToggle]
+
+  return advanced
+    ? [...chats, PortalTerminalToggle, PortalSidePanelToggle, PortalViewMenu]
+    : [...chats, PortalSidePanelToggle]
+}
+
+function ChatBarTools({ advanced }: { advanced: boolean }) {
+  const touchDrawer = usePortalTouchDrawer()
+
+  return (
+    <>
+      {!touchDrawer && <PortalChatsToggle />}
+      <PortalRightTitlebarTools />
+      {advanced && <PortalTerminalToggle />}
+      <PortalSidePanelToggle />
+      {advanced && <PortalViewMenu />}
+    </>
+  )
+}
+
+/** The room of the chat's controls while a tool or plugin tab is in front, so no tab moves from under the
+ *  pointer when one is picked. The controls are not mounted: nothing can find, focus or count them. In
+ *  Simple the strip gains a "+" the chats do not have, and the room gives way by its width. */
+function ChatControlsRoom({
+  advanced,
+  sidePanelToggle,
+  split,
+  tools
+}: {
+  advanced: boolean
+  sidePanelToggle: boolean
+  split: boolean
+  tools: ReturnType<typeof chatBarTools>
+}) {
+  const rightTools = useVisiblePortalRightTools()
+
+  return (
+    <div
+      className={cn('flex shrink-0 items-center', !advanced && '-ms-7')}
+      data-slot="portal-chat-controls-room"
+    >
+      {split && <span className={buttonVariants({ className: 'invisible', size: 'icon-xs', variant: 'ghost' })} />}
+      {tools.length > 0 && (
+        <div className="portal-chat-bar-tools" data-room-of={advanced ? 'portal-chat-bar-tools' : undefined}>
+          {rightTools.map(tool => (
+            <span
+              className={buttonVariants({
+                className: 'portal-chrome-button invisible',
+                size: 'icon-titlebar',
+                variant: 'ghost'
+              })}
+              key={`right-tool:${tool.id}`}
+            />
+          ))}
+          {tools.map(Tool =>
+            sidePanelToggle && Tool === PortalSidePanelToggle ? (
+              <Tool key={Tool.name} />
+            ) : (
+              <span
+                className={buttonVariants({
+                  className: 'portal-chrome-button invisible',
+                  size: 'icon-titlebar',
+                  variant: 'ghost'
+                })}
+                key={Tool.name}
+              />
+            )
+          )}
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -512,9 +635,7 @@ function PortalSimpleStackedTools({ paneId }: { paneId: string }) {
 
   return (
     <div className="portal-chat-bar-tools" data-slot="portal-simple-stacked-tools">
-      <PortalChatsToggle />
-      <PortalRightTitlebarTools />
-      <PortalSidePanelToggle />
+      <ChatBarTools advanced={false} />
     </div>
   )
 }
@@ -532,10 +653,7 @@ export function PortalConversationHeader({ paneId }: { paneId: string }) {
 
   return (
     <div className="portal-chat-bar-tools" data-slot="portal-chat-bar-tools">
-      <PortalChatsToggle />
-      <PortalRightTitlebarTools />
-      <PortalSidePanelToggle />
-      <PortalViewMenu />
+      <ChatBarTools advanced />
     </div>
   )
 }
@@ -698,12 +816,45 @@ export function PortalSidePanelToggle() {
   )
 }
 
+/** The chat bar's Terminal control: the visible door to the tool panel, next to
+ *  the side-panel toggle. Without it the pane was reachable only from the View
+ *  menu (compact) or a ⌃`/palette chord — remote users who needed a shell on a
+ *  machine had no on-screen hint it existed. Reads the tree, so a stacked or
+ *  minimized terminal reports its real visibility. */
+export function PortalTerminalToggle() {
+  const { t } = useI18n()
+  const bindings = useStore($bindings)
+  const open = useStore($paneVisible('terminal'))
+  const label = open ? t.rightSidebar.terminalHide : t.sidebar.terminal
+  const hint = bindings['view.showTerminal']?.[0]
+
+  return (
+    <Tip label={<TipHintLabel hint={hint && formatCombo(hint)} text={label} />} placement="toolbar">
+      <Button
+        aria-expanded={open}
+        aria-label={label}
+        aria-pressed={open}
+        className="portal-chrome-button"
+        data-slot="portal-terminal-toggle"
+        onClick={() => toggleTerminalPane()}
+        onPointerDown={event => event.stopPropagation()}
+        size="icon-titlebar"
+        type="button"
+        variant="ghost"
+      >
+        <TitlebarIcon name="terminal" />
+      </Button>
+    </Tip>
+  )
+}
+
 /** Engineer mode compact ⌄ "View" menu next to the side-panel toggle (Figma J3). It carries the
  *  Terminal toggle the classic bottom bar had: the redesign's status bar leaves the terminal to the
  *  side panel's `+` menu, and a phone gets neither the bar nor that menu (HADESK-665). */
 function PortalViewMenu() {
   const { t } = useI18n()
   const navigate = useNavigate()
+  const location = useLocation()
   const { right } = useSidebarEdges()
   const touchDrawer = usePortalTouchDrawer()
   const terminalOpen = useStore($paneVisible('terminal'))
@@ -750,7 +901,7 @@ function PortalViewMenu() {
           </DropdownMenuItem>
         )}
         <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => navigate(SETTINGS_ROUTE)}>
+        <DropdownMenuItem onSelect={() => navigate(settingsEntryRoute(location))}>
           <Codicon name="settings-gear" />
           <span>{t.titlebar.openSettings}</span>
         </DropdownMenuItem>

@@ -98,7 +98,7 @@ def build_probe_script(nonce: Optional[str] = None) -> str:
 
 def facts_probe_command(nonce: Optional[str] = None) -> str:
     """The remote command that prints the per-probe ``HERMES_FACT_<nonce>`` lines."""
-    from hermes_cli.gateway_connections_ssh_transport import login_shell_quote
+    from terminal_backends.remote_common import login_shell_quote
 
     return f"sh -c {login_shell_quote(build_probe_script(nonce))} 2>/dev/null || true"
 

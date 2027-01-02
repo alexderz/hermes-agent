@@ -3,24 +3,23 @@ import type { ReadableAtom } from 'nanostores'
 
 import type { HermesConnection } from '@/global'
 import { hostHas } from '@/lib/host-capabilities'
-import { RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
+import { localTicketWaitMs, RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 
 import {
   $apiRequestScope,
   getApiRequestConnection,
   getApiRequestProfile,
   hermesApi,
-  type OwnerScope,
-  profileScoped
+  type OwnerScope
 } from './client'
 
 /** The (connection, profile) a plugin's backend call goes to. */
-interface PluginRequestScope {
+export interface PluginRequestScope {
   connectionId: null | string
   profile: null | string
 }
 
-// The agent a plugin is used for (`$focusedAgentOwner`), pushed from store/focused-agent — the same
+// The agent a plugin is used for (`$pluginAgent`), pushed from store/focused-agent — the same
 // no-store-import seam as setSessionOwnerResolver. Unset (no store loaded), calls ride the ambient scope.
 let $pluginOwner: null | ReadableAtom<null | OwnerScope> = null
 
@@ -28,14 +27,21 @@ export function setPluginRequestOwner(owner: null | ReadableAtom<null | OwnerSco
   $pluginOwner = owner
 }
 
-/** The agent the plugin is used for when known, else the window's ambient scope. */
-function pluginRequestScope(): PluginRequestScope {
+/** The agent the plugin is used for. Every plugin door reads it here, so none has a fallback of its own. */
+export function pluginRequestScope(): PluginRequestScope {
   const owner = $pluginOwner?.get()
 
   return {
     connectionId: owner?.connectionId || getApiRequestConnection(),
     profile: owner?.profile || getApiRequestProfile()
   }
+}
+
+/** Runs `listener` whenever `pluginRequestScope()` may have moved. Returns the unsubscribe. */
+export function listenPluginRequestScope(listener: () => void): () => void {
+  const unlisten = [$apiRequestScope.listen(listener), ...($pluginOwner ? [$pluginOwner.listen(listener)] : [])]
+
+  return () => unlisten.forEach(stop => stop())
 }
 
 /** Resolve the ACTIVE backend's connection descriptor, (connectionId,
@@ -103,8 +109,8 @@ function pluginPathSuffix(caller: string, path: string): string {
  *  own backend namespace — `path` is relative to `/api/plugins/<pluginId>`
  *  ('/board' → `/api/plugins/kanban/board`), so a plugin can't address another
  *  plugin's API or a core route through it. It goes to the backend of the agent
- *  the plugin is used for (ENGINEERING.md § Plugin scoping), else the ambient
- *  profile like every desktop REST call. Broader reach (core endpoints, another
+ *  the plugin is used for, captured when the call is made
+ *  (ENGINEERING.md § Plugin scoping). Broader reach (core endpoints, another
  *  namespace) is the future declared-capability seam; today the namespace IS
  *  the boundary. */
 export async function pluginRest<T>(pluginId: string, path: string, opts: PluginRestOptions = {}): Promise<T> {
@@ -113,9 +119,9 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
   }
 
   const suffix = pluginPathSuffix('pluginRest', path)
-  const owner = $pluginOwner?.get()
-  const profile = opts.profile !== undefined ? opts.profile : owner?.profile
-  const connectionId = opts.connectionId !== undefined ? opts.connectionId : owner?.connectionId
+  const scope = pluginRequestScope()
+  const profile = opts.profile !== undefined ? opts.profile : scope.profile
+  const connectionId = opts.connectionId !== undefined ? opts.connectionId : scope.connectionId
 
   return hermesApi<T>({
     path: `/api/plugins/${pluginId}${suffix}`,
@@ -123,7 +129,6 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
     body: opts.body,
     upload: opts.upload,
     timeoutMs: opts.timeoutMs,
-    ...profileScoped(),
     ...(profile ? { profile } : {}),
     ...(connectionId ? { connectionId } : {})
   })
@@ -155,7 +160,7 @@ async function pluginSocketUrl(
     return mint
       ? withTimeout(
           mint({ connectionId: scope.connectionId, path: suffix, pluginId, profile: scope.profile }),
-          RECONNECT_ATTEMPT_TIMEOUT_MS,
+          RECONNECT_ATTEMPT_TIMEOUT_MS + localTicketWaitMs(connection),
           `Timed out preparing plugin socket "${pluginId}"`
         )
       : null
@@ -196,7 +201,6 @@ const scopeKey = (scope: PluginRequestScope) => `${scope.connectionId ?? ''}\n${
  *  count and dials for the new scope. */
 export function pluginSocket(pluginId: string, path: string, onMessage: (data: unknown) => void): () => void {
   const suffix = pluginPathSuffix('pluginSocket', path)
-  const $owner = $pluginOwner
 
   let socket: null | WebSocket = null
   let disposed = false
@@ -336,13 +340,13 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
     void connect()
   }
 
-  const unlisten = [$apiRequestScope.listen(rescope), ...($owner ? [$owner.listen(rescope)] : [])]
+  const unlisten = listenPluginRequestScope(rescope)
 
   void connect()
 
   return () => {
     disposed = true
-    unlisten.forEach(stop => stop())
+    unlisten()
     socket?.close()
   }
 }

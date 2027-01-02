@@ -78,6 +78,7 @@ function mount() {
       getRouteToken: () => 'order-route',
       handleSkinCommand: () => '',
       openMemoryGraph: () => undefined,
+      openPickedSession: noop,
       refreshSessions: noop,
       requestGateway,
       resumeStoredSession: noop,

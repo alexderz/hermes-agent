@@ -93,7 +93,7 @@ function SudoDialog({ sessionId }: { sessionId: string | null }) {
         // The request already expired or was answered elsewhere: a typed password went nowhere,
         // so say so instead of closing as if it had been sent. A cancel needs no answer.
         if (!delivered && value) {
-          notifyError(new Error(copy.sudoRequestClosed), copy.sudoSendFailed)
+          notifyError(new Error(copy.sudoRequestClosed), copy.sudoSendFailed, { durationMs: 0 })
         }
 
         triggerHaptic('submit')
@@ -227,7 +227,7 @@ function VaultUnlockDialog({ sessionId }: { sessionId: string | null }) {
           return
         }
 
-        notifyError(error, copy.vaultUnlockSendFailed)
+        notifyError(error, copy.vaultUnlockSendFailed, { durationMs: 0 })
         setSubmitting(false)
       } finally {
         setValue('')
@@ -322,7 +322,7 @@ function VaultSaveLoginDialog({ sessionId }: { sessionId: string | null }) {
           return
         }
 
-        notifyError(error, copy.vaultSaveSendFailed)
+        notifyError(error, copy.vaultSaveSendFailed, { durationMs: 0 })
         setSubmitting(false)
       } finally {
         setIdentifier('')
@@ -434,7 +434,7 @@ function VaultCodeDialog({ sessionId }: { sessionId: string | null }) {
           return
         }
 
-        notifyError(error, copy.vaultCodeSendFailed)
+        notifyError(error, copy.vaultCodeSendFailed, { durationMs: 0 })
         setSubmitting(false)
       } finally {
         setCode('')

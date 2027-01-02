@@ -15,12 +15,13 @@ from hermes_dir_acl import make_user_dir
 from agent.redaction.as_read import strip_codes
 from agent.redaction.cut import CONTEXT_CHARS, LONG_RUN_CHARS, Hide, seal
 from gateway.session_detached import detached_key
-from hermes_constants import assert_named_profile_home_live, get_hermes_home
+from hermes_constants import assert_named_profile_home_live
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from persistence import STORE_FAILURES
 from gateway.session_context import get_session_env
 from utils import atomic_json_write
 from persistence_assembly import open_persistence_reader, profile_scope
+from terminal_backends.process_owner import conversation_home, record_directory
 from session_rules.automation import admits_identity, encode_completion_identity, process_completion_identity
 
 logger = logging.getLogger("terminal_backends.process_registry")
@@ -149,9 +150,17 @@ def completion_handoff(session) -> dict:
     return result
 
 
-def _result_paths():
-    """Prune settled receipts by completion time. Pending service receipts stay extra."""
-    directory = get_hermes_home() / "logs" / "process-results"
+def _result_directory(record: str):
+    """Where the profile *record* names keeps its receipts; None once it is gone."""
+    home = record_directory(record)
+    return home and home / "logs" / "process-results"
+
+
+def _result_paths(directory=None):
+    """Prune settled receipts by completion time (jobs can take days). Pending service receipts stay extra."""
+    directory = directory or _result_directory(conversation_home())
+    if directory is None:
+        return []
     cutoff = time.time() - RESULT_RETENTION_SECONDS
     pending = []
     retained = []
@@ -186,33 +195,40 @@ def frozen_result_record(session) -> dict:
     return record
 
 
-def write_frozen_result(session_id: str, record: dict, *, strict: bool = False):
+def write_frozen_result(session_id: str, record: dict, *, strict: bool = False, directory=None):
     """Write an already-copied receipt. Does not take the session lock.
 
     Callers that must serialize a receipt against another finisher hold the
     session's ``_receipt_lock`` around the snapshot and this write.
     """
-    from agent.redact import redact_sensitive_text, redact_terminal_output
+    # Live-output opt-out must not persist raw credentials in durable receipts.
+    from agent.redact import redact_sensitive_text, redact_terminal_output  # health: allow PLC0415 -- as on main: not loaded with this module
 
     body = dict(record)
     body["output"] = redact_terminal_output(body.get("output") or "", body.get("command") or "", force=True)
     body["command"] = redact_sensitive_text(body.get("command") or "", code_file=True, force=True)
-    directory = get_hermes_home() / "logs" / "process-results"
+    if directory is None:
+        directory = _result_directory(conversation_home())
+    if directory is None:  # never into another profile's logs
+        logger.warning("Completed process result %s not retained: its profile is gone", session_id)
+        return False if strict else None
     try:
-        from hermes_constants import assert_named_profile_home_live
         assert_named_profile_home_live(directory)
         make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)
         atomic_json_write(directory / f"{session_id}.json", body, mode=0o600)
-        _result_paths()
+        _result_paths(directory)
     except OSError:
+        # Preserve live delivery on disk failure, but never silently claim durability.
         logger.warning("Could not retain completed process result %s", session_id, exc_info=True)
         return False if strict else None
     return True if strict else None
 
 
 def save_completed_result(session, *, strict: bool = False):
-    """Retain *session*'s completion receipt under this profile's logs. A hosted agent's process
-    has none on this host: its command and output are the tenant's, kept in the live registry only.
+    """Retain *session*'s completion receipt under the logs of the profile that started it, also when
+    another profile's caller ended it (a shutdown sweep) or ran it (a routed subagent). Where it lies says
+    whose it is: a recorded directory id would lose it when the home is copied or moved. A hosted agent's
+    process has none on this host: its command and output are the tenant's, kept in the live registry only.
 
     A service receipt goes through the shared adopt path. This snapshot releases
     the session lock before that path takes the profile file lock, and it does
@@ -231,7 +247,11 @@ def save_completed_result(session, *, strict: bool = False):
             if adopted is None:
                 return False if strict else None
             return True if strict else None
-        return write_frozen_result(session.id, record, strict=strict)
+        directory = _result_directory(getattr(session, "owner_home", ""))
+        if directory is None:  # never into another profile's logs
+            logger.warning("Completed process result %s not retained: its profile is gone", session.id)
+            return False if strict else None
+        return write_frozen_result(session.id, record, strict=strict, directory=directory)
 
 
 def _owns_result(owner: str, parent: str | None) -> bool:

@@ -1604,7 +1604,6 @@ def _build_turn_context_for_pipeline(monkeypatch, agent, user_message):
         summarize_user_message_for_log=lambda s: str(s),
         set_session_context=lambda _sid: None,
         set_current_write_origin=lambda _o: None,
-        ra=lambda: SimpleNamespace(_set_interrupt=lambda *a, **k: None),
     )
 
 

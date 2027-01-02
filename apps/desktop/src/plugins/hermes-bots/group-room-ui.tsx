@@ -11,6 +11,7 @@ import {
   Codicon,
   composerInputBacking,
   composerSurfaceRing,
+  firstStrongDirection,
   GHOST_ICON_BTN,
   GlyphSpinner,
   PRIMARY_ICON_BTN,
@@ -291,6 +292,7 @@ export function RoomMessage({
   children,
   handle,
   isUser = false,
+  text,
   timestampMs
 }: {
   actions?: ReactNode
@@ -300,10 +302,16 @@ export function RoomMessage({
   children: ReactNode
   handle?: string
   isUser?: boolean
+  text?: string
   timestampMs?: number
 }) {
   const timeNode =
     typeof timestampMs === 'number' && Number.isFinite(timestampMs) ? <MessageTime timestampMs={timestampMs} /> : null
+  // A room message holds rendered markdown whose blocks carry their own dir, so
+  // `dir="auto"` here would see no text and resolve LTR — flipping an RTL
+  // message's table. Resolve the message direction from its source text
+  // instead (children as a fallback for callers that pass plain content).
+  const messageDir = firstStrongDirection(text ?? children) ?? 'auto'
 
   if (isUser) {
     return (
@@ -334,7 +342,7 @@ export function RoomMessage({
             'composer-human-message wrap-anywhere w-fit max-w-[min(100%,max(23.75rem,60%))] min-w-0 rounded-xl border border-(--ui-stroke-tertiary) bg-(--dt-user-bubble) px-3 py-2 text-left text-pretty text-[length:var(--conversation-text-font-size)] leading-(--dt-line-height) text-foreground [&_pre]:whitespace-pre-wrap'
           )}
           data-selectable-text="true"
-          dir="auto"
+          dir={messageDir}
         >
           {children}
         </div>
@@ -381,7 +389,7 @@ export function RoomMessage({
             'wrap-anywhere mt-1 min-w-0 text-pretty text-[length:var(--conversation-text-font-size)] leading-(--dt-line-height) text-foreground [&_pre]:whitespace-pre-wrap'
           )}
           data-selectable-text="true"
-          dir="auto"
+          dir={messageDir}
         >
           {children}
         </div>

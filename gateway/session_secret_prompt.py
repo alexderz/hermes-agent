@@ -265,7 +265,7 @@ def secret_prompt_scope(turn, agent):
         meta = metadata if isinstance(metadata, dict) else {}
         wire = _wire_metadata(meta)
         params = {"env_var": var_name, "prompt": prompt, **({"metadata": wire} if wire else {})}
-        result = ask_viewer_result(
+        result, _outcome = ask_viewer_result(
             live.event_stream, session_id, "secret", params,
             timeout=_timeout_s(meta, wait=wait),  # type: ignore[arg-type]  # None means no deadline
             cancelled=lambda: _combined_cancelled(agent, meta),

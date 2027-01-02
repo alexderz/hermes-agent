@@ -290,7 +290,11 @@ def test_monkeypatched_sdk_firecrawl_path_unchanged(monkeypatch):
     monkeypatch.setattr(firecrawl_provider.httpx, "post", _never_post)
 
     assert firecrawl_provider._get_firecrawl_client("search") is sentinel
-    assert recorded == {"api_key": API_KEY, "api_url": SELF_HOSTED}
+    assert recorded == {
+        "api_key": API_KEY,
+        "api_url": SELF_HOSTED,
+        "timeout": firecrawl_provider._REQUEST_TIMEOUT_S,
+    }
 
 
 def test_monkeypatched_sdk_import_error_is_not_masked(monkeypatch):

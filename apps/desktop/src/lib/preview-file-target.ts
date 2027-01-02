@@ -5,7 +5,7 @@ const IMAGE_EXTENSIONS = new Set(['.bmp', '.gif', '.jpeg', '.jpg', '.png', '.web
 const PDF_EXTENSIONS = new Set(['.pdf'])
 const SVG_EXTENSIONS = new Set(['.svg'])
 
-const LANGUAGE_BY_EXT: Record<string, string> = {
+export const LANGUAGE_BY_EXT: Record<string, string> = {
   '.c': 'c',
   '.conf': 'ini',
   '.cpp': 'cpp',

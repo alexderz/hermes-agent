@@ -1,4 +1,4 @@
-import { LOCAL_CONNECTION_ID } from '@hermes/shared'
+import { isAgentToolsOnlyConnection, LOCAL_CONNECTION_ID } from '@hermes/shared'
 
 import type { DesktopRegistryConnection, HermesApiRequest } from '@/global'
 import type { BrowserSavedConnections } from '@/lib/browser-saved-connections'
@@ -7,6 +7,7 @@ import { isSshWithoutRemoteGateway } from '@/lib/ssh-agent-machine'
 import { $fleetRoster } from '@/store/fleet-roster'
 
 import {
+  type AgentTotals,
   buildSidebarSessionSliceParams,
   isNotFoundApiError,
   mergePerConnectionSessionWindow,
@@ -25,11 +26,13 @@ const LEGACY_SESSION_PAGE_LIMIT = 100
 type SessionRecord = Record<string, unknown>
 
 interface SessionSlicePayload extends Record<string, unknown> {
+  agent_totals?: AgentTotals
   errors?: unknown[]
   failed?: boolean
   profile_totals?: Record<string, number>
   profiles_failed?: Record<string, { error?: string; failed?: boolean; retry?: boolean }>
   profiles_truncated?: Record<string, boolean>
+  profiles_usage?: Record<string, { sessions?: number }>
   sessions?: unknown[]
   storage?: Record<string, unknown>
   total?: number
@@ -98,6 +101,23 @@ function mergeProfileTotals(payloads: SessionSlicePayload[]): Record<string, num
   }
 
   return totals
+}
+
+/** Each gateway's own per-profile totals: `profile_totals` adds up a name two machines share. */
+function agentTotalsOf(sources: readonly TaggedSliceSource[]): AgentTotals {
+  return Object.fromEntries(
+    sources.map(({ connectionId, payload }) => [
+      connectionId,
+      {
+        ...payload?.profile_totals,
+        ...Object.fromEntries(
+          Object.entries(payload?.profiles_usage ?? {}).flatMap(([profile, { sessions }]) =>
+            sessions === undefined ? [] : [[profile, sessions]]
+          )
+        )
+      }
+    ])
+  )
 }
 
 function sliceErrors(payload: { errors?: unknown } | null | undefined): unknown[] {
@@ -230,6 +250,7 @@ function mergeSlice(
   return {
     ...(primarySource.payload ?? {}),
     ...(mergedErrors.length > 0 ? { errors: mergedErrors } : {}),
+    agent_totals: agentTotalsOf(allSources),
     profile_totals: mergeProfileTotals(allPayloads),
     sessions,
     total: sumTotals(allPayloads),
@@ -621,22 +642,24 @@ function resolveSavedGatewaysBounded(
   const cached = relays.cachedGateways()
 
   if (cached !== null) {
-    return Promise.resolve(cached)
+    return Promise.resolve(cached.filter(row => !isAgentToolsOnlyConnection(row)))
   }
 
   return new Promise(resolve => {
     const timer = setTimeout(() => resolve([]), timeoutMs)
 
-    relays.gateways().then(
-      rows => {
-        clearTimeout(timer)
-        resolve(rows)
-      },
-      () => {
-        clearTimeout(timer)
-        resolve([])
-      }
-    )
+    relays
+      .gateways()
+      .then(
+        rows => {
+          clearTimeout(timer)
+          resolve(rows.filter(row => !isAgentToolsOnlyConnection(row)))
+        },
+        () => {
+          clearTimeout(timer)
+          resolve([])
+        }
+      )
   })
 }
 
@@ -810,7 +833,7 @@ export async function fetchMergedBrowserSessions<T>(
       error => ({ error, ok: false as const, response: null })
     )
 
-  const cachedGateways = relays.cachedGateways()
+  const cachedGateways = relays.cachedGateways()?.filter(row => !isAgentToolsOnlyConnection(row)) ?? null
 
   // Warm single-gateway fast path: no merge needed, so forward the requested
   // offset directly without rereading preceding pages.

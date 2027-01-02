@@ -283,9 +283,15 @@ def test_overwrite_requires_confirm_and_hides_the_value(isolated, tmp_path, monk
 
     def fake_ask(*args, **kwargs):
         asked["params"] = args[3]
-        return {"value": "new-" + _DUMMY}
+        return {"value": "new-" + _DUMMY}, "answered"
 
-    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", fake_ask)
+    def _wrapped_ask(*args, **kwargs):
+        res = fake_ask(*args, **kwargs)
+        if isinstance(res, tuple) and len(res) == 2:
+            return res
+        return res, ("answered" if res is not None else "cancelled")
+
+    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", _wrapped_ask)
     body_text = invoke_session_tool("secret_capture", _env_args(), lease)
     parsed = _body(body_text)
     assert parsed["error"] == "overwrite_unconfirmed"
@@ -325,9 +331,15 @@ def test_overwrite_succeeds_only_with_confirm(isolated, tmp_path, monkeypatch):
     replacement = "rep-" + _DUMMY
 
     def fake_ask(*args, **kwargs):
-        return {"value": replacement, "confirm_overwrite": True}
+        return {"value": replacement, "confirm_overwrite": True}, "answered"
 
-    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", fake_ask)
+    def _wrapped_ask(*args, **kwargs):
+        res = fake_ask(*args, **kwargs)
+        if isinstance(res, tuple) and len(res) == 2:
+            return res
+        return res, ("answered" if res is not None else "cancelled")
+
+    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", _wrapped_ask)
     parsed = _body(invoke_session_tool("secret_capture", _env_args(), lease))
     assert parsed["ok"] is True
     assert parsed["stored_as"] == "WEATHER_TOKEN"
@@ -360,9 +372,15 @@ def test_toctou_existing_key_without_confirm_writes_nothing(isolated, tmp_path, 
 
     def fake_ask(*args, **kwargs):
         save_env_value_secure("WEATHER_TOKEN", _DUMMY)
-        return {"value": "late-" + _DUMMY}
+        return {"value": "late-" + _DUMMY}, "answered"
 
-    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", fake_ask)
+    def _wrapped_ask(*args, **kwargs):
+        res = fake_ask(*args, **kwargs)
+        if isinstance(res, tuple) and len(res) == 2:
+            return res
+        return res, ("answered" if res is not None else "cancelled")
+
+    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", _wrapped_ask)
     parsed = _body(invoke_session_tool("secret_capture", _env_args(), lease))
     assert parsed["error"] == "overwrite_unconfirmed"
     assert _digest(load_env()["WEATHER_TOKEN"]) == _digest(_DUMMY)
@@ -397,9 +415,15 @@ def test_late_submit_after_cancel_writes_zero_bytes(isolated, tmp_path, monkeypa
     def fake_ask(*args, **kwargs):
         # The viewer answers after the call was already cancelled.
         cancel.set()
-        return {"value": _DUMMY}
+        return {"value": _DUMMY}, "answered"
 
-    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", fake_ask)
+    def _wrapped_ask(*args, **kwargs):
+        res = fake_ask(*args, **kwargs)
+        if isinstance(res, tuple) and len(res) == 2:
+            return res
+        return res, ("answered" if res is not None else "cancelled")
+
+    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", _wrapped_ask)
     parsed = _body(invoke_session_tool(
         "secret_capture", _env_args(), lease,
         call_controls={"cancel": cancel, "commit_lock": commit_lock, "state": state},
@@ -784,7 +808,13 @@ def _prompt_lease(tmp_path, monkeypatch, fake_ask, *, turn_id="turn-fence"):
         _ctx=SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL)),
     )
     agent = _Agent()
-    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", fake_ask)
+    def _wrapped_ask(*args, **kwargs):
+        res = fake_ask(*args, **kwargs)
+        if isinstance(res, tuple) and len(res) == 2:
+            return res
+        return res, ("answered" if res is not None else "cancelled")
+
+    monkeypatch.setattr("gateway.session_server_requests.ask_viewer_result", _wrapped_ask)
 
     def _issue():
         with secret_prompt_scope(turn, agent):

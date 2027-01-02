@@ -30,6 +30,7 @@ import {
   PaneVisibleContext,
   usePaneVisible
 } from '../../pane-visibility'
+import { $expandedPane } from '../expanded-pane'
 import { $offscreenStartPanes } from '../parked-panes'
 import { $collapsedTreeSides, $narrowViewport, $treePaneEpochs, paneRootSide } from '../store'
 import { $routeCollapsedPanes } from '../store-route-collapse'
@@ -42,6 +43,10 @@ interface Placement {
   headerVisible: boolean
   visible: boolean
   overlay?: boolean
+  /** Its zone fills the work area (expanded-zone.ts). */
+  expanded?: boolean
+  /** Another zone fills the work area, over this one: on screen for its body, out of reach for the user. */
+  covered?: boolean
   onMouseEnter?: MouseEventHandler<HTMLDivElement>
   onMouseLeave?: MouseEventHandler<HTMLDivElement>
   /** The slot fills a window-top zone at the window's inline start/end edge, so
@@ -125,6 +130,12 @@ export function KeepAlivePanes({ children }: { children: ReactNode }) {
         return previous
       }
 
+      // A narrow window can keep the pane's docked zone in the grid (Terminal stays there), so the pane
+      // has a hidden slot besides the sheet's. That one must not take it off the sheet.
+      if (current?.overlay && current.visible && !placement.overlay && !placement.visible) {
+        return previous
+      }
+
       // A started body that lands behind another tab still has no slot size.
       const unshown = !placement.visible && current?.unshown
 
@@ -196,6 +207,7 @@ const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epo
   const ref = useRef<HTMLDivElement>(null)
   const visible = usePaneVisible() && placement.visible
   const inTheater = useStore($previewTheaterPaneId) === pane.id && placement.visible
+  const outOfReach = !placement.visible || Boolean(placement.covered)
 
   // Retain native guest coordinates while its placement is absent/minimized.
   // CSS follows the slot during resize; recording dimensions never re-renders
@@ -205,42 +217,65 @@ const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epo
     (entries: readonly ResizeObserverEntry[]) => {
       const rect = entries[0]?.contentRect
 
-      if (!inTheater && placement.visible && rect && rect.width > 0 && rect.height > 0 && ref.current) {
+      if (
+        !inTheater &&
+        placement.visible &&
+        !placement.expanded &&
+        rect &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        ref.current
+      ) {
         ref.current.style.setProperty('--pane-kept-width', `${rect.width}px`)
         ref.current.style.setProperty('--pane-kept-height', `${rect.height}px`)
       }
     },
-    [inTheater, placement.visible]
+    [inTheater, placement.expanded, placement.visible]
   )
 
   useResizeObserver(rememberSize, ref)
 
-  // A host going hidden gives up focus. `inert` alone leaves the focused
+  // A host going hidden or covered gives up focus. `inert` alone leaves the focused
   // element (a webview guest) as activeElement, so keystrokes would keep
   // landing in a page the user can no longer see — a hidden session's kept
   // Browser. Blurring hands focus back to the document.
   useLayoutEffect(() => {
     const active = document.activeElement
 
-    if (!placement.visible && active instanceof HTMLElement && ref.current?.contains(active)) {
+    if (outOfReach && active instanceof HTMLElement && ref.current?.contains(active)) {
       active.blur()
     }
-  }, [placement.visible])
+  }, [outOfReach])
+
+  // Nor may it leave with the focus. A `<webview>` removed while it is focused leaves Chromium
+  // believing a page still has it: a click in the next page then focuses nothing, and shortcuts
+  // like Ctrl+F act on the chat.
+  useLayoutEffect(() => {
+    const host = ref.current
+
+    return () => {
+      const active = document.activeElement
+
+      if (active instanceof HTMLElement && host?.contains(active)) {
+        active.blur()
+      }
+    }
+  }, [])
 
   return (
     <div
       {...hiddenPaneProps(!placement.visible)}
-      aria-hidden={!placement.visible || undefined}
+      aria-hidden={outOfReach || undefined}
       // Local stacking contains guest chrome below tree sashes/edit/drop veils.
       className={cn(
-        // The anchor slot in a narrow overlay lives inside a fixed-position
-        // overlay, so an absolute host here (containing block: the layout tree)
-        // cannot resolve its anchor(): CSS Anchor Positioning only accepts an
-        // anchor whose containing-block chain reaches the host's own. A fixed
-        // host shares the viewport containing block with the overlay and sees
-        // the slot's anchor again (the drawer body otherwise collapses to the
-        // host's content width/height at the tree's corner).
-        placement.overlay ? 'fixed z-40 overflow-auto' : 'absolute z-0 overflow-auto',
+        'overflow-auto',
+        // The anchor slot in a narrow overlay or expanded zone lives inside a
+        // fixed-position box, so an absolute host here (containing block: the
+        // layout tree) cannot resolve its anchor(): CSS Anchor Positioning only
+        // accepts an anchor whose containing-block chain reaches the host's own.
+        // A fixed host shares the viewport containing block with the overlay or
+        // expanded zone and sees the slot's anchor again.
+        placement.overlay || placement.expanded ? 'fixed z-40' : 'absolute z-0',
         !placement.visible && 'pointer-events-none invisible'
       )}
       data-pane-host={pane.id}
@@ -250,13 +285,18 @@ const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epo
       data-window-end={placement.windowEnd || undefined}
       data-window-start={placement.windowStart || undefined}
       data-zone-header={placement.headerVisible || undefined}
-      inert={!placement.visible || undefined}
+      inert={outOfReach || undefined}
       onMouseEnter={placement.onMouseEnter}
       onMouseLeave={placement.onMouseLeave}
       ref={ref}
       style={
         {
           positionAnchor: placement.anchor,
+          // Above the frame's corner masks while grown, so it rounds its own bottom corners.
+          ...(placement.expanded && {
+            borderEndEndRadius: 'var(--portal-radius-frame, 0)',
+            borderEndStartRadius: 'var(--portal-radius-frame, 0)'
+          }),
           left: 'anchor(left)',
           top: 'anchor(top)',
           width: placement.visible
@@ -305,7 +345,7 @@ const KeepAlivePaneHost = memo(function KeepAlivePaneHost({ pane, placement, epo
 
 export const useStablePaneHosts = () => useContext(PlacementContext) !== null
 
-interface KeepAlivePaneSlotProps extends Omit<Placement, 'anchor'> {
+interface KeepAlivePaneSlotProps extends Omit<Placement, 'anchor' | 'covered' | 'expanded'> {
   paneId: string
 }
 
@@ -331,6 +371,9 @@ export function KeepAlivePaneSlot({
   // live body must hide here, or it falls back to the window's corner over the page.
   const shown = visible && !routeCollapsed.has(paneId) && (overlay || editing || side === null || !sides.has(side))
 
+  const grown = useStore($expandedPane)
+  const expanded = grown === paneId && !overlay
+  const covered = grown !== null && grown !== paneId && !overlay
   const id = useId()
   const anchor = `--pane-${id.replace(/[^a-zA-Z0-9_-]/g, '-')}`
 
@@ -342,12 +385,28 @@ export function KeepAlivePaneSlot({
         headerVisible,
         visible: shown,
         overlay,
+        expanded,
+        covered,
         onMouseEnter,
         onMouseLeave,
         windowStart,
         windowEnd
       }),
-    [place, paneId, anchor, groupId, headerVisible, shown, overlay, onMouseEnter, onMouseLeave, windowStart, windowEnd]
+    [
+      place,
+      paneId,
+      anchor,
+      groupId,
+      headerVisible,
+      shown,
+      overlay,
+      expanded,
+      covered,
+      onMouseEnter,
+      onMouseLeave,
+      windowStart,
+      windowEnd
+    ]
   )
 
   return (

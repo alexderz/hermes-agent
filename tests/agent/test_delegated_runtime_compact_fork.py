@@ -56,6 +56,9 @@ def _agent(**overrides):
     agent._emit_status = lambda message: agent.statuses.append(message)
     agent._emit_warning = lambda message: agent.warnings.append(message)
     agent.status_callback = lambda kind, text: agent.status_events.append((kind, text))
+    agent.event_callback = None
+    agent._warn_uncompressed_context_overflow = lambda *args, **kwargs: None
+    agent._clear_context_overflow_warn = lambda *args, **kwargs: None
     agent._touch_activity = lambda *args, **kwargs: None
     for key, value in overrides.items():
         setattr(agent, key, value)
@@ -92,8 +95,8 @@ def test_manual_compact_calls_the_runtime_and_leaves_the_transcript(runtime, mon
 
     runtime(compact_session=compact)
     reset = MagicMock()
-    monkeypatch.setattr("agent.conversation_compression._reset_read_dedup_caches", reset)
-    from agent.conversation_compression import compress_context
+    monkeypatch.setattr("agent.compaction.conversation_compression._reset_read_dedup_caches", reset)
+    from agent.compaction.conversation_compression import compress_context
 
     agent = _agent()
     messages = _messages()
@@ -115,7 +118,7 @@ def test_manual_compact_calls_the_runtime_and_leaves_the_transcript(runtime, mon
 def test_auto_compact_stays_inside_the_runtime(runtime):
     called = []
     runtime(compact_session=lambda *a, **k: called.append(1) or {"compacted": True})
-    from agent.conversation_compression import compress_context
+    from agent.compaction.conversation_compression import compress_context
 
     messages = _messages()
     returned, _prompt = compress_context(_agent(), messages, "system", force=False)
@@ -129,7 +132,7 @@ def test_callback_count_is_not_double_incremented(runtime):
         return {"compacted": True, "headline": "done"}
 
     runtime(compact_session=compact)
-    from agent.conversation_compression import compress_context
+    from agent.compaction.conversation_compression import compress_context
 
     agent = _agent()
     compress_context(agent, _messages(), "system", force=True)
@@ -137,7 +140,7 @@ def test_callback_count_is_not_double_incremented(runtime):
 
 
 def test_failed_aborted_and_noop_do_not_advance_the_count(runtime):
-    from agent.conversation_compression import compress_context
+    from agent.compaction.conversation_compression import compress_context
 
     def run(result):
         runtime(compact_session=lambda *a, **k: result)
@@ -167,7 +170,7 @@ def test_compact_exception_is_aborted_and_reraised(runtime):
         raise RuntimeError("upstream")
 
     runtime(compact_session=boom)
-    from agent.conversation_compression import compress_context
+    from agent.compaction.conversation_compression import compress_context
 
     with pytest.raises(RuntimeError, match="upstream"):
         compress_context(_agent(), _messages(), "system", force=True)
@@ -177,7 +180,7 @@ def test_cancelled_commit_fence_does_not_call_compact(runtime):
     called = []
     runtime(compact_session=lambda *a, **k: called.append(1))
     fence = SimpleNamespace(begin_commit=lambda *_a, **_k: False, finish_commit=lambda: called.append("finish"))
-    from agent.conversation_compression import compress_context
+    from agent.compaction.conversation_compression import compress_context
 
     compress_context(_agent(), _messages(), "system", force=True, commit_fence=fence)
     assert called == []
@@ -186,10 +189,10 @@ def test_cancelled_commit_fence_does_not_call_compact(runtime):
 def test_codex_compaction_is_unchanged(monkeypatch):
     called = []
     monkeypatch.setattr(
-        "agent.conversation_compression._route_codex_compaction",
+        "agent.compaction.conversation_compression._route_codex_compaction",
         lambda *a, **k: called.append("codex") or (a[1], "prompt"),
     )
-    from agent.conversation_compression import compress_context
+    from agent.compaction.conversation_compression import compress_context
 
     agent = _agent(api_mode="codex_app_server")
     messages = _messages()
@@ -202,9 +205,9 @@ def test_standalone_cli_compress_prints_the_runtime_summary(runtime, monkeypatch
     runtime(compact_session=lambda *a, **k: {
         "compacted": True, "headline": "Compacted native", "token_line": "9 -> 4", "note": "kept",
     })
-    monkeypatch.setattr("agent.conversation_compression._reset_read_dedup_caches", lambda *a, **k: None)
-    from agent.conversation_compression import compress_context
-    from agent.compaction.conversation_compression_manual import CompressResult, render_compress_result
+    monkeypatch.setattr("agent.compaction.conversation_compression._reset_read_dedup_caches", lambda *a, **k: None)
+    from agent.compaction.conversation_compression import compress_context
+    from agent.compaction.modes.manual import CompressResult, render_compress_result
 
     agent = _agent()
     compress_context(agent, _messages(), "system", force=True)
@@ -812,7 +815,7 @@ async def test_aborted_delegated_compress_writes_no_receipt(runtime, monkeypatch
 
 
 def test_contradictory_compact_results_fail_on_every_surface(runtime, monkeypatch):
-    from agent.conversation_compression import compress_context
+    from agent.compaction.conversation_compression import compress_context
     from agent.conversation_compression_delegated import normalize_delegated_compact_result
 
     cases = (
@@ -899,7 +902,7 @@ def test_forced_standalone_without_callback_refuses(runtime, monkeypatch):
         lambda *a, **k: emitted.append(k),
     )
     runtime()
-    from agent.conversation_compression import compress_context
+    from agent.compaction.conversation_compression import compress_context
     from agent.conversation_compression_delegated import NATIVE_COMPACTION_ONLY
 
     agent = _agent()

@@ -350,9 +350,6 @@ def test_fallback_activation_does_not_confirm_in_delegated_epilogue(
     note_id = _insert_note("held during fallback")
     agent = _agent()
     plugin_context, delegated_context = _collect(agent, hooks)
-    import agent.conversation_loop as cl
-
-    monkeypatch.setattr(cl, "_sync_failover_system_message", lambda _a, _m, active: active)
 
     def run_turn(_agent_arg: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"final_response": "x", "messages": [], "api_calls": 1, "completed": True}

@@ -1,6 +1,7 @@
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { HermesGateway } from '@/hermes'
+import { useResizeObserver } from '@/hooks/use-resize-observer'
 import { hasCredentialShape } from '@/lib/browser-client-log-redaction'
 import { type ChatMessage, chatMessageText } from '@/lib/chat-messages'
 import { $gatewaySocketStates } from '@/store/gateway-socket-states'
@@ -425,7 +426,7 @@ export function HistoryGhost({
   }, [candidates, clearPainted, editorRef, suppressed])
 
   // Lay the overlay exactly over the editor's text box, scrolled with it.
-  useLayoutEffect(() => {
+  const place = useCallback(() => {
     const editor = editorRef.current
     const overlay = overlayRef.current
     const mirror = mirrorRef.current
@@ -497,6 +498,20 @@ export function HistoryGhost({
 
     write('visibility', onCaretLine ? '' : 'hidden')
     paintedRef.current = onCaretLine ? ghost.suffix : null
+  }, [editorRef, ghost, suppressed])
+
+  // The buttons of a running turn narrow the editor while the suggestion stays the same.
+  useResizeObserver(place, editorRef)
+
+  useLayoutEffect(() => {
+    const editor = editorRef.current
+    const overlay = overlayRef.current
+
+    place()
+
+    if (!ghost || !editor || !overlay) {
+      return
+    }
 
     const sync = () => {
       overlay.scrollTop = editor.scrollTop
@@ -505,7 +520,7 @@ export function HistoryGhost({
     editor.addEventListener('scroll', sync)
 
     return () => editor.removeEventListener('scroll', sync)
-  }, [editorRef, ghost, styleEpoch, suppressed])
+  }, [editorRef, ghost, place, styleEpoch, suppressed])
 
   if (!ghost || suppressed) {
     return null

@@ -10,6 +10,8 @@ export interface SshAgentToolsCopy {
   notePlaceholder: string
   sshOnlyShort: string
   sshOnlyNote: string
+  /** Badge for an SSH host annotated `agentToolsOnly` (no Hermes gateway). */
+  toolOnlyBadge: string
 }
 
 const en: SshAgentToolsCopy = {
@@ -20,7 +22,8 @@ const en: SshAgentToolsCopy = {
   noteDesc: 'Your agent reads this when it decides where to run work. New chats see changes.',
   notePlaceholder: 'Fast GPU box: use for builds and tests',
   sshOnlyShort: 'SSH agent machine',
-  sshOnlyNote: 'Agent tools over SSH (no remote Hermes gateway).'
+  sshOnlyNote: 'Agent tools over SSH (no remote Hermes gateway).',
+  toolOnlyBadge: 'Agent tools only'
 }
 
 const de: SshAgentToolsCopy = {
@@ -31,7 +34,8 @@ const de: SshAgentToolsCopy = {
   noteDesc: 'Der Agent liest dies, wenn er entscheidet, wo Arbeit läuft. Änderungen gelten für neue Chats.',
   notePlaceholder: 'Schneller GPU-Rechner: für Builds und Tests',
   sshOnlyShort: 'SSH-Agent-Gerät',
-  sshOnlyNote: 'Agent-Tools per SSH (kein remote Hermes-Gateway).'
+  sshOnlyNote: 'Agent-Tools per SSH (kein remote Hermes-Gateway).',
+  toolOnlyBadge: 'Nur Agent-Tools'
 }
 
 const es: SshAgentToolsCopy = {
@@ -42,7 +46,8 @@ const es: SshAgentToolsCopy = {
   noteDesc: 'Tu agente la lee al decidir dónde ejecutar el trabajo. Los cambios se ven en los chats nuevos.',
   notePlaceholder: 'Equipo con GPU rápida: para compilaciones y pruebas',
   sshOnlyShort: 'Máquina de agente SSH',
-  sshOnlyNote: 'Herramientas del agente por SSH (sin gateway remoto de Hermes).'
+  sshOnlyNote: 'Herramientas del agente por SSH (sin gateway remoto de Hermes).',
+  toolOnlyBadge: 'Solo herramientas del agente'
 }
 
 const fr: SshAgentToolsCopy = {
@@ -53,7 +58,8 @@ const fr: SshAgentToolsCopy = {
   noteDesc: 'Votre agent la lit pour décider où exécuter le travail. Les nouveaux chats voient les modifications.',
   notePlaceholder: 'Machine GPU rapide : pour les builds et les tests',
   sshOnlyShort: "Machine d'agent SSH",
-  sshOnlyNote: "Outils de l'agent via SSH (sans passerelle Hermes distante)."
+  sshOnlyNote: "Outils de l'agent via SSH (sans passerelle Hermes distante).",
+  toolOnlyBadge: "Outils de l'agent uniquement"
 }
 
 const ja: SshAgentToolsCopy = {
@@ -64,7 +70,8 @@ const ja: SshAgentToolsCopy = {
   noteDesc: 'エージェントが作業を実行する場所を決めるときに読みます。変更は新しいチャットから反映されます。',
   notePlaceholder: '高速GPUマシン：ビルドとテスト用',
   sshOnlyShort: 'SSHエージェントマシン',
-  sshOnlyNote: 'SSH経由のエージェントツール（リモートHermesゲートウェイなし）。'
+  sshOnlyNote: 'SSH経由のエージェントツール（リモートHermesゲートウェイなし）。',
+  toolOnlyBadge: 'エージェントツールのみ'
 }
 
 const zh: SshAgentToolsCopy = {
@@ -75,7 +82,8 @@ const zh: SshAgentToolsCopy = {
   noteDesc: '代理在决定在哪里运行任务时会阅读此说明。更改对新聊天生效。',
   notePlaceholder: '高速 GPU 机器：用于构建和测试',
   sshOnlyShort: 'SSH 代理机器',
-  sshOnlyNote: '通过 SSH 的代理工具（无远程 Hermes 网关）。'
+  sshOnlyNote: '通过 SSH 的代理工具（无远程 Hermes 网关）。',
+  toolOnlyBadge: '仅代理工具'
 }
 
 const zhHant: SshAgentToolsCopy = {
@@ -86,7 +94,8 @@ const zhHant: SshAgentToolsCopy = {
   noteDesc: '代理在決定於何處執行工作時會閱讀此說明。變更對新聊天生效。',
   notePlaceholder: '高速 GPU 機器：用於建置和測試',
   sshOnlyShort: 'SSH 代理機器',
-  sshOnlyNote: '透過 SSH 的代理工具（無遠端 Hermes 閘道）。'
+  sshOnlyNote: '透過 SSH 的代理工具（無遠端 Hermes 閘道）。',
+  toolOnlyBadge: '僅代理工具'
 }
 
 const ru: SshAgentToolsCopy = {
@@ -97,7 +106,8 @@ const ru: SshAgentToolsCopy = {
   noteDesc: 'Агент читает его, когда решает, где выполнять работу. Изменения видны в новых чатах.',
   notePlaceholder: 'Быстрая машина с GPU: для сборок и тестов',
   sshOnlyShort: 'SSH-машина агента',
-  sshOnlyNote: 'Инструменты агента по SSH (без удалённого шлюза Hermes).'
+  sshOnlyNote: 'Инструменты агента по SSH (без удалённого шлюза Hermes).',
+  toolOnlyBadge: 'Только инструменты агента'
 }
 
 const ar: SshAgentToolsCopy = {
@@ -108,7 +118,8 @@ const ar: SshAgentToolsCopy = {
   noteDesc: 'يقرأه وكيلك عند تحديد مكان تشغيل العمل. تظهر التغييرات في المحادثات الجديدة.',
   notePlaceholder: 'جهاز سريع بمعالج رسومات: لعمليات البناء والاختبارات',
   sshOnlyShort: 'جهاز وكيل SSH',
-  sshOnlyNote: 'أدوات الوكيل عبر SSH (بدون بوابة Hermes بعيدة).'
+  sshOnlyNote: 'أدوات الوكيل عبر SSH (بدون بوابة Hermes بعيدة).',
+  toolOnlyBadge: 'أدوات الوكيل فقط'
 }
 
 const COPY: Record<BundledLocale, SshAgentToolsCopy> = { en, de, es, fr, ja, zh, 'zh-hant': zhHant, ru, ar }

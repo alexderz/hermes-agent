@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $previewTabs } from '@/store/preview'
 
-import { MarkdownTextContent } from './markdown-text'
+import { MarkdownTextContent, MessageTextContent } from './markdown-text'
 
 const previousDesktop = window.hermesDesktop
 
@@ -122,12 +122,13 @@ describe('MarkdownLink filesystem hrefs', () => {
     render(
       <MarkdownTextContent
         isRunning={false}
+        relativeFileLinks
         text={'[frag](#section-2) and [rel](docs/guide.md) and [site](https://example.com) and [domain](example.com)'}
       />
     )
 
     // Workspace-relative links with `/` or a known extension render as inline
-    // file links; fragment anchors and bare domains stay plain links.
+    // file links; fragment anchors and web links stay anchors; bare domains drop [blocked].
     const rel = await screen.findByRole('button', { name: 'rel' })
     expect(rel.getAttribute('data-inline-file-link')).toBe('')
     expect(rel.getAttribute('title')).toBe('docs/guide.md')
@@ -138,12 +139,63 @@ describe('MarkdownLink filesystem hrefs', () => {
   })
 
   it('routes explicit ./ and ../ links through the inline preview link', async () => {
-    render(<MarkdownTextContent isRunning={false} text={'[demo](./canvas-app.html) and [notes](../notes/plan.md)'} />)
+    render(
+      <MarkdownTextContent
+        isRunning={false}
+        relativeFileLinks
+        text={'[demo](./canvas-app.html) and [notes](../notes/plan.md)'}
+      />
+    )
 
     const demo = await screen.findByRole('button', { name: 'demo' })
     const notes = screen.getByRole('button', { name: 'notes' })
 
     expect(demo.getAttribute('data-inline-file-link')).toBe('')
     expect(notes.getAttribute('data-inline-file-link')).toBe('')
+  })
+
+  it.each([
+    ['[guide](docs/guide.md)', 'guide'],
+    ['[`main.py:42`](main.py:42)', 'main.py:42'],
+    ['[`main.py:42`](~/p/main.py:42)', 'main.py:42'],
+    ['[page](src/app/(auth)/page.tsx#L4 "Page")', 'page'],
+    ['[up](<../My Notes/todo.md>)', 'up'],
+    ['[clip](out/demo.mp4)', 'clip'],
+    ['[setup](docs/guide.md#install)', 'setup']
+  ])('opens %s in the preview', async (text, label) => {
+    render(<MarkdownTextContent isRunning={false} relativeFileLinks text={text} />)
+
+    const button = await screen.findByRole('button', { name: label })
+    expect(button.getAttribute('data-inline-file-link')).toBe('')
+  })
+
+  it('leaves anchors and web links alone', () => {
+    render(<MarkdownTextContent isRunning={false} text="[frag](#section-2) and [site](https://example.com)" />)
+
+    expect(screen.getAllByRole('link').map(link => link.getAttribute('href'))).toEqual([
+      '#section-2',
+      'https://example.com/'
+    ])
+  })
+
+  it('shows a refused link as its plain label', () => {
+    const { container } = render(
+      <MarkdownTextContent
+        isRunning={false}
+        text="[plans](pricing) [v2](release.v2) [web](github.com/o/r/README.md) [x](javascript:alert(1))"
+      />
+    )
+
+    expect(container.textContent).toBe('plans v2 web x')
+    expect(container.querySelector('a')).toBeNull()
+  })
+
+  it('keeps a relative link inert in text not written in this chat, such as a room or report', () => {
+    render(<MessageTextContent text="See [guide](docs/guide.md) and [report](/home/user/report.md)" />)
+
+    const report = screen.getByRole('button', { name: 'report' })
+    expect(report.getAttribute('data-inline-file-link')).toBe('')
+    expect(screen.queryByRole('button', { name: 'guide' })).toBeNull()
+    expect(screen.getByText('guide')).toBeTruthy()
   })
 })

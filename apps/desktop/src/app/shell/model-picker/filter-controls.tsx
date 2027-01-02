@@ -3,6 +3,7 @@ import './model-picker-filters.css'
 import type { ModelOptionProvider } from '@hermes/shared'
 import { Check, ChevronDown, ListFilter, Search } from 'lucide-react'
 import {
+  type ComponentProps,
   type KeyboardEvent,
   type MouseEvent,
   type RefObject,
@@ -13,10 +14,12 @@ import {
   useState
 } from 'react'
 
-import { DropdownMenuSearch } from '@/components/ui/dropdown-menu'
+import { DropdownMenuItem, DropdownMenuSearch } from '@/components/ui/dropdown-menu'
 import { Tip } from '@/components/ui/tooltip'
+import { useI18n } from '@/i18n'
 import { layoutRect, onBrowserZoomSettled } from '@/lib/browser-zoom'
 import { layoutQuery } from '@/lib/layout-scale'
+import { cn } from '@/lib/utils'
 
 import { BenchmarkHelpPopover } from './benchmark-help-popover'
 import type { ModelPickerCopy } from './copy'
@@ -25,6 +28,7 @@ import {
   describeTaskFilter,
   isProviderFilterApplied,
   isTaskFilterApplied,
+  type ModelPickerFilterChange,
   type ModelPickerFilterState,
   providerDisplayName
 } from './filter-state'
@@ -105,7 +109,7 @@ function useCompactPickerBar(barRef: RefObject<HTMLDivElement | null>): boolean 
 
 interface ModelPickerFilterBarProps {
   copy: ModelPickerCopy
-  onFilterStateChange: (next: ModelPickerFilterState, inputMethod?: PickerInputMethod) => void
+  onFilterStateChange: (change: ModelPickerFilterChange, inputMethod?: PickerInputMethod) => void
   onSearchChange: (value: string) => void
   onSearchKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void
   pickerOpenId: string
@@ -363,9 +367,7 @@ export function ModelPickerFilterBar({
             <button
               aria-checked={state.favoritesOnly}
               className="mp-option mp-option-checkbox"
-              onClick={event =>
-                onFilterStateChange({ ...state, favoritesOnly: !state.favoritesOnly }, inputMethodOf(event))
-              }
+              onClick={event => onFilterStateChange({ favoritesOnly: !state.favoritesOnly }, inputMethodOf(event))}
               role="checkbox"
               type="button"
             >
@@ -384,12 +386,12 @@ export function ModelPickerFilterBar({
               <SortOption
                 checked={state.sort === 'recent'}
                 label={copy.mostRecentlyUsed}
-                onSelect={inputMethod => onFilterStateChange({ ...state, sort: 'recent' }, inputMethod)}
+                onSelect={inputMethod => onFilterStateChange({ sort: 'recent' }, inputMethod)}
               />
               <SortOption
                 checked={state.sort === 'alphabetical'}
                 label={copy.alphabetical}
-                onSelect={inputMethod => onFilterStateChange({ ...state, sort: 'alphabetical' }, inputMethod)}
+                onSelect={inputMethod => onFilterStateChange({ sort: 'alphabetical' }, inputMethod)}
               />
             </div>
 
@@ -403,12 +405,12 @@ export function ModelPickerFilterBar({
               <SortOption
                 checked={state.sort === 'coding'}
                 label={copy.codingTasks}
-                onSelect={inputMethod => onFilterStateChange({ ...state, sort: 'coding' }, inputMethod)}
+                onSelect={inputMethod => onFilterStateChange({ sort: 'coding' }, inputMethod)}
               />
               <SortOption
                 checked={state.sort === 'everyday'}
                 label={copy.everydayTasks}
-                onSelect={inputMethod => onFilterStateChange({ ...state, sort: 'everyday' }, inputMethod)}
+                onSelect={inputMethod => onFilterStateChange({ sort: 'everyday' }, inputMethod)}
               />
             </div>
           </div>
@@ -480,7 +482,7 @@ export function ModelPickerFilterBar({
               className="mp-option"
               data-selected={state.providerId === null}
               onClick={event => {
-                onFilterStateChange({ ...state, providerId: null }, inputMethodOf(event))
+                onFilterStateChange({ providerId: null }, inputMethodOf(event))
                 closeProvider(true)
               }}
               role="menuitemradio"
@@ -499,7 +501,7 @@ export function ModelPickerFilterBar({
                   data-selected={checked}
                   key={provider.slug}
                   onClick={event => {
-                    onFilterStateChange({ ...state, providerId: provider.slug }, inputMethodOf(event))
+                    onFilterStateChange({ providerId: provider.slug }, inputMethodOf(event))
                     closeProvider(true)
                   }}
                   role="menuitemradio"
@@ -515,6 +517,30 @@ export function ModelPickerFilterBar({
       ) : null}
     </div>
   )
+}
+
+/** Names the filter that shortens the list, a remembered one included, and clears it in one click or key press. */
+export function HiddenModelsRow({
+  className,
+  onShowAll,
+  reason,
+  ...rowProps
+}: ComponentProps<typeof DropdownMenuItem> & { onShowAll: () => void; reason: string }) {
+  const showAll = useI18n().t.assistant.tool.showAllOutput
+
+  return reason ? (
+    <DropdownMenuItem
+      {...rowProps}
+      className={cn('justify-between gap-3 text-(--ui-text-tertiary)', className)}
+      onSelect={event => {
+        event.preventDefault()
+        onShowAll()
+      }}
+    >
+      <span className="min-w-0 truncate">{reason}</span>
+      <span className="shrink-0 underline underline-offset-2">{showAll}</span>
+    </DropdownMenuItem>
+  ) : null
 }
 
 function SortOption({

@@ -1,10 +1,16 @@
 import type { Translations } from './types'
 import type { DataPolicyErrorCopy } from './types_data_policy'
+import type { ErrorLoginRecoveryCopy } from './types_login_recovery'
 
 type ThreadCopy = Translations['assistant']['thread']
 
 // The error card's per-code title and body (lib/error-surface-copy.ts), keyed by error_surface.code.
 const ruErrorCodes: Partial<ThreadCopy['errorCodes']> = {
+  compression_deferred: {
+    title: 'Сначала нужно сжать этот чат',
+    body: 'Hermes сокращает длинный чат, прежде чем ответить. Ничего не потеряно. Отправьте сообщение ещё раз чуть позже.',
+    bodyNoRetry: 'Некоторые инструменты могли уже сработать. Проверьте результаты, прежде чем продолжить.'
+  },
   cron_session_read_only: {
     title: 'Этот чат относится к запланированной задаче',
     body: 'Он только выполняет эту задачу, поэтому ваше сообщение не было выполнено. Начните новый чат, чтобы отправить его.'
@@ -20,6 +26,14 @@ const ruErrorCodes: Partial<ThreadCopy['errorCodes']> = {
   launch_credentials_unavailable: {
     title: 'Ключ API этого чата изменился',
     body: 'Этот чат был начат с ключом API, который с тех пор изменили или удалили, поэтому ваше сообщение не отправлено. Открытый чат никогда сам не переключается на другой ключ. Нажмите «Start new session», чтобы использовать текущий ключ.'
+  },
+  local_model_not_found: {
+    title: (_provider, model) => `${model || 'Эта локальная модель'}: не найдена на этом компьютере`,
+    body: 'Возможно, модель удалена или её имя введено с ошибкой. Ваше сообщение не отправлено ни одной модели. Выберите другую модель.'
+  },
+  local_pick_pending: {
+    title: 'Переключение на локальную модель не завершено',
+    body: 'Ваше сообщение не отправлено ни одной модели. Повторите попытку, чтобы завершить переключение, и подтвердите его при запросе или выберите другую модель.'
   },
   local_runtime_unavailable: {
     title: 'Не удаётся связаться с локальным сервером моделей',
@@ -43,12 +57,28 @@ const ruErrorCodes: Partial<ThreadCopy['errorCodes']> = {
   }
 }
 
-export const ruErrorCard: Pick<ThreadCopy, keyof DataPolicyErrorCopy> & { errorCodes: typeof ruErrorCodes } = {
+export const ruErrorCard: Pick<ThreadCopy, keyof DataPolicyErrorCopy | keyof ErrorLoginRecoveryCopy> & {
+  errorCodes: typeof ruErrorCodes
+} = {
   errorCodes: ruErrorCodes,
   errorUpgradePlan: 'Повысить тариф',
   errorChooseCompressionModel: 'Выбрать модель для сжатия',
   errorDataPolicyFreeModel: {
     title: 'Бесплатные модели не могут прочитать этот чат',
     body: 'В этом чате есть результат из подключённого приложения, а бесплатные модели могут обучаться на ваших данных. Повысьте тариф, чтобы использовать модель, которая этого не делает, или начните новый чат без этого результата.'
-  }
+  },
+  errorLoginTitle: label => `${label} недоступен`,
+  errorLoginSignedOut: label =>
+    `Выход выполнен из учётной записи «${label}». Обновите вход в официальном приложении этого аккаунта — вход через Hermes для него не используется. Дождитесь обновления или выберите другую модель; другой аккаунт или модель могут начать с холодного кэша.`,
+  errorLoginLimit: (label, limit, time) =>
+    `Для «${label}» достигнут ${limit}. Сброс в ${time}. Дождитесь сброса или выберите другую модель — другой аккаунт или модель могут начать с холодного кэша.`,
+  errorLoginLimitNoReset: (label, limit) =>
+    `Для «${label}» достигнут ${limit}. Дождитесь сброса окна лимита или выберите другую модель — другой аккаунт или модель могут начать с холодного кэша.`,
+  errorLoginLimitWeekly: 'недельный лимит',
+  errorLoginLimit5h: '5-часовой лимит',
+  errorLoginLimitQuota: 'лимит квоты',
+  errorLoginMissing: label =>
+    `Учётная запись «${label}», к которой был привязан этот чат, больше не настроена. Выберите другую модель, чтобы продолжить — другой аккаунт или модель могут начать с холодного кэша.`,
+  errorLoginUnknown: label =>
+    `Нет актуальных данных об использовании для «${label}». Подождите и проверьте снова или выберите другую модель — другой аккаунт или модель могут начать с холодного кэша.`
 }

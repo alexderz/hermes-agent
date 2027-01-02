@@ -193,7 +193,8 @@ function resolvePortalOwnedProjectColor(
   portalProjectSessions: Readonly<Record<string, PortalProjectBackendSessions>>,
   optimisticMap: Readonly<Record<string, string | null | undefined>>,
   backendSupport: Readonly<Record<string, boolean>>,
-  classicOwners: ReadonlyMap<string, string>
+  classicOwners: ReadonlyMap<string, string>,
+  ownerMapCache?: Map<string, ReadonlyMap<string, string>>
 ): ProjectColorOutcome {
   const owner = sessionOwnerOf(session)
   const entry = agentPortalProjectsFor(portalProjects, owner)
@@ -227,8 +228,15 @@ function resolvePortalOwnedProjectColor(
     return { kind: 'unresolved' }
   }
 
-  const validProjectIds = new Set(entry.projects.filter(project => !project.archived).map(project => project.id))
-  const portalBackendOwnerMap = backendProjectOwnerMapForAgent(portalProjectSessions, owner, validProjectIds)
+  const cacheKey = agentSidebarKey(owner)
+  let portalBackendOwnerMap = ownerMapCache?.get(cacheKey)
+
+  if (!portalBackendOwnerMap) {
+    const validProjectIds = new Set(entry.projects.filter(project => !project.archived).map(project => project.id))
+    portalBackendOwnerMap = backendProjectOwnerMapForAgent(portalProjectSessions, owner, validProjectIds)
+    ownerMapCache?.set(cacheKey, portalBackendOwnerMap)
+  }
+
   const projectId =
     resolvePortalProjectForSession(entry, session, portalBackendOwnerMap, {
       backendSupportsProjectId,
@@ -263,7 +271,8 @@ function resolveProjectSessionColor(
   portalProjects: Readonly<Record<string, AgentPortalProjects>>,
   portalProjectSessions: Readonly<Record<string, PortalProjectBackendSessions>>,
   optimisticMap: Readonly<Record<string, string | null | undefined>>,
-  backendSupport: Readonly<Record<string, boolean>>
+  backendSupport: Readonly<Record<string, boolean>>,
+  ownerMapCache?: Map<string, ReadonlyMap<string, string>>
 ): ProjectColorOutcome {
   const portalOutcome = resolvePortalOwnedProjectColor(
     session,
@@ -271,7 +280,8 @@ function resolveProjectSessionColor(
     portalProjectSessions,
     optimisticMap,
     backendSupport,
-    owners
+    owners,
+    ownerMapCache
   )
 
   if (portalOutcome.kind !== 'unresolved') {
@@ -313,7 +323,8 @@ function resolveSessionColorEntry(
   portalProjects: Readonly<Record<string, AgentPortalProjects>>,
   portalProjectSessions: Readonly<Record<string, PortalProjectBackendSessions>>,
   optimisticMap: Readonly<Record<string, string | null | undefined>>,
-  backendSupport: Readonly<Record<string, boolean>>
+  backendSupport: Readonly<Record<string, boolean>>,
+  ownerMapCache?: Map<string, ReadonlyMap<string, string>>
 ): SessionColorResolution | undefined {
   const override = overrides[sessionPinId(session)]?.trim()
 
@@ -328,7 +339,8 @@ function resolveSessionColorEntry(
     portalProjects,
     portalProjectSessions,
     optimisticMap,
-    backendSupport
+    backendSupport,
+    ownerMapCache
   )
 
   if (directProject.kind === 'resolved') {
@@ -365,7 +377,8 @@ function resolveSessionColorEntry(
       portalProjects,
       portalProjectSessions,
       optimisticMap,
-      backendSupport
+      backendSupport,
+      ownerMapCache
     )
 
     if (parentProject.kind === 'resolved') {
@@ -428,6 +441,7 @@ export const $sessionColorById = computed(
     backendSupport
   ) => {
     const map: Record<string, string> = {}
+    const ownerMapCache = new Map<string, ReadonlyMap<string, string>>()
 
     for (const session of sessions) {
       const resolved = resolveSessionColorEntry(
@@ -438,7 +452,8 @@ export const $sessionColorById = computed(
         portalProjects,
         portalProjectSessions,
         optimisticMap,
-        backendSupport
+        backendSupport,
+        ownerMapCache
       )
 
       if (resolved) {

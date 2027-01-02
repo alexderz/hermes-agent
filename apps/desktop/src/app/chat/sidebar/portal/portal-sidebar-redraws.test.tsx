@@ -21,13 +21,16 @@ import {
 } from '@/store/agent-sidebar-preferences'
 import { $fleetRoster } from '@/store/fleet-roster'
 import { $pinnedSessionIds, $sidebarShowArchived, $sidebarStatusFilter, setSidebarOrdering } from '@/store/layout'
+import { machineSignedIn } from '@/store/machine-sign-in'
 import { $portalAgentOrderByMachine } from '@/store/portal-agent-order'
 import {
   $portalAgentProjects,
+  $portalLocalProjectSessions,
   $portalOptimisticSessionProject,
   $portalProjectBackendSupport,
   $portalProjectExpanded,
-  $portalProjectSessions
+  $portalProjectSessions,
+  createPortalProject
 } from '@/store/portal-projects'
 import { $portalSidebarStyle } from '@/store/portal-sidebar-style'
 import { $activeGatewayProfile } from '@/store/profile'
@@ -105,6 +108,8 @@ vi.mock('./portal-branch-copy', async importOriginal => {
     }
   }
 })
+const getSession = vi.hoisted(() => vi.fn())
+vi.mock('@/api/sessions', async importOriginal => ({ ...(await importOriginal<Record<string, unknown>>()), getSession }))
 vi.mock('@/store/projects', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   refreshProjectTree: vi.fn(async () => undefined),
@@ -208,6 +213,7 @@ const STORES = [
   $sidebarStatusFilter,
   $portalAgentOrderByMachine,
   $portalAgentProjects,
+  $portalLocalProjectSessions,
   $portalOptimisticSessionProject,
   $portalProjectBackendSupport,
   $portalProjectExpanded,
@@ -446,4 +452,23 @@ describe('PortalSidebar while things happen', () => {
       )
     ).toEqual({ cards: 0, lists: 0 })
   })
+})
+
+it('an open project asks a signed-out machine for its older chats once, and lists them after the sign-in (#178429)', async () => {
+  seed(['agent-00'])
+  const { project } = createPortalProject(owner('agent-00'), 'Notes', 'older-1')!
+  $portalProjectExpanded.set({ [project.id]: true })
+  $sidebarAgentExpanded.set({ [keyOf('agent-00')]: true })
+  const refusal = Object.assign(new Error('Sign in required'), { name: 'GatewayReauthRequiredError', needsOauthLogin: true })
+  // Refused after a real wait, as over the network: an instant refusal would let a loop starve this test's timers.
+  getSession.mockImplementation(() => new Promise((_, reject) => setTimeout(() => reject(refusal), 5)))
+  const { container } = render(app(client()))
+  await act(() => new Promise(resolve => setTimeout(resolve, 200)))
+  expect(getSession).toHaveBeenCalledTimes(1)
+
+  getSession.mockResolvedValue(chat('agent-00', 9, { id: 'older-1', title: 'Older notes' }))
+  machineSignedIn('local')
+  await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+  expect(getSession).toHaveBeenCalledTimes(2)
+  expect(container.textContent).toContain('Older notes')
 })

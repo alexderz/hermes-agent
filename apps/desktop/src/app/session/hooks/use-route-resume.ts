@@ -38,7 +38,7 @@ import {
   setResumeExhaustedSessionId
 } from '@/store/session'
 import type { SessionProfileRoute } from '@/store/session-request-router'
-import { beginResumeVisit, expireResumeVisit, rememberResumeRuntime, resumeRetryOwner } from '@/store/session-resume-visit'
+import { beginResumeVisit, expireResumeVisit, rememberResumeRuntime, restoreResumeVisit, resumeRetryOwner } from '@/store/session-resume-visit'
 import { markSelectionRestore } from '@/store/session-states'
 
 import { useResumeReattach, useResumeStallReattach } from './use-resume-reattach'
@@ -48,6 +48,42 @@ import {
   type ResumeAttemptOptions,
   resumeRetryDelayMs
 } from './use-session-actions/resume-latches'
+import { $historySignIn } from './use-session-actions/transcript-reauth'
+
+function shouldDispatchRouteResume(params: {
+  alreadyActive: boolean
+  creatingSession: boolean
+  explicitlyRequested: boolean
+  freshDraftReady: boolean
+  gatewayBecameOpen: boolean
+  pathnameChanged: boolean
+  routedSessionId: string
+  stuckOnRoutedSession: boolean
+}): boolean {
+  if (params.creatingSession) {
+    return false
+  }
+
+  const pendingSignIn = $historySignIn.get()
+  // The prompt itself ends the automatic retries. A legacy remote has no id to clear it by, so it still retries.
+  const signInLatched =
+    !params.pathnameChanged &&
+    !params.explicitlyRequested &&
+    pendingSignIn?.storedSessionId === params.routedSessionId &&
+    Boolean(pendingSignIn.connectionId)
+
+  if (signInLatched) {
+    return false
+  }
+
+  const shouldResume =
+    params.pathnameChanged ||
+    (params.gatewayBecameOpen && !params.freshDraftReady) ||
+    params.stuckOnRoutedSession ||
+    params.explicitlyRequested
+
+  return (params.gatewayBecameOpen || params.explicitlyRequested || !params.alreadyActive) && shouldResume
+}
 
 interface RouteResumeOptions {
   activeSessionId: string | null
@@ -56,6 +92,8 @@ interface RouteResumeOptions {
   currentView: string
   freshDraftReady: boolean
   gatewayState: string | undefined
+  // The location came from Back, Forward or an address, not from an in-app navigation.
+  historyTraversal?: boolean
   locationPathname: string
   locationSearch?: string
   resumeSession: (
@@ -162,6 +200,14 @@ function routeTransition(
   }
 }
 
+/** Closing Settings over a chat queues no request, so it re-enters that chat the way Back does. */
+function returnsToChat(lastChatRef: MutableRefObject<string>, chat: string, historyTraversal: boolean): boolean {
+  const sameChat = chat === lastChatRef.current
+  lastChatRef.current = chat
+
+  return historyTraversal || sameChat
+}
+
 function reconcileResumeVisit(
   pathnameChanged: boolean,
   locationPathname: string,
@@ -171,7 +217,8 @@ function reconcileResumeVisit(
   routedSessionId: string | null,
   selectedStoredSessionId: string | null,
   runtimes: Map<string, string>,
-  activeSessionId: string | null
+  activeSessionId: string | null,
+  returning: boolean
 ) {
   const cachedRuntime = routedSessionId ? runtimes.get(routedSessionId) : undefined
   const alreadyActive =
@@ -184,6 +231,12 @@ function reconcileResumeVisit(
   // or a same-runtime compression that advances the URL.
   if (pathnameChanged && !alreadyActive && (routedSessionId || isNewChatRoute(locationPathname))) {
     expireResumeVisit(handledSequence)
+
+    // Back, Forward or closing Settings over a chat queues no request, so the agent
+    // named in its history entry starts the new visit, offline or not.
+    if (returning && routedSessionId) {
+      restoreResumeVisit(routedSessionId, routeOwner)
+    }
   } else if (alreadyActive && routedSessionId) {
     rememberResumeRuntime(routedSessionId, cachedRuntime, routeOwner)
   }
@@ -224,6 +277,40 @@ function syncRoutedBrowserUrl(
 
   if (urlOwner) {
     clearStaleBrowserProfileSearch(urlOwner)
+  }
+}
+
+// Record which agent this resume is for, before it and every retry read it.
+function enterResumeVisit({
+  boot,
+  handledResumeRequestRef,
+  request,
+  routeOwner,
+  routedSessionId,
+  runtimeId
+}: {
+  boot: boolean
+  handledResumeRequestRef: MutableRefObject<number>
+  request: SessionResumeRequest | null
+  routeOwner: SessionProfileRoute | null
+  routedSessionId: string
+  runtimeId: string | undefined
+}): void {
+  if (request) {
+    handledResumeRequestRef.current = request.sequence
+    beginResumeVisit(request, runtimeId)
+  } else if (boot) {
+    // A reload keeps only the address, so it says whose chat this is.
+    restoreResumeVisit(routedSessionId, routeOwner)
+  }
+
+  // The window's FIRST resume re-attaches the pre-reload route rather than
+  // navigating anywhere, so the selection listener must not home focus/tabs to
+  // the workspace over the persisted layout (see markSelectionRestore).
+  // One-shot: consumed by the selection change resumeSession makes
+  // synchronously at entry.
+  if (boot) {
+    markSelectionRestore()
   }
 }
 
@@ -552,6 +639,7 @@ export function useRouteResume({
   currentView,
   freshDraftReady,
   gatewayState,
+  historyTraversal = false,
   locationPathname,
   locationSearch,
   resumeSession,
@@ -569,6 +657,8 @@ export function useRouteResume({
 }: RouteResumeOptions) {
   const lastPathnameRef = useRef<string | null>(null)
   const lastRouteOwnerKeyRef = useRef<string>('')
+  // The chat last on screen. It outlives a detour through Settings or another page.
+  const lastChatRef = useRef('')
   const seenGatewayStateRef = useRef(false)
   const wasGatewayOpenRef = useRef(false)
   // True until the FIRST resume this window dispatches. That resume is the
@@ -713,7 +803,8 @@ export function useRouteResume({
       routedSessionId,
       selectedStoredSessionIdRef.current,
       runtimeIdByStoredSessionIdRef.current,
-      activeSessionIdRef.current
+      activeSessionIdRef.current,
+      returnsToChat(lastChatRef, `${locationPathname}\0${currentRouteOwnerKey}`, historyTraversal)
     )
 
     if (!gatewayOpen) {
@@ -768,33 +859,26 @@ export function useRouteResume({
       const stuckOnRoutedSession =
         routedSessionId !== selectedStoredSessionIdRef.current && !freshDraftReady && !selectionMovedAheadOfRoute
 
-      // Resume when the route meaningfully changed, the gateway just opened, or
-      // we're stranded on a routed session that never loaded. The first two
-      // guard against a transient /:sid re-resume during "new chat" state clears
-      // before the pathname updates from /:sid -> /.
-      const shouldResume =
-        pathnameChanged || (gatewayBecameOpen && !freshDraftReady) || stuckOnRoutedSession || explicitlyRequested
-
-      // On a reconnect (gatewayBecameOpen) re-resume even when the route looks
-      // `alreadyActive`: the cached runtime id can be stale once the gateway
-      // rebinds/reaps the session on its side, and trusting it strands Desktop on
-      // a dead id ("session not found"). An explicit plugin reselect similarly
-      // bypasses the warm-id skip when the focused transcript disappeared.
-      if ((gatewayBecameOpen || explicitlyRequested || !alreadyActive) && shouldResume && !creatingSessionRef.current) {
-        if (explicitlyRequested && sessionResumeRequest) {
-          handledResumeRequestRef.current = sessionResumeRequest.sequence
-          beginResumeVisit(sessionResumeRequest, activeRuntime)
-        }
-
-        // The window's FIRST resume re-attaches the pre-reload route rather
-        // than navigating anywhere, so the selection listener must not home
-        // focus/tabs to the workspace over the persisted layout (see
-        // markSelectionRestore). One-shot: consumed by the selection change
-        // resumeSession makes synchronously at entry.
-        if (bootResumeRef.current) {
-          markSelectionRestore()
-        }
-
+      if (
+        shouldDispatchRouteResume({
+          alreadyActive,
+          creatingSession: creatingSessionRef.current,
+          explicitlyRequested,
+          freshDraftReady,
+          gatewayBecameOpen,
+          pathnameChanged,
+          routedSessionId,
+          stuckOnRoutedSession
+        })
+      ) {
+        enterResumeVisit({
+          boot: bootResumeRef.current,
+          handledResumeRequestRef,
+          request: explicitlyRequested ? sessionResumeRequest : null,
+          routeOwner: currentRouteOwner,
+          routedSessionId,
+          runtimeId: activeRuntime
+        })
         bootResumeRef.current = false
 
         dispatchRouteResume(resumeSession, routedSessionId, sessionResumeRequest, currentRouteOwner, explicitlyRequested)
@@ -835,6 +919,7 @@ export function useRouteResume({
     currentView,
     freshDraftReady,
     gatewayState,
+    historyTraversal,
     locationPathname,
     locationSearch,
     navigate,

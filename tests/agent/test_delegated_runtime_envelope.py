@@ -248,14 +248,7 @@ def test_fallback_skips_epilogue_revokes(spies: SimpleNamespace, monkeypatch: py
 
     agent = _agent()
     state = _state()
-    sync_calls: list[tuple[Any, Any, Any]] = []
     slot_during: list[Any] = []
-
-    def sync(agent_arg: Any, api_messages: Any, active: Any) -> str:
-        sync_calls.append((agent_arg, api_messages, active))
-        return "sys-fallback"
-
-    monkeypatch.setattr(cl, "_sync_failover_system_message", sync)
 
     def run_turn(agent_arg: Any, **kwargs: Any) -> dict[str, Any]:
         del agent_arg, kwargs
@@ -274,8 +267,6 @@ def test_fallback_skips_epilogue_revokes(spies: SimpleNamespace, monkeypatch: py
     assert spies.hooks == []
     assert spies.finalize_calls == []
     assert state.api_call_count == 4
-    assert sync_calls == [(agent, None, "sys-initial")]
-    assert state.active_system_prompt == "sys-fallback"
     assert agent._delegated_mcp_lease is None
     assert spies.revoked == ["tok-1"]
 

@@ -12,7 +12,7 @@ import inspect
 import logging
 from typing import Any, Optional
 
-from agent.compaction.conversation_compression_telemetry import _emit_bypassed_attempt_telemetry
+from agent.compaction.ui.telemetry import _emit_bypassed_attempt_telemetry
 
 logger = logging.getLogger("agent.conversation_compression")
 
@@ -50,13 +50,13 @@ def route_delegated_compaction(
         _refuse_forced_without_callback(
             agent, attempt, approx_tokens, delegated_spec,
         )
-        from agent.conversation_compression import _existing_system_prompt
+        from agent.compaction.conversation_compression import _existing_system_prompt
 
         return messages, _existing_system_prompt(agent, system_message)
     _skip_delegated_compaction(
         agent, attempt, approx_tokens, delegated_spec, len(messages),
     )
-    from agent.conversation_compression import _existing_system_prompt
+    from agent.compaction.conversation_compression import _existing_system_prompt
 
     return messages, _existing_system_prompt(agent, system_message)
 
@@ -170,7 +170,7 @@ def _manual_native_compact(
     agent, messages, system_message, spec, *, commit_fence, attempt, approx_tokens,
     task_id, focus_topic,
 ) -> tuple[list, str]:
-    from agent.conversation_compression import _existing_system_prompt
+    from agent.compaction.conversation_compression import _existing_system_prompt
 
     if commit_fence is not None and not commit_fence.begin_commit(
         getattr(agent, "_hard_interrupt_requested", None),
@@ -197,7 +197,7 @@ def _invoke_compact_session(
     agent, messages, system_message, spec, *, approx_tokens, task_id, focus_topic,
     attempt, commit_fence,
 ) -> tuple[list, str]:
-    from agent.conversation_compression import (
+    from agent.compaction.conversation_compression import (
         COMPACTION_STATUS, _CompressionActivityHeartbeat, _existing_system_prompt,
     )
 
@@ -271,7 +271,7 @@ def _finish_native_compact(
         _warn(agent, f"Delegated runtime compaction failed: {error}")
     if compacted and not aborted and not error:
         _advance_count(agent, count_before)
-        from agent.conversation_compression import _emit_compaction_done, _reset_read_dedup_caches
+        from agent.compaction.conversation_compression import _emit_compaction_done, _reset_read_dedup_caches
 
         _reset_read_dedup_caches(task_id, session_id=getattr(agent, "session_id", None) or "")
         _emit_bypassed_attempt_telemetry(

@@ -456,12 +456,13 @@ def _run_isolated_review(lease: Any, fn: Callable[[], Any]) -> Any:
     """
     from agent.background_review import _bg_review_auto_deny, _bg_review_skip_secret
     from approval.write_approval import suppress_inline_prompt
-    from tools.context import _set_tool_whitelist, prompt_callback_accessors
+    from tools.context import _get_tool_whitelist, _set_tool_whitelist, prompt_callback_accessors
     from tools.skills_tool import bind_turn_secret_capture
     from tools.terminal_tool import set_approval_callback
 
     accessors = tuple(prompt_callback_accessors())
     prior = [(setter, getter()) for getter, setter in accessors]
+    prior_whitelist = _get_tool_whitelist()
     whitelist_state = None
     for setter, callback in tuple(getattr(lease, "thread_callbacks", ()) or ()):
         if setter is _set_tool_whitelist:
@@ -469,8 +470,7 @@ def _run_isolated_review(lease: Any, fn: Callable[[], Any]) -> Any:
     try:
         for _getter, setter in accessors:
             setter(None)
-        if whitelist_state is not None:
-            _set_tool_whitelist(whitelist_state)
+        _set_tool_whitelist(whitelist_state)
         set_approval_callback(_bg_review_auto_deny)
 
         def _inner() -> Any:
@@ -481,6 +481,7 @@ def _run_isolated_review(lease: Any, fn: Callable[[], Any]) -> Any:
     finally:
         for setter, value in prior:
             setter(value)
+        _set_tool_whitelist(prior_whitelist)
 
 
 def _memory_target_allowed_error(agent: Any, prepared: dict[str, Any]) -> str | None:

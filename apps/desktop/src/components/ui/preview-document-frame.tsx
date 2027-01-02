@@ -4,6 +4,8 @@ import { type HermesPreviewMetrics, parsePreviewMetricsMessage } from '@/app/cha
 import { browserBootstrap, endpointUrl } from '@/lib/browser-transport'
 import { isBrowserHostedDesktop } from '@/lib/platform'
 
+import { allowedSandboxTokens, SANDBOXED_FRAME_DEFAULT_SANDBOX } from './sandboxed-frame'
+
 interface PreviewDocumentFrameProps extends IframeHTMLAttributes<HTMLIFrameElement> {
   frameRef?: RefObject<HTMLIFrameElement | null>
   /** Forwarded validated `hermes-preview-metrics` messages from the opaque shell. */
@@ -15,7 +17,10 @@ interface ShellMessage {
   type?: unknown
 }
 
-/** A served preview gets its own CSP; srcdoc would inherit the renderer's. */
+/** A served preview gets its own CSP; srcdoc would inherit the renderer's.
+ *  `sandbox` goes through SandboxedFrame's allowlist, and leaving it out means the
+ *  default posture: a srcdoc frame with no sandbox attribute has the app's origin.
+ *  An explicit '' stays '' (no scripts). */
 export function PreviewDocumentFrame({
   frameRef,
   onLoad,
@@ -28,7 +33,8 @@ export function PreviewDocumentFrame({
   const frame = frameRef ?? localFrame
   const browser = isBrowserHostedDesktop()
   const src = browser ? endpointUrl('/assets/webapp-preview.html', browserBootstrap()?.basePath || '').href : undefined
-  const scripts = sandbox === 'allow-scripts'
+  const posture = sandbox === undefined ? SANDBOXED_FRAME_DEFAULT_SANDBOX : allowedSandboxTokens(sandbox)
+  const scripts = posture.split(' ').includes('allow-scripts')
 
   const send = useCallback(() => {
     if (browser) {
@@ -89,7 +95,7 @@ export function PreviewDocumentFrame({
   }, [browser, frame, onMetrics, send])
 
   if (!browser) {
-    return <iframe {...props} onLoad={onLoad} ref={frame} sandbox={sandbox} srcDoc={srcDoc} />
+    return <iframe {...props} onLoad={onLoad} ref={frame} sandbox={posture} srcDoc={srcDoc} />
   }
 
   return (

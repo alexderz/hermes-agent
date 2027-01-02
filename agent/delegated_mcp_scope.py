@@ -284,8 +284,11 @@ def issue_lease(
         logger.debug("delegated_mcp remote-machine scope read failed", exc_info=True)
     thread_callbacks: tuple = ()
     try:
-        from tools.context import capture_thread_callbacks
-        thread_callbacks = tuple(capture_thread_callbacks() or ())
+        from tools.context import _get_tool_whitelist, _set_tool_whitelist, capture_thread_callbacks
+        captured = list(capture_thread_callbacks() or ())
+        if (wl := _get_tool_whitelist()) is not None:
+            captured.append((_set_tool_whitelist, wl))
+        thread_callbacks = tuple(captured)
     except Exception:
         logger.debug("delegated_mcp thread callback capture failed", exc_info=True)
         thread_callbacks = ()

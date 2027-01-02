@@ -160,6 +160,22 @@ interface TooltipContentProps extends React.ComponentProps<typeof TooltipPrimiti
   boundary?: 'pane' | 'viewport'
 }
 
+/** The tip is portaled out of its row's DOM, but not out of its React tree: a
+ *  click on the floating label still bubbles to the row's resume/open handlers.
+ *  The tip is not a second hit area for the row (controls INSIDE it keep their
+ *  own handlers — they run before the event reaches this boundary), and a
+ *  middle click must land both its press and its release on the row itself. */
+// Stop ONLY React synthetic propagation so portaled tip events never bubble up
+// the React fiber tree into a parent row, while the native event still reaches
+// document/window bubble listeners (drag releases, grab-scroll, popover outside
+// dismissal, and mouse Back).
+function composeTipHandler<E extends React.SyntheticEvent>(handler?: (event: E) => void) {
+  return (event: E) => {
+    handler?.(event)
+    event.isPropagationStopped = () => true
+  }
+}
+
 /** `display: contents` (and detached) elements report an all-zero rect. */
 function hasLayout(element: Element | null): boolean {
   const rect = element?.getBoundingClientRect()
@@ -251,6 +267,12 @@ function PaneClippedContent({
       side={side ?? preferred.side}
       sideOffset={sideOffset}
       {...props}
+      onAuxClick={composeTipHandler(props.onAuxClick)}
+      onClick={composeTipHandler(props.onClick)}
+      onMouseDown={composeTipHandler(props.onMouseDown)}
+      onMouseUp={composeTipHandler(props.onMouseUp)}
+      onPointerDown={composeTipHandler(props.onPointerDown)}
+      onPointerUp={composeTipHandler(props.onPointerUp)}
     >
       <div className="tooltip-bubble-label" data-slot="tooltip-label" ref={markWrapper}>
         {children}
@@ -279,18 +301,20 @@ function TriggerStandIn({
   onAttributes,
   onReady,
   ref,
+  rowSelector,
   ...props
 }: RadixTriggerProps & {
   live: React.RefObject<LiveTrigger | null>
   node: React.RefObject<HTMLElement | null>
   onAttributes: (describedBy: string | undefined, state: string | undefined) => void
   onReady: (props: RadixTriggerProps) => void
+  rowSelector?: string
 }) {
   const describedBy = props['aria-describedby']
   const state = (props as { 'data-state'?: string })['data-state']
   const ready = React.useEffectEvent(() => onReady(props))
   const lend = React.useEffectEvent((target: HTMLElement | null) => {
-    const button = target as HTMLButtonElement | null
+    const button = ((rowSelector && target?.closest(rowSelector)) || target) as HTMLButtonElement | null
 
     if (typeof ref === 'function') {
       return ref(button)
@@ -344,6 +368,9 @@ interface DeferredTooltipProps {
   /** The owner alone opens this tip (`open`): hover and focus never attach it. */
   ownerOpens?: boolean
   open?: boolean
+  /** The enclosing row stands in for the trigger once open: the tip sits against it, and the pointer is
+   *  still on the trigger over the row's own buttons, so their tips open. */
+  rowSelector?: string
   trigger?: RadixTriggerProps
 }
 
@@ -365,6 +392,7 @@ function DeferredTooltip({
   onOpenChange,
   open,
   ownerOpens = false,
+  rowSelector,
   trigger = {}
 }: DeferredTooltipProps) {
   const node = React.useRef<HTMLElement | null>(null)
@@ -499,7 +527,13 @@ function DeferredTooltip({
           open={open}
         >
           <TooltipTrigger asChild>
-            <TriggerStandIn live={live} node={node} onAttributes={onAttributes} onReady={replay} />
+            <TriggerStandIn
+              live={live}
+              node={node}
+              onAttributes={onAttributes}
+              onReady={replay}
+              rowSelector={rowSelector}
+            />
           </TooltipTrigger>
           {content}
         </Tooltip>
@@ -630,9 +664,21 @@ function isTruncated(el: HTMLElement): boolean {
  * it), so wrap the element that carries the truncation/overflow styling — never
  * a row button that owns its own `data-state` / drag handlers.
  */
-function OverflowTip({ label, children, delayDuration = OVERFLOW_TIP_DELAY_MS, hoverable = true, ...props }: TipProps) {
+function OverflowTip({
+  label,
+  children,
+  delayDuration = OVERFLOW_TIP_DELAY_MS,
+  hoverable = true,
+  rowSelector,
+  ...props
+}: TipProps & {
+  /** The row this text is cut off in: the tip opens past the row's end, clear of its buttons. */
+  rowSelector?: string
+}) {
   const provided = React.useContext(HasTooltipProvider)
   const [open, setOpen] = React.useState(false)
+  // Read as it opens: a right-to-left row ends on the left.
+  const [rtl, setRtl] = React.useState(false)
   const timer = React.useRef<number | undefined>(undefined)
   const triggerRef = React.useRef<HTMLButtonElement | null>(null)
   const hasLabel = Boolean(label)
@@ -648,6 +694,11 @@ function OverflowTip({ label, children, delayDuration = OVERFLOW_TIP_DELAY_MS, h
     cancel()
     setOpen(false)
   }, [cancel])
+
+  const show = React.useCallback(() => {
+    setRtl(!!triggerRef.current && getComputedStyle(triggerRef.current).direction === 'rtl')
+    setOpen(true)
+  }, [])
 
   // A row unmounting mid-hover (list refresh, filter) must not fire a stale
   // timer into a torn-down tooltip.
@@ -680,7 +731,7 @@ function OverflowTip({ label, children, delayDuration = OVERFLOW_TIP_DELAY_MS, h
     const onFocus = () => {
       if (isKeyboardFocusVisible(focusable) && isTruncated(trigger)) {
         cancel()
-        setOpen(true)
+        show()
       }
     }
 
@@ -696,7 +747,7 @@ function OverflowTip({ label, children, delayDuration = OVERFLOW_TIP_DELAY_MS, h
       focusable.removeEventListener('focus', onFocus)
       focusable.removeEventListener('blur', onBlur)
     }
-  }, [hasLabel, cancel])
+  }, [hasLabel, cancel, show])
 
   // A hoverable bubble can be stranded by the pointer leaving the window over a
   // `-webkit-app-region: drag` titlebar, where Chromium stops delivering the
@@ -725,7 +776,11 @@ function OverflowTip({ label, children, delayDuration = OVERFLOW_TIP_DELAY_MS, h
     // leaving the grace area); opens are ours, gated on the measured overflow.
     <DeferredTooltip
       content={
-        <TooltipContent {...props} className={cn(props.className, hoverable && 'pointer-events-auto')}>
+        <TooltipContent
+          {...(rowSelector ? { placement: 'row', side: rtl ? 'left' : 'right' } : {})}
+          {...props}
+          className={cn(props.className, hoverable && 'pointer-events-auto')}
+        >
           {label}
         </TooltipContent>
       }
@@ -733,6 +788,7 @@ function OverflowTip({ label, children, delayDuration = OVERFLOW_TIP_DELAY_MS, h
       onOpenChange={next => !next && close()}
       open={open}
       ownerOpens
+      rowSelector={rowSelector}
       trigger={{
         onBlur: close,
         onFocus: event => {
@@ -742,7 +798,7 @@ function OverflowTip({ label, children, delayDuration = OVERFLOW_TIP_DELAY_MS, h
           // handled by the ancestor listener above.
           if (isKeyboardFocusVisible(event.currentTarget) && isTruncated(event.currentTarget)) {
             cancel()
-            setOpen(true)
+            show()
           }
         },
         // Clicking the row means the user is acting on it, not reading the tip.
@@ -751,7 +807,7 @@ function OverflowTip({ label, children, delayDuration = OVERFLOW_TIP_DELAY_MS, h
           cancel()
 
           if (isTruncated(event.currentTarget)) {
-            timer.current = window.setTimeout(() => setOpen(true), delayDuration)
+            timer.current = window.setTimeout(show, delayDuration)
           }
         },
         // Leaving before the delay cancels the pending open. Once open, Radix's

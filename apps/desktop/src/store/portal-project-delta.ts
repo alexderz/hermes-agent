@@ -49,7 +49,15 @@ function resolveStalePortalProjectIds(
 }
 
 function mergePatchedRow(existing: SessionInfo, updated: SessionInfo): SessionInfo {
-  const merged: SessionInfo = { ...existing, ...updated }
+  const merged: SessionInfo = {
+    ...existing,
+    ...updated,
+    ...(updated.is_running !== undefined
+      ? { is_running: Boolean(updated.is_running) }
+      : updated.ended_at != null && existing.is_running
+        ? { is_running: false }
+        : {})
+  }
 
   if (!updated.preview?.trim() && existing.preview?.trim()) {
     merged.preview = existing.preview
@@ -129,6 +137,8 @@ function patchPortalEntry(
       ...entry,
       ...(previewChanged ? { previewSessions } : {}),
       ...(shelfChanged ? { shelfSessions } : {}),
+      // Running in another client: the row's own flag alone does not count ($portalRunningChats).
+      ...(updated.is_running ? { runningIds: [...new Set([...(entry.runningIds ?? []), updated.id])] } : {}),
       sessionIds,
       sessions
     }

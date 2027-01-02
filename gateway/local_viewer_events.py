@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 # Attributes ``wire`` may overwrite on the cached agent for one local-viewer turn.
 _TURN_ATTRS = ("tool_gen_callback", "_print_fn", "thinking_callback", "reaction_callback", "reasoning_callback",
+               "reasoning_started_callback", "turn_finishing_callback",
                "tool_result_metadata_callback",
                *local_desktop_ui.CALLBACK_ATTRS)
 # Private key in ``wire``'s return value: the desktop window bridge registration ``restore`` releases.
@@ -44,6 +45,9 @@ def wire(turn, agent) -> dict:
     agent._print_fn = print_fn
     # Kawaii spinner text ("" clears it) and hearts; neither changes what the provider is sent.
     agent.thinking_callback = lambda text: publish("thinking.delta", {"text": str(text or "")})
+    # Carries no reasoning text, so it is sent whatever the reasoning display.
+    agent.reasoning_started_callback = lambda: publish("reasoning.started", {})
+    agent.turn_finishing_callback = lambda: publish("turn.finishing", {})
     agent.reaction_callback = lambda kind: publish("reaction", {"kind": str(kind or "")})
     agent.tool_result_metadata_callback = lambda call_id, name, args, result: stored_result_metadata(
         turn, call_id, name, args, result)
@@ -130,6 +134,14 @@ def _publish_subagent(turn, event_type, payload) -> None:
         stream.publish(session_id, payload, event_type=event_type, execution={})
 
 
+def _publish_output_risk(turn, name, preview, kwargs) -> None:
+    from tui_gateway.tool_progress import _output_risk_payload
+
+    payload = _output_risk_payload(name, kwargs)
+    if payload is not None:
+        turn._publish_execution("tool.output_risk", payload)
+
+
 def _publish_tool_progress(turn, name, preview, kwargs) -> None:
     from tools.context import tool_progress_payload
 
@@ -146,13 +158,14 @@ def _publish_todo_updated(turn, name, preview, kwargs) -> None:
 
 
 _DIRECT_PROGRESS = {
+    "tool.output_risk": _publish_output_risk,
     "tool.progress": _publish_tool_progress,
     "todo.updated": _publish_todo_updated,
 }
 
 
 def publish_progress(turn, event_type, name, preview, kwargs) -> None:
-    """``subagent.*``, ``reasoning.available`` and the MoA facade events from the agent's progress callback; a classic CLI renders MoA references whatever its reasoning display (main's ``_on_tool_progress``), while other viewers get them only with reasoning shown."""
+    """``subagent.*``, ``tool.output_risk``, ``tool.progress``, ``reasoning.available`` and the MoA facade events from the agent's progress callback; a classic CLI renders MoA references whatever its reasoning display (main's ``_on_tool_progress``), while other viewers get them only with reasoning shown. Tool chrome (a risk badge, MCP progress) is not reasoning content, so it is published regardless."""
     if isinstance(event_type, str) and event_type.startswith("subagent."):
         if event_type == "subagent.text":
             return

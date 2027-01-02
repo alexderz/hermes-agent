@@ -31,7 +31,9 @@ from hermes_cli.gateway_connections_ssh_transport import (
     validate_ssh_target,
 )
 from hermes_cli.machine_facts import (
-    facts_probe_command, hardware_summary, new_probe_nonce, parse_probe_output)
+    facts_probe_command, hardware_summary, new_probe_nonce, parse_probe_output, split_probe_output)
+from hermes_cli.machine_notes import HERMES_PRESENCE_SH, hermes_presence
+from terminal_backends.remote_common import login_shell_quote, posix_exec_command, unframe_exec_output
 from tools.user_device.machines import machine_target
 
 
@@ -135,7 +137,8 @@ def probe_ssh_machine(entry: dict[str, Any], *, timeout_s: float = 15.0,
     except SshReachError as exc:
         return {**base, "ok": False, "error_kind": exc.kind, "error": str(exc)}
     nonce = new_probe_nonce()
-    args = build_exec_args(endpoint, facts_probe_command(nonce), connect_timeout_s=timeout_s,
+    probe_script = f"{facts_probe_command(nonce)}; sh -c {login_shell_quote(HERMES_PRESENCE_SH)}"
+    args = build_exec_args(endpoint, posix_exec_command(probe_script), connect_timeout_s=timeout_s,
                            allow_tofu=allow_tofu)
     try:
         result = run_ssh(ssh_binary, args, timeout_s=timeout_s + 5.0)
@@ -145,7 +148,10 @@ def probe_ssh_machine(entry: dict[str, Any], *, timeout_s: float = 15.0,
     if not result.ok:
         kind = classify_ssh_error(result.stderr)
         return {**base, "ok": False, "error_kind": kind, "error": ssh_error_message(kind, endpoint, result.stderr)}
-    parsed = parse_probe_output(result.stdout, nonce)
+    stdout = unframe_exec_output(result.stdout)
+    other_lines, _ = split_probe_output(stdout, nonce)
+    present = hermes_presence(other_lines[-1:])
+    parsed = parse_probe_output(stdout, nonce)
     return {
         **base,
         "ok": True,
@@ -154,6 +160,7 @@ def probe_ssh_machine(entry: dict[str, Any], *, timeout_s: float = 15.0,
         "hostname": parsed["hostname"],
         "hermes_installed": parsed["hermes_installed"],
         "hermes_path": parsed["hermes_path"],
+        "hermes_present": present,
         "facts": parsed["facts"],
     }
 
@@ -162,7 +169,7 @@ def probe_and_save_facts(entry: dict[str, Any]) -> dict[str, Any]:
     """Probe *entry* and keep what it reported for new chats; an unreachable machine keeps its last facts."""
     result = probe_ssh_machine(entry)
     if result["ok"] and result["os"]:
-        store.save_machine_facts(entry, result["facts"])
+        store.save_machine_facts(entry, result["facts"], result["hermes_present"])
     return result
 
 
@@ -188,6 +195,7 @@ def _cmd_list(args) -> int:
             "target": _format_target(entry),
             "primary": is_primary,
             "agent_exec": agent_exec,
+            "agent_tools_only": entry.get("agentToolsOnly") is True,
             "description": entry.get("description", ""),
             "facts": entry.get("facts", {}),
         })
@@ -196,6 +204,8 @@ def _cmd_list(args) -> int:
             flags.append("primary")
         if entry["kind"] == "ssh":
             flags.append("agent:on" if agent_exec else "agent:off")
+            if entry.get("agentToolsOnly"):
+                flags.append("tools only")
         suffix = f"  [{', '.join(flags)}]" if flags else ""
         lines.append(f"{entry['id']:<18} {entry['kind']:<7} {_format_target(entry)}{suffix}")
         details = [hardware_summary(entry.get("facts")), entry.get("description", "")]
@@ -231,7 +241,7 @@ def _cmd_add(args) -> int:
     else:
         probe = probe_ssh_machine(entry, allow_tofu=bool(getattr(args, "allow_tofu", False)))
         if probe["ok"] and probe["os"]:
-            store.save_machine_facts(entry, probe["facts"])
+            store.save_machine_facts(entry, probe["facts"], probe["hermes_present"])
     out = {"saved": entry, "probe": probe}
     lines = [
         f"Saved machine {entry['id']} ({entry['label']}) -> {_format_target(entry)} "

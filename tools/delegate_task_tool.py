@@ -284,7 +284,7 @@ registry.register(
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
         allowed_machines=args.get("allowed_machines"),
-        parent_agent=kw.get("parent_agent"),
+        parent_agent=kw.get("parent_agent"), model=args.get("model"), provider=args.get("provider"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",
