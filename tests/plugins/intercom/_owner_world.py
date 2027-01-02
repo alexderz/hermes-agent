@@ -541,6 +541,9 @@ def home_config(model_url: str, *, launch: bool = True, dispatch_in_gateway: boo
         "models_dev:\n  url: http://127.0.0.1:9/api.json\n"
         f"telemetry:\n  shared_metrics:\n    enabled: false\n    send: false\n    offer_version: {OFFER_VERSION}\n"
         "display:\n  interface: cli\n"
+        # The admin dashboard keeps its own in-process chats (its own host, unreachable by the
+        # owner), the behavior these cells assert, instead of relaying them to the owner gateway.
+        "dashboard:\n  sessions: legacy\n"
         + owner +
         "plugins:\n"
         f"  enabled: [{plugins}]\n"
@@ -762,8 +765,13 @@ class World:
         (dist / "index.html").write_text(
             "<!doctype html><html><head><title>hermes</title></head><body><div id=root></div></body></html>",
             encoding="utf-8")
+        # The dashboard withholds its session token from anonymous HTML; provision one via
+        # HERMES_DASHBOARD_SESSION_TOKEN, the same seam the desktop shell uses.
+        dash_token = secrets.token_urlsafe(32)
         proc = self._spawn("dashboard", ["dashboard", "--no-open", "--skip-build", "--host", "127.0.0.1",
-                                         "--port", "0"], extra={"HERMES_WEB_DIST": str(dist)}, group=True)
+                                         "--port", "0"],
+                           extra={"HERMES_WEB_DIST": str(dist),
+                                  "HERMES_DASHBOARD_SESSION_TOKEN": dash_token}, group=True)
         ready = re.compile(r"HERMES_DASHBOARD_READY port=(\d+)")
         self.dash_port = int(self.poll(
             lambda: (m := ready.search(self.log_tail("dashboard", 200000))) and m.group(1)
@@ -771,10 +779,10 @@ class World:
         assert self.dash_port, f"dashboard exited rc={proc.returncode}\n{self.log_tail('dashboard')}"
         import httpx
 
-        index = httpx.get(f"http://127.0.0.1:{self.dash_port}/", timeout=60, trust_env=False).text
-        token = re.search(r'__HERMES_SESSION_TOKEN__\s*=\s*"([^"]+)"', index)
-        assert token, "the dashboard's index.html carried no session token"
-        self.dash_ws = WsClient(f"ws://127.0.0.1:{self.dash_port}/api/ws?token={token.group(1)}")
+        response = httpx.get(f"http://127.0.0.1:{self.dash_port}/", timeout=60, trust_env=False)
+        assert response.status_code == 200, f"dashboard index.html returned {response.status_code}"
+        assert "__HERMES_SESSION_TOKEN__" not in response.text, "the dashboard leaked its session token"
+        self.dash_ws = WsClient(f"ws://127.0.0.1:{self.dash_port}/api/ws?token={dash_token}")
         self.model.processes["dashboard"] = proc.pid
 
     def dashboard_session(self, text: str) -> tuple[str, str]:
