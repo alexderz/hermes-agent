@@ -93,6 +93,17 @@ export const ERROR_CODE_KEYS = [
 
 export type ErrorCodeKey = (typeof ERROR_CODE_KEYS)[number]
 
+/** Why a pinned login cannot serve this chat (agent/error_surface.py login_recovery). */
+export const LOGIN_RECOVERY_REASONS = ['signed_out', 'weekly', '5h', 'quota', 'missing', 'unknown'] as const
+
+export type LoginRecoveryReason = (typeof LOGIN_RECOVERY_REASONS)[number]
+
+export interface LoginRecovery {
+  reason: LoginRecoveryReason
+  /** Safe configured display alias (never an email or directory path). */
+  label?: string
+}
+
 export interface ErrorSurface {
   layer: ErrorSurfaceLayer
   /** Specific failure code (a FailoverReason value or site-specific code). */
@@ -131,6 +142,9 @@ export interface ErrorSurface {
   usageLimit?: UsageLimitSurface
   /** True when a tool of the failed turn may already have run (suppresses blind prompt retry). */
   toolsMayHaveRun?: boolean
+  /** Pinned-login failure: the card asks wait/renew or choose another model, never a
+   *  default sign-in/API-key/billing recovery. Absent for every other failure. */
+  loginRecovery?: LoginRecovery
 }
 
 export interface UsageLimitSuggestion {
@@ -198,12 +212,7 @@ function freeModelField(raw: { free_model?: unknown }): Partial<ErrorSurface> {
 // OAuth-only providers never take a pasted API key; an older backend that
 // omitted `auth_kind` (or dropped `provider` on a pre-agent resolution
 // failure) must still route to sign-in instead of Settings → API keys.
-const OAUTH_ONLY_PROVIDERS: ReadonlySet<string> = new Set([
-  'minimax-oauth',
-  'nous',
-  'openai-codex',
-  'xai-oauth'
-])
+const OAUTH_ONLY_PROVIDERS: ReadonlySet<string> = new Set(['minimax-oauth', 'nous', 'openai-codex', 'xai-oauth'])
 
 const OAUTH_AUTH_ERROR_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bnot logged into nous portal\b|\bno (?:access|refresh) token found for nous portal\b/i, 'nous'],
@@ -261,6 +270,48 @@ function toolsMayHaveRunField(raw: { tools_may_have_run?: unknown }): Pick<Error
   return raw.tools_may_have_run === true ? { toolsMayHaveRun: true } : {}
 }
 
+const LOGIN_LABEL_MAX = 60
+
+/** Mirrors error_surface.py `_sanitize_login_label`: display-only alias, no
+ *  emails/paths/URLs, single-spaced and bounded. */
+function sanitizeLoginLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined
+  }
+
+  const cleaned = value
+    .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, LOGIN_LABEL_MAX + 8)
+    .trim()
+    .slice(0, LOGIN_LABEL_MAX)
+    .trim()
+
+  if (!cleaned || /[@/\\]/.test(cleaned) || /^https?:/i.test(cleaned) || cleaned.includes('::')) {
+    return undefined
+  }
+
+  return cleaned
+}
+
+function loginRecoveryField(raw: { login_recovery?: unknown }): Pick<ErrorSurface, 'loginRecovery'> {
+  const value = raw.login_recovery
+
+  if (!value || typeof value !== 'object') {
+    return {}
+  }
+
+  const rawRecovery = value as { label?: unknown; reason?: unknown }
+  const rawReason = typeof rawRecovery.reason === 'string' ? rawRecovery.reason.trim().toLowerCase() : ''
+  const reason: LoginRecoveryReason = (LOGIN_RECOVERY_REASONS as readonly string[]).includes(rawReason)
+    ? (rawReason as LoginRecoveryReason)
+    : 'unknown'
+  const label = sanitizeLoginLabel(rawRecovery.label)
+
+  return { loginRecovery: { reason, ...(label ? { label } : {}) } }
+}
+
 /** Validate a wire payload into an ErrorSurface, or null when absent/garbled. */
 // health: allow CC -- usage-window: one branch for the optional usageLimit payload (parsed in parseUsageLimit); over target on main
 export function parseErrorSurface(value: unknown, errorText?: string): ErrorSurface | null {
@@ -275,6 +326,7 @@ export function parseErrorSurface(value: unknown, errorText?: string): ErrorSurf
     code?: unknown
     free_model?: unknown
     layer?: unknown
+    login_recovery?: unknown
     message?: unknown
     model?: unknown
     org_id?: unknown
@@ -310,7 +362,8 @@ export function parseErrorSurface(value: unknown, errorText?: string): ErrorSurf
       : {}),
     ...(usageLimit ? { usageLimit } : {}),
     ...freeModelField(raw),
-    ...toolsMayHaveRunField(raw)
+    ...toolsMayHaveRunField(raw),
+    ...loginRecoveryField(raw)
   }
 
   return resolveAuthErrorSurface(parsed, errorText) ?? parsed
@@ -321,6 +374,26 @@ export function formatResetClock(resetsAt: number): string {
   const at = new Date(resetsAt * 1000)
 
   return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
+}
+
+/** The local reset moment: the clock alone when it falls today, plus the
+ *  weekday and date ("Sat, Jan 16, 15:51") when it falls on another day. */
+export function formatResetMoment(resetsAt: number, now: number = Date.now()): string {
+  const at = new Date(resetsAt * 1000)
+  const today = new Date(now)
+  const clock = formatResetClock(resetsAt)
+
+  if (
+    at.getFullYear() === today.getFullYear() &&
+    at.getMonth() === today.getMonth() &&
+    at.getDate() === today.getDate()
+  ) {
+    return clock
+  }
+
+  const day = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' }).format(at)
+
+  return `${day}, ${clock}`
 }
 
 /** Browsers clamp `setTimeout` delays to a signed 32-bit millisecond count and
@@ -615,6 +688,33 @@ function stripBlindRetryActions(actions: ErrorCardActions): ErrorCardActions {
   return kept[1] ? { primary: kept[0], secondary: kept[1] } : { primary: kept[0] ?? null }
 }
 
+// Limit reasons can lift at a known reset; signed_out/missing/unknown have no timed reset.
+const LOGIN_LIMIT_REASONS: ReadonlySet<LoginRecoveryReason> = new Set(['weekly', '5h', 'quota'])
+
+/** Pinned-login failure: one explicit choice — choose another model (opens the
+ *  session model picker) — plus, only for a limit with a usable reset, an opt-in
+ *  retry at that reset (errorCardActions strips it when replay is unsafe). Never a
+ *  default sign-in, API-key or billing recovery. */
+function loginRecoveryActions(surface: ErrorSurface, recovery: LoginRecovery): ErrorCardActions {
+  if (!LOGIN_LIMIT_REASONS.has(recovery.reason)) {
+    return { primary: 'choose_model' }
+  }
+
+  const resetsAt = surface.resetsAt
+
+  if (typeof resetsAt !== 'number' || !Number.isFinite(resetsAt)) {
+    return { primary: 'choose_model' }
+  }
+
+  if (resetsAt * 1000 <= Date.now()) {
+    return { primary: 'choose_model', secondary: 'retry' }
+  }
+
+  return scheduledRetryDelayMs(resetsAt) === null
+    ? { primary: 'choose_model' }
+    : { primary: 'choose_model', secondary: 'retry_at_reset' }
+}
+
 function authCardActions(surface: ErrorSurface): ErrorCardActions {
   if (!isOAuthReauthSurface(surface)) {
     return { primary: 'update_api_key', secondary: 'retry' }
@@ -629,6 +729,10 @@ function authCardActions(surface: ErrorSurface): ErrorCardActions {
 function rawErrorCardActions(surface: ErrorSurface | null | undefined): ErrorCardActions {
   if (!surface) {
     return { primary: 'retry' }
+  }
+
+  if (surface.loginRecovery) {
+    return loginRecoveryActions(surface, surface.loginRecovery)
   }
 
   if (surface.layer === 'auth') {

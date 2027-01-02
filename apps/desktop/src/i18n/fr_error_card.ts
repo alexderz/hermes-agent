@@ -5,13 +5,41 @@ type ThreadCopy = Translations['assistant']['thread']
 
 // Error-card copy outside the per-code entries (lib/error-surface-copy.ts): the layer fallbacks used when a
 // failure code has no own entry, and the data_policy_denied free-model card with its action labels.
-export const frErrorCard: Pick<ThreadCopy, 'errorLayerBodies' | 'errorLayers' | keyof DataPolicyErrorCopy> = {
+type ErrorCardCopyKey =
+  | 'errorLayerBodies'
+  | 'errorLayers'
+  | keyof DataPolicyErrorCopy
+  | 'errorLoginTitle'
+  | 'errorLoginSignedOut'
+  | 'errorLoginLimit'
+  | 'errorLoginLimitNoReset'
+  | 'errorLoginLimitWeekly'
+  | 'errorLoginLimit5h'
+  | 'errorLoginLimitQuota'
+  | 'errorLoginMissing'
+  | 'errorLoginUnknown'
+
+export const frErrorCard: Pick<ThreadCopy, ErrorCardCopyKey> = {
   errorUpgradePlan: 'Passer à une offre supérieure',
   errorChooseCompressionModel: 'Choisir le modèle de compression',
   errorDataPolicyFreeModel: {
     title: 'Les modèles gratuits ne peuvent pas lire cette conversation',
     body: 'Cette conversation contient un résultat provenant d’une application connectée, et les modèles gratuits peuvent s’entraîner sur vos données. Passez à une offre supérieure pour utiliser un modèle qui ne le fait pas, ou démarrez une nouvelle conversation sans ce résultat.'
   },
+  errorLoginTitle: label => `${label} n’est pas disponible`,
+  errorLoginSignedOut: label =>
+    `La connexion « ${label} » est déconnectée. Renouvelez-la dans l’application officielle de ce compte — Hermes n’utilise pas la connexion pour cette session. Attendez son renouvellement ou choisissez un autre modèle ; une autre connexion ou un autre modèle peut démarrer avec un cache vide.`,
+  errorLoginLimit: (label, limit, time) =>
+    `La connexion « ${label} » a atteint sa ${limit}. Elle se réinitialise à ${time}. Attendez la réinitialisation ou choisissez un autre modèle — une autre connexion ou un autre modèle peut démarrer avec un cache vide.`,
+  errorLoginLimitNoReset: (label, limit) =>
+    `La connexion « ${label} » a atteint sa ${limit}. Attendez la réinitialisation de la fenêtre d’utilisation ou choisissez un autre modèle — une autre connexion ou un autre modèle peut démarrer avec un cache vide.`,
+  errorLoginLimitWeekly: 'limite hebdomadaire',
+  errorLoginLimit5h: 'limite de 5 heures',
+  errorLoginLimitQuota: 'quota',
+  errorLoginMissing: label =>
+    `La connexion « ${label} » à laquelle ce chat était associé n’est plus configurée. Choisissez un autre modèle pour continuer — une autre connexion ou un autre modèle peut démarrer avec un cache vide.`,
+  errorLoginUnknown: label =>
+    `Aucune donnée d’utilisation actuelle pour la connexion « ${label} ». Attendez et vérifiez à nouveau, ou choisissez un autre modèle — une autre connexion ou un autre modèle peut démarrer avec un cache vide.`,
   errorLayers: {
     auth: "Erreur d'authentification",
     billing: 'Crédits épuisés',

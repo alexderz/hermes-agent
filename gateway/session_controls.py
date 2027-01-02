@@ -321,6 +321,7 @@ class AuthorityConnection:
         from gateway.session_local_migration import bind_native_transport
         bind_native_transport(authority, self.actor, identity)
         self.native_owner = identity.get('native_bootstrap') is True
+        self.hermes_launched = identity.get('hermes_launched') is True
         self.subscriptions = {}
         self._canonical_attachments = False
         # session_id -> [{'path', 'mime'}, ...] staged via image.attach_bytes for non-canonical plain prompt.submit.

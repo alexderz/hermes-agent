@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 _READ_COMMANDS = frozenset({'help', 'status', 'context', 'version', 'whoami',
                             'usage', 'insights', 'profile', 'diff', 'memory', 'kanban', 'billing',
                             'suggestions', 'bundles', 'skills'})
-_CONTROL_COMMANDS = frozenset({'title'})
+_CONTROL_COMMANDS = frozenset({'title', 'project-owner'})
 # Authoring/workflow commands whose messaging handler (``_command_handler_table``) runs as-is for a
 # local session: goal/loop/heartbeat state on the session's row, the review/refine forks of its
 # cached agent, the /debug summary upload, /blueprint's job creation, /pause's global estop sentinel. A turn the handler would have
@@ -225,7 +225,10 @@ def _runner_command(name):
     return ('plugin', registered) if registered else None
 
 
-async def _run_runner_command(runner, live, name, arg, kind, shell):
+async def _run_runner_command(runner, live, name, arg, kind, shell, *, command_actor=None,
+                              command_profile_id=None, command_source_authorized=False,
+                              command_operator_verified=False,
+                              command_launched_by_hermes=False):
     """The messaging gateway's own quick-command / plugin-command dispatch for this session
     (``run_inbound_hooks``): the operator's slash access policy, the 30 s sanitized-env exec with
     redacted output, the plugin handler under this session's env scope."""
@@ -257,7 +260,13 @@ async def _run_runner_command(runner, live, name, arg, kind, shell):
     entry = await asyncio.to_thread(runner.session_store.lookup_by_session_key, live.route)
     try:
         # The argument as typed, like main's CLI: no messaging dash repair.
-        return await runner._hm_run_plugin_handler(handler, event, live.source, entry, args=arg)
+        return await runner._hm_run_plugin_handler(
+            handler, event, live.source, entry, args=arg,
+            command_actor=command_actor, command_profile_id=command_profile_id,
+            command_source_authorized=command_source_authorized,
+            command_operator_verified=command_operator_verified,
+            command_launched_by_hermes=command_launched_by_hermes,
+        )
     except Exception as e:  # main's CLI printed it; messaging (run_inbound_hooks) still only logs it
         logger.warning("Plugin command dispatch failed: %s", e, exc_info=True)
         return t('cli.plugin.command_error', error=str(e) or type(e).__name__)
@@ -595,6 +604,20 @@ async def execute_command(connection, ref, params, *, dispatch=False):
         raise AuthorityRefusal('permission_denied')
     if capability != 'session:read':
         authority._require_admission_open()
+    if canonical == 'project-owner':
+        await before()
+        from gateway.project_owner_command import run_project_owner_command
+        launched_by_hermes = bool(getattr(connection, 'hermes_launched', False))
+
+        def run_owner_command():
+            with _profile_runtime_scope(home):
+                return run_project_owner_command(
+                    authority, ref, live, actor, arg,
+                    launched_by_hermes=launched_by_hermes,
+                )
+
+        output = await asyncio.to_thread(run_owner_command)
+        return {'type': 'exec', 'output': _text(output)}
     # Checked before ``pre_command`` fires: a refused attachment runs nothing.
     files = await _command_files(authority, params, canonical, definition is not None)
     if definition is not None and (canonical in _INFO_READS or canonical in _OWNER_COMMANDS
@@ -604,7 +627,13 @@ async def execute_command(connection, ref, params, *, dispatch=False):
         from gateway.plugin_command_choice import viewer_choices
         with (_profile_runtime_scope(home), _session_workspace(authority.runner, live.source),
               viewer_choices(live, ref.session_id, _ask_owner(params))):
-            output = await _run_runner_command(authority.runner, live, name, arg, *runner_command)
+            output = await _run_runner_command(
+                authority.runner, live, name, arg, *runner_command,
+                command_actor=actor, command_profile_id=authority.profile_id,
+                command_source_authorized=True,
+                command_operator_verified="session:operator" in getattr(actor, "capabilities", ()),
+                command_launched_by_hermes=bool(getattr(connection, "hermes_launched", False)),
+            )
         return {'type': 'exec', 'output': _text(output)}
     if definition is None:
         def build():  # in the session's folder: its trusted project skills, as its catalog lists them

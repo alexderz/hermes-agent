@@ -74,7 +74,7 @@ async def _commit(authority, ref, entry, operation):
         if exc.reason == 'provider_reauth_required' and exc.field:
             result['field'] = exc.field
         if exc.detail and (exc.field == 'payload.effort' or exc.reason in {
-                'provider_reauth_required', 'model_resolution_failed'}):
+                'provider_reauth_required', 'model_resolution_failed', 'route_assignment_unavailable'}):
             result['detail'] = exc.detail
         return result
     except Exception:

@@ -45,6 +45,11 @@ export const COMPOSER_AREAS = {
   microActions: 'composer.microActions',
   atCompletions: 'composer.atCompletions',
   modelPill: 'composer.modelPill',
+  /** Render-only inline label beside the model name inside the composer model pill.
+   *  Reads the pill's session through `useComposerSession()`. Non-compact pill only;
+   *  return `null` to add nothing. Must be non-interactive (it sits inside the pill
+   *  button) and must not widen past a short compact label. */
+  modelPillTrail: 'composer.modelPillTrail',
   contextMenu: 'composer.contextMenu'
 } as const
 

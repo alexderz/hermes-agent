@@ -58,12 +58,21 @@ vi.mock('@hermes/plugin-sdk', () => ({
   PopoverTrigger: ({ children }: { children: ReactNode }) => <>{children}</>,
   STATUSBAR_AREAS: { right: 'right' },
   Tip: ({ children }: { children: ReactNode }) => <>{children}</>,
+  host: {
+    state: {
+      focusedSessionProfile: { get: () => 'default', listen: () => () => {} },
+      focusedStoredSessionId: { get: () => null, listen: () => () => {} },
+      model: { get: () => '', listen: () => () => {} }
+    }
+  },
   queryClient: {},
+  useComposerSession: () => null,
   useQuery: ({ queryKey }: { queryKey?: string[] }) => {
     if (queryKey?.[1] === 'models-24h') {return { data: fixture.models24h }}
 
     return { data: fixture.data }
-  }
+  },
+  useValue: (store: { get?: () => unknown } | null) => (typeof store?.get === 'function' ? store.get() : null)
 }))
 
 afterEach(() => {
@@ -82,8 +91,9 @@ afterEach(() => {
 })
 
 function meter() {
-  let draw: (() => ReactNode) | undefined
-  plugin.register({ register: (item: { render: () => ReactNode }) => { draw = item.render } })
+  const items: Array<{ area?: string; render?: () => ReactNode }> = []
+  plugin.register({ register: (item: { area?: string; render?: () => ReactNode }) => { items.push(item) } })
+  const draw = items.find(item => item.area === 'right')?.render
   expect(draw).toBeTypeOf('function')
 
   return draw!()

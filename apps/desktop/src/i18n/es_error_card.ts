@@ -5,13 +5,41 @@ type ThreadCopy = Translations['assistant']['thread']
 
 // Error-card copy outside the per-code entries (lib/error-surface-copy.ts): the layer fallbacks used when a
 // failure code has no own entry, and the data_policy_denied free-model card with its action labels.
-export const esErrorCard: Pick<ThreadCopy, 'errorLayerBodies' | 'errorLayers' | keyof DataPolicyErrorCopy> = {
+type ErrorCardCopyKey =
+  | 'errorLayerBodies'
+  | 'errorLayers'
+  | keyof DataPolicyErrorCopy
+  | 'errorLoginTitle'
+  | 'errorLoginSignedOut'
+  | 'errorLoginLimit'
+  | 'errorLoginLimitNoReset'
+  | 'errorLoginLimitWeekly'
+  | 'errorLoginLimit5h'
+  | 'errorLoginLimitQuota'
+  | 'errorLoginMissing'
+  | 'errorLoginUnknown'
+
+export const esErrorCard: Pick<ThreadCopy, ErrorCardCopyKey> = {
   errorUpgradePlan: 'Mejorar plan',
   errorChooseCompressionModel: 'Elegir modelo de compresión',
   errorDataPolicyFreeModel: {
     title: 'Los modelos gratuitos no pueden leer este chat',
     body: 'Este chat contiene un resultado de una app conectada, y los modelos gratuitos pueden entrenarse con tus datos. Mejora tu plan para usar un modelo que no lo haga, o empieza un chat nuevo sin ese resultado.'
   },
+  errorLoginTitle: label => `${label} no está disponible`,
+  errorLoginSignedOut: label =>
+    `La sesión «${label}» está cerrada. Renuévela en la aplicación oficial de esa cuenta: Hermes no usa el inicio de sesión para esta cuenta. Espera a que se renueve o elige otro modelo; otra sesión u otro modelo pueden empezar con la caché vacía.`,
+  errorLoginLimit: (label, limit, time) =>
+    `La sesión «${label}» alcanzó su ${limit}. Se restablece a las ${time}. Espera al restablecimiento o elige otro modelo: otra sesión u otro modelo pueden empezar con la caché vacía.`,
+  errorLoginLimitNoReset: (label, limit) =>
+    `La sesión «${label}» alcanzó su ${limit}. Espera a que se restablezca la ventana de uso o elige otro modelo: otra sesión u otro modelo pueden empezar con la caché vacía.`,
+  errorLoginLimitWeekly: 'límite semanal',
+  errorLoginLimit5h: 'límite de 5 horas',
+  errorLoginLimitQuota: 'cuota',
+  errorLoginMissing: label =>
+    `La sesión «${label}» a la que estaba vinculado este chat ya no está configurada. Elige otro modelo para continuar: otra sesión u otro modelo pueden empezar con la caché vacía.`,
+  errorLoginUnknown: label =>
+    `No hay datos de uso actuales para la sesión «${label}». Espera y comprueba de nuevo, o elige otro modelo: otra sesión u otro modelo pueden empezar con la caché vacía.`,
   errorLayers: {
     auth: 'Problema de inicio de sesión',
     billing: 'Créditos agotados',

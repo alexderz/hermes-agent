@@ -138,17 +138,112 @@ def runtime_spec(api_mode: Any):
     return get_delegated_runtime(api_mode)
 
 
-def cli_branch_config(cli, parent_session_id: str, child_session_id: str) -> dict[str, Any]:
+def _parse_parent_model_config(row: Any) -> Optional[dict[str, Any]]:
+    """Parent row's model_config as a dict; None when the row cannot be read honestly."""
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        if row.get("model_config_corrupt") is True:
+            return None
+        value = row.get("model_config")
+    else:
+        if getattr(row, "model_config_corrupt", False) is True:
+            return None
+        value = getattr(row, "model_config", None)
+    if value is None:
+        return {}
+    if isinstance(value, str):
+        if not value.strip():
+            return {}
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        return decoded if isinstance(decoded, dict) else None
+    return dict(value) if isinstance(value, dict) else None
+
+
+def parent_model_config_sync(store: Any, session_id: Any) -> Optional[dict[str, Any]]:
+    """Read a parent session row's model_config through common sync store shapes."""
+    if store is None or not isinstance(session_id, str) or not session_id:
+        return None
+    getter = getattr(store, "get_session", None)
+    if not callable(getter):
+        sessions = getattr(store, "sessions", None)
+        getter = getattr(sessions, "get_session", None) if sessions is not None else None
+    if callable(getter):
+        try:
+            row = getter(session_id)
+        except Exception:
+            return None
+        return _parse_parent_model_config(row)
+    persistence = getattr(store, "persistence", None)
+    if persistence is not None and persistence is not store:
+        return parent_model_config_sync(persistence, session_id)
+    return None
+
+
+async def parent_model_config_async(store: Any, session_id: Any) -> Optional[dict[str, Any]]:
+    """Read a parent session row's model_config through async or sync store shapes."""
+    if store is None or not isinstance(session_id, str) or not session_id:
+        return None
+    aio = getattr(store, "aio", None)
+    sessions = getattr(aio, "sessions", None) if aio is not None else None
+    getter = getattr(sessions, "get", None) if sessions is not None else None
+    if callable(getter):
+        try:
+            row = await getter(session_id)
+        except Exception:
+            return None
+        return _parse_parent_model_config(row)
+    return parent_model_config_sync(store, session_id)
+
+
+def branch_config_with_parent_projection(
+    spec: Any, patch: Any, parent_model_config: Optional[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Attach verified parent projection when the runtime declares an assignment key."""
+    from agent.delegated_runtime import verified_branch_patch
+
+    key = getattr(spec, "route_assignment_key", None) if spec is not None else None
+    if not isinstance(key, str) or not key.strip():
+        return patch if isinstance(patch, dict) and patch else None
+    if parent_model_config is None:
+        from persistence.core.errors import AuthorityRefusal
+
+        raise AuthorityRefusal(
+            "route_assignment_unavailable", field="branch",
+            detail="The parent session's runtime assignment could not be read.",
+        )
+    return verified_branch_patch(spec, patch, parent_model_config)
+
+
+def cli_branch_config(cli, parent_session_id, child_session_id) -> dict[str, Any]:
     """Model config for a standalone CLI branch, including a fail-soft runtime patch."""
+    from agent.delegated_runtime import branch_runtime_spec
+
     config = {
         "max_iterations": cli.max_turns,
         "reasoning_config": cli.reasoning_config,
         "_branched_from": parent_session_id,
     }
     agent = getattr(cli, "agent", None)
-    spec = runtime_spec(getattr(agent, "api_mode", None))
+    db = getattr(cli, "_session_db", None)
+    parent_mc = parent_model_config_sync(db, parent_session_id)
+    spec = branch_runtime_spec(
+        api_mode=getattr(agent, "api_mode", None) or getattr(cli, "api_mode", None),
+        provider=getattr(cli, "provider", None) or getattr(agent, "provider", None),
+        base_url=getattr(cli, "base_url", None) or getattr(agent, "base_url", None) or "",
+        model=getattr(cli, "model", None),
+        parent_model_config=parent_mc,
+    )
+    if spec is None:
+        return merge_fork_model_config(config, None, parent_session_id)
     patch = fork_patch(
         spec, parent_session_id=parent_session_id, child_session_id=child_session_id,
-        persistence=getattr(cli, "_session_db", None), agent=agent,
+        persistence=db, agent=agent,
     )
+    key = getattr(spec, "route_assignment_key", None) if spec is not None else None
+    if isinstance(key, str) and key.strip():
+        patch = branch_config_with_parent_projection(spec, patch, parent_mc)
     return merge_fork_model_config(config, patch, parent_session_id)

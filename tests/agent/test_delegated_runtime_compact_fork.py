@@ -204,7 +204,7 @@ def test_standalone_cli_compress_prints_the_runtime_summary(runtime, monkeypatch
     })
     monkeypatch.setattr("agent.conversation_compression._reset_read_dedup_caches", lambda *a, **k: None)
     from agent.conversation_compression import compress_context
-    from agent.conversation_compression_manual import CompressResult, render_compress_result
+    from agent.compaction.conversation_compression_manual import CompressResult, render_compress_result
 
     agent = _agent()
     compress_context(agent, _messages(), "system", force=True)
@@ -346,6 +346,7 @@ async def test_write_mutation_delegated_commits_a_receipt_and_retries_exact(runt
         result = {
             "session_id": "sid", "revision": 2, "execution_generation": 1, "operation": "compress",
             "status": "delegated", "summary": values["summary"], "compacted": True,
+            "target_session_id": "phys", "previous_target_session_id": "phys",
         }
         saved[kwargs["request_id"]] = result
         return MutationOutcome(result=result, replayed=False, gone=None)
@@ -375,6 +376,8 @@ async def test_write_mutation_delegated_commits_a_receipt_and_retries_exact(runt
     first = await write_mutation(authority, SimpleNamespace(session_id="sid"), params, None, principal_id="owner")
     assert first["status"] == "delegated" and first["compacted"] is True
     assert first["summary"]["headline"] == "Native"
+    assert first["target_session_id"] == "phys"
+    assert first["previous_target_session_id"] == "phys"
     assert live.compression_count == 2
     assert messages == [{"role": "user", "content": "stay"}]
     assert evicted == []
@@ -1401,7 +1404,7 @@ async def test_later_receipt_does_not_reopen_an_ambiguous_request(runtime, monke
         request_id = kwargs["request_id"]
         if request_id == "req-a":
             raise RuntimeError("receipt publication failed")
-        compress_in_transaction(None, _ModelConfigConn(sessions), "sid", {}, {
+        _affected, receipt = compress_in_transaction(None, _ModelConfigConn(sessions), "sid", {}, {
             "delegated": True,
             "request_id": request_id,
             "summary": {"headline": "Native"},
@@ -1409,8 +1412,7 @@ async def test_later_receipt_does_not_reopen_an_ambiguous_request(runtime, monke
         })
         return MutationOutcome(result={
             "session_id": "sid", "revision": 2, "execution_generation": 1,
-            "operation": "compress", "status": "delegated", "compacted": True,
-            "summary": {"headline": "Native"},
+            "operation": "compress", **receipt,
         }, replayed=False, gone=None)
 
     authority = _wire_compress_store(monkeypatch, sessions, mutate)
@@ -1424,6 +1426,8 @@ async def test_later_receipt_does_not_reopen_an_ambiguous_request(runtime, monke
     committed = await write_mutation(
         authority, ref, _compress_params("req-b"), None, principal_id="owner")
     assert committed["status"] == "delegated"
+    assert committed["target_session_id"] == "phys"
+    assert committed["previous_target_session_id"] == "phys"
     assert calls == ["req-a", "req-b"]
     assert set(sessions.configs["phys"][DELEGATED_COMPACT_RESERVATIONS]) == {"req-a"}
 
@@ -1581,7 +1585,7 @@ async def test_legacy_pending_slot_survives_a_later_receipt(runtime, monkeypatch
         request_id = kwargs["request_id"]
         if request_id == "req-a":
             raise AssertionError("legacy reservation must not reach the receipt")
-        compress_in_transaction(None, _ModelConfigConn(sessions), "sid", {}, {
+        _affected, receipt = compress_in_transaction(None, _ModelConfigConn(sessions), "sid", {}, {
             "delegated": True,
             "request_id": request_id,
             "summary": {"headline": "Native"},
@@ -1589,8 +1593,7 @@ async def test_legacy_pending_slot_survives_a_later_receipt(runtime, monkeypatch
         })
         return MutationOutcome(result={
             "session_id": "sid", "revision": 2, "execution_generation": 1,
-            "operation": "compress", "status": "delegated", "compacted": True,
-            "summary": {"headline": "Native"},
+            "operation": "compress", **receipt,
         }, replayed=False, gone=None)
 
     authority = _wire_compress_store(monkeypatch, sessions, mutate)
@@ -1600,7 +1603,11 @@ async def test_legacy_pending_slot_survives_a_later_receipt(runtime, monkeypatch
     assert calls == []
     assert blocked["summary"]["error"] == "delegated_compact_ambiguous"
 
-    await write_mutation(authority, ref, _compress_params("req-b"), None, principal_id="owner")
+    committed = await write_mutation(
+        authority, ref, _compress_params("req-b"), None, principal_id="owner")
+    assert committed["status"] == "delegated"
+    assert committed["target_session_id"] == "phys"
+    assert committed["previous_target_session_id"] == "phys"
     assert calls == ["req-b"]
     assert "req-a" in delegated_compact_ledger(sessions.configs["phys"])
     assert "req-b" not in delegated_compact_ledger(sessions.configs["phys"])

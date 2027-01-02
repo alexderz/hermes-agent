@@ -151,6 +151,35 @@ def agy_pool_readings(sub: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def remaining_percent(fraction: Any) -> Optional[float]:
+    """Remaining percent in [0, 100] from a quota fraction.
+
+    Rounding must not turn a tiny positive fraction into zero; an unknown or
+    invalid fraction stays ``None`` and never becomes ``0``.
+    """
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+        return None
+    if isinstance(fraction, int) and fraction.bit_length() > 1024:
+        return None
+    try:
+        number = float(fraction)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number < 0.0 or number > 1.0:
+        return None
+    percent = number * 100.0
+    if not math.isfinite(percent):
+        return None
+    if percent > 0.0 and round(percent, 6) == 0.0:
+        return percent
+    return round(percent, 6)
+
+
+def agy_group_windows(group: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Public wrapper for one Antigravity group's normalized window reading."""
+    return _agy_group_windows(group)
+
+
 def window_pace(used_percent: float, reset_at: datetime, now: datetime, *, period_s: int = WEEK_S,
                 reserve: float = 0.0) -> dict[str, float]:
     """Slack and pace numbers for one window. ``p_points`` is slack in percentage points

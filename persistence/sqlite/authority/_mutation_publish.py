@@ -19,6 +19,10 @@ from ._runtime_guards import (active_turn_transcript_mark, has_active_branch_tur
 from ._runtime_picks import validate_prepared
 
 
+class SessionModelConfigUnreadable(ValueError):
+    """The session's stored model_config cell is present but cannot be decoded."""
+
+
 def _profile_from_session_key(session_key):
     """Profile namespace encoded in an ``agent:<ns>:...`` gateway session key, else None: ``"default"`` for
     ``main``, ``"main"`` for the marked ``main~``, else the slot is the profile id."""
@@ -143,7 +147,10 @@ def clear_delegated_compact_pending(conn, session_id, request_id):
     """
     if not session_id or not isinstance(request_id, str) or not request_id:
         return
-    config = _read_session_model_config(conn, session_id)
+    try:
+        config = _read_session_model_config(conn, session_id)
+    except SessionModelConfigUnreadable:
+        return
     if not isinstance(config, dict) or not drop_delegated_compact_request(config, request_id):
         return
     _write_session_model_config(conn, session_id, config)
@@ -166,16 +173,22 @@ def _load_model_config(raw):
 
 
 def _read_session_model_config(conn, session_id):
-    """The session's model_config dict, or None when the row is missing.
+    """The session's model_config dict, or None when the row is missing or unreadable.
 
     Callers that need a lost-update-free read invoke this only after
-    ``BEGIN IMMEDIATE`` has taken the write lock.
+    ``BEGIN IMMEDIATE`` has taken the write lock. A corrupt stored cell is
+    unreadable, not an empty config: the delegated-compact ledger must not
+    replace it with a tolerant read.
     """
     row = conn.execute(
         'SELECT model_config FROM sessions WHERE id=?', (session_id,),
     ).fetchone()
     if row is None:
         return None
+    from persistence.conversation.sessions import is_corrupt_model_config
+
+    if is_corrupt_model_config(row[0]):
+        raise SessionModelConfigUnreadable(session_id)
     return _load_model_config(row[0])
 
 
@@ -278,7 +291,10 @@ def _reserve_on_connection(conn, session_id, request_id):
 
 
 def _clear_on_connection(conn, session_id, request_id):
-    config = _read_session_model_config(conn, session_id)
+    try:
+        config = _read_session_model_config(conn, session_id)
+    except SessionModelConfigUnreadable:
+        return False
     if config is None:
         return False
     if drop_delegated_compact_request(config, request_id):
@@ -306,14 +322,24 @@ def _fallback_config(store, session_id):
 
 
 def _config_from_record(record):
-    config = getattr(record, 'model_config', None) if record is not None else None
+    if record is None:
+        return None
+    if getattr(record, 'model_config_corrupt', False) is True:
+        raise SessionModelConfigUnreadable('model_config_corrupt')
+    if isinstance(record, dict) and record.get('model_config_corrupt') is True:
+        raise SessionModelConfigUnreadable('model_config_corrupt')
+    config = getattr(record, 'model_config', None) if not isinstance(record, dict) else record.get('model_config')
     if config is None and isinstance(record, dict):
         config = record.get('model_config')
     if isinstance(config, str) and config.strip():
+        from persistence.conversation.sessions import is_corrupt_model_config
+
+        if is_corrupt_model_config(config):
+            raise SessionModelConfigUnreadable('model_config_corrupt')
         config = _load_model_config(config)
     if isinstance(config, dict):
         return dict(config)
-    return {} if record is not None else None
+    return {}
 
 
 def _patch_model_config(store, session_id, patch):
@@ -351,7 +377,10 @@ def _fallback_reserve(store, session_id, request_id):
 
 def _fallback_clear(store, session_id, request_id):
     with _DELEGATED_COMPACT_FALLBACK_LOCK:
-        current = _fallback_config(store, session_id)
+        try:
+            current = _fallback_config(store, session_id)
+        except SessionModelConfigUnreadable:
+            return False
         if not isinstance(current, dict):
             return False
         config = dict(current)
@@ -585,6 +614,37 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
     parent = conn.execute('SELECT * FROM sessions WHERE id=?', (target,)).fetchone()
     from ..conversation._store.compression import _publish_child_session_row
     child_mc = _safe_child_model_config(prepared, boundary_state)
+    from agent.delegated_runtime import (
+        branch_projection_for_key,
+        merge_branch_projection,
+        prepared_branch_patch_is_current,
+        route_assignment_key_for_policy,
+        temporary_assignment_for_key,
+    )
+    from persistence.conversation.sessions import is_corrupt_model_config, parse_model_config
+    parent_mc = parse_model_config(parent['model_config'])
+    assignment_key = route_assignment_key_for_policy(
+        saved['policy'], model=parent['model'], parent_model_config=parent_mc,
+    )
+    if assignment_key and is_corrupt_model_config(parent['model_config']):
+        raise AuthorityRefusal(
+            'route_assignment_unavailable', field='branch',
+            detail="The parent session's runtime assignment could not be read.",
+        )
+    pin_mc = branch_projection_for_key(assignment_key, parent_mc) if assignment_key else {}
+    temporary_assignment = (
+        temporary_assignment_for_key(assignment_key, parent_mc) if assignment_key else False
+    )
+    if pin_mc:
+        # A fresh native fork patch may keep its own ACP child thread only when its
+        # verified pin/restriction identity still matches the authoritative parent row.
+        # A temporary override never copies its override/native handles: any prepared
+        # runtime patch is dropped for the verified projection alone.
+        if temporary_assignment:
+            child_mc = {k: v for k, v in child_mc.items() if k != assignment_key}
+        elif not prepared_branch_patch_is_current(child_mc, pin_mc):
+            child_mc = {'_branched_from': boundary_state['target']}
+        child_mc = merge_branch_projection(child_mc, pin_mc)
     _publish_child_session_row(holder, conn, parent, parent_session_id=target,
         child_session_id=child, source=policy['source'], model=policy['model'],
         model_config=child_mc, system_prompt=None,

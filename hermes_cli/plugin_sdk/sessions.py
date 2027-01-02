@@ -214,6 +214,50 @@ class HostSessions:
                 return []
             return [str(sid) for sid in reader.lineage.rotation_lineage(target) if reader.sessions.owns_session(sid)]
 
+    def command_identity(
+        self, *, target_session_id: str | None = None, target_project_id: str | None = None,
+    ) -> JsonRecord:
+        """Trusted host facts for the currently executing gateway slash command.
+
+        Valid only inside a gateway plugin-command handler: the gateway binds the
+        authenticated local authority context around the handler. Outside that
+        binding (or for non-local/automation surfaces) the result is a fail-closed
+        denial. Read-only: opens the plugin profile's session store as a reader and
+        never writes state, projects, config or reservations.
+        """
+        from gateway.command_identity import command_identity, denied_identity
+
+        scope = self._scope()
+        if scope is None:
+            return denied_identity("session_store_unavailable")
+        with self._reader(scope) as reader:
+            return command_identity(
+                sessions=reader.sessions, profile_home=self._home(),
+                target_session_id=target_session_id, target_project_id=target_project_id,
+            )
+
+    def turn_identity(self, expected_session_id: str | None = None) -> JsonRecord:
+        """Trusted host facts for the currently executing gateway turn.
+
+        Read-only: reads the host-bound turn context and opens this profile's
+        session store as a reader on every call. Returns a fail-closed denial
+        outside a verified direct-owner turn, for another profile/store, for
+        automation/peer/background/delegated work, or for malformed/mismatched
+        session ids. The same-session automatic review fork keeps the parent's
+        freshly re-read identity (``source.same_session_review``) but never
+        trusts a copied parent binding.
+        """
+        from gateway.turn_identity import denied_turn_identity, turn_identity
+
+        scope = self._scope()
+        if scope is None:
+            return denied_turn_identity("session_store_unavailable")
+        with self._reader(scope) as reader:
+            return turn_identity(
+                sessions=reader.sessions, profile_home=self._home(),
+                expected_session_id=expected_session_id,
+            )
+
     def list_sessions(
         self,
         limit: int = 20,

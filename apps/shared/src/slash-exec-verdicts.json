@@ -60,6 +60,7 @@
   "/platforms": true,
   "/plugins": false,
   "/profile": true,
+  "/project-owner": true,
   "/prompt": false,
   "/q": false,
   "/queue": false,

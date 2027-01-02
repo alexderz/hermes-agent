@@ -1153,6 +1153,11 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         "queue": ("_cmd_queue", True), "steer": ("_cmd_steer", True), "moa": ("_cmd_moa", True),
     }
 
+    def _handle_project_owner_command(self, cmd: str) -> bool:
+        """Local fallback: when a gateway connection exists, gateway_setting_commands.run owns the call."""
+        _cprint("  /project-owner is available only through a live gateway session.")
+        return True
+
     def _cmd_backup(self, cmd: str) -> None:
         from hermes_cli.cli_backup_command import run_backup_command
         run_backup_command(self, cmd)

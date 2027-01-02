@@ -326,7 +326,9 @@ def _session_ticket(home: Path, endpoint, *, purpose="interactive", scope=None, 
     # authenticated user) instead of the socket UID; the owner's peer gate stays the boundary.
     # ``restart_wait``: the owner refuses the socket at admission if a restart wait has opened by then.
     # ``via``: how the caller came by this dial (the dashboard relaying a signed-in client's chat).
-    newer = {**({"restart_wait": "refuse"} if refuse_restart_wait else {}), **({"via": via} if via else {})}
+    from agent.turn_lineage import launched_by_hermes_turn
+    newer = {**({"restart_wait": "refuse"} if refuse_restart_wait else {}), **({"via": via} if via else {}),
+             **({"hermes_launched": True} if launched_by_hermes_turn() else {})}
     params = {"profile_id": endpoint.profile_id, "instance_id": endpoint.instance_id, "purpose": purpose,
               **({"scope": scope} if scope else {}), **({"subject": subject} if subject else {}), **newer}
     request = json.dumps({"protocol": 1, "id": 1, "verb": "session-ticket", "params": params}).encode() + b"\n"

@@ -379,6 +379,10 @@ class GatewaySlashCommandsMixin(
         from gateway.run import _gateway_config_home, _platform_config_key
         return _gateway_config_home() / "config.yaml", _platform_config_key(event.source.platform)
 
+    async def _handle_project_owner_command(self, event, source=None, session_key=None):
+        """Project-owner designation is a direct local operator command only."""
+        return "Project-owner designation is available only from a direct local operator session."
+
     async def _handle_profile_command(self, event: MessageEvent) -> str:
         """Handle /profile — show the profile serving this source and its home.  On a multiplexed
         gateway the process-level profile is the multiplexer's own ("default" in every chat), so

@@ -31,41 +31,92 @@ async def create_forked_session(adapter, sessions, store, source, source_id, for
 
 async def fork_patch_for_source(source, source_id, fork_id, store) -> Optional[dict[str, Any]]:
     """The runtime's model_config patch, or None. A fork error does not fail the HTTP fork."""
-    from agent.delegated_runtime_fork import fork_patch, runtime_spec
+    from agent.delegated_runtime import branch_runtime_spec, route_hints_from_model_config
+    from agent.delegated_runtime_fork import (
+        _parse_parent_model_config,
+        branch_config_with_parent_projection,
+        fork_patch,
+        parent_model_config_async,
+    )
+    from persistence.core.errors import AuthorityRefusal
 
-    spec = runtime_spec(_api_mode(source))
-    if spec is None or spec.fork_session is None:
+    source_mc_present = (
+        isinstance(source, dict) and "model_config" in source and source.get("model_config") is not None
+    )
+    if source_mc_present:
+        parent_mc = _parse_parent_model_config(source)
+        if parent_mc is None:
+            parent_mc = await parent_model_config_async(store, source_id)
+    else:
+        parent_mc = await parent_model_config_async(store, source_id)
+    source_config = (
+        source.get("model_config")
+        if isinstance(source, dict) and isinstance(source.get("model_config"), dict)
+        else {}
+    )
+    hint_config = source_config if source_config else (parent_mc if isinstance(parent_mc, dict) else {})
+    hints = route_hints_from_model_config(hint_config)
+    source_provider = source.get("provider") if isinstance(source, dict) else None
+    model = source.get("model") if isinstance(source, dict) else None
+    spec = branch_runtime_spec(
+        provider=source_provider, model=model, parent_model_config=hint_config,
+    )
+    if spec is None and not hints.get("provider") and not hints.get("api_mode"):
+        # Legacy/model-only source: resolve the profile default runtime; a failed resolver
+        # cannot prove the route is non-delegated, so an unreadable parent fails closed.
+        try:
+            resolved = _api_mode(source, hint_config=hint_config)
+        except Exception:
+            if parent_mc is None:
+                raise AuthorityRefusal(
+                    "route_assignment_unavailable", field="branch",
+                    detail="The parent session's runtime could not be resolved.",
+                ) from None
+            resolved = None
+        if resolved:
+            spec = branch_runtime_spec(
+                api_mode=resolved, provider=source_provider, model=model,
+                parent_model_config=hint_config,
+            )
+    if spec is None:
         return None
-
-    def run():
-        return fork_patch(
-            spec, parent_session_id=source_id, child_session_id=fork_id, persistence=store,
-        )
-
-    try:
-        return await asyncio.to_thread(run)
-    except Exception:
-        logger.warning("delegated runtime fork_session failed", exc_info=True)
+    key = getattr(spec, "route_assignment_key", None)
+    has_key = isinstance(key, str) and key.strip()
+    if spec.fork_session is None and not has_key:
         return None
+    patch = None
+    if spec.fork_session is not None:
+        def run():
+            return fork_patch(
+                spec, parent_session_id=source_id, child_session_id=fork_id, persistence=store,
+            )
+
+        try:
+            patch = await asyncio.to_thread(run)
+        except Exception:
+            logger.warning("delegated runtime fork_session failed", exc_info=True)
+            patch = None
+    if has_key:
+        patch = branch_config_with_parent_projection(spec, patch, parent_mc)
+    return patch
 
 
-def _api_mode(source: Any) -> Optional[str]:
+def _api_mode(source: Any, *, hint_config: Any = None) -> Optional[str]:
+    from agent.delegated_runtime import route_hints_from_model_config
+
     config = source.get("model_config") if isinstance(source, dict) else None
     if not isinstance(config, dict):
-        config = {}
-    mode = config.get("api_mode")
-    if isinstance(mode, str) and mode.strip():
-        return mode.strip()
-    provider = config.get("provider") if isinstance(config.get("provider"), str) else ""
+        config = hint_config if isinstance(hint_config, dict) else {}
+    hints = route_hints_from_model_config(config)
+    mode = hints.get("api_mode", "")
+    if mode:
+        return mode
+    provider = hints.get("provider", "")
     model = source.get("model") if isinstance(source, dict) else None
     if not provider and not model:
         return None
-    try:
-        from gateway.platforms.api_server import _resolve_request_runtime_agent_kwargs
+    from gateway.platforms.api_server import _resolve_request_runtime_agent_kwargs
 
-        runtime = _resolve_request_runtime_agent_kwargs(provider or "", model)
-    except Exception:
-        logger.warning("fork runtime resolution failed", exc_info=True)
-        return None
+    runtime = _resolve_request_runtime_agent_kwargs(provider or "", model)
     resolved = runtime.get("api_mode") if isinstance(runtime, dict) else None
     return resolved.strip() if isinstance(resolved, str) and resolved.strip() else None

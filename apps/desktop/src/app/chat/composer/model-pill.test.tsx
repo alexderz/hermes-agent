@@ -11,6 +11,7 @@ import { registry } from '@/contrib/registry'
 import { formatModelPillLabel } from '@/lib/model-status-label'
 import {
   $activeSessionId,
+  $selectedStoredSessionId,
   setCurrentFastMode,
   setCurrentModel,
   setCurrentModelSource,
@@ -22,6 +23,7 @@ import { COMPOSER_AREAS, type ComposerModelPillContext, type ComposerModelPillPr
 import { requestModelMenuToggle } from './focus'
 import { ModelPill } from './model-pill'
 import { RICH_INPUT_SLOT } from './rich-editor'
+import { useComposerSession } from './scope'
 
 const modelState = (over: Partial<ChatBarState['model']> = {}): ChatBarState['model'] => ({
   canSwitch: true,
@@ -33,6 +35,7 @@ const modelState = (over: Partial<ChatBarState['model']> = {}): ChatBarState['mo
 afterEach(() => {
   cleanup()
   $activeSessionId.set(null)
+  $selectedStoredSessionId.set(null)
   setCurrentFastMode(false)
   setCurrentModel('')
   setCurrentModelSource('')
@@ -380,7 +383,6 @@ describe('ModelPill Portal single-caret rule and floating surface hook (HADESK-5
   })
 })
 
-
 // A keep-alive tab stays MOUNTED while hidden, so an open composer menu must
 // not outlive its pane: the portal would sit over the newly fronted tab and,
 // once the trigger loses layout under a cover, anchor at the viewport corner.
@@ -458,6 +460,91 @@ describe('ModelPill keep-alive pane visibility', () => {
 function VisibleComposerSurface() {
   return <div data-composer-target="main" />
 }
+
+function PillTrailProbe() {
+  const session = useComposerSession()
+
+  return (
+    <span data-testid="pill-trail-probe">
+      {session.sessionId || 'none'}|{session.storedSessionId || 'none'}
+    </span>
+  )
+}
+
+describe('ModelPill trail slot', () => {
+  const disposers: Array<() => void> = []
+
+  afterEach(() => {
+    disposers.splice(0).forEach(dispose => dispose())
+  })
+
+  it('renders a trail contribution beside the model name with the pill session context', () => {
+    setCurrentModel('gemini-4-neon')
+    $activeSessionId.set('runtime-1')
+    $selectedStoredSessionId.set('stored-1')
+    disposers.push(
+      registry.register({
+        area: COMPOSER_AREAS.modelPillTrail,
+        id: 'trail-probe',
+        render: () => <PillTrailProbe />,
+        source: 'disk'
+      })
+    )
+
+    render(<ModelPill disabled={false} model={modelState({ model: 'gemini-4-neon' })} />)
+
+    const pill = screen.getByTestId('model-pill')
+    const trail = screen.getByTestId('pill-trail-probe')
+    expect(trail.textContent).toBe('runtime-1|stored-1')
+    expect(pill.contains(trail)).toBe(true)
+    const children = Array.from(pill.children)
+    const name = pill.querySelector('.portal-composer-model-name')
+    expect(name).not.toBeNull()
+    expect(children.indexOf(trail) > children.indexOf(name!)).toBe(true)
+    expect(trail.previousElementSibling).toBe(name)
+  })
+
+  it('falls back to the runtime id when no stored id is selected yet', () => {
+    setCurrentModel('gemini-4-neon')
+    $activeSessionId.set('runtime-only')
+    disposers.push(
+      registry.register({
+        area: COMPOSER_AREAS.modelPillTrail,
+        id: 'trail-probe',
+        render: () => <PillTrailProbe />,
+        source: 'disk'
+      })
+    )
+
+    render(<ModelPill disabled={false} model={modelState({ model: 'gemini-4-neon' })} />)
+
+    expect(screen.getByTestId('pill-trail-probe').textContent).toBe('runtime-only|runtime-only')
+  })
+
+  it('renders nothing in the compact chevron pill and keeps the stock layout with no contribution', () => {
+    setCurrentModel('gemini-4-neon')
+    $activeSessionId.set('runtime-1')
+    disposers.push(
+      registry.register({
+        area: COMPOSER_AREAS.modelPillTrail,
+        id: 'trail-probe',
+        render: () => <PillTrailProbe />,
+        source: 'disk'
+      })
+    )
+
+    const compact = render(<ModelPill compact disabled={false} model={modelState({ model: 'gemini-4-neon' })} />)
+    expect(screen.queryByTestId('pill-trail-probe')).toBeNull()
+    compact.unmount()
+
+    disposers.splice(0).forEach(dispose => dispose())
+    const stock = render(<ModelPill disabled={false} model={modelState({ model: 'gemini-4-neon' })} />)
+    expect(stock.container.querySelector('[data-testid="pill-trail-probe"]')).toBeNull()
+    expect(stock.container.querySelectorAll('[data-testid="model-pill"] > *')).toHaveLength(
+      stock.container.querySelector('[data-testid="model-pill"]')!.children.length
+    )
+  })
+})
 
 function PaneHiddenModelPill() {
   return (

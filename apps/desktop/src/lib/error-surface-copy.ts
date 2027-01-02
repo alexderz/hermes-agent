@@ -10,7 +10,9 @@ import {
   errorCardKey,
   type ErrorSurface,
   formatResetClock,
+  formatResetMoment,
   isFreeTierSurface,
+  type LoginRecovery,
   scheduledRetryDelayMs
 } from './error-surface'
 
@@ -45,23 +47,86 @@ function oauthCardText(thread: Translations['assistant']['thread'], surface: Err
   }
 }
 
+function loginRecoveryCardText(
+  thread: Translations['assistant']['thread'],
+  surface: ErrorSurface,
+  recovery: LoginRecovery,
+  provider: string
+): ErrorCardText {
+  const label = recovery.label || provider
+  const title = thread.errorLoginTitle(label)
+
+  if (recovery.reason === 'signed_out') {
+    return { body: thread.errorLoginSignedOut(label), title }
+  }
+
+  if (recovery.reason === 'missing') {
+    return { body: thread.errorLoginMissing(label), title }
+  }
+
+  if (recovery.reason === 'unknown') {
+    return { body: thread.errorLoginUnknown(label), title }
+  }
+
+  const limit =
+    recovery.reason === '5h'
+      ? thread.errorLoginLimit5h
+      : recovery.reason === 'weekly'
+        ? thread.errorLoginLimitWeekly
+        : thread.errorLoginLimitQuota
+  const resetsAt = surface.resetsAt
+  const body =
+    typeof resetsAt === 'number' && Number.isFinite(resetsAt) && resetsAt > 0
+      ? thread.errorLoginLimit(label, limit, formatResetMoment(resetsAt))
+      : thread.errorLoginLimitNoReset(label, limit)
+
+  return { body, title }
+}
+
+/** Copy for a credential-side failure: a pinned-login recovery (names the login,
+ *  its limit/expiry and the wait/renew-or-choose-model choice, never a default
+ *  sign-in) or an auth-layer rejection worded by HOW the provider is credentialed. */
+function credentialCardText(
+  thread: Translations['assistant']['thread'],
+  surface: ErrorSurface | null | undefined,
+  provider: string,
+  model: string
+): ErrorCardText | null {
+  if (!surface) {
+    return null
+  }
+
+  if (surface.loginRecovery) {
+    return loginRecoveryCardText(thread, surface, surface.loginRecovery, provider)
+  }
+
+  if (surface.layer !== 'auth') {
+    return null
+  }
+
+  if (surface.authKind === 'oauth') {
+    return oauthCardText(thread, surface, provider)
+  }
+
+  if (surface.authKind === 'api_key') {
+    const copy = thread.errorAuthKinds.api_key
+
+    return { body: render(copy.body, provider, model), title: render(copy.title, provider, model) }
+  }
+
+  return null
+}
+
 export function errorCardText(
   thread: Translations['assistant']['thread'],
   surface: ErrorSurface | null | undefined
 ): ErrorCardText {
   const provider = errorProviderName(thread, surface)
   const model = errorModelName(surface)
+  const credential = credentialCardText(thread, surface, provider, model)
 
-  // A credential rejection is worded by HOW the provider is credentialed
-  // (key vs sign-in), which the code alone (`auth`) cannot tell.
-  if (surface?.layer === 'auth' && surface.authKind === 'oauth') {
-    return oauthCardText(thread, surface, provider)
-  }
-
-  if (surface?.layer === 'auth' && surface.authKind === 'api_key') {
-    const copy = thread.errorAuthKinds.api_key
-
-    return { body: render(copy.body, provider, model), title: render(copy.title, provider, model) }
+  if (credential) {
+    return credential
   }
 
   // A rate limit on the user's own account that names its reset moment is a usage quota

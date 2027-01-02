@@ -1,0 +1,205 @@
+{
+  "five_hour_no_reset": {
+    "result": {
+      "error": "login_unavailable:5h",
+      "failure_reason": "rate_limit",
+      "failure_retryable": false,
+      "login_recovery": {
+        "label": "Account B",
+        "reason": "5h"
+      }
+    },
+    "surface": {
+      "code": "login_unavailable",
+      "layer": "provider",
+      "login_recovery": {
+        "label": "Account B",
+        "reason": "5h"
+      },
+      "model": "gemini-4-flash",
+      "provider": "agy",
+      "provider_label": "agy",
+      "retryable": false
+    }
+  },
+  "missing_pinned": {
+    "result": {
+      "error": "login_unavailable:missing",
+      "failure_reason": "host_error",
+      "failure_retryable": false,
+      "login_recovery": {
+        "label": "Account D",
+        "reason": "missing"
+      }
+    },
+    "surface": {
+      "code": "login_unavailable",
+      "layer": "provider",
+      "login_recovery": {
+        "label": "Account D",
+        "reason": "missing"
+      },
+      "model": "gemini-4-neon",
+      "provider": "agy",
+      "provider_label": "agy",
+      "retryable": false
+    }
+  },
+  "quota_tools_ran": {
+    "result": {
+      "error": "login_unavailable:quota",
+      "failure_reason": "rate_limit",
+      "failure_resets_at": 1800432000,
+      "failure_retryable": false,
+      "login_recovery": {
+        "label": "Account C",
+        "reason": "quota"
+      },
+      "tools_may_have_run": true
+    },
+    "surface": {
+      "code": "login_unavailable",
+      "layer": "provider",
+      "login_recovery": {
+        "label": "Account C",
+        "reason": "quota"
+      },
+      "model": "gemini-4-neon",
+      "provider": "agy",
+      "provider_label": "agy",
+      "resets_at": 1800432000.0,
+      "retryable": false,
+      "tools_may_have_run": true
+    }
+  },
+  "signed_out": {
+    "result": {
+      "error": "login_unavailable:signed_out",
+      "failure_reason": "auth",
+      "failure_retryable": false,
+      "login_recovery": {
+        "label": "Account A",
+        "reason": "signed_out"
+      }
+    },
+    "surface": {
+      "code": "login_unavailable",
+      "layer": "auth",
+      "login_recovery": {
+        "label": "Account A",
+        "reason": "signed_out"
+      },
+      "model": "gemini-4-neon",
+      "provider": "agy",
+      "provider_label": "agy",
+      "retryable": false
+    }
+  },
+  "unknown_meter": {
+    "result": {
+      "error": "login_unavailable:unknown",
+      "failure_reason": "host_error",
+      "failure_retryable": false,
+      "login_recovery": {
+        "label": "Account E",
+        "reason": "unknown"
+      }
+    },
+    "surface": {
+      "code": "login_unavailable",
+      "layer": "provider",
+      "login_recovery": {
+        "label": "Account E",
+        "reason": "unknown"
+      },
+      "model": "gemini-4-neon",
+      "provider": "agy",
+      "provider_label": "agy",
+      "retryable": false
+    }
+  },
+  "unrelated_auth": {
+    "result": {
+      "error": "HTTP 401: token rejected",
+      "failure_reason": "auth",
+      "failure_retryable": false
+    },
+    "surface": {
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "auth_kind": "api_key",
+      "code": "auth",
+      "layer": "auth",
+      "model": "claude-sonnet-5",
+      "provider": "anthropic",
+      "provider_label": "Anthropic",
+      "retryable": false
+    }
+  },
+  "unrelated_rate_limit": {
+    "result": {
+      "error": "HTTP 429: slow down",
+      "failure_reason": "rate_limit",
+      "failure_resets_at": 1800432000,
+      "failure_retryable": true
+    },
+    "surface": {
+      "code": "rate_limit",
+      "layer": "provider",
+      "model": "gpt-6",
+      "provider": "openai",
+      "provider_label": "openai",
+      "resets_at": 1800432000.0,
+      "retryable": true
+    }
+  },
+  "weekly_future": {
+    "result": {
+      "error": "login_unavailable:weekly",
+      "failure_reason": "rate_limit",
+      "failure_resets_at": 1800432000,
+      "failure_retryable": false,
+      "login_recovery": {
+        "label": "Account A",
+        "reason": "weekly"
+      }
+    },
+    "surface": {
+      "code": "login_unavailable",
+      "layer": "provider",
+      "login_recovery": {
+        "label": "Account A",
+        "reason": "weekly"
+      },
+      "model": "gemini-4-neon",
+      "provider": "agy",
+      "provider_label": "agy",
+      "resets_at": 1800432000.0,
+      "retryable": false
+    }
+  },
+  "weekly_past": {
+    "result": {
+      "error": "login_unavailable:weekly",
+      "failure_reason": "rate_limit",
+      "failure_resets_at": 1799996400,
+      "failure_retryable": false,
+      "login_recovery": {
+        "label": "Account A",
+        "reason": "weekly"
+      }
+    },
+    "surface": {
+      "code": "login_unavailable",
+      "layer": "provider",
+      "login_recovery": {
+        "label": "Account A",
+        "reason": "weekly"
+      },
+      "model": "gemini-4-neon",
+      "provider": "agy",
+      "provider_label": "agy",
+      "resets_at": 1799996400.0,
+      "retryable": false
+    }
+  }
+}

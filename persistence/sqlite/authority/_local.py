@@ -23,9 +23,10 @@ from ..gateway._local_lineage import hand_off_conversations, moved_receipts
 from ._runtime import _epoch, _json
 
 
-def commit_local_session(holder, *, epoch, receipt, client_request, created_source, owner=None):
+def commit_local_session(holder, *, epoch, receipt, client_request, created_source, owner=None, model_config=None):
     """Reserve the row, route and immutable policy together, before publication. Returns ``(receipt, created)``:
-    the stored receipt of an exact retry with False, else the receipt this write inserted with True."""
+    the stored receipt of an exact retry with False, else the receipt this write inserted with True.
+    ``model_config`` (strict JSON or None) is inserted on the row only by the create that wins."""
     request = client_request  # the staged request's own client_env, never stored
     if request is None:
         if receipt['policy'].get('client_env_json') is not None:
@@ -34,6 +35,7 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         request = {}
     encoded = _json(receipt)
     receipt = json.loads(encoded)
+    model_config_json = None if model_config is None else _json(model_config)
     sid, route = receipt['session_id'], receipt['route']
     from ..conversation._store.local import POLICY_PREFIX
     key = POLICY_PREFIX + sid
@@ -80,11 +82,11 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         created = created_source or None
         from ..conversation._store.sessions import _own_profile_name
         conn.execute('''INSERT INTO sessions(id,source,created_source,user_id,session_key,chat_id,chat_type,
-            model,cwd,profile_name,origin_json,started_at,project_id) VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?,?)
+            model,cwd,profile_name,origin_json,started_at,project_id,model_config) VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?,?,?)
             ON CONFLICT(id) DO NOTHING''',
             (sid, policy['source'], created, receipt['principal_id'], route,
              entry['origin']['chat_id'], policy['model'], _row_cwd(policy), _own_profile_name(holder),
-             _json(entry['origin']), started, _row_project_id(policy)))
+             _json(entry['origin']), started, _row_project_id(policy), model_config_json))
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))

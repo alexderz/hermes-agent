@@ -273,6 +273,22 @@ CREATE TABLE IF NOT EXISTS profile_repos (
     last_seen     INTEGER NOT NULL,
     PRIMARY KEY (profile, root)
 );
+
+-- Exact project-owner session designation, durable per (profile, project).
+-- Written only by the direct operator command; never inferred from roles, titles,
+-- folders or session lineage, and never inherited by branch/reset/delegate children.
+CREATE TABLE IF NOT EXISTS project_owner_sessions (
+    profile       TEXT NOT NULL,
+    project_id    TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    session_id    TEXT NOT NULL,
+    designated_by TEXT NOT NULL,
+    designated_at INTEGER NOT NULL,
+    PRIMARY KEY (profile, project_id),
+    UNIQUE (profile, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_owner_sessions_session
+    ON project_owner_sessions(profile, session_id);
 """
 
 # Lowercase alphanumerics, hyphens, underscores; 1-64 chars; no leading separator. Strict enough to
@@ -412,6 +428,206 @@ class Project:
         return {**d, "archived": bool(self.archived), "created_at": self.created_at,
                 "folders": [f.to_dict() for f in self.folders], "agents": list(self.agents)}
 
+
+class ProjectOwnerConflict(ValueError):
+    """A designation already exists (or belongs to another session) and was not replaced."""
+
+
+@dataclass(frozen=True)
+class ProjectOwnerSession:
+    profile: str
+    project_id: str
+    session_id: str
+    designated_by: str
+    designated_at: int
+
+
+def _owner_session_from_row(row) -> Optional[ProjectOwnerSession]:
+    if row is None:
+        return None
+    return ProjectOwnerSession(
+        profile=str(row["profile"]), project_id=str(row["project_id"]),
+        session_id=str(row["session_id"]), designated_by=str(row["designated_by"]),
+        designated_at=int(row["designated_at"]),
+    )
+
+
+def _owner_readonly_conn(home: Path | str, *, profile: Optional[str] = None):
+    root, name = shared_projects_root(home)
+    if profile is not None:
+        name = _profile_name(profile)
+    path = root / "projects.db"
+    if not path.is_file():
+        return None, name
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return None, name
+    return conn, name
+
+
+def get_project_owner_session(conn: sqlite3.Connection, project_id: str, *, profile: Optional[str] = None) -> Optional[ProjectOwnerSession]:
+    """Return the stored project-owner session designation for *project_id* in *profile*."""
+    if not isinstance(project_id, str) or not project_id.strip():
+        return None
+    name = _profile_name(profile)
+    row = conn.execute(
+        "SELECT profile, project_id, session_id, designated_by, designated_at "
+        "FROM project_owner_sessions WHERE profile = ? AND project_id = ?",
+        (name, project_id.strip()),
+    ).fetchone()
+    return _owner_session_from_row(row)
+
+
+def get_project_owner_session_by_session(conn: sqlite3.Connection, session_id: str, *, profile: Optional[str] = None) -> Optional[ProjectOwnerSession]:
+    """Return the designation held by the exact *session_id* in *profile*, if any."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    name = _profile_name(profile)
+    row = conn.execute(
+        "SELECT profile, project_id, session_id, designated_by, designated_at "
+        "FROM project_owner_sessions WHERE profile = ? AND session_id = ?",
+        (name, session_id.strip()),
+    ).fetchone()
+    return _owner_session_from_row(row)
+
+
+def get_project_owner_session_readonly(home: Path | str, project_id: str, *, profile: Optional[str] = None) -> Optional[ProjectOwnerSession]:
+    """Read-only designation lookup from *home*'s shared projects store (never creates or migrates)."""
+    if not isinstance(project_id, str) or not project_id.strip():
+        return None
+    conn, name = _owner_readonly_conn(home, profile=profile)
+    if conn is None:
+        return None
+    try:
+        if not _table_exists(conn, "project_owner_sessions"):
+            return None
+        row = conn.execute(
+            "SELECT profile, project_id, session_id, designated_by, designated_at "
+            "FROM project_owner_sessions WHERE profile = ? AND project_id = ?",
+            (name, project_id.strip()),
+        ).fetchone()
+        return _owner_session_from_row(row)
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def get_project_owner_session_by_session_readonly(home: Path | str, session_id: str, *, profile: Optional[str] = None) -> Optional[ProjectOwnerSession]:
+    """Read-only designation lookup by the exact session id."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    conn, name = _owner_readonly_conn(home, profile=profile)
+    if conn is None:
+        return None
+    try:
+        if not _table_exists(conn, "project_owner_sessions"):
+            return None
+        row = conn.execute(
+            "SELECT profile, project_id, session_id, designated_by, designated_at "
+            "FROM project_owner_sessions WHERE profile = ? AND session_id = ?",
+            (name, session_id.strip()),
+        ).fetchone()
+        return _owner_session_from_row(row)
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def project_display_name_readonly(home: Path | str, project_id: str, *, profile: Optional[str] = None) -> Optional[str]:
+    """Read-only project display name (never an id) for operator-facing messages."""
+    if not isinstance(project_id, str) or not project_id.strip():
+        return None
+    conn, _name = _owner_readonly_conn(home, profile=profile)
+    if conn is None:
+        return None
+    try:
+        row = conn.execute("SELECT name FROM projects WHERE id = ?", (project_id.strip(),)).fetchone()
+        name = row["name"] if row is not None else None
+        return str(name) if isinstance(name, str) and name.strip() else None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def set_project_owner_session(
+    conn: sqlite3.Connection, project_id: str, session_id: str, *, designated_by: str,
+    profile: Optional[str] = None, now: Optional[int] = None,
+) -> ProjectOwnerSession:
+    """Designate *session_id* as the exact project-owner session for *project_id* atomically.
+
+    Reads, conflict/idempotence checks and the insert all run under one BEGIN IMMEDIATE
+    transaction. The same exact session and owner is idempotent; any other existing designation
+    is a conflict and is never silently replaced.
+    """
+    pid = str(project_id or "").strip()
+    sid = str(session_id or "").strip()
+    by = str(designated_by or "").strip()
+    if not pid or not sid or not by:
+        raise ValueError("project, session and designated_by are required")
+    name = _profile_name(profile)
+    at = int(_now() if now is None else now)
+    with write_txn(conn):
+        proj = get_project(conn, pid, profile=profile)
+        if proj is None or proj.archived:
+            raise ValueError("unknown or archived project")
+        existing = get_project_owner_session(conn, proj.id, profile=profile)
+        if existing is not None:
+            if existing.session_id == sid:
+                if existing.designated_by == by:
+                    return existing
+                raise ProjectOwnerConflict("project designation belongs to another owner; clear it first")
+            raise ProjectOwnerConflict("project already has a designated owner session; clear it first")
+        other = conn.execute(
+            "SELECT project_id FROM project_owner_sessions WHERE profile = ? AND session_id = ?",
+            (name, sid),
+        ).fetchone()
+        if other is not None:
+            raise ProjectOwnerConflict("session is already designated for another project; clear it first")
+        try:
+            conn.execute(
+                "INSERT INTO project_owner_sessions(profile, project_id, session_id, designated_by, designated_at) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (name, proj.id, sid, by, at),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ProjectOwnerConflict("project or session already has a designation; clear it first") from exc
+    return ProjectOwnerSession(profile=name, project_id=proj.id, session_id=sid, designated_by=by, designated_at=at)
+
+
+def clear_project_owner_session(
+    conn: sqlite3.Connection, project_id: str, session_id: str, *,
+    profile: Optional[str] = None,
+) -> bool:
+    """Clear *project_id*'s designation only for the exact non-empty *session_id*.
+
+    The read/check and DELETE run under one BEGIN IMMEDIATE transaction and the DELETE repeats
+    the exact session match, so a stale clear can never delete a replacement committed by
+    another connection.
+    """
+    pid = str(project_id or "").strip()
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise ValueError("an exact session id is required to clear a designation")
+    if not pid:
+        return False
+    with write_txn(conn):
+        existing = get_project_owner_session(conn, pid, profile=profile)
+        if existing is None:
+            return False
+        if existing.session_id != sid:
+            raise ProjectOwnerConflict("designation belongs to another session; clear it from that session")
+        cur = conn.execute(
+            "DELETE FROM project_owner_sessions WHERE profile = ? AND project_id = ? AND session_id = ?",
+            (existing.profile, existing.project_id, sid),
+        )
+        if cur.rowcount != 1:
+            raise ProjectOwnerConflict("designation changed; not cleared")
+    return True
 
 def _project_agents(conn: sqlite3.Connection, project_id: str) -> list[str]:
     """Canonical agent names attached to *project_id*, sorted for a deterministic wire value."""

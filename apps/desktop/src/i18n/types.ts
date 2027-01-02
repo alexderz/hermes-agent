@@ -4549,6 +4549,21 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       errorStartNewSession: string
       errorSwitchProvider: string
       errorChooseModel: string
+      /** Pinned-login failure (errorSurface.loginRecovery): title names the login alias. */
+      errorLoginTitle: (label: string) => string
+      /** Pinned-login signed out: renew in the account's official app, never a default sign-in. */
+      errorLoginSignedOut: (label: string) => string
+      /** Pinned-login limit with a known reset time. */
+      errorLoginLimit: (label: string, limit: string, time: string) => string
+      /** Pinned-login limit with no known reset time. */
+      errorLoginLimitNoReset: (label: string, limit: string) => string
+      errorLoginLimitWeekly: string
+      errorLoginLimit5h: string
+      errorLoginLimitQuota: string
+      /** Pinned login removed/remapped: this chat's pinned login is no longer configured. */
+      errorLoginMissing: (label: string) => string
+      /** No current usage reading for the pinned login. */
+      errorLoginUnknown: (label: string) => string
       /** usage_window: one click to the plan's recommended model; `note` is "free" / "included". */
       errorSwitchToModel: (model: string, note: string) => string
       errorSwitchModelFailed: string

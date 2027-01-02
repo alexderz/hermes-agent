@@ -166,6 +166,7 @@ def _merge_reading(prev: Optional[dict[str, Any]], new: dict[str, Any]) -> dict[
 def collect(*, now: Optional[datetime] = None, read: Optional[dict[str, Callable[[], dict]]] = None,
             read_openrouter: Optional[Callable[[], dict]] = None,
             read_cheaper: Optional[Callable[[], dict]] = None,
+            read_agy_accounts: Optional[Callable[..., Optional[dict]]] = None,
             path: Optional[Path] = None,
             cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Read every subscription once, score it and write the state file."""
@@ -219,6 +220,13 @@ def collect(*, now: Optional[datetime] = None, read: Optional[dict[str, Callable
              "pick": None, "on_demand": {"active": False, "reason": "fuel-gauge mode"},
              "policy": policy.summarize_policy(policy_doc),
              "warning": warning, "last_transition": transition or prev.get("last_transition")}
+    try:
+        accounts = (read_agy_accounts or readers.read_agy_accounts)(
+            now=now, legacy=subs.get("agy"), previous=prev.get("agy_accounts"), cfg=eff_cfg)
+    except Exception:
+        accounts = None
+    if accounts is not None:
+        state["agy_accounts"] = accounts
     _write_atomic(path, state)
     _append_history(path.parent / "history.jsonl", {
         "ts": now.isoformat(), "health": {k: s.get("health") for k, s in scores.items()},

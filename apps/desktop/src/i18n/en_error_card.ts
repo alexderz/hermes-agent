@@ -3,7 +3,19 @@ import type { DataPolicyErrorCopy } from './types_data_policy'
 
 type ThreadCopy = Translations['assistant']['thread']
 
-type ErrorCardCopyKey = 'errorLayerBodies' | 'errorLayers' | keyof DataPolicyErrorCopy
+type ErrorCardCopyKey =
+  | 'errorLayerBodies'
+  | 'errorLayers'
+  | keyof DataPolicyErrorCopy
+  | 'errorLoginTitle'
+  | 'errorLoginSignedOut'
+  | 'errorLoginLimit'
+  | 'errorLoginLimitNoReset'
+  | 'errorLoginLimitWeekly'
+  | 'errorLoginLimit5h'
+  | 'errorLoginLimitQuota'
+  | 'errorLoginMissing'
+  | 'errorLoginUnknown'
 
 // Error-card copy outside the per-code entries (lib/error-surface-copy.ts): the layer fallbacks used when a
 // failure code has no own entry, and the data_policy_denied free-model card with its action labels.
@@ -14,6 +26,20 @@ export const enErrorCard: Pick<ThreadCopy, ErrorCardCopyKey> = {
     title: "Free models can't read this chat",
     body: "This chat holds a result from a connected app, and free models may train on your data. Upgrade to use a model that doesn't, or start a new chat without that result."
   },
+  errorLoginTitle: label => `${label} is unavailable`,
+  errorLoginSignedOut: label =>
+    `The login "${label}" is signed out. Renew it in the official app for that account — signing in through Hermes is not used for this login. Wait until it is renewed, or choose another model; a different login or model may start with a cold cache.`,
+  errorLoginLimit: (label, limit, time) =>
+    `The login "${label}" reached its ${limit}. It resets at ${time}. Wait for the reset, or choose another model — a different login or model may start with a cold cache.`,
+  errorLoginLimitNoReset: (label, limit) =>
+    `The login "${label}" reached its ${limit}. Wait for the usage window to reset, or choose another model — a different login or model may start with a cold cache.`,
+  errorLoginLimitWeekly: 'weekly limit',
+  errorLoginLimit5h: '5-hour limit',
+  errorLoginLimitQuota: 'quota',
+  errorLoginMissing: label =>
+    `The login "${label}" this chat was pinned to is no longer configured. Choose another model to continue — a different login or model may start with a cold cache.`,
+  errorLoginUnknown: label =>
+    `There is no current usage data for the login "${label}". Wait and check again, or choose another model — a different login or model may start with a cold cache.`,
   errorLayers: {
     auth: 'Sign-in problem',
     billing: 'Out of credits',

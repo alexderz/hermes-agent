@@ -1225,6 +1225,82 @@ def _inherit_parent_tool_surface(review_agent: Any, agent: Any) -> None:
 
 
 
+def _delegated_parent_binding_key(agent: Any) -> Optional[str]:
+    """The model_config key the parent's delegated runtime owns, or None for other routes."""
+    from agent.delegated_runtime import get_delegated_runtime
+
+    mode = getattr(agent, "api_mode", None)
+    if not mode:
+        try:
+            from providers import get_provider_profile
+
+            profile = get_provider_profile(str(getattr(agent, "provider", "") or ""))
+            mode = getattr(profile, "api_mode", None) if profile is not None else None
+        except Exception:
+            mode = None
+    spec = get_delegated_runtime(mode)
+    key = getattr(spec, "route_assignment_key", None) if spec is not None else None
+    return key if isinstance(key, str) and key else None
+
+
+def _parent_model_config_snapshot(agent: Any) -> tuple[dict[str, Any], bool]:
+    """``(snapshot, read_failed)`` for detached forks; a read-only parent binding copy.
+
+    Only the parent delegated runtime's own ``route_assignment_key`` value is
+    copied (unrelated private model_config fields stay out). A failed or corrupt
+    lookup reports ``read_failed=True`` so the delegated path can refuse instead
+    of silently treating an unreadable binding as a legacy unbound parent.
+    """
+    inherited = getattr(agent, "_inherited_model_config", None)
+    if isinstance(inherited, dict):
+        return copy.deepcopy(inherited), getattr(agent, "_inherited_model_config_error", None) is True
+    key = _delegated_parent_binding_key(agent)
+    if key is None:
+        return {}, False
+    sid = getattr(agent, "session_id", None)
+    if not isinstance(sid, str) or not sid.strip():
+        return {}, True
+    from persistence.conversation.sessions import is_corrupt_model_config, parse_model_config
+
+    def selected(model_config: Any) -> dict[str, Any]:
+        if isinstance(model_config, dict) and key in model_config:
+            return {key: copy.deepcopy(model_config[key])}
+        return {}
+
+    persistence = getattr(agent, "persistence", None)
+    sessions = getattr(persistence, "sessions", None)
+    if sessions is not None and callable(getattr(sessions, "get", None)):
+        try:
+            record = sessions.get(sid)
+        except Exception:
+            return {}, True
+        if record is None:
+            return {}, False
+        if getattr(record, "model_config_corrupt", False) is True:
+            return {}, True
+        value = getattr(record, "model_config", None)
+        if isinstance(value, dict):
+            return selected(value), False
+        if value is None:
+            return {}, False
+        return {}, True
+    db = getattr(agent, "_session_db", None)
+    if db is not None and callable(getattr(db, "get_session", None)):
+        try:
+            row = db.get_session(sid)
+        except Exception:
+            return {}, True
+        if row is None:
+            return {}, False
+        if not isinstance(row, dict):
+            return {}, True
+        raw = row.get("model_config")
+        if is_corrupt_model_config(raw):
+            return {}, True
+        return selected(parse_model_config(raw)), False
+    return {}, True
+
+
 def build_cache_parity_fork(
     agent: Any, task_cfg: Optional[dict[str, Any]] = None, *, max_iterations: int,
     write_origin: str = "background_review",
@@ -1250,7 +1326,14 @@ def build_cache_parity_fork(
     from agent.native_video import inherit_videos
     from agent.voice_turn_route import review_reasoning
     voice = None if _routed else review_reasoning(agent)
-    review_agent: Any = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, voice))
+    from agent.delegation_context import delegated_child_context
+
+    # AIAgent construction publishes a freshly minted id to the session ContextVar.
+    # delegated_child_context() already wraps scoped_current_session_id() with a no-id
+    # save/restore, and its flag keeps that internal publish task-local so it cannot
+    # overwrite HERMES_SESSION_ID in os.environ for non-review callers.
+    with delegated_child_context():
+        review_agent: Any = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, voice))
     if voice:
         from agent.route_verdicts import apply_route_verdicts
         apply_route_verdicts(review_agent, copy.deepcopy(voice["verdicts"]))
@@ -1283,6 +1366,12 @@ def build_cache_parity_fork(
     review_agent._end_session_on_close = False
     review_agent._session_db = review_agent.persistence = None
     review_agent.session_id = agent.session_id
+    # Read-only snapshot of the parent row's delegated runtime binding (or a failed-read marker):
+    # detached forks have no store and no parent pointer, so runtime identity resolution needs it.
+    inherited_config, inherited_error = _parent_model_config_snapshot(agent)
+    review_agent._inherited_model_config = inherited_config
+    if inherited_error:
+        review_agent._inherited_model_config_error = True
     # No DB, so the fork can't walk to the root itself: plugin tool hooks get the parent's conversation.
     review_agent._inherited_conversation_id = conversation_id(agent)
     # Same model only: share the warm cached system prompt (~26% cost cut; a rebuilt prompt misses

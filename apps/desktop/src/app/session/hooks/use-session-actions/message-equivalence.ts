@@ -201,13 +201,21 @@ const replyTargetsDiffer = (a: ChatMessage, b: ChatMessage) =>
   (a.replyTo?.messageId ?? null) !== (b.replyTo?.messageId ?? null) ||
   (a.replyTo?.rowId ?? null) !== (b.replyTo?.rowId ?? null)
 
+// Pinned-login recovery card: repaint when the login, reason, reset or existing
+// surface fields change.
+const errorSurfaceDiffers = (a: ChatMessage, b: ChatMessage) =>
+  (a.errorSurface?.layer ?? null) !== (b.errorSurface?.layer ?? null) ||
+  (a.errorSurface?.code ?? null) !== (b.errorSurface?.code ?? null) ||
+  (a.errorSurface?.retryable ?? null) !== (b.errorSurface?.retryable ?? null) ||
+  (a.errorSurface?.loginRecovery?.reason ?? null) !== (b.errorSurface?.loginRecovery?.reason ?? null) ||
+  (a.errorSurface?.loginRecovery?.label ?? null) !== (b.errorSurface?.loginRecovery?.label ?? null) ||
+  (a.errorSurface?.resetsAt ?? null) !== (b.errorSurface?.resetsAt ?? null)
+
 const displayDescriptorsDiffer = (a: ChatMessage, b: ChatMessage) =>
   a.scheduledReport?.title !== b.scheduledReport?.title ||
   a.scheduledReport?.body !== b.scheduledReport?.body ||
   a.scheduledReport?.diagnostics !== b.scheduledReport?.diagnostics ||
-  (a.errorSurface?.layer ?? null) !== (b.errorSurface?.layer ?? null) ||
-  (a.errorSurface?.code ?? null) !== (b.errorSurface?.code ?? null) ||
-  (a.errorSurface?.retryable ?? null) !== (b.errorSurface?.retryable ?? null) ||
+  errorSurfaceDiffers(a, b) ||
   // Safety-refused block: compare presence and notice.
   Boolean(a.contentRefused) !== Boolean(b.contentRefused) ||
   (a.contentRefused?.notice ?? null) !== (b.contentRefused?.notice ?? null) ||

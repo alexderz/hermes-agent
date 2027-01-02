@@ -2,14 +2,36 @@
 // tinted by status + signed pace headroom; today/week pay-per-use spend) and a popover with full
 // subscription detail, pay-per-use spend/rates, and read-only last-24h model usage from state.db.
 import {
-  Button, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, Tip, queryClient, useQuery
+  Button, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, Tip, host, queryClient, useComposerSession, useQuery, useValue
 } from '@hermes/plugin-sdk'
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'model-routing'
-const KEY = [ID, 'state']
+const stateQueryKey = profile => [ID, 'state', profile || '']
 const MODELS_24H_KEY = [ID, 'models-24h']
+const SESSION_USAGE_KIND = 'session-usage'
+const SESSION_USAGE_EVENT_TYPES = ['session.updated', 'message.complete']
+const SESSION_UPDATED_BLOCKED_STATUSES = new Set(['refused', 'confirmation_required', 'deferred'])
+const MODEL_PILL_TRAIL_AREA = 'composer.modelPillTrail'
+const POOL_LABEL = { 'agy-gemini': 'Gemini', 'agy-3p': 'Claude/GPT' }
+const ACCOUNT_STATUS_LABEL = {
+  ok: 'ok',
+  failed: 'failed',
+  signed_out: 'signed out',
+  missing: 'missing',
+  remapped: 'login changed'
+}
+const VALUE_NONE = {
+  get() {
+    return null
+  },
+  listen() {
+    return () => {}
+  }
+}
+const useHostValue = typeof useValue === 'function' ? useValue : () => null
+const useReadComposerSession = typeof useComposerSession === 'function' ? useComposerSession : () => null
 
 const TONE_COLOR = {
   good: 'var(--ui-accent, #3b82f6)',
@@ -358,6 +380,361 @@ function AgyDetails({ c }) {
   })
 }
 
+function sessionQueryKey(profile, sessionId, model) {
+  return [ID, SESSION_USAGE_KIND, profile || '', sessionId || '', model || '']
+}
+
+function readHostAtom(atomLike) {
+  try {
+    return atomLike && typeof atomLike.get === 'function' ? atomLike.get() : null
+  } catch (e) {
+    return null
+  }
+}
+
+function normalizeId(value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function sessionUsageEventTarget(event) {
+  if (!event || typeof event.type !== 'string') return null
+  if (!SESSION_USAGE_EVENT_TYPES.includes(event.type)) return null
+  const payload = event.payload && typeof event.payload === 'object' ? event.payload : null
+  if (event.type === 'session.updated') {
+    if (!payload || payload.operation !== 'model') return null
+    if (SESSION_UPDATED_BLOCKED_STATUSES.has(payload.status)) return null
+  }
+  const eventSid = normalizeId(event.session_id)
+  const payloadStored = payload ? normalizeId(payload.stored_session_id) : ''
+  const focusedStored = normalizeId(readHostAtom(host && host.state && host.state.focusedStoredSessionId))
+  const focusedRuntime = normalizeId(readHostAtom(host && host.state && host.state.focusedSessionId))
+  const targetIds = [focusedStored, focusedRuntime].filter(Boolean)
+  const eventIds = [eventSid, payloadStored].filter(Boolean)
+  if (!targetIds.length || !eventIds.length) return null
+  if (!eventIds.some(id => targetIds.includes(id))) return null
+  const focusedProfile = normalizeId(readHostAtom(host && host.state && host.state.focusedSessionProfile))
+  const eventProfile = normalizeId(event.profile)
+  if (eventProfile && focusedProfile && eventProfile !== focusedProfile) return null
+  const profile = focusedProfile || eventProfile
+  const sessionId = focusedStored || payloadStored || eventSid || focusedRuntime
+  if (!sessionId) return null
+  return { profile, sessionId }
+}
+
+function subscribeSessionUsageEvents(ctx) {
+  if (!ctx || typeof ctx.onEvent !== 'function') return
+  const listener = event => {
+    const target = sessionUsageEventTarget(event)
+    if (!target) return
+    if (!queryClient || typeof queryClient.invalidateQueries !== 'function') return
+    queryClient.invalidateQueries({ queryKey: [ID, SESSION_USAGE_KIND, target.profile, target.sessionId] })
+  }
+  for (const type of SESSION_USAGE_EVENT_TYPES) ctx.onEvent(type, listener)
+}
+
+function useSessionUsage(ctx, profile, sessionId, model, enabled) {
+  return useQuery({
+    queryKey: sessionQueryKey(profile, sessionId, model),
+    queryFn: () => ctx.rest(
+      `/session-usage?session_id=${encodeURIComponent(sessionId || '')}`,
+      profile ? { profile } : {}
+    ),
+    enabled: Boolean(enabled && sessionId),
+    staleTime: 5000,
+    refetchInterval: 30000,
+    retry: false
+  }) || {}
+}
+
+function resetLabel(iso) {
+  if (!iso) return ''
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })
+}
+
+function windowLine(word, left, resetAt) {
+  const when = resetLabel(resetAt)
+  return when
+    ? `${word} ${pct(left)} remaining · resets ${when}`
+    : `${word} ${pct(left)} remaining · reset time unknown`
+}
+
+const WINDOW_STYLE = {
+  color: 'var(--ui-text-tertiary)',
+  fontSize: 10.5,
+  minWidth: 0,
+  overflowWrap: 'anywhere',
+  fontVariantNumeric: 'tabular-nums'
+}
+
+const PILL_LOGIN_STYLE = {
+  display: 'inline-block',
+  maxWidth: 76,
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+  flexShrink: 0,
+  paddingLeft: 5,
+  marginLeft: 1,
+  borderLeft: '1px solid var(--ui-stroke-secondary)',
+  fontSize: 10,
+  lineHeight: 1.2,
+  color: 'var(--ui-text-tertiary)',
+  verticalAlign: 'middle'
+}
+
+function poolModifier(health) {
+  if (health === 'ok') return 'good'
+  if (health === 'hot') return 'warn'
+  if (health === 'benched' || health === 'exhausted') return 'bad'
+  return 'muted'
+}
+
+function accountTone(status) {
+  return status === 'ok' ? 'good' : 'bad'
+}
+
+function SessionQuotaSection({ usage }) {
+  if (!usage || usage.state === 'none') return null
+  if (usage.state === 'pending' || usage.pending) {
+    return jsx(Section, {
+      label: 'This session',
+      children: [jsx('div', {
+        'data-session-quota': 'pending',
+        style: { padding: '5px 0', borderBottom: '1px solid var(--ui-stroke-secondary)', fontSize: 11, color: 'var(--ui-text-tertiary)' },
+        children: 'Antigravity login pending assignment.'
+      })]
+    })
+  }
+  const login = usage.login
+  if (!login) return null
+  const status = login.status || 'ok'
+  const statusWord = ACCOUNT_STATUS_LABEL[status] || status
+  const statusTone = accountTone(status)
+  const pool = login.pool || null
+  const poolId = login.pool_id || ''
+  const poolHealth = pool ? (pool.health || 'error') : null
+  const poolTone = poolHealth ? poolModifier(poolHealth) : 'muted'
+  const poolWord = poolHealth ? (HEALTH_LABEL[poolHealth] || poolHealth) : null
+  return jsx(Section, {
+    label: 'This session',
+    title: 'The saved Antigravity login this session draws from and its own quota pools. It never re-picks a login.',
+    children: [jsxs('div', {
+      'data-session-quota': '',
+      'data-session-login': login.id || '',
+      'data-session-pool': poolId,
+      style: { padding: '5px 0', borderBottom: '1px solid var(--ui-stroke-secondary)', minWidth: 0 },
+      children: [
+        jsxs('div', {
+          style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '2px 8px', alignItems: 'baseline' },
+          children: [
+            jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' },
+              children: [
+                jsx(ProviderIcon, { id: 'agy', tone: statusTone }),
+                jsx('span', { 'data-session-login-name': '', style: { minWidth: 0 }, children: login.label || login.id || 'Unknown' }),
+                jsx('span', {
+                  'data-session-status': status,
+                  style: { fontSize: 10, fontWeight: 600, flexShrink: 0, color: TONE_COLOR[statusTone] || TONE_COLOR.muted },
+                  children: statusWord
+                })
+              ]
+            }),
+            poolWord ? jsx('span', {
+              'data-session-pool-health': poolHealth || '',
+              style: { fontSize: 10, fontWeight: 600, flexShrink: 0, color: TONE_COLOR[poolTone] || TONE_COLOR.muted },
+              children: `${POOL_LABEL[poolId] || poolId} ${poolWord}`
+            }) : null
+          ]
+        }),
+        login.stale ? jsx('div', {
+          'data-session-stale': '',
+          style: { ...WINDOW_STYLE, color: 'var(--ui-text-quaternary)', fontSize: 10 },
+          children: 'Reading is stale.'
+        }) : null,
+        pool ? jsx('div', {
+          'data-session-window': 'short',
+          style: WINDOW_STYLE,
+          children: windowLine('5-hour', pool.short_left, pool.short_reset_at)
+        }) : null,
+        pool ? jsx('div', {
+          'data-session-window': 'weekly',
+          style: WINDOW_STYLE,
+          children: windowLine('weekly', pool.weekly_left, pool.weekly_reset_at)
+        }) : null,
+        !pool && status === 'ok' ? jsx('div', {
+          'data-session-window-missing': '',
+          style: WINDOW_STYLE,
+          children: poolId ? `${POOL_LABEL[poolId] || poolId} reading unavailable.` : 'Pool reading unavailable.'
+        }) : null
+      ]
+    })]
+  })
+}
+
+function AgyLoginsSection({ accounts, activeLoginId }) {
+  const entries = Object.entries(accounts || {}).sort((a, b) => {
+    const pa = Number.isFinite(a[1] && a[1].priority) ? a[1].priority : 0
+    const pb = Number.isFinite(b[1] && b[1].priority) ? b[1].priority : 0
+    if (pa !== pb) return pa - pb
+    return String((a[1] && a[1].label) || a[0]).localeCompare(String((b[1] && b[1].label) || b[0]))
+  })
+  if (!entries.length) return null
+  return jsx(Section, {
+    label: 'Antigravity logins',
+    title: 'Each configured Antigravity login with its own quota pools, in priority order. A session stays on its saved login.',
+    children: entries.map(([id, account]) => {
+      const status = account.status || 'failed'
+      const tone = accountTone(status)
+      const pools = ['agy-gemini', 'agy-3p'].filter(poolId => account.pools && account.pools[poolId])
+      return jsxs('div', {
+        'data-agy-login': id,
+        'data-active-login': id === activeLoginId ? 'true' : undefined,
+        style: { padding: '4px 0', borderBottom: '1px dotted var(--ui-stroke-secondary)', minWidth: 0 },
+        children: [
+          jsxs('div', {
+            style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '2px 8px', alignItems: 'baseline' },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', gap: 5, fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' },
+                children: [
+                  jsx(ProviderIcon, { id: 'agy', tone }),
+                  account.label || id,
+                  id === activeLoginId
+                    ? jsx('span', {
+                        'data-login-active-tag': '',
+                        style: { fontSize: 9.5, fontWeight: 500, color: 'var(--ui-text-tertiary)', flexShrink: 0 },
+                        children: 'this session'
+                      })
+                    : null
+                ]
+              }),
+              jsx('span', {
+                'data-login-status': status,
+                style: { fontSize: 10, fontWeight: 600, flexShrink: 0, color: TONE_COLOR[tone] || TONE_COLOR.muted },
+                children: ACCOUNT_STATUS_LABEL[status] || status
+              })
+            ]
+          }),
+          pools.length ? pools.map(poolId => {
+            const pool = account.pools[poolId] || {}
+            const health = pool.health || 'error'
+            const poolTone = poolModifier(health)
+            const paceStr = paceChip(pool.pace)
+            return jsxs('div', {
+              'data-login-pool': poolId,
+              style: { marginTop: 2, paddingLeft: 6, borderLeft: '2px solid var(--ui-stroke-secondary)', minWidth: 0 },
+              children: [
+                jsxs('div', {
+                  style: { display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11, fontWeight: 600, minWidth: 0 },
+                  children: [
+                    jsx('span', { style: { minWidth: 0, overflowWrap: 'anywhere' }, children: POOL_LABEL[poolId] || poolId }),
+                    jsxs('span', {
+                      style: { fontSize: 10, fontWeight: 600, flexShrink: 0, fontVariantNumeric: 'tabular-nums', color: TONE_COLOR[poolTone] || TONE_COLOR.muted },
+                      children: [HEALTH_LABEL[health] || health, paceStr != null ? ` ${paceStr}` : '']
+                    })
+                  ]
+                }),
+                jsx('div', {
+                  'data-login-window': 'short',
+                  style: WINDOW_STYLE,
+                  children: windowLine('5-hour', pool.short_left, pool.short_reset_at)
+                }),
+                jsx('div', {
+                  'data-login-window': 'weekly',
+                  style: WINDOW_STYLE,
+                  children: windowLine('weekly', pool.weekly_left, pool.weekly_reset_at)
+                })
+              ]
+            }, poolId)
+          }) : jsx('div', {
+            style: { ...WINDOW_STYLE, paddingLeft: 6, fontSize: 10 },
+            children: 'No pool reading.'
+          }, 'no-pools')
+        ]
+      }, id)
+    })
+  })
+}
+
+function SessionLoginLabel({ ctx }) {
+  const session = useReadComposerSession()
+  const profile = useHostValue((host && host.state && host.state.focusedSessionProfile) || VALUE_NONE)
+  const model = useHostValue((host && host.state && host.state.model) || VALUE_NONE)
+  const sessionId = session ? (session.storedSessionId || session.sessionId) : null
+  const stateQ = useQuery({
+    queryKey: stateQueryKey(profile),
+    queryFn: () => ctx.rest('/state', profile ? { profile } : {}),
+    staleTime: 30000,
+    refetchInterval: 60000
+  }) || {}
+  const accountsOn = Boolean(stateQ.data && stateQ.data.agy_accounts)
+  const usageQ = useSessionUsage(ctx, profile, sessionId, model, accountsOn)
+  if (!accountsOn || !sessionId || !usageQ.data) return null
+  const usage = usageQ.data
+  if (usage.state === 'pending' || usage.pending) {
+    return jsx('span', {
+      'data-session-login-label': 'pending',
+      title: 'Antigravity login pending assignment',
+      style: PILL_LOGIN_STYLE,
+      children: 'pending'
+    })
+  }
+  if (usage.state !== 'bound' || !usage.login) return null
+  const login = usage.login
+  const label = login.label || login.id || 'Unknown'
+  const status = login.status || 'ok'
+  const poolWord = login.pool_id ? (POOL_LABEL[login.pool_id] || login.pool_id) : ''
+  const detail = status === 'ok' ? (poolWord ? `${poolWord} pool` : 'quota source') : (ACCOUNT_STATUS_LABEL[status] || status)
+  const title = `Antigravity quota source: ${label} · ${detail}`
+  return jsx('span', {
+    'data-session-login-label': login.id || 'bound',
+    'data-session-login-status': status,
+    title,
+    style: PILL_LOGIN_STYLE,
+    children: label
+  })
+}
+
+function activeSessionLoginId(usage) {
+  const login = usage && usage.login
+  if (!login) return null
+  if (login.status === 'remapped' || login.status === 'missing') return null
+  return login.id || null
+}
+
+function configuredAgyChip(usage) {
+  if (!usage || usage.pending || usage.state !== 'bound') return null
+  const login = usage.login
+  if (!login || login.status !== 'ok' || login.stale) return null
+  const pool = login.pool
+  if (!pool) return null
+  const weekly = pool.weekly_left
+  const pace = pool.pace
+  if (!Number.isFinite(weekly) && !Number.isFinite(pace)) return null
+  const health = pool.health || 'error'
+  const t = HEALTH_TONE[health] || 'muted'
+  const poolId = login.pool_id || ''
+  const poolLabel = POOL_LABEL[poolId] || poolId || 'quota'
+  const value = Number.isFinite(weekly) && weekly <= 0 ? '0%' : (paceChip(pace) ?? pct(weekly))
+  const remainingText = Number.isFinite(weekly) ? `${pct(weekly)} remaining` : 'reading unavailable'
+  const paceText = Number.isFinite(pace) ? ` Pace headroom ${signed(pace)}.` : ''
+  const label = `Antigravity ${login.label || login.id || 'login'} ${poolLabel} weekly ${remainingText}.${paceText} Status ${HEALTH_LABEL[health] || health}.`
+  return jsxs('span', {
+    'data-agy-chip': '',
+    'data-agy-chip-login': login.id || '',
+    'data-agy-chip-pool': poolId,
+    'aria-label': label,
+    title: label,
+    style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
+    children: [
+      jsx(ProviderIcon, { id: 'agy', tone: t }),
+      jsx('span', { style: valueStyle(t), children: value })
+    ]
+  }, 'agy')
+}
+
 function PaygSection({ data }) {
   const o = data.openrouter || {}
   const ci = data.cheaperinference || {}
@@ -500,6 +877,11 @@ function RolePolicySection({ policy }) {
 
 function Panel({ data, ctx }) {
   const [busy, setBusy] = useState(false)
+  const focusedSessionId = useHostValue((host && host.state && host.state.focusedStoredSessionId) || VALUE_NONE)
+  const focusedProfile = useHostValue((host && host.state && host.state.focusedSessionProfile) || VALUE_NONE)
+  const hostModel = useHostValue((host && host.state && host.state.model) || VALUE_NONE)
+  const accounts = data.agy_accounts && data.agy_accounts.accounts ? data.agy_accounts.accounts : null
+  const sessionUsage = useSessionUsage(ctx, focusedProfile, focusedSessionId, hostModel, Boolean(accounts))
   const { data: models24h } = useQuery({
     queryKey: MODELS_24H_KEY,
     queryFn: () => ctx.rest('/models-24h'),
@@ -507,13 +889,21 @@ function Panel({ data, ctx }) {
     retry: false
   })
   const refresh = async () => {
+    const profile = focusedProfile
     setBusy(true)
     try {
-      const fresh = await ctx.rest('/refresh', { method: 'POST', timeoutMs: 90000 })
-      queryClient.setQueryData(KEY, fresh)
+      const fresh = await ctx.rest('/refresh', {
+        method: 'POST',
+        timeoutMs: 90000,
+        ...(profile ? { profile } : {})
+      })
+      queryClient.setQueryData(stateQueryKey(profile), fresh)
       queryClient.invalidateQueries({ queryKey: MODELS_24H_KEY })
+      if (queryClient && typeof queryClient.invalidateQueries === 'function') {
+        queryClient.invalidateQueries({ queryKey: [ID, SESSION_USAGE_KIND, profile || ''] })
+      }
     } catch (e) {
-      queryClient.invalidateQueries({ queryKey: KEY })
+      queryClient.invalidateQueries({ queryKey: stateQueryKey(profile) })
     } finally {
       setBusy(false)
     }
@@ -521,6 +911,7 @@ function Panel({ data, ctx }) {
   const subs = (data.cards || []).filter(c => !isAgy(c))
   const readable = subs.filter(c => Number.isFinite(remaining(c.used_percent)))
   const blank = subs.filter(c => !Number.isFinite(remaining(c.used_percent)))
+  const agyCard = (data.cards || []).find(isAgy)
   return jsxs('div', {
     'data-subscription-panel': '',
     style: { fontSize: 12, padding: 4, minWidth: 0, maxWidth: '100%', maxHeight: 'min(84dvh, calc(100dvh - 40px))', overflow: 'auto', overflowWrap: 'anywhere' },
@@ -530,12 +921,17 @@ function Panel({ data, ctx }) {
       jsx('span', { style: { color: 'var(--ui-text-quaternary)', fontSize: 10, fontWeight: 400 },
         children: data.written_at ? `read ${new Date(data.written_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'not read yet' })
     ] }),
+    accounts ? jsx(SessionQuotaSection, { usage: sessionUsage.data || null }) : null,
     jsx(Section, { label: 'Subscriptions', children: [
       ...readable.map(c => jsx(Row, { c }, c.id)),
-      (data.cards || []).some(isAgy) ? jsx(AgyDetails, { c: (data.cards || []).find(isAgy) }, 'agy') : null,
+      (agyCard && !accounts) ? jsx(AgyDetails, { c: agyCard }, 'agy') : null,
       blank.length ? jsx('div', { style: { color: 'var(--ui-text-quaternary)', fontSize: 10, paddingTop: 2 },
         children: `No reading: ${blank.map(c => c.name).join(', ')}` }) : null
     ] }),
+    accounts ? jsx(AgyLoginsSection, {
+      accounts,
+      activeLoginId: activeSessionLoginId(sessionUsage.data || null)
+    }) : null,
     jsx(PaygSection, { data }),
     jsx(Models24hSection, { stats: models24h }),
     jsx(RolePolicySection, { policy: data.policy }),
@@ -552,12 +948,18 @@ function Panel({ data, ctx }) {
 
 function Meter({ ctx }) {
   const [open, setOpen] = useState(false)
+  const focusedSessionId = useHostValue((host && host.state && host.state.focusedStoredSessionId) || VALUE_NONE)
+  const focusedProfile = useHostValue((host && host.state && host.state.focusedSessionProfile) || VALUE_NONE)
+  const hostModel = useHostValue((host && host.state && host.state.model) || VALUE_NONE)
   const { data, error } = useQuery({
-    queryKey: KEY,
-    queryFn: () => ctx.rest('/state'),
+    queryKey: stateQueryKey(focusedProfile),
+    queryFn: () => ctx.rest('/state', focusedProfile ? { profile: focusedProfile } : {}),
     refetchInterval: 60000,
     staleTime: 30000
   })
+  const accounts = data && data.agy_accounts && data.agy_accounts.accounts ? data.agy_accounts.accounts : null
+  const configured = Boolean(accounts)
+  const sessionUsage = useSessionUsage(ctx, focusedProfile, focusedSessionId, hostModel, configured)
   const hasData = Boolean(data)
   // Mark the statusbar slot wrapper that holds the meter (the bar's last
   // cluster) once the meter renders so the layout rule stays static instead of
@@ -583,8 +985,11 @@ function Meter({ ctx }) {
   const o = data.openrouter || {}
   const ci = data.cheaperinference || {}
   const ciSpend = ci.status === 'ok' ? (ci.spend || null) : null
+  const configuredChip = configured ? configuredAgyChip(sessionUsage.data || null) : null
+  const hasAgyCard = (data.cards || []).some(isAgy)
   const subChips = (data.cards || []).flatMap(c => {
     if (isAgy(c)) {
+      if (configured) return configuredChip ? [configuredChip] : []
       const summary = agySummary(c)
       if (!summary) return []
       const label = `${agyAccess(c)} Status ${HEALTH_LABEL[healthOf(c)] || healthOf(c)}.`
@@ -614,6 +1019,7 @@ function Meter({ ctx }) {
       ]
     }, c.id)]
   })
+  if (configured && !hasAgyCard && configuredChip) subChips.push(configuredChip)
   const ciT = ciTone(ciSpend)
   const ciDetail = ciSpend
     ? `Cheaper Inference spending: today (UTC) ${money(ciSpend.today)}, this week (UTC) ${money(ciSpend.week)}` +
@@ -663,6 +1069,13 @@ export default {
   id: ID,
   name: 'Usage meter',
   register(ctx) {
+    subscribeSessionUsageEvents(ctx)
     ctx.register({ id: 'meter', area: STATUSBAR_AREAS.right, order: 5, render: () => jsx(Meter, { ctx }) })
+    ctx.register({
+      id: 'model-login',
+      area: MODEL_PILL_TRAIL_AREA,
+      order: 5,
+      render: () => jsx(SessionLoginLabel, { ctx })
+    })
   }
 }

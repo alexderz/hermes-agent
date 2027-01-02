@@ -923,19 +923,39 @@ class GatewaySessionCommandsMixin:
 
     async def _delegated_branch_model_config(self, source, session_key, parent_session_id, child_session_id):
         """Runtime fork patch for messaging /branch, or None. A fork error still branches locally."""
-        from agent.delegated_runtime_fork import fork_patch, merge_fork_model_config, runtime_spec
+        from agent.delegated_runtime import branch_runtime_spec
+        from agent.delegated_runtime_fork import (
+            branch_config_with_parent_projection,
+            fork_patch,
+            merge_fork_model_config,
+            parent_model_config_async,
+        )
         from gateway.run import _AGENT_PENDING_SENTINEL
 
+        persistence = getattr(self, "persistence", None)
+        parent_mc = await parent_model_config_async(persistence, parent_session_id)
+        model = None
+        runtime = None
         resolver = getattr(self, "_resolve_session_agent_runtime", None)
-        if resolver is None:
+        if resolver is not None:
+            from hermes_cli.auth_constants import AuthError
+            try:
+                model, runtime = resolver(source=source, session_key=session_key)
+            except (RuntimeError, AuthError):  # no provider configured: branch locally, as any fork error does
+                runtime = None
+        runtime = runtime if isinstance(runtime, dict) else {}
+        spec = branch_runtime_spec(
+            api_mode=runtime.get("api_mode"),
+            provider=runtime.get("provider"),
+            base_url=runtime.get("base_url") or "",
+            model=model,
+            parent_model_config=parent_mc,
+        )
+        if spec is None:
             return None
-        from hermes_cli.auth_constants import AuthError
-        try:
-            _model, runtime = resolver(source=source, session_key=session_key)
-        except (RuntimeError, AuthError):  # no provider configured: branch locally, as any fork error does
-            return None
-        spec = runtime_spec((runtime or {}).get("api_mode"))
-        if spec is None or spec.fork_session is None:
+        key = getattr(spec, "route_assignment_key", None)
+        has_key = isinstance(key, str) and key.strip()
+        if spec.fork_session is None and not has_key:
             return None
         resident = self._cached_agent_for(session_key, lockless_fallback=True)
         if resident is _AGENT_PENDING_SENTINEL:
@@ -944,14 +964,18 @@ class GatewaySessionCommandsMixin:
         def run():
             return fork_patch(
                 spec, parent_session_id=parent_session_id, child_session_id=child_session_id,
-                persistence=self.persistence, agent=resident,
+                persistence=persistence, agent=resident,
             )
 
-        try:
-            patch = await self._run_in_executor_with_context(run)
-        except Exception:
-            logger.warning("delegated runtime fork_session failed", exc_info=True)
-            return None
+        patch = None
+        if spec.fork_session is not None:
+            try:
+                patch = await self._run_in_executor_with_context(run)
+            except Exception:
+                logger.warning("delegated runtime fork_session failed", exc_info=True)
+                patch = None
+        if has_key:
+            patch = branch_config_with_parent_projection(spec, patch, parent_mc)
         if not patch:
             return None
         return merge_fork_model_config({}, patch, parent_session_id)

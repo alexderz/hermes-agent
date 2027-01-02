@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,7 +49,7 @@ def compress_preview_fields(messages, request) -> dict:
     }
 
 
-async def prepare_compress(authority, live, payload, prepared):
+async def prepare_compress(authority, live, payload, prepared, *, actor=None):
     from gateway.session_persistence import authority_persistence
     from gateway.session_policy import restore_policy, policy_scope
     from agent.context_compressor import ContextCompressor
@@ -71,7 +72,7 @@ async def prepare_compress(authority, live, payload, prepared):
         raise AuthorityRefusal('compression_checkpoint_required')
     model, runtime = authority.runner._resolve_session_agent_runtime(source=live.source, session_key=live.route)
     delegated = await prepare_delegated_compress(
-        authority, live, request, snapshot, policy, runtime, prepared=prepared)
+        authority, live, request, snapshot, policy, runtime, prepared=prepared, actor=actor)
     if delegated is not None:
         return delegated
     store = authority_persistence(authority)
@@ -317,7 +318,7 @@ def _request_tokens(agent, messages, row=None):
     return estimate_request_tokens_rough(messages, system_prompt=prompt, tools=tools)
 
 
-async def prepare_delegated_compress(authority, live, request, snapshot, policy, runtime, *, prepared=None):
+async def prepare_delegated_compress(authority, live, request, snapshot, policy, runtime, *, prepared=None, actor=None):
     """Native compact for a delegated runtime that does not use Hermes compaction.
 
     ``None`` means the caller should continue with Hermes compression. A runtime
@@ -341,7 +342,7 @@ async def prepare_delegated_compress(authority, live, request, snapshot, policy,
         return _delegated_preview(store, snapshot, spec)
     base = prepared if isinstance(prepared, dict) and 'snapshot' in prepared else {'snapshot': snapshot}
     return await _run_delegated_compact(
-        authority, live, request, snapshot, policy, store, spec, prepared=base)
+        authority, live, request, snapshot, policy, store, spec, prepared=base, actor=actor)
 
 
 def note_delegated_compress(authority, ref, live, prepared) -> None:
@@ -379,6 +380,21 @@ def _delegated_preview(store, snapshot, spec):
     return {
         'status': 'preview', 'lines': [line], 'head_count': 0, 'tail_count': 0,
         'message_count': len(messages),
+    }
+
+
+def _unreadable_settings_delegated_compact():
+    """A pre-send refusal: the stored session settings could not be read."""
+    summary = {
+        'headline': 'Compaction refused: session settings could not be read.',
+        'token_line': '',
+        'note': 'The stored session settings are unreadable; nothing was sent or changed.',
+        'aborted': True, 'noop': False, 'compacted': False, 'failed': True,
+        'error': 'session_settings_unreadable',
+    }
+    return {
+        'status': 'aborted', 'summary': summary, 'compacted': False,
+        'aborted': True, 'failed': True, 'error': 'session_settings_unreadable',
     }
 
 
@@ -449,7 +465,153 @@ def _clear_delegated_compact_reservation(store, session_id, request_id):
         logger.warning('delegated compact reservation clear failed', exc_info=True)
 
 
-async def _run_delegated_compact(authority, live, request, snapshot, policy, store, spec, *, prepared=None):
+def _idle_compact_session_vars(authority, live, actor, target, store):
+    """Verified task-local session vars for an idle compact, or None.
+
+    Uses the actual mutation actor, the exact live authority session and its persisted row;
+    never falls back to process env, the cached agent, target text, or host-owner substitution.
+    A missing/mismatched actor, route, source or row denies (returns None -> no bound context,
+    so the runtime's turn_identity fails closed).
+    """
+    if actor is None or live is None or not isinstance(target, str) or not target.strip():
+        return None
+    from gateway.command_identity import (
+        host_owner_subject_or_empty, is_automation_source, owner_subject_matches,
+    )
+    from gateway.owner_identity import same_owner
+
+    target = target.strip()
+    subject = str(getattr(actor, "subject", "") or "").strip()
+    actor_profile = str(getattr(actor, "profile_id", "") or "").strip()
+    authority_profile = str(getattr(authority, "profile_id", "") or "").strip()
+    if not subject or not actor_profile or not authority_profile or actor_profile != authority_profile:
+        return None
+    capabilities = getattr(actor, "capabilities", None)
+    if not capabilities:
+        return None
+    try:
+        caps = frozenset(capabilities)
+    except TypeError:
+        return None
+    # A control-only or non-owner actor is not the host owner for turn identity.
+    if "session:control" not in caps or "session:operator" not in caps:
+        return None
+    owner = host_owner_subject_or_empty()
+    if not owner or not owner_subject_matches(subject, owner):
+        return None
+
+    sessions = getattr(authority, "sessions", None)
+    if not isinstance(sessions, dict):
+        return None
+    # Sessions are keyed by their logical ref; a compression continuation advances the
+    # persisted physical target while the live object stays on the logical key.
+    logical_ids = [sid for sid, session in sessions.items() if session is live]
+    if len(logical_ids) != 1 or not isinstance(logical_ids[0], str) or not logical_ids[0].strip():
+        return None
+    logical_id = logical_ids[0].strip()
+    if sessions.get(logical_id) is not live:
+        return None
+    try:
+        from gateway.session_ancillary import physical_target
+        from gateway.session_contract import SessionRef
+
+        current_target = physical_target(
+            authority, SessionRef(profile_id=authority_profile, session_id=logical_id),
+        )
+    except Exception:
+        return None
+    if not isinstance(current_target, str) or not current_target.strip():
+        return None
+    if target != current_target.strip():
+        return None
+    source = getattr(live, "source", None)
+    route = str(getattr(live, "route", "") or "").strip()
+    if source is None or not route:
+        return None
+    platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", ""))
+    platform = str(platform or "").strip().lower()
+    chat_type = str(getattr(source, "chat_type", "") or "").strip().lower()
+    if platform != "local" or chat_type not in {"dm", "private"}:
+        return None
+    if getattr(source, "is_bot", False) is True:
+        return None
+    source_user = str(getattr(source, "user_id", "") or "").strip()
+    if source_user and not owner_subject_matches(source_user, subject):
+        return None
+    chat_id = str(getattr(source, "chat_id", "") or "").strip()
+
+    try:
+        row = store.sessions.get(target)
+    except Exception:
+        return None
+    if row is None or getattr(row, "ended_at", None) is not None:
+        return None
+    row_route = str(getattr(row, "session_key", "") or "").strip()
+    if not row_route or row_route != route:
+        return None
+    if not same_owner(getattr(row, "user_id", None), subject):
+        return None
+    row_source = str(getattr(row, "source", "") or "").strip().lower()
+    if not row_source or is_automation_source(row_source):
+        return None
+    row_chat_id = str(getattr(row, "chat_id", "") or "").strip()
+    if row_chat_id and chat_id and row_chat_id != chat_id:
+        return None
+    row_chat_type = str(getattr(row, "chat_type", "") or "").strip().lower()
+    if row_chat_type and row_chat_type not in {"dm", "private"}:
+        return None
+
+    return {
+        "platform": platform,
+        "chat_id": chat_id,
+        "chat_type": chat_type,
+        "chat_name": str(getattr(source, "chat_name", "") or ""),
+        "thread_id": str(getattr(source, "thread_id", "") or ""),
+        "user_id": source_user or subject,
+        "user_id_alt": str(getattr(source, "user_id_alt", "") or ""),
+        "user_name": str(getattr(source, "user_name", "") or ""),
+        "scope_id": str(getattr(source, "scope_id", "") or ""),
+        "session_key": route,
+        "session_id": target,
+        "message_id": str(getattr(source, "message_id", "") or ""),
+        "profile": authority_profile,
+        "async_delivery": False,
+        "cron_session": "",
+        "parent_chat_id": str(getattr(source, "parent_chat_id", "") or ""),
+        "actor_id": subject,
+        "actor_name": str(getattr(source, "user_name", "") or ""),
+        "turn_event": None,
+    }
+
+
+@contextmanager
+def _idle_compact_session_scope(authority, live, actor, target, store):
+    """Bind the verified live session/profile/key/actor around one idle compact call.
+
+    Task-local: only the current (worker) context sees it; every ContextVar token is reset
+    and the logical cwd restored on normal return, refusal and exception.
+    """
+    from agent import runtime_cwd as runtime_cwd_mod
+    from gateway.session_context import mask_session_context, set_session_vars
+
+    vars_kwargs = _idle_compact_session_vars(authority, live, actor, target, store)
+    if vars_kwargs is None:
+        # asyncio.to_thread copies the caller's ContextVars: a denied/unverifiable compact
+        # must hide any ambient turn credentials (keeping the profile) and restore them on exit.
+        with mask_session_context():
+            yield
+        return
+    previous_cwd = runtime_cwd_mod.scoped_session_cwd()
+    tokens = set_session_vars(**vars_kwargs)
+    try:
+        yield
+    finally:
+        for token in reversed(tokens):
+            token.var.reset(token)
+        runtime_cwd_mod.set_session_cwd(previous_cwd)
+
+
+async def _run_delegated_compact(authority, live, request, snapshot, policy, store, spec, *, prepared=None, actor=None):
     if not isinstance(prepared, dict) or 'snapshot' not in prepared:
         return prepared
     cached_agent = getattr(authority.runner, '_cached_agent_for', None)
@@ -460,7 +622,11 @@ async def _run_delegated_compact(authority, live, request, snapshot, policy, sto
     if request_id:
         try:
             state = _reserve_delegated_compact(store, target, request_id)
-        except Exception:
+        except Exception as exc:
+            from persistence.sqlite.authority._mutation_publish import SessionModelConfigUnreadable
+
+            if isinstance(exc, SessionModelConfigUnreadable):
+                return _unreadable_settings_delegated_compact()
             logger.warning('delegated compact reservation failed', exc_info=True)
             return _ambiguous_delegated_compact()
         if state is False:
@@ -484,8 +650,9 @@ async def _run_delegated_compact(authority, live, request, snapshot, policy, sto
             candidates['request_id'] = request_id
             candidates['idempotency_key'] = request_id
         kwargs = accepted_callback_kwargs(spec.compact_session, candidates)
-        with policy_scope(policy, authority=authority):
-            return spec.compact_session(resident, **kwargs)
+        with _idle_compact_session_scope(authority, live, actor, snapshot['target'], store):
+            with policy_scope(policy, authority=authority):
+                return spec.compact_session(resident, **kwargs)
 
     try:
         result = await asyncio.to_thread(run)

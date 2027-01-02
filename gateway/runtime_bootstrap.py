@@ -37,7 +37,8 @@ class TicketStore:
         self._entries: dict[str, tuple[float, dict]] = {}
         self._lock = threading.Lock()
 
-    def mint(self, *, profile_id, subject, purpose, scope='profile', refuse_restart_wait=False, via=None) -> str:
+    def mint(self, *, profile_id, subject, purpose, scope='profile', refuse_restart_wait=False, via=None,
+             hermes_launched=False) -> str:
         """``scope='host'`` lets an interactive connection select every profile this process
         serves (the Desktop's one shared socket); the default binds exactly ``profile_id``.
         ``refuse_restart_wait``: the socket redeeming it is refused while a restart's after-turn
@@ -46,6 +47,7 @@ class TicketStore:
         client's relayed chat; the grant then carries it."""
         if (profile_id not in self.profile_ids or purpose not in _PURPOSE_CAPABILITIES or not subject
                 or scope not in _SCOPES or (scope == 'host' and purpose != 'interactive')
+                or type(hermes_launched) is not bool
                 or (via is not None and (via != DASHBOARD_LOGIN or purpose != 'interactive'))):
             raise PermissionError('bootstrap binding rejected')
         with self._lock:
@@ -58,7 +60,9 @@ class TicketStore:
                 now + self.TTL_SECONDS,
                 {'instance_id': self.instance_id, 'profile_id': profile_id, 'subject': subject,
                  'purpose': purpose, 'capabilities': _PURPOSE_CAPABILITIES[purpose], 'scope': scope,
-                 'refuse_restart_wait': bool(refuse_restart_wait), **({'via': via} if via else {})})
+                 'refuse_restart_wait': bool(refuse_restart_wait),
+                 **({'via': via} if via else {}),
+                 **({'hermes_launched': True} if hermes_launched else {})})
             return ticket
 
     def redeem(self, ticket, *, profile_id, purpose) -> dict:

@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import { atom } from 'nanostores'
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
 import { useTourMarker } from '@/app/chat/tour-marker'
@@ -12,6 +12,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/compon
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { releaseTypingFocus } from '@/components/ui/keyboard-first'
 import { HOVERABLE_TIP_DELAY_MS, Tip } from '@/components/ui/tooltip'
+import { Slot as ContribSlot } from '@/contrib/react/slot'
 import { useI18n } from '@/i18n'
 import { contextBudgetLabel, contextPickBase } from '@/lib/context-variant'
 import { ChevronDown } from '@/lib/icons'
@@ -20,10 +21,10 @@ import { cn } from '@/lib/utils'
 import { $currentModelSource, setModelPickerOpen } from '@/store/session'
 import { usePortalShell } from '@/store/shell-variant'
 
-import { useComposerModelPillLabel } from './contrib'
+import { COMPOSER_AREAS, useComposerModelPillLabel } from './contrib'
 import { onComposerModelMenuRequest } from './focus'
 import { RICH_INPUT_SLOT } from './rich-editor'
-import { useComposerScope } from './scope'
+import { ComposerSessionProvider, useComposerScope } from './scope'
 import type { ChatBarState } from './types'
 import { usePaneGatedMenu } from './use-pane-gated-menu'
 
@@ -75,6 +76,11 @@ export function ModelPill({
   const reasoningEffort = useStore(view.$reasoningEffort)
   const modelSource = useStore($currentModelSource)
   const runtimeId = useStore(view.$runtimeId)
+  const storedId = useStore(view.$storedId)
+  const pillSession = useMemo(
+    () => ({ sessionId: runtimeId, storedSessionId: storedId ?? runtimeId }),
+    [runtimeId, storedId]
+  )
   const menu = usePaneGatedMenu()
   const { paneVisible, setOpen } = menu
 
@@ -159,17 +165,19 @@ export function ModelPill({
   // `…` can show it again.
   const hideCaret = portal && !compact && Boolean(model.reasoningMenuContent) && model.supportsReasoning !== false
   const label = (
-    <ModelPillLabel
-      compact={compact}
-      currentModel={currentModel}
-      fastMode={fastMode}
-      model={model}
-      pillLabel={pillLabel}
-      pinnedLabel={copy.modelPinned}
-      pinnedOverride={pinnedOverride}
-      runtimeId={runtimeId}
-      serviceTier={serviceTier}
-    />
+    <ComposerSessionProvider value={pillSession}>
+      <ModelPillLabel
+        compact={compact}
+        currentModel={currentModel}
+        fastMode={fastMode}
+        model={model}
+        pillLabel={pillLabel}
+        pinnedLabel={copy.modelPinned}
+        pinnedOverride={pinnedOverride}
+        runtimeId={runtimeId}
+        serviceTier={serviceTier}
+      />
+    </ComposerSessionProvider>
   )
 
   // Compact (floating composer): a snug square holding just the chevron — no pill
@@ -324,6 +332,7 @@ function ModelPillLabel({
       ) : (
         <GlyphSpinner className="opacity-50" spinner="braille" />
       )}
+      <ContribSlot area={COMPOSER_AREAS.modelPillTrail} />
       {pillLabel ? null : <ContextChip model={currentModel} tokens={model.contextWindow} />}
       {pinnedOverride && (
         <span

@@ -15,6 +15,7 @@ string sniffing when absent or partial.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any, Optional
 
@@ -65,6 +66,14 @@ _NON_RETRYABLE_REASONS = {
     "context_overflow", "interpreter_shutdown", "upstream_blocked", "region_blocked",
     "guardrail_blocked", "reasoning_configuration", "malformed_tool_call",
 }
+
+# A pinned login failed (resolve this login or choose another model): the turn
+# result carries ``login_recovery={"reason", "label"}``. The wire surface keeps a
+# stable code so clients never fall through to a default sign-in, API-key or
+# billing card; the label is a display-only alias, sanitized here.
+LOGIN_RECOVERY_CODE = "login_unavailable"
+LOGIN_RECOVERY_REASONS = frozenset({"signed_out", "weekly", "5h", "quota", "missing", "unknown"})
+_LOGIN_LABEL_MAX = 60
 
 # Providers whose base_url is user-supplied rather than a known vendor.
 _CUSTOM_ENDPOINT_PROVIDERS = {"custom", "local", "llama.cpp", "llamacpp", "ollama", "lmstudio", "vllm"}
@@ -197,7 +206,53 @@ def _apply_effect_evidence(surface: dict, result: dict) -> dict:
     if result.get("tools_may_have_run") is True:
         surface["retryable"] = False
         surface["tools_may_have_run"] = True
-        surface.pop("resets_at", None)
+        # A tagged login failure keeps its reset as display data (clients strip
+        # every retry action on tools_may_have_run); other cards drop it as before.
+        if "login_recovery" not in surface:
+            surface.pop("resets_at", None)
+    return surface
+
+
+def _sanitize_login_label(value: Any) -> str:
+    """Display-only alias: printable single-space text, bounded, no emails/paths/URLs."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in value)
+    cleaned = " ".join(cleaned.split())[: _LOGIN_LABEL_MAX + 8].strip()[:_LOGIN_LABEL_MAX].strip()
+    lowered = cleaned.lower()
+    if not cleaned or "@" in cleaned or "/" in cleaned or "\\" in cleaned:
+        return ""
+    if lowered.startswith(("http:", "https:")) or "::" in cleaned:
+        return ""
+    return cleaned
+
+
+def _login_recovery_surface(result: dict, provider: str, model: str) -> Optional[dict]:
+    """Surface for a result tagged ``login_recovery``; None when untagged.
+
+    Never raises: an invalid tag still yields a fail-closed unknown-reason card,
+    and a non-dict tag is ignored so untagged cards keep their existing shape.
+    """
+    raw = result.get("login_recovery")
+    if not isinstance(raw, dict):
+        return None
+    reason = str(raw.get("reason") or "").strip().lower()
+    if reason not in LOGIN_RECOVERY_REASONS:
+        reason = "unknown"
+    label = _sanitize_login_label(raw.get("label"))
+    layer = LAYER_AUTH if reason == "signed_out" else LAYER_PROVIDER
+    identity = {k: v for k, v in (("provider", provider), ("model", model)) if v}
+    surface: dict = {"layer": layer, "code": LOGIN_RECOVERY_CODE, "retryable": False, **identity}
+    if provider:
+        surface["provider_label"] = _provider_label(provider)
+    recovery = {"reason": reason}
+    if label:
+        recovery["label"] = label
+    surface["login_recovery"] = recovery
+    resets_at = result.get("failure_resets_at")
+    if (isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool)
+            and math.isfinite(resets_at) and resets_at > 0):
+        surface["resets_at"] = float(resets_at)
     return surface
 
 
@@ -210,6 +265,8 @@ def _build_result_surface(result: dict, provider: str, model: str) -> Optional[d
     # provider stack; storage_errors owns the pattern list.
     if error_text and _disk_full(error_text):
         return _surface(LAYER_DISK, "disk_full", False, provider, model)
+    if (login_surface := _login_recovery_surface(result, provider, model)) is not None:
+        return login_surface
     if result.get("billing_block") or reason in ("billing", "billing_unverified"):
         if window_message := str(result.get("usage_window_message") or ""):
             # A window plan's limit, not an empty account: the card shows the stop-line sentence.

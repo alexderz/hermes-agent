@@ -293,7 +293,7 @@ async def _mutate_session(authority, actor, ref, params, *, commit_lock=None, ow
                               'session:create' in actor.capabilities)
         history = ImportControl(writer, imported_ids) if operation == 'import' else ClaimHistory(writer)
     return await write_mutation(authority, ref, params, editor_servers, principal_id=actor.subject, history=history,
-                                commit_lock=commit_lock, owner=owner)
+                                commit_lock=commit_lock, owner=owner, actor=actor)
 
 
 def _runtime_owns_authority(authority) -> bool:
@@ -311,7 +311,7 @@ def _runtime_owns_authority(authority) -> bool:
 
 
 async def write_mutation(authority, ref, params, editor_servers, *, principal_id, history=None, commit_lock=None,
-                         owner=None):
+                         owner=None, actor=None):
     """The writer phase of ``session.mutate``, and of the admission-start editor MCP re-freeze
     (``refreeze_editor_mcp``): fenced prepare, the receipt commit, then its runtime projections.
     The caller authorized the change and holds the session's locks; this takes neither. *history* is the
@@ -369,7 +369,7 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
             from gateway.session_mutation_compress import prepare_compress
             from gateway.session_mutation_policy import PREPARE
             from gateway.session_local_mcp import prepare_editor_mcp
-            prepare = {'model': prepare_model, 'compress': prepare_compress, **PREPARE,
+            prepare = {'model': prepare_model, 'compress': partial(prepare_compress, actor=actor), **PREPARE,
                        'editor_mcp': partial(prepare_editor_mcp, servers=editor_servers)}[operation]
             prepared = await prepare(authority, live, params['payload'], prepared)
             from gateway.session_mutation_compress import delegated_receipt_ready
@@ -382,6 +382,10 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
                 # per-request ledger. A later request must not erase it. An exact retry of
                 # the same request_id must not compact again.
                 return {'session_id': ref.session_id, 'operation': operation, **prepared}
+            if operation == 'model':
+                # The runtime owning the new route supplies a pure model_config patch before
+                # the write; it commits in the same transaction as the policy/model update.
+                prepared = await _prepare_model_route_assignment(authority, store, prepared)
     applied = False
     result = None
     async with commit_lock or nullcontext():
@@ -448,6 +452,43 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
         from session_retention import collect_retired_media
         await asyncio.to_thread(collect_retired_media, store, store.scope.profile_dir)
     return result
+
+
+async def _prepare_model_route_assignment(authority, store, prepared):
+    """Attach the runtime's pure ``model_config`` patch to a confirmed model change, outside
+    the write. Effort-only edits (an unchanged route) and runtimes without a route_assignment
+    hook leave it untouched. A callback error refuses the change before commit."""
+    from agent.delegated_runtime import compute_route_assignment
+    from gateway.session_local import session_policy_route
+    from gateway.session_policy import restore_policy
+    policy_data = prepared.get('policy')
+    if not isinstance(policy_data, dict):
+        return prepared
+    old_policy = restore_policy(prepared['snapshot']['receipt']['policy'])
+    new_policy = restore_policy(policy_data)
+    old_route = session_policy_route(authority, old_policy)
+    new_route = session_policy_route(authority, new_policy)
+    if old_route == new_route:
+        return prepared
+    target = prepared['snapshot']['target']
+
+    def read_existing():
+        row = store.sessions.get(target)
+        return dict(row.model_config or {}) if row is not None else {}
+
+    existing = await asyncio.to_thread(read_existing)
+    patch = await asyncio.to_thread(
+        compute_route_assignment,
+        event='model_changed', active=True, session_id=target, profile_id=authority.profile_id,
+        model=new_route['model'], provider=new_route['provider'],
+        base_url=new_route['base_url'], api_mode=new_route['api_mode'],
+        previous_model=old_route['model'], previous_provider=old_route['provider'],
+        previous_base_url=old_route['base_url'], previous_api_mode=old_route['api_mode'],
+        existing_model_config=existing,
+    )
+    if patch:
+        return {**prepared, 'model_config_patch': patch}
+    return prepared
 
 
 async def _project_result(authority, ref, live, params, result, editor_servers, *, applied):

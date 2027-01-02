@@ -60,6 +60,7 @@
   "/platforms": "terminal",
   "/plugins": "terminal",
   "/profile": null,
+  "/project-owner": null,
   "/prompt": "terminal",
   "/q": null,
   "/queue": null,

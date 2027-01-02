@@ -758,6 +758,7 @@ class GatewayRuntimeAPI:
                                                   'instance_id': grant['instance_id'],
                                                   'capabilities': grant['capabilities'], 'native_bootstrap': True,
                                                   'profile_scope': grant.get('scope', 'profile'),
+                                                  **({'hermes_launched': True} if grant.get('hermes_launched') is True else {}),
                                                   # The dashboard relays this socket for a client signed in
                                                   # to it (the grant's ``via``, set at the mint).
                                                   **({'relayed_login': True}

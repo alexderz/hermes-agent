@@ -382,7 +382,9 @@ class GatewayInboundHooksMixin:
         return False, None, command
 
     async def _hm_run_plugin_handler(
-        self, plugin_handler, event: MessageEvent, source: SessionSource, session_entry=None, args=None
+        self, plugin_handler, event: MessageEvent, source: SessionSource, session_entry=None, args=None, *,
+        command_actor=None, command_profile_id=None, command_source_authorized=False,
+        command_operator_verified=False, command_launched_by_hermes=False,
     ) -> Optional[str]:
         """Run a resolved plugin command handler for *source* → its reply text or None; raises what
         the handler raises (``gateway/session_commands.py`` resolves the exact registered name).
@@ -405,6 +407,7 @@ class GatewayInboundHooksMixin:
             _plugin_context.session_key = self._session_key_for_source(source)
         user_args = event.get_command_args().strip() if args is None else args
         from hermes_cli.plugin_command_dispatch import invoke_plugin_command
+        from gateway.command_identity import bind_command_context
         from gateway.plugin_messages import bind_live_source
         from gateway.plugin_command_choice import chat_choices
         from gateway.session_detached import running_key
@@ -417,8 +420,15 @@ class GatewayInboundHooksMixin:
             session_agent=self._resident_agent_for(
                 running_key(self, session_key, _plugin_context.session_id)) if session_key else None)
         # ctx.post_message from the handler reaches this chat even before its session is stored;
-        # ctx.ask_choice asks it with the clarify prompt.
-        with (self._session_env_scope(_plugin_context), bind_live_source(source),
+        # ctx.ask_choice asks it with the clarify prompt. Only the local command path supplies the
+        # authenticated actor/authority context; every other route binds a fail-closed context.
+        with (bind_command_context(
+                  runner=self, source=source, session_id=_plugin_context.session_id or "",
+                  session_key=session_key, session_entry=session_entry, actor=command_actor,
+                  profile_id=command_profile_id, source_authorized=command_source_authorized,
+                  operator_verified=command_operator_verified,
+                  launched_by_hermes=command_launched_by_hermes),
+              self._session_env_scope(_plugin_context), bind_live_source(source),
               chat_choices(self, source, self._session_key_for_source(source))):
             if inspect.iscoroutinefunction(plugin_handler):
                 result = await call()

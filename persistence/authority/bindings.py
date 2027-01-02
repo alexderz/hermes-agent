@@ -128,12 +128,20 @@ class NewSessionBinding:
     created_source: Optional[str]
     legacy_session_id: Optional[str] = None
     lineage: Optional[tuple[SessionId, ...]] = None
+    model_config: Optional[Mapping[str, JsonValue]] = None
 
     def __post_init__(self) -> None:
         _require_text(self, ("profile_id", "principal_id", "request_id", "session_id", "route"))
         _require_text(self, ("legacy_session_id",), optional=True)
         if self.created_source is not None and not isinstance(self.created_source, str):
             raise ValueError("NewSessionBinding.created_source must be a string or None")
+        if self.model_config is not None:
+            if not isinstance(self.model_config, Mapping):
+                raise ValueError("NewSessionBinding.model_config must be a mapping or None")
+            try:
+                json.dumps(dict(self.model_config), allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("NewSessionBinding.model_config must be strict JSON") from exc
         source = self.policy.get("source")
         if not isinstance(source, str) or not source:
             raise ValueError("NewSessionBinding.policy['source'] must be a non-empty string")

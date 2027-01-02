@@ -219,6 +219,25 @@ def profile_env_scope(home=None):
         reset_secret_scope(token)
 
 
+def session_policy_route(authority, policy):
+    """The next-turn route fields ``(model, provider, base_url, api_mode)`` of a local policy,
+    read in the owning profile's scope without credentials or network."""
+    if policy is None:
+        return {'model': '', 'provider': '', 'base_url': '', 'api_mode': ''}
+    from gateway.session_authorities import owner_scope
+    with owner_scope(authority), policy.client_env_scope():
+        config, model = policy.effective(authority, secrets=False)
+    block = config.get('model') if isinstance(config, dict) else None
+    if not isinstance(block, dict):
+        block = {}
+    return {
+        'model': str(model or getattr(policy, 'model', None) or '').strip(),
+        'provider': str(block.get('provider') or '').strip(),
+        'base_url': str(block.get('base_url') or '').strip(),
+        'api_mode': str(block.get('api_mode') or '').strip(),
+    }
+
+
 def project_plugins_warning(policy):
     """The plain notice for a session whose client opted into project plugins (its forwarded
     ``HERMES_ENABLE_PROJECT_PLUGINS``) in a folder that has some: the gateway never loads them."""
@@ -266,7 +285,8 @@ def commit_local_session(store, *, epoch, receipt, owner=None):
         profile_id=receipt['profile_id'], principal_id=receipt['principal_id'], request_id=receipt['request_id'],
         session_id=receipt['session_id'], route=receipt['route'], entry=receipt['entry'], policy=receipt['policy'],
         created_source=created_surface(receipt['policy']['source']), legacy_session_id=receipt.get('legacy_session_id'),
-        lineage=tuple(receipt['lineage']) if 'lineage' in receipt else None)
+        lineage=tuple(receipt['lineage']) if 'lineage' in receipt else None,
+        model_config=getattr(receipt, 'model_config_patch', None))
     if on_create is not None:
         on_create.hold()
     try:
@@ -302,6 +322,71 @@ def staged_creation_follows(authority, actor, request_id):
     except (KeyError, TypeError, ValueError, AuthorityRefusal):
         return True
     return isinstance(request, dict) and request.get('follow_profile_config') is True
+
+
+_CREATION_IDENTITY_SOURCES = frozenset({"cli", "tui", "gui", "desktop", "acp"})
+
+
+def _trusted_creation_identity(authority, actor, params, policy, sid, request_id, store):
+    """Trusted creation-time identity mapping, or None when trust cannot be established.
+
+    Read-only: verifies the normalized profile against the store/authority/actor,
+    the exact new physical session id, the authenticated host-owner actor and
+    allowed local source, and an explicit active project id (None only for
+    verified absence). Never reads request-claimed owner/role fields and never
+    infers a project from cwd, title or any other request text.
+    """
+    try:
+        from pathlib import Path
+        from gateway.command_identity import (
+            host_owner_subject_or_empty,
+            normalized_profile_name,
+            owner_subject_matches,
+            profile_reference_matches,
+        )
+        from persistence.authority.bindings import local_session_id
+
+        home = Path(store.scope.profile_dir).expanduser().resolve(strict=False)
+        if not profile_reference_matches(getattr(authority, "profile_id", None), home):
+            return None
+        if not profile_reference_matches(getattr(actor, "profile_id", None), home):
+            return None
+        capabilities = getattr(actor, "capabilities", ()) or ()
+        try:
+            if "session:create" not in capabilities:
+                return None
+        except TypeError:
+            return None
+        subject = str(getattr(actor, "subject", "") or "").strip()
+        owner = host_owner_subject_or_empty()
+        if not subject or not owner or not owner_subject_matches(subject, owner):
+            return None
+        source_label = str(getattr(policy, "source", "") or "").strip().lower()
+        if source_label not in _CREATION_IDENTITY_SOURCES:
+            return None
+        if not isinstance(sid, str) or not sid.strip():
+            return None
+        if sid != local_session_id(authority.profile_id, subject, request_id):
+            return None
+        raw_project = params.get("project_id")
+        if raw_project is None:
+            project_id = None
+        elif isinstance(raw_project, str) and raw_project.strip():
+            project_id = raw_project.strip()
+            from hermes_cli.projects_db import is_active_project_id
+
+            if not is_active_project_id(store.scope.profile_dir, project_id):
+                return None
+        else:
+            return None
+        return {
+            "verified": True,
+            "profile_id": normalized_profile_name(home),
+            "session_id": sid,
+            "project_id": project_id,
+        }
+    except Exception:
+        return None
 
 
 def staged_creation_source(authority, actor, request_id, default):
@@ -418,6 +503,20 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
         raise AuthorityRefusal('invalid_params', field='skills',
                                detail='the caller must render -s skills before minting the session')
     policy = replace(policy, skills_prompt=skills_prompt)
+    # The runtime owning this route supplies its pure model_config assignment patch before the
+    # write; it commits in the same reservation as the route and never runs on a retry.
+    from agent.delegated_runtime import compute_route_assignment
+    route_fields = session_policy_route(authority, policy)
+    creation_identity = _trusted_creation_identity(
+        authority, actor, params, policy, sid, request_id, store,
+    )
+    model_config_patch = compute_route_assignment(
+        event='session_created', active=True, session_id=sid, profile_id=authority.profile_id,
+        model=route_fields['model'], provider=route_fields['provider'],
+        base_url=route_fields['base_url'], api_mode=route_fields['api_mode'],
+        previous_model=None, previous_provider=None, previous_base_url=None, previous_api_mode=None,
+        existing_model_config={}, creation_identity=creation_identity,
+    )
     if warning := project_plugins_warning(policy):
         logger.warning('session %s: %s', sid, warning)
     client_request = {k: params[k] for k in ('client_env',) if k in params}
@@ -436,6 +535,7 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     staged = stage_session_prefill(authority, policy, {
         'profile_id': authority.profile_id, 'principal_id': actor.subject, 'request_id': request_id,
         'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy)})
+    staged.model_config_patch = model_config_patch
     # Owner memory, never stored: an overlapping create's commit judges this request's own map by the
     # winner's committed rules, as a sequential retry is.
     staged.client_request = client_request
