@@ -1065,12 +1065,27 @@ def _plugin_api_mount_skip_reason(
     if source == "user" and not set(plugin.get("_owned", (plugin_name,))) & enabled_set:
         return "not in plugins.enabled"
     if source == "bundled" and plugin_name in ABSORBED_PLUGIN_ALIASES and plugin_name not in enabled_set:
+        active_aliases = (ABSORBED_PLUGIN_ALIASES[plugin_name] & enabled_set) - disabled_set
+        if not active_aliases:
+            return "not in plugins.enabled"
         if keys is None:
             from hermes_cli.plugins_cmd import _discover_all_plugins
             keys = {entry[5] for entry in _discover_all_plugins()}
         if not absorbed_enablement_active(plugin_name, enabled_set, disabled_set, keys):
             return "not in plugins.enabled"
     return None
+
+
+def _alias_ownership_keys_needed(plugin: dict[str, Any], enabled_set: set, disabled_set: set) -> bool:
+    """Whether the bundled plugin's enablement depends on alias ownership keys discovery provides."""
+    from hermes_cli.plugin_identity import ABSORBED_PLUGIN_ALIASES
+    if plugin.get("source") != "bundled":
+        return False
+    plugin_name = plugin.get("name", "")
+    aliases = ABSORBED_PLUGIN_ALIASES.get(plugin_name)
+    if not aliases or plugin_name in enabled_set or plugin_name in disabled_set:
+        return False
+    return bool((aliases & enabled_set) - disabled_set)
 
 
 @contextmanager
@@ -1101,7 +1116,7 @@ def _plugin_enable_sets_here() -> tuple[set, set]:
             set(disabled) if isinstance(disabled, list) else set())
 
 
-def _plugin_consent_withheld(plugin: dict[str, Any]) -> bool:
+def _plugin_consent_withheld(plugin: dict[str, Any], *, keys=None) -> bool:
     """Whether a request must not reach ``plugin``'s backend or assets (#46435, GHSA-mcfc-hp25-cjv7).
 
     ``plugin`` is the active scope's own copy (a secondary profile's plugins are discovered under
@@ -1109,7 +1124,7 @@ def _plugin_consent_withheld(plugin: dict[str, Any]) -> bool:
     profile the request acts for decides alone: a native ticket's profile, a ``?profile=``
     selection, else the launch profile (#134889, PLG-3).
     """
-    return _plugin_api_mount_skip_reason(plugin, *_plugin_enable_sets_here()) is not None
+    return _plugin_api_mount_skip_reason(plugin, *_plugin_enable_sets_here(), keys=keys) is not None
 
 
 def _plugin_api_name(scope) -> str:
@@ -1133,7 +1148,15 @@ async def _plugin_api_request_refused(name: str) -> bool:
     home = secondary_profile_home()
     if plugin is None and home is not None:  # installed since the last scan (rate-limited per name)
         plugin = await asyncio.to_thread(rescanned_plugin, home, name)  # a disk scan: off the event loop
-    return _plugin_consent_withheld(plugin or {"name": name, "source": "user"})
+    candidate = plugin or {"name": name, "source": "user"}
+    enabled_set, disabled_set = _plugin_enable_sets_here()
+    keys = None
+    if _alias_ownership_keys_needed(candidate, enabled_set, disabled_set):
+        from hermes_cli.plugins_cmd import _discover_all_plugins
+        keys = await asyncio.to_thread(
+            lambda: {entry[5] for entry in _discover_all_plugins()}
+        )
+    return _plugin_api_mount_skip_reason(candidate, enabled_set, disabled_set, keys=keys) is not None
 
 
 def _webapp_requires_plugin_ticket(ws: WebSocket) -> bool:
@@ -1423,12 +1446,13 @@ def _try_hot_mount_plugin_api(name: str) -> bool:
     """
     if not name or any(c in name for c in "/\\{}") or name == "..":
         return False
-    from hermes_cli.plugins_cmd import _get_disabled_set, _get_enabled_set
+    from hermes_cli.plugins_cmd import _discover_all_plugins, _get_disabled_set, _get_enabled_set
     from hermes_cli.web_server import _get_dashboard_plugins, app
     from hermes_cli.web_server_plugin_profiles import plugin_api_path, secondary_plugin, secondary_profile_home
     # A secondary profile reaches this router only for its own bundled copy (Hermes code), and its
     # own lists decide that one (PLG-3).
     secondary, own, requester_sets = secondary_profile_home() is not None, secondary_plugin(name), _plugin_enable_sets_here()
+    requester_keys = {entry[5] for entry in _discover_all_plugins()}
     with _launch_profile_scope(), _plugin_api_mount_lock:
         enabled_set, disabled_set = _get_enabled_set(), _get_disabled_set()
         if _plugin_api_mounted(app, name):  # a mounted plugin's unknown subpath: no disk rescan
@@ -1440,7 +1464,9 @@ def _try_hot_mount_plugin_api(name: str) -> bool:
             enabled_set, disabled_set = requester_sets
         routes = app.router.routes
         before = len(routes)
-        if plugin is None or not _mount_one_plugin_api(app, plugin, enabled_set, disabled_set):
+        if plugin is None or not _mount_one_plugin_api(
+            app, plugin, enabled_set, disabled_set, keys=requester_keys
+        ):
             return False
         fresh, rest = routes[before:], routes[:before]
         at = next((i for i, r in enumerate(rest) if getattr(r, "endpoint", None) is _plugin_api_hot_mount), len(rest))
@@ -1499,7 +1525,7 @@ def _register_plugin_api_fallback(app) -> None:
                          include_in_schema=False)
 
 
-def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disabled_set: set) -> bool:
+def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disabled_set: set, *, keys=None) -> bool:
     """Mount one plugin's backend API routes on ``app`` if its trust gates pass.
 
     Returns True when routes were added. Callers must hold ``_plugin_api_mount_lock``.
@@ -1511,7 +1537,7 @@ def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disable
         return False
     if _plugin_api_mounted(app, plugin.get("name", "")):
         return False
-    skip = _plugin_api_mount_skip_reason(plugin, enabled_set, disabled_set)
+    skip = _plugin_api_mount_skip_reason(plugin, enabled_set, disabled_set, keys=keys)
     if skip:
         _log.debug("Plugin %s: skipping API mount (%s)", plugin.get("name", ""), skip)
         return False

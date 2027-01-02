@@ -727,7 +727,7 @@ def test_legacy_activation_name_belongs_to_working_plugin(plugin_home, capsys, l
 
 @pytest.mark.parametrize("mixed", [False, True])
 def test_provider_status_across_views(plugin_home, monkeypatch, capsys, mixed):
-    """Existing list and show semantics differ for implicit activation."""
+    """Show matches list for explicit and default-on activation; active-only providers still differ."""
     home, project, _ = plugin_home
     _write_plugin(home / "plugins", "store", "name: model\nkind: model-provider\n")
     _write_plugin(home / "plugins", "memory-one", "name: memory-one\nkind: exclusive\n")
@@ -750,7 +750,7 @@ def test_provider_status_across_views(plugin_home, monkeypatch, capsys, mixed):
     assert {row["name"] for row in json.loads(capsys.readouterr().out)} == set(expected) - {"parked"}
     for name, listed in expected.items():
         plugins_cmd.cmd_show(name)
-        status = "not enabled" if name in {"memory-one", "model"} else listed
+        status = "not enabled" if name == "memory-one" else listed
         assert f"Status: {status}" in capsys.readouterr().out
 
 

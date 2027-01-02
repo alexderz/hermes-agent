@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import secrets
+import stat
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -48,8 +49,8 @@ _MAX_ROWS = 100
 _SCAN_PAGE = 20  # rows read back at a time while looking for a shown message
 _ACTIVE_CLIENTS_RULE = ("gateway-wide client presence is available only to plugins bundled with Hermes or "
                         "installed from the Hermes plugin catalog at tier verified or official")
-_PRIVILEGED_SESSION_RULE = ("creating sessions and requesting prompt refreshes is available only to plugins "
-                            "bundled with Hermes")
+_PRIVILEGED_SESSION_RULE = ("creating sessions, reading sibling-profile session chains and requesting prompt "
+                            "refreshes is available only to plugins bundled with Hermes")
 
 
 class GatewayUnavailableError(RuntimeError):
@@ -108,6 +109,51 @@ def gateway_session_create(home: Path, payload: Mapping[str, object]) -> JsonRec
     return value if isinstance(value, dict) else {}
 
 
+def _validate_sibling_home(caller_home: Path, target_home: Path) -> Path | None:
+    """Canonical containment check for a sibling-profile store path under *caller_home*'s host root.
+
+    Accepts only the host root itself or a direct, valid-named, non-symlinked profile directory
+    ``<root>/profiles/<name>`` (with ``<root>/profiles`` not a symlink). Returns the resolved
+    directory, or None for symlinks, files, ``..`` segments and paths outside that root.
+    """
+    from hermes_cli.profiles import validate_profile_name
+
+    raw = Path(target_home)
+    if not raw.is_absolute() or ".." in raw.parts:
+        return None
+    try:
+        info = raw.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return None
+    try:
+        caller = Path(caller_home).resolve(strict=False)
+        resolved = raw.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    root = caller.parent.parent if caller.parent.name == "profiles" else caller
+    if resolved == root:
+        return resolved
+    profiles = root / "profiles"
+    try:
+        profiles_info = profiles.lstat()
+        parent_info = raw.parent.lstat()
+    except OSError:
+        return None
+    if (stat.S_ISLNK(profiles_info.st_mode) or not stat.S_ISDIR(profiles_info.st_mode)
+            or stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode)):
+        return None
+    try:
+        validate_profile_name(raw.name)
+        parent_resolved = raw.parent.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if parent_resolved != profiles or resolved != profiles / raw.name:
+        return None
+    return resolved
+
+
 def sibling_chains(profile_home: str | Path, session_ids: Sequence[str]) -> JsonRecord:
     """Map every compression-chain segment of *session_ids* in another profile to its root.
 
@@ -126,7 +172,7 @@ def sibling_chains(profile_home: str | Path, session_ids: Sequence[str]) -> Json
         scope = profile_scope(home=home)
         if not store_exists(scope):
             return {}
-        with open_persistence_reader(home, patience_s=1.0) as reader:
+        with open_persistence_reader(home, patience_s=1.0, record_init_error=False) as reader:
             for root in roots:
                 try:
                     target = SessionId(root)
@@ -392,7 +438,15 @@ class HostSessions:
         return _off_loop(work)  # type: ignore[return-value]
 
     def sibling_chains(self, profile_home: str | Path, session_ids: Sequence[str]) -> JsonRecord:
-        return sibling_chains(profile_home, session_ids)
+        self._require_bundled("sibling_chains")
+        target = _validate_sibling_home(self._home(), Path(profile_home))
+        if target is None:
+            return {}
+
+        def work() -> JsonRecord:
+            return sibling_chains(target, session_ids)
+
+        return _off_loop(work)  # type: ignore[return-value]
 
     def _require_bundled(self, action: str) -> None:
         manifest = getattr(self._ctx, "manifest", None)

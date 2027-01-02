@@ -29,12 +29,16 @@ def test_non_bundled_plugin_cannot_create_session_or_request_prompt_refresh(
     )
     home = tmp_path / "home"
     home.mkdir()
+    sibling = tmp_path / "profiles" / "sibling"
+    sibling.mkdir(parents=True)
     for source in ("user", "entrypoint", "catalog", "", None):
         host = HostSessions(_ctx(source), lambda: home)
         with pytest.raises(PermissionError):
             host.create_session(title="Nope")
         with pytest.raises(PermissionError):
             host.request_prompt_refresh("sess-1")
+        with pytest.raises(PermissionError):
+            host.sibling_chains(sibling, ["root"])
     assert called == []
 
 
@@ -125,14 +129,13 @@ def test_bundled_request_prompt_refresh_requires_ownership(tmp_path, monkeypatch
     assert owned_store.closed is True
 
 
-def test_host_sessions_sibling_chains_reads_other_profile_readonly(tmp_path):
+def _seed_sibling_store(home):
     from persistence.conversation.sessions import NewSession
     from persistence.core.identity import SessionId
     from persistence_assembly import open_persistence, profile_scope
 
-    sibling = tmp_path / "sibling"
-    sibling.mkdir()
-    store = open_persistence(profile_scope(home=sibling), eager=True)
+    home.mkdir(parents=True, exist_ok=True)
+    store = open_persistence(profile_scope(home=home), eager=True)
     try:
         store.sessions.create(NewSession(session_id=SessionId("root"), source="cli"))
         store.sessions.end(SessionId("root"), "compression")
@@ -145,12 +148,74 @@ def test_host_sessions_sibling_chains_reads_other_profile_readonly(tmp_path):
         )
     finally:
         store.close()
+
+
+def test_host_sessions_sibling_chains_reads_other_profile_readonly(tmp_path):
+    sibling = tmp_path / "profiles" / "sibling"
+    _seed_sibling_store(sibling)
     host = HostSessions(_ctx("bundled"), lambda: tmp_path)
     assert host.sibling_chains(sibling, ["root"]) == {
         "root": "root",
         "tip": "root",
     }
-    missing = tmp_path / "missing"
-    missing.mkdir()
-    assert host.sibling_chains(missing, ["root"]) == {}
+    missing = tmp_path / "profiles" / "missing"
+    assert host.sibling_chains(str(missing), ["root"]) == {}
     assert not (missing / "state.db").exists()
+
+
+def test_host_sessions_sibling_chains_accepts_host_root_from_named_profile(tmp_path):
+    _seed_sibling_store(tmp_path)
+    caller = tmp_path / "profiles" / "caller"
+    caller.mkdir(parents=True)
+    host = HostSessions(_ctx("bundled"), lambda: caller)
+    assert host.sibling_chains(tmp_path, ["root"]) == {
+        "root": "root",
+        "tip": "root",
+    }
+
+
+def test_host_sessions_sibling_chains_rejects_out_of_bounds_targets(tmp_path, monkeypatch):
+    import persistence_assembly
+
+    root = tmp_path / "root"
+    outside = tmp_path / "outside" / "sibling"
+    _seed_sibling_store(root / "profiles" / "sibling")
+    _seed_sibling_store(outside)
+    _seed_sibling_store(root / "profiles" / "real")
+    caller = root / "profiles" / "caller"
+    caller.mkdir(parents=True)
+    link = root / "profiles" / "link"
+    link.symlink_to(root / "profiles" / "sibling", target_is_directory=True)
+    symlinked_profiles_root = tmp_path / "symlinked-root"
+    symlinked_profiles_root.mkdir()
+    external_profiles = tmp_path / "external-profiles"
+    _seed_sibling_store(external_profiles / "sibling")
+    (symlinked_profiles_root / "profiles").symlink_to(external_profiles, target_is_directory=True)
+
+    opened: list[object] = []
+    real_reader = persistence_assembly.open_persistence_reader
+
+    def recording_reader(target, *args, **kwargs):
+        opened.append(target)
+        return real_reader(target, *args, **kwargs)
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", recording_reader)
+
+    host = HostSessions(_ctx("bundled"), lambda: caller)
+    invalid_targets = [
+        link,
+        outside,
+        root / "profiles" / ".." / "profiles" / "sibling",
+        root / "profiles" / "sibling" / "state.db",
+        root / "profiles" / "real" / "state.db",
+        root / "profiles" / "missing",
+        symlinked_profiles_root / "profiles" / "sibling",
+    ]
+    for target in invalid_targets:
+        assert host.sibling_chains(target, ["root"]) == {}, target
+    assert opened == []
+    assert host.sibling_chains(root / "profiles" / "sibling", ["root"]) == {
+        "root": "root",
+        "tip": "root",
+    }
+    assert len(opened) == 1

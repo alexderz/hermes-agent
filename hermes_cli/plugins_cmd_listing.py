@@ -258,6 +258,7 @@ def cmd_show(name: str) -> None:
     emits = manifest.get("emits") or []
     listens = manifest.get("listens") or []
     status = _pc()._plugin_status(pname, _pc()._get_enabled_set(), _pc()._get_disabled_set(), key=key,
+                                  source=source, dir_path=dir_path,
                                   keys={row[5] for row in (*entries, *(project if source == "project" else ()))})
     manifest_error = {**entries.errors, **project.errors}.get(dir_path, "") if source != "entrypoint" else ""
     if status == "enabled" and manifest_error:

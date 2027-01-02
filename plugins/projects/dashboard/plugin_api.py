@@ -36,6 +36,7 @@ from fastapi.responses import JSONResponse
 from hermes_cli.plugin_events import broadcast_plugin_event
 from hermes_cli.plugin_sdk.sessions import (
     GatewayUnavailableError,
+    _validate_sibling_home,
     gateway_session_create,
     sibling_chains,
 )
@@ -128,7 +129,7 @@ def _session_rows(home: Path, session_ids: list[str]) -> dict[str, dict[str, Any
         if not store_exists(scope):
             return {}
         rows: dict[str, dict[str, Any]] = {}
-        with open_persistence_reader(Path(home), patience_s=0.5) as db:
+        with open_persistence_reader(Path(home), patience_s=0.5, record_init_error=False) as db:
             for sid in wanted:
                 target = SessionId(sid)
                 if not db.sessions.owns_session(target):
@@ -189,7 +190,7 @@ class _DashboardSessions:
 
             if not store_exists(profile_scope(home=self._home)):
                 return ()
-            with open_persistence_reader(self._home, patience_s=0.5) as db:
+            with open_persistence_reader(self._home, patience_s=0.5, record_init_error=False) as db:
                 target = SessionId(session_id)
                 if not db.sessions.owns_session(target):
                     return ()
@@ -200,7 +201,10 @@ class _DashboardSessions:
 
     def sibling_chains(self, profile_home: str, session_ids: list[str]) -> dict[str, str]:
         try:
-            return dict(sibling_chains(profile_home, session_ids))
+            target = _validate_sibling_home(self._home, Path(profile_home))
+            if target is None:
+                return {}
+            return dict(sibling_chains(target, session_ids))
         except Exception:
             LOGGER.debug("projects sibling session chains skipped", exc_info=True)
             return {}

@@ -1318,6 +1318,7 @@ def _plugin_status(name: str, enabled: set, disabled: set, key: str = "", *, sou
     backends/platforms and model providers from any source (*source* + *dir_path*) and category-selected providers
     (*active*, see :func:`_category_active_names`)."""
     from hermes_cli.plugin_identity import (
+        ABSORBED_PLUGIN_ALIASES,
         absorbed_enablement_active,
         keyed_identity,
         plugin_listed,
@@ -1325,7 +1326,16 @@ def _plugin_status(name: str, enabled: set, disabled: set, key: str = "", *, sou
     # The loader's rule (``gate_manifest``): a nested copy's name that is another plugin's exact key (*keys*,
     # every discovered key; a listing passes its own) is not its name.
     if keys is None:
-        keys = {entry[5] for entry in _discover_all_plugins()} if key and key != name else frozenset()
+        alias_keys = (
+            source == "bundled"
+            and (key or name) in ABSORBED_PLUGIN_ALIASES
+            and bool((ABSORBED_PLUGIN_ALIASES[key or name] & enabled) - disabled)
+        )
+        keys = (
+            {entry[5] for entry in _discover_all_plugins()}
+            if (key and key != name) or alias_keys
+            else frozenset()
+        )
     names = keyed_identity(key or name, name, keys)
     if plugin_listed(names, disabled):
         return "disabled"

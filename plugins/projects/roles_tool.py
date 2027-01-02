@@ -293,7 +293,7 @@ def _call_role_scope(call: Any, probe: Any = None):
     try:
         if len(services.profiles.names) > 1:
             multiplexed = True
-    except Exception:  # health: allow BLE001 -- services without profiles fall back to config
+    except Exception:  # health: allow BLE001 -- host multiplex defaults to off when services.profiles is unavailable
         multiplexed = None
     emit = None
     try:

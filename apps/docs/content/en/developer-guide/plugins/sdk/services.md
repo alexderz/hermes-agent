@@ -1553,7 +1553,11 @@ SessionReader.lineage(session_id: str) -> tuple[str, ...]
 Map every compression-chain segment of `session_ids` in another profile to its root ID.
 
 Read-only through the storage layer: a missing or unreadable sibling store answers empty,
-never creating a database or directory.
+never creating a database or directory. Only the caller's host root or a direct sibling
+profile under `<root>/profiles/` is read; symlinks, files, `..` escapes and any other
+path answer empty.
+
+Raises `PermissionError` unless the plugin is bundled with Hermes.
 
 ```python
 SessionReader.sibling_chains(profile_home: str | Path, session_ids: Sequence[str]) -> Mapping[str, str]

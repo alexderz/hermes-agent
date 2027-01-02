@@ -681,9 +681,14 @@ def _read_regular(path: Path, *, max_bytes: int = MAX_READ_BYTES) -> str:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise RoleReadError("not a regular file")
-        raw = os.read(fd, max_bytes + 1)
+        if info.st_size > max_bytes:
+            raise RoleReadError("file exceeds the read cap")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(max_bytes + 1)
     finally:
-        os.close(fd)
+        if fd >= 0:
+            os.close(fd)
     if len(raw) > max_bytes:
         raise RoleReadError("file exceeds the read cap")
     return raw.decode("utf-8", errors="replace")
