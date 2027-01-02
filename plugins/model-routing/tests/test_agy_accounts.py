@@ -1018,7 +1018,7 @@ class AgyAccountsCollectTests(IsolatedHome):
                     path=path,
                     cfg={},
                 )
-            saved = json.loads(path.read_text())
+            saved = json.loads(path.read_text(encoding="utf-8-sig"))
         self.assertIn("agy_accounts", state)
         self.assertEqual(saved["agy_accounts"], state["agy_accounts"])
         self.assertEqual(state["agy_accounts"]["schema"], 1)

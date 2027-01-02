@@ -555,15 +555,21 @@ def _ask_owner(params):
     return owner if isinstance(owner, str) and owner else None
 
 
+def _command_profile_home(authority, params) -> Path:
+    from hermes_cli.profiles import profile_matches_home
+
+    home = Path(authority.profile_id)
+    if params.get('profile') and not profile_matches_home(params['profile'], home):
+        raise AuthorityRefusal('profile_mismatch')
+    return home
+
+
 async def execute_command(connection, ref, params, *, dispatch=False):
     authority, actor = connection.authority, connection.actor
     authority.authorize(actor, ref, 'session:read')
     name, arg = _parse(params, dispatch)
     from hermes_cli.commands import resolve_command
-    from hermes_cli.profiles import profile_matches_home
-    home = Path(authority.profile_id)
-    if params.get('profile') and not profile_matches_home(params['profile'], home):
-        raise AuthorityRefusal('profile_mismatch')
+    home = _command_profile_home(authority, params)
 
     from gateway.run import _profile_runtime_scope
     def resolve():

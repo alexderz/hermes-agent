@@ -174,7 +174,7 @@ def parent_model_config_sync(store: Any, session_id: Any) -> Optional[dict[str, 
     if callable(getter):
         try:
             row = getter(session_id)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- arbitrary sync store adapter boundary; unreadable parent fails closed to None
             return None
         return _parse_parent_model_config(row)
     persistence = getattr(store, "persistence", None)
@@ -193,7 +193,7 @@ async def parent_model_config_async(store: Any, session_id: Any) -> Optional[dic
     if callable(getter):
         try:
             row = await getter(session_id)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- arbitrary async store adapter boundary; unreadable parent fails closed to None
             return None
         return _parse_parent_model_config(row)
     return parent_model_config_sync(store, session_id)

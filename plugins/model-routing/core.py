@@ -223,7 +223,7 @@ def collect(*, now: Optional[datetime] = None, read: Optional[dict[str, Callable
     try:
         accounts = (read_agy_accounts or readers.read_agy_accounts)(
             now=now, legacy=subs.get("agy"), previous=prev.get("agy_accounts"), cfg=eff_cfg)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- collector boundary isolates an arbitrary account reader so state is always written
         accounts = None
     if accounts is not None:
         state["agy_accounts"] = accounts

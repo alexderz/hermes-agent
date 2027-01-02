@@ -1,7 +1,6 @@
 import type { ErrorCodeKey } from '@/lib/error-surface'
 import type { TipId } from '@/lib/tips/catalog'
 
-// health: allow FILE_LINES -- the copy contract for the usage-window plan keys every locale adds (allowance gauges, multiplier/Free chips, the limit card)
 // Desktop i18n type contract.
 //
 // `Translations` is the single source of truth for every translatable string
@@ -21,7 +20,6 @@ import type { ClarifyCopy } from './types_clarify'
 import type { CloudBrowserSignInCopy } from './types_cloud_sign_in'
 import type { ConnectorAccountsTranslations, ConnectorCardTranslations } from './types_connectors'
 import type { CronControlCopy } from './types_cron_control'
-import type { DataPolicyErrorCopy } from './types_data_policy'
 import type { GatewayGroupOpenCopy, SkillDeepLinkCopy } from './types_deep_links'
 import type { ExternalOpenFailedCopy } from './types_external_open'
 import type { FirstRunCopy } from './types_first_run'
@@ -30,6 +28,7 @@ import type { GatewayHostTranslations } from './types_gateway_host'
 import type { GithubPrLinkCopy } from './types_github_pr'
 import type { InboxCopy } from './types_inbox'
 import type { LinearIssueLinkCopy } from './types_linear_issue'
+import type { ThreadErrorCopy } from './types_login_recovery'
 import type { MemoryLayersTranslations } from './types_memory_layers'
 import type { ModelMenuTranslations } from './types_model_menu'
 import type { ModelSettingsTranslations } from './types_model_settings'
@@ -4413,7 +4412,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
   }
 
   assistant: {
-    thread: DataPolicyErrorCopy & {
+    thread: ThreadErrorCopy & {
       loadingSession: string
       showEarlier: string
       showNewer: string
@@ -4549,21 +4548,6 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       errorStartNewSession: string
       errorSwitchProvider: string
       errorChooseModel: string
-      /** Pinned-login failure (errorSurface.loginRecovery): title names the login alias. */
-      errorLoginTitle: (label: string) => string
-      /** Pinned-login signed out: renew in the account's official app, never a default sign-in. */
-      errorLoginSignedOut: (label: string) => string
-      /** Pinned-login limit with a known reset time. */
-      errorLoginLimit: (label: string, limit: string, time: string) => string
-      /** Pinned-login limit with no known reset time. */
-      errorLoginLimitNoReset: (label: string, limit: string) => string
-      errorLoginLimitWeekly: string
-      errorLoginLimit5h: string
-      errorLoginLimitQuota: string
-      /** Pinned login removed/remapped: this chat's pinned login is no longer configured. */
-      errorLoginMissing: (label: string) => string
-      /** No current usage reading for the pinned login. */
-      errorLoginUnknown: (label: string) => string
       /** usage_window: one click to the plan's recommended model; `note` is "free" / "included". */
       errorSwitchToModel: (model: string, note: string) => string
       errorSwitchModelFailed: string

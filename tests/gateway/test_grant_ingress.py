@@ -339,7 +339,7 @@ def test_real_webapp_desktop_bare_project_flow_and_controls(world):
         w.close()
 
     assert w.peer.requests == []
-    assert not w.spawn_log.exists() or not w.spawn_log.read_text().strip()
+    assert not w.spawn_log.exists() or not w.spawn_log.read_bytes().strip()
 
 
 @pytest.mark.asyncio

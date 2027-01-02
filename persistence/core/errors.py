@@ -46,6 +46,7 @@ __all__ = [
     "RewindRefused",
     "SearchIndexCorrupt",
     "SessionLedgered",
+    "SessionModelConfigUnreadable",
     "SessionRowMissing",
     "SessionWriteGuarded",
     "StaleFenceKind",
@@ -210,6 +211,10 @@ class SessionLedgered(_SessionConflict, RuntimeError):
     """A session with gateway admission or worker history cannot be moved between stores (offline profile repair)."""
 
     default_message = "{session_id} has gateway admission/worker history; not moved"
+
+
+class SessionModelConfigUnreadable(ValueError):
+    """The session's stored model_config cell is present but cannot be decoded."""
 
 
 

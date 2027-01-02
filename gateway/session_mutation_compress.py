@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from agent.compaction.prepared_compaction import PreparedCompaction, hand_over
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, SessionModelConfigUnreadable
 
 logger = logging.getLogger(__name__)
 
@@ -465,20 +465,11 @@ def _clear_delegated_compact_reservation(store, session_id, request_id):
         logger.warning('delegated compact reservation clear failed', exc_info=True)
 
 
-def _idle_compact_session_vars(authority, live, actor, target, store):
-    """Verified task-local session vars for an idle compact, or None.
-
-    Uses the actual mutation actor, the exact live authority session and its persisted row;
-    never falls back to process env, the cached agent, target text, or host-owner substitution.
-    A missing/mismatched actor, route, source or row denies (returns None -> no bound context,
-    so the runtime's turn_identity fails closed).
-    """
-    if actor is None or live is None or not isinstance(target, str) or not target.strip():
+def _idle_compact_actor_context(authority, actor, target):
+    """Verified ``(target, subject, authority_profile)`` for an idle compact, or None."""
+    if actor is None or not isinstance(target, str) or not target.strip():
         return None
-    from gateway.command_identity import (
-        host_owner_subject_or_empty, is_automation_source, owner_subject_matches,
-    )
-    from gateway.owner_identity import same_owner
+    from gateway.command_identity import host_owner_subject_or_empty, owner_subject_matches
 
     target = target.strip()
     subject = str(getattr(actor, "subject", "") or "").strip()
@@ -499,6 +490,25 @@ def _idle_compact_session_vars(authority, live, actor, target, store):
     owner = host_owner_subject_or_empty()
     if not owner or not owner_subject_matches(subject, owner):
         return None
+    return target, subject, authority_profile
+
+
+def _idle_compact_session_vars(authority, live, actor, target, store):
+    """Verified task-local session vars for an idle compact, or None.
+
+    Uses the actual mutation actor, the exact live authority session and its persisted row;
+    never falls back to process env, the cached agent, target text, or host-owner substitution.
+    A missing/mismatched actor, route, source or row denies (returns None -> no bound context,
+    so the runtime's turn_identity fails closed).
+    """
+    if live is None:
+        return None
+    actor_context = _idle_compact_actor_context(authority, actor, target)
+    if actor_context is None:
+        return None
+    target, subject, authority_profile = actor_context
+    from gateway.command_identity import is_automation_source, owner_subject_matches
+    from gateway.owner_identity import same_owner
 
     sessions = getattr(authority, "sessions", None)
     if not isinstance(sessions, dict):
@@ -518,7 +528,7 @@ def _idle_compact_session_vars(authority, live, actor, target, store):
         current_target = physical_target(
             authority, SessionRef(profile_id=authority_profile, session_id=logical_id),
         )
-    except Exception:
+    except Exception:  # health: allow BLE001 -- receipt lookup is a store extension boundary; any unreadable target must deny and mask ambient context
         return None
     if not isinstance(current_target, str) or not current_target.strip():
         return None
@@ -542,7 +552,7 @@ def _idle_compact_session_vars(authority, live, actor, target, store):
 
     try:
         row = store.sessions.get(target)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- session row read is a store extension boundary; any unreadable row must deny and mask ambient context
         return None
     if row is None or getattr(row, "ended_at", None) is not None:
         return None
@@ -623,8 +633,6 @@ async def _run_delegated_compact(authority, live, request, snapshot, policy, sto
         try:
             state = _reserve_delegated_compact(store, target, request_id)
         except Exception as exc:
-            from persistence.sqlite.authority._mutation_publish import SessionModelConfigUnreadable
-
             if isinstance(exc, SessionModelConfigUnreadable):
                 return _unreadable_settings_delegated_compact()
             logger.warning('delegated compact reservation failed', exc_info=True)

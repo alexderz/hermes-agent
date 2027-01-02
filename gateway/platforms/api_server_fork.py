@@ -66,7 +66,7 @@ async def fork_patch_for_source(source, source_id, fork_id, store) -> Optional[d
         # cannot prove the route is non-delegated, so an unreadable parent fails closed.
         try:
             resolved = _api_mode(source, hint_config=hint_config)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- provider resolver is an extension boundary; any failure must fail closed or fall back to the parent-row route
             if parent_mc is None:
                 raise AuthorityRefusal(
                     "route_assignment_unavailable", field="branch",

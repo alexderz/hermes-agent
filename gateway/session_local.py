@@ -385,7 +385,7 @@ def _trusted_creation_identity(authority, actor, params, policy, sid, request_id
             "session_id": sid,
             "project_id": project_id,
         }
-    except Exception:
+    except Exception:  # health: allow BLE001 -- creation identity spans profile/store/project boundaries; any error must refuse trust
         return None
 
 

@@ -18,7 +18,7 @@ import json
 import logging
 import threading
 from contextvars import ContextVar
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -122,9 +122,11 @@ class DelegatedRuntimeSpec:
     compact_session: Optional[Callable[..., dict[str, Any]]] = None
     fork_session: Optional[Callable[..., Optional[dict[str, Any]]]] = None
     list_commands: Optional[Callable[[Any], list[dict[str, Any]]]] = None
+    route_assignment: Optional[Callable[..., Optional[dict[str, Any]]]] = field(
+        default=None, kw_only=True,
+    )
+    route_assignment_key: Optional[str] = field(default=None, kw_only=True)
     supports_forked_background_review: bool = False
-    route_assignment: Optional[Callable[..., Optional[dict[str, Any]]]] = None
-    route_assignment_key: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.api_mode, str) or not self.api_mode.strip():
@@ -340,7 +342,7 @@ def _route_mode(provider: Any, base_url: Any, model: Any, api_mode: Any) -> str:
         from providers import get_provider_profile
 
         profile = get_provider_profile(name)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- provider profiles are plugin registry entries; any lookup failure means no delegated mode
         profile = None
     if profile is not None:
         mode = str(getattr(profile, "api_mode", "") or "").strip().lower()
@@ -350,7 +352,7 @@ def _route_mode(provider: Any, base_url: Any, model: Any, api_mode: Any) -> str:
         from hermes_cli.providers import determine_api_mode
 
         return str(determine_api_mode(name, str(base_url or "").strip(), model=str(model or "").strip()) or "").strip().lower()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- determine_api_mode reads plugin provider profiles; unknown mode falls back to empty
         return ""
 
 
@@ -395,7 +397,7 @@ class _profile_scope:
 
     def __init__(self, profile_id: Any) -> None:
         self.profile_id = str(profile_id or "")
-        self.token: Any = None
+        self._scope_cm: Any = None
 
     def __enter__(self):
         if not self.profile_id:
@@ -404,17 +406,18 @@ class _profile_scope:
 
         if not Path(self.profile_id).is_absolute():
             return self
-        from hermes_constants import set_hermes_home_override
+        from agent.runtime_scope import bind_profile_scope
 
-        self.token = set_hermes_home_override(self.profile_id)
+        self._scope_cm = bind_profile_scope(
+            self.profile_id, hydrate_secrets=False, defer_terminal=True,
+        )
+        self._scope_cm.__enter__()
         return self
 
     def __exit__(self, *exc_info):
-        if self.token is not None:
-            from hermes_constants import reset_hermes_home_override
-
-            reset_hermes_home_override(self.token)
-            self.token = None
+        scope_cm, self._scope_cm = self._scope_cm, None
+        if scope_cm is not None:
+            return scope_cm.__exit__(*exc_info)
         return False
 
 
@@ -694,7 +697,7 @@ def _registered_transport_modes() -> set[str]:
             for item in registered_api_modes()
             if isinstance(item, str) and item.strip()
         }
-    except Exception:
+    except Exception:  # health: allow BLE001 -- plugin transport discovery is an extension boundary; unavailable registry means no transport modes
         return set()
 
 
@@ -722,7 +725,7 @@ def branch_runtime_spec(
                 from providers import get_provider_profile
 
                 profile = get_provider_profile(prov)
-            except Exception:
+            except Exception:  # health: allow BLE001 -- provider profile lookup is a plugin extension boundary; missing profile falls through to known-provider check
                 profile = None
             profile_mode = (
                 str(getattr(profile, "api_mode", "") or "").strip().lower() if profile is not None else ""
@@ -857,7 +860,7 @@ def _provider_is_known(provider: str, profile: Any) -> bool:
         if is_actual_route(name):
             return True
         return get_provider(name, allow_network=False) is not None
-    except Exception:
+    except Exception:  # health: allow BLE001 -- provider registry lookup may execute plugin discovery; unknown provider fails closed
         return False
 
 
@@ -870,7 +873,7 @@ def _mode_for_known_provider(provider: str, base_url: str, model_id: str) -> str
         from hermes_cli.providers import TRANSPORT_TO_API_MODE, get_provider
 
         pdef = get_provider(name, allow_network=False)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- get_provider may execute plugin provider discovery; fall through to determine_api_mode
         pdef = None
     if pdef is not None:
         transport = str(getattr(pdef, "transport", "") or "").strip()
@@ -886,7 +889,7 @@ def _mode_for_known_provider(provider: str, base_url: str, model_id: str) -> str
                     for mode in registered_api_modes()
                     if isinstance(mode, str) and mode.strip()
                 }
-            except Exception:
+            except Exception:  # health: allow BLE001 -- registered_api_modes executes plugin transport discovery; unavailable registry means no plugin transport
                 transports = set()
             mode = transport.lower()
             if mode in transports or get_delegated_runtime(mode) is not None:
@@ -896,19 +899,14 @@ def _mode_for_known_provider(provider: str, base_url: str, model_id: str) -> str
         from hermes_cli.providers import determine_api_mode
 
         return str(determine_api_mode(name, base_url, model=model_id) or "").strip().lower()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- determine_api_mode reads plugin provider profiles; unknown provider falls back to chat_completions
         return "chat_completions"
 
 
-def route_assignment_key_for_policy(
-    policy: Any, *, model: Any = None, parent_model_config: Any = None,
-) -> Optional[str]:
-    """The verified runtime-owned route-assignment key for the parent route.
-
-    Resolves the runtime from the parent's own frozen policy/route and only trusts its
-    declared ``route_assignment_key``. Never scans arbitrary model_config fields; a
-    runtime route whose owner is unregistered or unknown fails closed.
-    """
+def _policy_route_seed(
+    policy: Any, model: Any, parent_model_config: Any,
+) -> tuple[str, str, str, str]:
+    """Policy route values, filling auto/empty provider fields from parent hints."""
     block = _policy_model_block(policy)
     policy_model = policy.get("model") if isinstance(policy, dict) else getattr(policy, "model", None)
     model_id = str(model or policy_model or block.get("default") or "").strip()
@@ -925,13 +923,28 @@ def route_assignment_key_for_policy(
             base_url = hints["base_url"]
     if not provider or provider.lower() == "auto":
         provider = ""
+    return model_id, provider, base_url, explicit_mode
+
+
+def route_assignment_key_for_policy(
+    policy: Any, *, model: Any = None, parent_model_config: Any = None,
+) -> Optional[str]:
+    """The verified runtime-owned route-assignment key for the parent route.
+
+    Resolves the runtime from the parent's own frozen policy/route and only trusts its
+    declared ``route_assignment_key``. Never scans arbitrary model_config fields; a
+    runtime route whose owner is unregistered or unknown fails closed.
+    """
+    model_id, provider, base_url, explicit_mode = _policy_route_seed(
+        policy, model, parent_model_config,
+    )
     profile = None
     if provider:
         try:
             from providers import get_provider_profile
 
             profile = get_provider_profile(provider)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- provider profile lookup is a plugin extension boundary; missing profile falls through to mode resolution
             profile = None
     profile_mode = (
         str(getattr(profile, "api_mode", "") or "").strip().lower() if profile is not None else ""
@@ -980,7 +993,7 @@ def route_assignment_key_for_policy(
             for item in registered_api_modes()
             if isinstance(item, str) and item.strip()
         }
-    except Exception:
+    except Exception:  # health: allow BLE001 -- registered_api_modes executes plugin transport discovery; unavailable registry means no plugin transport
         transports = set()
     if mode in transports:
         return None

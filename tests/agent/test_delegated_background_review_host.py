@@ -220,6 +220,68 @@ def _patch_fake_fork(captured: list[_FakeFork], *, run_fn=None):
 
 
 class TestDelegatedReviewSpec:
+    def test_legacy_positional_signature_and_keyword_only_route_fields(self):
+        import inspect
+
+        old_names = [
+            "api_mode", "run_turn", "activate_fallback", "owns_authoritative_thread",
+            "supports_hermes_compaction", "refuses_checkpoint_required",
+            "background_review_fallback_mode", "close_session", "lease_host_id",
+            "compact_session", "fork_session", "list_commands",
+            "supports_forked_background_review",
+        ]
+        spec_fields = fields(DelegatedRuntimeSpec)
+        assert spec_fields[-1].name == "supports_forked_background_review"
+        assert [f.name for f in spec_fields if not f.kw_only] == old_names
+        assert [f.name for f in spec_fields if f.kw_only] == [
+            "route_assignment", "route_assignment_key",
+        ]
+        sig = inspect.signature(DelegatedRuntimeSpec)
+        assert [p.name for p in sig.parameters.values()
+                if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD] == old_names
+        assert [p.name for p in sig.parameters.values()
+                if p.kind is inspect.Parameter.KEYWORD_ONLY] == [
+            "route_assignment", "route_assignment_key",
+        ]
+        defaults = {f.name: f.default for f in spec_fields}
+        assert defaults["activate_fallback"] is None
+        assert defaults["owns_authoritative_thread"] is True
+        assert defaults["supports_hermes_compaction"] is False
+        assert defaults["refuses_checkpoint_required"] is True
+        assert defaults["background_review_fallback_mode"] is None
+        assert defaults["close_session"] is None
+        assert defaults["lease_host_id"] is None
+        assert defaults["compact_session"] is None
+        assert defaults["fork_session"] is None
+        assert defaults["list_commands"] is None
+        assert defaults["supports_forked_background_review"] is False
+        assert defaults["route_assignment"] is None
+        assert defaults["route_assignment_key"] is None
+
+        legacy_true = DelegatedRuntimeSpec(
+            "compat_probe", _dummy_turn, None, True, False, True,
+            None, None, None, None, None, None, True,
+        )
+        assert legacy_true.supports_forked_background_review is True
+        assert legacy_true.route_assignment is None
+        assert legacy_true.route_assignment_key is None
+        legacy_false = DelegatedRuntimeSpec(
+            "compat_probe_false", _dummy_turn, None, True, False, True,
+            None, None, None, None, None, None, False,
+        )
+        assert legacy_false.supports_forked_background_review is False
+        assert legacy_false.route_assignment is None
+        assert legacy_false.route_assignment_key is None
+
+        callback = lambda **kwargs: None
+        keyword_spec = DelegatedRuntimeSpec(
+            "compat_probe_keyword", _dummy_turn,
+            route_assignment=callback, route_assignment_key="compat_key",
+        )
+        assert keyword_spec.supports_forked_background_review is False
+        assert keyword_spec.route_assignment is callback
+        assert keyword_spec.route_assignment_key == "compat_key"
+
     def test_trailing_optional_field_defaults_and_validation(self, register_mode):
         spec_fields = fields(DelegatedRuntimeSpec)
         assert spec_fields[-1].name == "supports_forked_background_review"

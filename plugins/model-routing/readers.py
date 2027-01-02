@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -25,6 +26,7 @@ except ImportError:  # loaded flat (tests)
     import pace  # type: ignore
 
 SUPERGROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
+LOGGER = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -354,13 +356,14 @@ def _load_root_config() -> dict[str, Any]:
         from hermes_cli.config import load_config_readonly
         loaded = load_config_readonly()
         return loaded if isinstance(loaded, dict) else {}
-    except Exception:
-        pass
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
+        LOGGER.debug("model-routing readonly config load failed: %s", type(exc).__name__)
     try:
         from hermes_cli.config import load_config
         loaded = load_config()
         return loaded if isinstance(loaded, dict) else {}
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
+        LOGGER.debug("model-routing config load failed: %s", type(exc).__name__)
         return {}
 
 
@@ -478,7 +481,7 @@ def _agy_run_argv(executable: str, args: list[str]) -> Any:
         return subprocess.run(  # noqa: UP022 - stdin stays closed while both streams are captured
             [executable, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=AGY_TIMEOUT_S, check=False)
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
 
@@ -555,7 +558,7 @@ def _agy_usage_groups(executable: str, gemini_dir: Optional[str]) -> Optional[li
         return None
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except Exception:
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     parsed = parse_agy_usage(payload)
     if not parsed["ok"]:
@@ -732,19 +735,19 @@ def read_agy_accounts(*, now: Optional[datetime] = None, legacy: Optional[dict[s
         status, raw_accounts = _accounts_config_raw(raw_config)
         if status == "absent":
             return None
-    except Exception:
+    except (ImportError, OSError, TypeError, ValueError, AttributeError, RuntimeError):
         return None
     payload: dict[str, Any] = {"schema": 1, "stale_after_s": _stale_after_s(scoring), "accounts": {}}
     if status == "error" or not isinstance(raw_accounts, dict):
         return payload
     try:
         specs = _parse_account_specs(raw_accounts)
-    except Exception:
+    except (ValueError, TypeError, KeyError, AttributeError, RuntimeError):
         return payload
     prev_accounts = previous.get("accounts") if isinstance(previous, dict) and isinstance(previous.get("accounts"), dict) else {}
     try:
         executable = _agy_executable()
-    except Exception:
+    except (ImportError, OSError, ValueError, RuntimeError):
         executable = None
     def check_spec(spec: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         try:
@@ -755,7 +758,7 @@ def read_agy_accounts(*, now: Optional[datetime] = None, legacy: Optional[dict[s
             else:
                 entry = _read_named_account(spec, executable, prev_accounts, when, scoring, moment)
             return spec["id"], entry
-        except Exception:
+        except Exception:  # health: allow BLE001 -- per-account boundary isolates one account read/parse failure
             return spec["id"], _failed_spec_entry(spec, prev_accounts, when)
 
     if specs:
@@ -766,7 +769,7 @@ def read_agy_accounts(*, now: Optional[datetime] = None, legacy: Optional[dict[s
             try:
                 with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="agy-account") as pool:
                     checked = list(pool.map(check_spec, specs))
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 checked = [check_spec(spec) for spec in specs]
         for account_id, entry in checked:
             payload["accounts"][account_id] = entry
@@ -777,7 +780,7 @@ def _failed_spec_entry(spec: dict[str, Any], prev_accounts: dict[str, Any],
                        when: datetime) -> dict[str, Any]:
     try:
         return _failed_account(spec, prev_accounts, when)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- last-resort failed entry must never abort the account projection
         return {"label": spec.get("label", "?"),
                 "priority": spec.get("priority", 0),
                 "root_id": spec.get("root_id", ""),

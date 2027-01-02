@@ -995,7 +995,7 @@ class GrantOverrideMeterTests(MeterHomeMixin):
 
     def test_route_is_read_only_for_row_state_and_state_file(self):
         state_path = self.home / "plugin-data" / "model-routing" / "state.json"
-        state_before = state_path.read_text(encoding="utf-8")
+        state_before = state_path.read_text(encoding="utf-8-sig")
         db = open_persistence(profile_scope(home=self.home))
         try:
             before = dict(db.sessions.get("s-override-grant").model_config)
@@ -1009,7 +1009,7 @@ class GrantOverrideMeterTests(MeterHomeMixin):
         finally:
             db.close()
         self.assertEqual(before, after)
-        self.assertEqual(state_before, state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state_before, state_path.read_text(encoding="utf-8-sig"))
 
 
 def projection_with_default(now=NOW):

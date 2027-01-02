@@ -665,7 +665,6 @@ def _owner_db_files(world):
 def test_stale_clear_two_connection_interleaving_preserves_replacement(world, monkeypatch):
     """Deterministic reproduction: B replaces original while A is blocked entering its clear txn."""
     import threading
-    import time as _time
     from hermes_cli import projects_db as pdb
 
     pid = world.create_project("Alpha", slug="atomic")
@@ -682,9 +681,13 @@ def test_stale_clear_two_connection_interleaving_preserves_replacement(world, mo
         )
         result: dict = {}
         ready = threading.Event()
+        blocked = threading.Event()
 
         def stale_clear():
             conn_a = pdb.connect(path, profile="default")
+            conn_a.set_trace_callback(
+                lambda sql: blocked.set() if sql.strip().upper().startswith("BEGIN IMMEDIATE") else None
+            )
             ready.set()
             try:
                 result["value"] = pdb.clear_project_owner_session(conn_a, pid, first)
@@ -697,7 +700,7 @@ def test_stale_clear_two_connection_interleaving_preserves_replacement(world, mo
         thread = threading.Thread(target=stale_clear)
         thread.start()
         assert ready.wait(5)
-        _time.sleep(0.2)  # A is blocked at BEGIN IMMEDIATE while B owns the lock.
+        assert blocked.wait(5)
         assert "value" not in result and "error" not in result and not result.get("done")
         conn_b.execute("COMMIT")
         thread.join(5)

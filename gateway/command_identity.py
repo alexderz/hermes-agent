@@ -97,7 +97,7 @@ def _same_owner(stored: Any, subject: Any) -> bool:
         from gateway.owner_identity import same_owner
 
         return bool(same_owner(stored.strip(), subject.strip()))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- owner-rule check may cross plugin auth rules; any failure must deny a match
         return False
 
 
@@ -106,7 +106,7 @@ def _path_matches(ref: Any, profile_home: Path) -> bool:
         return False
     try:
         return Path(ref).expanduser().resolve(strict=False) == profile_home.resolve(strict=False)
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
@@ -120,9 +120,18 @@ def _profile_matches(ref: Any, profile_home: Path, profile_name: str) -> bool:
             from hermes_cli.profiles import profile_matches_home
 
             return bool(profile_matches_home(ref.strip(), profile_home))
-        except Exception:
+        except Exception:  # health: allow BLE001 -- profile registry lookup is best-effort; an unreadable registry must not match
             return False
     return False
+
+
+def _project_is_active(profile_home: Path, project_id: str) -> bool:
+    try:
+        from hermes_cli.projects_db import is_active_project_id
+
+        return bool(is_active_project_id(profile_home, project_id))
+    except Exception:  # health: allow BLE001 -- projects store boundary: any read error means the project is not active
+        return False
 
 
 def _source_platform(source: Any) -> str:
@@ -153,7 +162,7 @@ def _session_facts(
     try:
         owned_by_profile = bool(sessions.owns_session(sid))
         row = sessions.get(sid) if owned_by_profile else None
-    except Exception:
+    except Exception:  # health: allow BLE001 -- session store boundary: any read error must fail closed as unavailable
         return facts, "session_store_unavailable"
     if row is None:
         return facts, "session_missing"
@@ -182,14 +191,7 @@ def _session_facts(
         state, project_id = "detached", None
     else:
         state, project_id = "assigned", str(raw_project)
-    active = False
-    if state == "assigned" and project_id:
-        try:
-            from hermes_cli.projects_db import is_active_project_id
-
-            active = bool(is_active_project_id(profile_home, project_id))
-        except Exception:
-            active = False
+    active = bool(state == "assigned" and project_id and _project_is_active(profile_home, project_id))
     facts["project"] = {"state": state, "project_id": project_id, "project_active": active}
     if not facts["active"]:
         return facts, "session_ended"
@@ -221,7 +223,7 @@ def _designation_facts(
         from hermes_cli.projects_db import get_project_owner_session_readonly
 
         designation = get_project_owner_session_readonly(profile_home, project_id)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- projects store boundary: any read error leaves designation unverified
         designation = None
     if designation is None:
         return out
@@ -271,51 +273,25 @@ def _blank_contract(reason: str) -> dict[str, Any]:
     }
 
 
-def identity_from_context(
-    *,
-    context: CommandContext,
-    sessions: Any,
-    profile_home: Path | str,
-    target_session_id: Any = None,
-    target_project_id: Any = None,
-) -> dict[str, Any]:
-    """Read-only neutral facts for the bound command and optional explicit target."""
-    profile_home = Path(profile_home).expanduser().resolve(strict=False)
-    result = _blank_contract("not_authenticated")
-    profile_name = _profile_name(profile_home)
-    result["profile"] = {"verified": False, "name": profile_name}
-    source = context.source
-    actor = context.actor
-    actor_subject = str(getattr(actor, "subject", "") or "").strip() if actor is not None else ""
-    principal = actor_subject or None
-    result["operator"]["principal"] = principal
-    platform = _source_platform(source)
-    chat_type = str(getattr(source, "chat_type", "") or "").strip().lower()
-    is_bot = bool(getattr(source, "is_bot", False))
-    source_user = str(getattr(source, "user_id", "") or "").strip()
-    result["source"] = {
-        "platform": platform or None,
-        "chat_type": chat_type or None,
-        "bot": is_bot,
-        "local": platform == "local",
-        "active": False,
-    }
-
-    # Profile: the authority's profile home must be this plugin's profile home.
+def _profile_ok(
+    context: CommandContext, source: Any, actor: Any, profile_home: Path, profile_name: str,
+) -> bool:
     profile_ok = _profile_matches(context.profile_id, profile_home, profile_name)
     source_profile = getattr(source, "profile", None)
     if isinstance(source_profile, str) and source_profile.strip():
         profile_ok = profile_ok and _profile_matches(source_profile.strip(), profile_home, profile_name)
-    actor_profile_ok = actor is None or _profile_matches(
+    if actor is not None and not _profile_matches(
         getattr(actor, "profile_id", None), profile_home, profile_name
-    )
-    if actor is not None and not actor_profile_ok:
-        profile_ok = False
-    result["profile"]["verified"] = bool(profile_ok)
+    ):
+        return False
+    return bool(profile_ok)
 
-    # Operator/source: only the authenticated local owner surface.
-    launched_by_hermes = bool(getattr(context, "launched_by_hermes", False))
-    operator_verified = bool(getattr(context, "operator_verified", False))
+
+def _operator_state(
+    *, context: CommandContext, platform: str, chat_type: str, is_bot: bool,
+    actor: Any, actor_subject: str, source_user: str, host_owner_value: str,
+    launched_by_hermes: bool, operator_verified: bool,
+) -> tuple[bool, bool, bool, bool]:
     direct_local = bool(
         platform == "local"
         and chat_type in _DIRECT_CHAT_TYPES
@@ -326,65 +302,46 @@ def identity_from_context(
         and actor_subject
         and not launched_by_hermes
     )
-    host_owner = bool(actor_subject and _same_owner(actor_subject, _host_owner()))
+    host_owner = bool(actor_subject and _same_owner(actor_subject, host_owner_value))
     source_owner = bool(source_user and actor_subject and _same_owner(source_user, actor_subject))
     source_active = bool(
         direct_local
         and context.session_entry is not None
         and str(getattr(context.session_entry, "session_id", "") or "") == context.session_id
     )
-    result["source"]["active"] = source_active
-    result["operator"] = {
-        "verified": bool(direct_local and host_owner and source_owner and profile_ok),
-        "host_owner": host_owner,
-        "principal": principal,
-        "direct_local": direct_local,
-        "operator_verified": operator_verified,
-        "provenance": "hermes_turn" if launched_by_hermes else "direct_local",
-    }
+    return direct_local, host_owner, source_owner, source_active
 
+
+def _source_denial_reason(
+    *, platform: str, context: CommandContext, operator_verified: bool, launched_by_hermes: bool,
+    profile_ok: bool, actor: Any, actor_subject: str, host_owner: bool,
+    direct_local: bool, source_owner: bool, source_active: bool,
+) -> str:
     if platform != "local":
-        result["reason"] = "not_local_surface"
-        return result
+        return "not_local_surface"
     if not context.source_authorized:
-        result["reason"] = "source_not_authenticated"
-        return result
+        return "source_not_authenticated"
     if not operator_verified:
-        result["reason"] = "operator_not_verified"
-        return result
+        return "operator_not_verified"
     if launched_by_hermes:
-        result["reason"] = "model_initiated_command"
-        return result
+        return "model_initiated_command"
     if not profile_ok:
-        result["reason"] = "profile_mismatch"
-        return result
+        return "profile_mismatch"
     if actor is None or not actor_subject:
-        result["reason"] = "not_authenticated"
-        return result
+        return "not_authenticated"
     if not host_owner:
-        result["reason"] = "not_host_owner"
-        return result
+        return "not_host_owner"
     if not direct_local or not source_owner:
-        result["reason"] = "source_not_direct_operator"
-        return result
+        return "source_not_direct_operator"
     if not source_active:
-        result["reason"] = "source_inactive"
-        return result
+        return "source_inactive"
+    return ""
 
-    current, current_reason = _session_facts(
-        sessions, context.session_id, profile_home, actor_subject
-    )
-    result["session"] = current
-    if current_reason != "ok":
-        result["reason"] = current_reason
-        return result
 
-    result["verified"] = True
-    result["reason"] = "ok"
-    result["project_owner"] = _designation_facts(
-        profile_home, current, actor_subject, _host_owner()
-    )
-
+def _evaluate_target(
+    result: dict[str, Any], *, context: CommandContext, sessions: Any, profile_home: Path,
+    actor_subject: str, current: dict[str, Any], target_session_id: Any, target_project_id: Any,
+) -> dict[str, Any]:
     session_requested = isinstance(target_session_id, str) and bool(target_session_id.strip())
     project_requested = isinstance(target_project_id, str) and bool(target_project_id.strip())
     if session_requested and project_requested:
@@ -424,13 +381,7 @@ def identity_from_context(
         "authorized": False, "reason": "project_membership_mismatch", "session": None,
     }
     result["target"] = target
-    try:
-        from hermes_cli.projects_db import is_active_project_id
-
-        project_active = bool(is_active_project_id(profile_home, target_pid))
-    except Exception:
-        project_active = False
-    if not project_active:
+    if not _project_is_active(profile_home, target_pid):
         target["reason"] = "project_inactive"
         return result
     project = current["project"]
@@ -462,12 +413,95 @@ def identity_from_context(
     return result
 
 
+def identity_from_context(
+    *,
+    context: CommandContext,
+    sessions: Any,
+    profile_home: Path | str,
+    target_session_id: Any = None,
+    target_project_id: Any = None,
+) -> dict[str, Any]:
+    """Read-only neutral facts for the bound command and optional explicit target."""
+    profile_home = Path(profile_home).expanduser().resolve(strict=False)
+    result = _blank_contract("not_authenticated")
+    profile_name = _profile_name(profile_home)
+    result["profile"] = {"verified": False, "name": profile_name}
+    source = context.source
+    actor = context.actor
+    actor_subject = str(getattr(actor, "subject", "") or "").strip() if actor is not None else ""
+    principal = actor_subject or None
+    result["operator"]["principal"] = principal
+    platform = _source_platform(source)
+    chat_type = str(getattr(source, "chat_type", "") or "").strip().lower()
+    is_bot = bool(getattr(source, "is_bot", False))
+    source_user = str(getattr(source, "user_id", "") or "").strip()
+    result["source"] = {
+        "platform": platform or None,
+        "chat_type": chat_type or None,
+        "bot": is_bot,
+        "local": platform == "local",
+        "active": False,
+    }
+
+    # Profile: the authority's profile home must be this plugin's profile home.
+    profile_ok = _profile_ok(context, source, actor, profile_home, profile_name)
+    result["profile"]["verified"] = bool(profile_ok)
+
+    # Operator/source: only the authenticated local owner surface.
+    launched_by_hermes = bool(getattr(context, "launched_by_hermes", False))
+    operator_verified = bool(getattr(context, "operator_verified", False))
+    host_owner_value = _host_owner()
+    direct_local, host_owner, source_owner, source_active = _operator_state(
+        context=context, platform=platform, chat_type=chat_type, is_bot=is_bot,
+        actor=actor, actor_subject=actor_subject, source_user=source_user,
+        host_owner_value=host_owner_value, launched_by_hermes=launched_by_hermes,
+        operator_verified=operator_verified,
+    )
+    result["source"]["active"] = source_active
+    result["operator"] = {
+        "verified": bool(direct_local and host_owner and source_owner and profile_ok),
+        "host_owner": host_owner,
+        "principal": principal,
+        "direct_local": direct_local,
+        "operator_verified": operator_verified,
+        "provenance": "hermes_turn" if launched_by_hermes else "direct_local",
+    }
+    denial = _source_denial_reason(
+        platform=platform, context=context, operator_verified=operator_verified,
+        launched_by_hermes=launched_by_hermes, profile_ok=profile_ok, actor=actor,
+        actor_subject=actor_subject, host_owner=host_owner, direct_local=direct_local,
+        source_owner=source_owner, source_active=source_active,
+    )
+    if denial:
+        result["reason"] = denial
+        return result
+
+    current, current_reason = _session_facts(
+        sessions, context.session_id, profile_home, actor_subject
+    )
+    result["session"] = current
+    if current_reason != "ok":
+        result["reason"] = current_reason
+        return result
+
+    result["verified"] = True
+    result["reason"] = "ok"
+    result["project_owner"] = _designation_facts(
+        profile_home, current, actor_subject, _host_owner()
+    )
+    return _evaluate_target(
+        result, context=context, sessions=sessions, profile_home=profile_home,
+        actor_subject=actor_subject, current=current,
+        target_session_id=target_session_id, target_project_id=target_project_id,
+    )
+
+
 def _host_owner() -> str:
     try:
         from gateway.owner_identity import host_owner_subject
 
         return host_owner_subject()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- host owner identity boundary: failure yields empty owner and denies
         return ""
 
 
@@ -497,7 +531,7 @@ def command_identity(
             target_session_id=target_session_id,
             target_project_id=target_project_id,
         )
-    except Exception:
+    except Exception:  # health: allow BLE001 -- top-level fail-closed boundary: any identity evaluation error denies
         return denied_identity("identity_unavailable")
 
 
