@@ -901,9 +901,26 @@ def _plugin_auth_hint(name: str, provides_tools: list) -> tuple:
     return False, ""
 
 
-def _plugin_runtime_status(aliases: set, enabled_set: set, disabled_set: set) -> str:
+def _plugin_runtime_status(
+    aliases: set,
+    enabled_set: set,
+    disabled_set: set,
+    *,
+    keys=frozenset(),
+    source: str = "",
+) -> str:
     """enabled / disabled / inactive for a plugin's name+key alias set (disabled wins)."""
-    return "disabled" if aliases & disabled_set else "enabled" if aliases & enabled_set else "inactive"
+    from hermes_cli.plugin_identity import absorbed_enablement_active
+    if aliases & disabled_set:
+        return "disabled"
+    if aliases & enabled_set:
+        return "enabled"
+    if source in ("", "bundled") and any(
+        absorbed_enablement_active(alias, enabled_set, disabled_set, keys)
+        for alias in aliases
+    ):
+        return "enabled"
+    return "inactive"
 
 
 def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
@@ -1024,7 +1041,9 @@ def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
     return payload
 
 
-def _plugin_api_mount_skip_reason(plugin: dict[str, Any], enabled_set: set, disabled_set: set) -> Optional[str]:
+def _plugin_api_mount_skip_reason(
+    plugin: dict[str, Any], enabled_set: set, disabled_set: set, *, keys=None
+) -> Optional[str]:
     """Why a plugin's backend ``api`` must NOT be imported, or None when it may be.
 
     User plugins must be in ``plugins.enabled`` and not ``plugins.disabled`` before their
@@ -1038,12 +1057,19 @@ def _plugin_api_mount_skip_reason(plugin: dict[str, Any], enabled_set: set, disa
     ``plugins.disabled`` also matches its dashboard name. A project plugin needs no enable entry, but a disabled one
     stays off like any other.
     """
+    from hermes_cli.plugin_identity import ABSORBED_PLUGIN_ALIASES, absorbed_enablement_active
     source, plugin_name = plugin.get("source"), plugin.get("name", "")
     names = {plugin_name, *plugin.get("_spellings", ())} if source in ("user", "project") else {plugin_name}
     if source in ("user", "bundled", "project") and names & disabled_set:
         return "explicitly disabled"
     if source == "user" and not set(plugin.get("_owned", (plugin_name,))) & enabled_set:
         return "not in plugins.enabled"
+    if source == "bundled" and plugin_name in ABSORBED_PLUGIN_ALIASES and plugin_name not in enabled_set:
+        if keys is None:
+            from hermes_cli.plugins_cmd import _discover_all_plugins
+            keys = {entry[5] for entry in _discover_all_plugins()}
+        if not absorbed_enablement_active(plugin_name, enabled_set, disabled_set, keys):
+            return "not in plugins.enabled"
     return None
 
 

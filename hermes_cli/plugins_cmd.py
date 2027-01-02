@@ -1317,7 +1317,11 @@ def _plugin_status(name: str, enabled: set, disabled: set, key: str = "", *, sou
     disable wins, then the allow-list, then the activations that need no list entry — bundled
     backends/platforms and model providers from any source (*source* + *dir_path*) and category-selected providers
     (*active*, see :func:`_category_active_names`)."""
-    from hermes_cli.plugin_identity import keyed_identity, plugin_listed
+    from hermes_cli.plugin_identity import (
+        absorbed_enablement_active,
+        keyed_identity,
+        plugin_listed,
+    )
     # The loader's rule (``gate_manifest``): a nested copy's name that is another plugin's exact key (*keys*,
     # every discovered key; a listing passes its own) is not its name.
     if keys is None:
@@ -1326,6 +1330,8 @@ def _plugin_status(name: str, enabled: set, disabled: set, key: str = "", *, sou
     if plugin_listed(names, disabled):
         return "disabled"
     if plugin_listed(names, enabled) or names & active:
+        return "enabled"
+    if source == "bundled" and absorbed_enablement_active(key or name, enabled, disabled, keys):
         return "enabled"
     if dir_path is not None and _default_on(dir_path, source):
         return "enabled"

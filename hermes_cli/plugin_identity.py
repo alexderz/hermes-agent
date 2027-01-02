@@ -107,6 +107,33 @@ def plugin_listed(identity: frozenset[str], entries: Any) -> bool:
         isinstance(entry, str) and entry in identity for entry in entries)
 
 
+# Bundled plugins that absorbed another bundled plugin's feature keep enabling profiles that only list the
+# retired name. The retired key activates the absorbing bundled plugin only while no separate installed plugin
+# owns that key.
+ABSORBED_PLUGIN_ALIASES: dict[str, frozenset[str]] = {
+    "projects": frozenset({"session-roles"}),
+}
+
+
+def absorbed_enablement_aliases(key: str, keys=frozenset()) -> frozenset[str]:
+    """Retired bundled plugin keys whose ``plugins.enabled`` entry activates *key*
+    when no separate plugin owns that retired key."""
+    return frozenset(
+        alias for alias in ABSORBED_PLUGIN_ALIASES.get(key, ()) if alias not in keys
+    )
+
+
+def absorbed_enablement_active(
+    key: str, enabled: Any, disabled: Any, keys=frozenset()
+) -> bool:
+    """Whether an absorbed retired key turns *key* on: listed in *enabled* and not in *disabled*."""
+    return bool(absorbed_enablement_aliases(key, keys)) and any(
+        plugin_listed(frozenset({alias}), enabled)
+        and not plugin_listed(frozenset({alias}), disabled)
+        for alias in absorbed_enablement_aliases(key, keys)
+    )
+
+
 # Manifest file -> (utils.file_cache_version, name) of each native manifest this process parsed. Every selection
 # read walks every home's plugins dir, and each flat tree there makes _winners walk the whole bundled set:
 # re-parsing the same unchanged YAML once per home made each PM request O(homes x bundled manifests), and a

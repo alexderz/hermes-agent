@@ -22,7 +22,13 @@ from hermes_cli.plugins_manifest import (
     PluginManifest, _detect_kind_from_source, manifest_key, _resolve_module_source,
     parse_manifest_file, portable_plugin_manifest,
 )
-from hermes_cli.plugin_identity import BUNDLED_OWN_DISCOVERY, is_skipped_plugin_dir, keyed_identity, plugin_listed
+from hermes_cli.plugin_identity import (
+    BUNDLED_OWN_DISCOVERY,
+    absorbed_enablement_active,
+    is_skipped_plugin_dir,
+    keyed_identity,
+    plugin_listed,
+)
 from hermes_cli.relay_plugin_cutover import LEGACY_RELAY_PLUGIN_KEYS, RELAY_PLUGINS_CONFIG_ENV
 from utils import env_var_enabled
 
@@ -334,6 +340,10 @@ def gate_manifest(
         if manifest.kind == "platform":
             return ManifestGate("defer")
     if not plugin_listed(names, enabled):
+        if manifest.source == "bundled" and absorbed_enablement_active(
+            lookup_key, enabled, disabled, keys
+        ):
+            return ManifestGate("load")
         return _placeholder(
             f"not enabled in config (run `hermes plugins enable {lookup_key}` to activate)", logging.DEBUG,
             "Skipping '%s' (not in plugins.enabled)",

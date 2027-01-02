@@ -630,6 +630,103 @@ def test_legacy_migration_is_idempotent_and_preserves_backup(tmp_path):
         handle.close()
 
 
+def test_legacy_migration_owner_repro_cases(tmp_path):
+    def _persona_home(name):
+        home = tmp_path / name
+        legacy = home / "plugin-data" / "session-roles"
+        (legacy / "roles").mkdir(parents=True)
+        return home, legacy, home / "plugin-data" / "projects"
+
+    # 1. Small control (~107 B): imports the role and sets MIGRATION_KEY.
+    home, legacy, data_dir = _persona_home("control")
+    control = json.dumps(
+        {
+            "schema_version": 1,
+            "assignments": {
+                "legacy-chat": {
+                    "role": "chief",
+                    "source": "explicit",
+                    "updated_at": 1,
+                }
+            },
+        }
+    )
+    assert 80 < len(control.encode("utf-8")) < 200
+    (legacy / "assignments.json").write_text(control, encoding="utf-8")
+    (legacy / "roles" / "chief.md").write_text("Lead the legacy work.\n", encoding="utf-8")
+    handle = roles_support_open(home)
+    sessions = DbSessions(handle)
+    try:
+        with role_scope(data_dir, home, sessions=sessions):
+            ensure_migration()
+            store = roles_store.ProjectStore(data_dir / "projects.db")
+            assert store.get_meta(MIGRATION_KEY) is not None
+            assert store.get_role("legacy-chat")["role"] == "chief"
+    finally:
+        handle.close()
+
+    # 2. Truncated malformed '{' leaves the marker unset; repairing imports cleanly.
+    home, legacy, data_dir = _persona_home("truncated")
+    (legacy / "assignments.json").write_text("{", encoding="utf-8")
+    handle = roles_support_open(home)
+    sessions = DbSessions(handle)
+    try:
+        with role_scope(data_dir, home, sessions=sessions):
+            ensure_migration()
+            store = roles_store.ProjectStore(data_dir / "projects.db")
+            assert store.get_meta(MIGRATION_KEY) is None
+            assert store.get_role("repaired-chat") is None
+            (legacy / "assignments.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "assignments": {
+                            "repaired-chat": {
+                                "role": "owner",
+                                "source": "explicit",
+                                "updated_at": 2,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ensure_migration()
+            assert store.get_meta(MIGRATION_KEY) is not None
+            assert store.get_role("repaired-chat")["role"] == "owner"
+    finally:
+        handle.close()
+
+    # 3. 4,000 rows (~287 KB > 256 KiB) import all keys; a repeat run is idempotent.
+    home, legacy, data_dir = _persona_home("large")
+    rows = {
+        f"test-{index}": {
+            "role": "chief",
+            "source": "explicit",
+            "updated_at": index,
+        }
+        for index in range(4000)
+    }
+    raw = json.dumps({"schema_version": 1, "assignments": rows})
+    assert len(raw.encode("utf-8")) > MAX_READ_BYTES
+    (legacy / "assignments.json").write_text(raw, encoding="utf-8")
+    (legacy / "roles" / "chief.md").write_text("Lead the legacy work.\n", encoding="utf-8")
+    handle = roles_support_open(home)
+    sessions = DbSessions(handle)
+    try:
+        with role_scope(data_dir, home, sessions=sessions):
+            ensure_migration()
+            store = roles_store.ProjectStore(data_dir / "projects.db")
+            assert store.get_meta(MIGRATION_KEY) is not None
+            assert store.get_role("test-0")["role"] == "chief"
+            assert store.get_role("test-3999")["role"] == "chief"
+            ensure_migration()
+            assert store.get_meta(MIGRATION_KEY) is not None
+            assert store.get_role("test-0")["role"] == "chief"
+    finally:
+        handle.close()
+
+
 def test_legacy_migration_accepts_large_aggregate_assignments_json(tmp_path):
     home = tmp_path / "large-help-home"
     home.mkdir()
