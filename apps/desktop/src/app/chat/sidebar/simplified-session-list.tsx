@@ -28,14 +28,7 @@ import { queryVisible } from '@/components/pane-shell/pane-visibility'
 import { ActionsContextMenu, ActionsMenu, type MenuKit, renderActionItem } from '@/components/ui/actions-menu'
 import { Button } from '@/components/ui/button'
 import { RowButton } from '@/components/ui/row-button'
-import {
-  isKeyboardFocusVisible,
-  OverflowTip,
-  Tip,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger
-} from '@/components/ui/tooltip'
+import { OverflowTip, Tip, Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
 import { useAncestorFlags } from '@/lib/ancestor-flags'
@@ -45,7 +38,6 @@ import {
   type ChatVisualIdentityStrength,
   resolveSessionRowVisualIdentity
 } from '@/lib/chat-visual-identity'
-import { displayPath } from '@/lib/display-path'
 import { CornerDownRight, MoreHorizontal } from '@/lib/icons'
 import { type ProjectSessionPriority, useProjectSessionPriority } from '@/lib/project-session-order'
 import { proseLanguage } from '@/lib/prose-language'
@@ -101,7 +93,7 @@ import {
   visibleBranchesForCluster
 } from './portal/portal-branch-groups'
 import { PortalRowMark } from './portal/portal-live-mark'
-import type { PortalWorktreeTag, PortalWorktreeTags } from './portal/portal-project-worktree-tags'
+import type { PortalWorktreeTags } from './portal/portal-project-worktree-tags'
 import { buildRowStatusSegments, rowRunningStatusText, useTitleRevealMask } from './portal/portal-row-indicator'
 import {
   $subagentPopoverTarget,
@@ -336,7 +328,7 @@ function SessionFoldBar({
 }
 
 interface SimplifiedSessionListProps {
-  /** Per-chat worktree branch tags (HADESK-531); absent unless the project spans 2+ lanes. */
+  /** Legacy per-chat worktree branch tag map (HADESK-531); rows no longer render branch tags. */
   branchTags?: PortalWorktreeTags
   cap?: SessionListCap
   searching?: boolean
@@ -612,16 +604,14 @@ function RowStatusMark({
   )
 }
 
-/** The row's spoken name: title, its parent when it is a branch, worktree branch when tagged,
- *  messaging platform origin, and live status. Kept out of `SessionRow` so the accessible-name
- *  format stays one contract and the row carries no branch for it. */
+/** The row's spoken name: title, its parent when it is a branch, messaging platform origin,
+ *  and live status. Kept out of `SessionRow` so the accessible-name format stays one contract
+ *  and the row carries no branch for it. */
 function sessionRowAccessibleName(
   row: SessionInfo,
   title: string,
   branchParent: SessionInfo | null | undefined,
-  branchTag: PortalWorktreeTag | undefined,
   stateLabel: string | undefined,
-  t: Translations,
   branchCopy: PortalBranchCopy
 ): string {
   const messagingSource = messagingSessionSource(filedSource(row))
@@ -630,7 +620,6 @@ function sessionRowAccessibleName(
   return [
     title,
     branchParent ? branchCopy.branchOf(sessionTitle(branchParent)) : undefined,
-    branchTag ? t.sidebar.row.branchTag(branchTag.branchLabel) : undefined,
     messagingPlatform,
     stateLabel
   ]
@@ -650,7 +639,7 @@ function archivedRowMark(row: SessionInfo, mark: boolean | undefined, t: Transla
   }
 }
 
-/** Visual twin of the accessible name's "Archived", worn like the worktree branch chip. */
+/** Visual twin of the accessible name's "Archived", in the shared chip style. */
 function ArchivedRowTag({ label }: { label?: string }) {
   if (!label) {
     return null
@@ -678,7 +667,11 @@ function BranchArrow({ branchParent }: { branchParent?: SessionInfo | null }) {
 }
 
 /** A chat with no date (an older gateway's) has no age to show, and `toISOString` throws on it. */
-function formatRowAge(row: SessionInfo, now: number, t: Translations): { absolute?: string; age: string; iso?: string } {
+function formatRowAge(
+  row: SessionInfo,
+  now: number,
+  t: Translations
+): { absolute?: string; age: string; iso?: string } {
   const seconds = row.last_active || row.started_at
 
   if (Number.isNaN(new Date(seconds * 1000).getTime())) {
@@ -1062,10 +1055,8 @@ function StoredSessionRow({
   const popoverId = subagentPopoverIdFor(row.id)
   const stateLabel =
     rowRunningStatusText(dotState, activeSubagents, mode, t.sidebar.row) ?? sessionDotLabel(dotState, t.sidebar.row)
-  const branchTag = props.branchTags?.get(row.id)
-  const [branchTipOpen, setBranchTipOpen] = useState(false)
   const archived = archivedRowMark(row, props.markArchived, t)
-  const spokenName = sessionRowAccessibleName(row, title, branchParent, branchTag, stateLabel, t, branchCopy)
+  const spokenName = sessionRowAccessibleName(row, title, branchParent, stateLabel, branchCopy)
   const rowAccessibleName = archived.spoken(spokenName)
   const { markColor, rowIdentityStrength, rowIdentityStyle } = useRowVisualIdentity({
     identityMode,
@@ -1220,16 +1211,6 @@ function StoredSessionRow({
           aria-describedby={popoverOpenHere ? popoverId : undefined}
           aria-label={rowAccessibleName}
           className="portal-session-open"
-          onBlur={() => {
-            setBranchTipOpen(false)
-          }}
-          onFocus={event => {
-            // The branch pill is a visual duplicate of the row's accessible name, so it is not its
-            // own tab stop. Keyboard focus on the row reveals its worktree tip instead.
-            if (branchTag && isKeyboardFocusVisible(event.currentTarget)) {
-              setBranchTipOpen(true)
-            }
-          }}
         >
           <BranchArrow branchParent={branchParent} />
           {popoverEligible ? (
@@ -1241,19 +1222,6 @@ function StoredSessionRow({
           )}
         </RowButton>
         <span className="portal-session-aside" data-slot="session-aside">
-          {branchTag && (
-            <Tip
-              hoverable
-              label={displayPath(branchTag.worktreePath)}
-              onOpenChange={setBranchTipOpen}
-              open={branchTipOpen}
-              placement="row"
-            >
-              <span aria-hidden="true" className="portal-session-branch" data-slot="session-branch-tag">
-                {branchTag.branchLabel}
-              </span>
-            </Tip>
-          )}
           <ArchivedRowTag label={archived.label} />
           <span className="contents" data-slot="session-row-trailing">
             <SessionRowSlot area={SESSION_ROW_AREAS.trailing} sessionId={sessionPinId(row)} />

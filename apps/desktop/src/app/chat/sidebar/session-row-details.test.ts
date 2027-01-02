@@ -27,9 +27,9 @@ const session = (overrides: Partial<SessionInfo> = {}): SessionInfo => ({
 })
 
 describe('session row details', () => {
-  it('formats deterministic metadata without ambiguous call wording', () => {
+  it('formats deterministic metadata without Git branch names or ambiguous call wording', () => {
     expect(sessionRowDetails(session({ git_branch: 'feature/menu' }), en)).toEqual({
-      metadata: 'feature/menu · gemini-3.1-pro · 26 messages · 8 tool calls',
+      metadata: 'gemini-3.1-pro · 26 messages · 8 tool calls',
       preview: 'Explore Gmail-like density tiers for session rows.'
     })
   })

@@ -105,7 +105,7 @@ function renderProjectList(opts: {
   gatewayOpen?: boolean
   sessionsByProject?: ReadonlyMap<string, SessionInfo[]>
   onNewSessionSplit?: NewSessionSplitHandler
-  /** Render the project chats through the real row list, tag pills included. */
+  /** Render the project chats through the real row list. */
   sessionRows?: boolean
   /** A text search or status filter: projects open on their matches (HADESK-792). */
   searching?: boolean
@@ -1078,7 +1078,7 @@ it('offers the legacy project-filing import in the selected language', async () 
   expect(screen.getByRole('button', { name: copy.importDismiss })).toBeTruthy()
 })
 
-describe('PortalAgentProjects worktree branch tags (HADESK-531)', () => {
+describe('PortalAgentProjects session rows hide Git branch labels', () => {
   const localOwner = { connectionId: null, profile: 'default' }
   const localAgent = { ...remoteAgent, connectionId: null }
   const projectPath = '/home/me/projects/hermes-agent'
@@ -1106,7 +1106,7 @@ describe('PortalAgentProjects worktree branch tags (HADESK-531)', () => {
     return created.project.id
   }
 
-  function renderTagged(
+  function renderRows(
     sessions: SessionInfo[],
     groups: readonly SidebarSessionGroup[],
     onResume?: (id: string, row?: SessionInfo) => void
@@ -1132,52 +1132,62 @@ describe('PortalAgentProjects worktree branch tags (HADESK-531)', () => {
     }
   ]
 
-  it('renders name · branch tag · time for every row when Advanced spans two worktrees', () => {
+  function expectRowsWithoutBranchLabels(
+    container: HTMLElement,
+    titles: readonly string[],
+    branchNames: readonly string[]
+  ) {
+    const rows = [...container.querySelectorAll<HTMLElement>('.portal-session-row')]
+
+    expect(rows).toHaveLength(titles.length)
+    expect(container.querySelector('[data-slot="session-branch-tag"], .portal-session-branch')).toBeNull()
+
+    for (const title of titles) {
+      const row = rows.find(candidate => candidate.textContent?.includes(title))
+
+      expect(row, title).toBeTruthy()
+      expect(row!.querySelector('.portal-session-title')?.textContent).toBe(title)
+      expect(row!.querySelector('time')?.getAttribute('datetime')).toContain('T')
+      expect(
+        [...row!.querySelectorAll('.portal-session-aside > *')].map(child => child.getAttribute('data-slot'))
+      ).toEqual(['session-row-trailing', 'session-meta'])
+
+      for (const branchName of branchNames) {
+        expect(row!.textContent).not.toContain(branchName)
+      }
+    }
+  }
+
+  it('renders no Git branch chip for Advanced rows spanning two worktrees and keeps row click', () => {
     const main = chat('main-chat', 'Main work', projectPath)
     const feature = chat('feature-chat', 'Feature work', '/home/me/.worktrees/fix-dark-mode')
+    const onResume = vi.fn()
 
-    renderTagged([main, feature], twoLanes(main, feature, 'fix-dark-mode'))
+    const { container } = renderRows([main, feature], twoLanes(main, feature, 'fix-dark-mode'), onResume)
 
-    const branchTag = screen.getByText('fix-dark-mode', { selector: '.portal-session-branch' })
-    const rowButton = screen.getByRole('button', { name: 'Feature work, branch fix-dark-mode' })
-    const row = rowButton.closest('.portal-session-row')!
-    const meta = row.querySelector('.portal-session-meta')!
+    expectRowsWithoutBranchLabels(container, ['Main work', 'Feature work'], ['fix-dark-mode', 'main'])
 
-    // Chat name (inside its button), then the tag, then the time meta.
-    expect(rowButton.querySelector('.portal-session-title')?.textContent).toBe('Feature work')
-    expect(rowButton.compareDocumentPosition(branchTag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(branchTag.compareDocumentPosition(meta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-
-    // The tag never becomes a button of its own; the row and its name stay the click target.
-    expect(branchTag.closest('button')).toBeNull()
-    expect(screen.getByText('main', { selector: '.portal-session-branch' })).toBeTruthy()
+    fireEvent.click(screen.getByText('Feature work'))
+    expect(onResume).toHaveBeenCalledWith('feature-chat', expect.objectContaining({ id: 'feature-chat' }))
   })
 
-  it('shows no tags anywhere in Simple mode', () => {
+  it('keeps Git branch names out of the row accessible name', () => {
     const main = chat('main-chat', 'Main work', projectPath)
     const feature = chat('feature-chat', 'Feature work', '/home/me/.worktrees/fix-dark-mode')
 
-    previewInterfaceMode('simple')
-    const { container } = renderTagged([main, feature], twoLanes(main, feature, 'fix-dark-mode'))
+    renderRows([main, feature], twoLanes(main, feature, 'fix-dark-mode'))
 
-    expect(container.querySelector('.portal-session-branch')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Main work' })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Feature work' })).toBeTruthy()
   })
 
-  it('keeps the branch pill out of the tab order and drives its hoverable tip from row focus', () => {
+  it('does not reveal a worktree path tip when a tagged row is focused', () => {
     const main = chat('main-chat', 'Main work', projectPath)
     const feature = chat('feature-chat', 'Feature work', '/home/me/.worktrees/fix-dark-mode')
 
-    renderTagged([main, feature], twoLanes(main, feature, 'fix-dark-mode'))
+    renderRows([main, feature], twoLanes(main, feature, 'fix-dark-mode'))
 
-    const branchTag = screen.getByText('fix-dark-mode', { selector: '.portal-session-branch' })
-    const rowButton = screen.getByRole('button', { name: 'Feature work, branch fix-dark-mode' })
-
-    // The branch is already in the row's accessible name: the pill is visual only and adds no
-    // extra tab stop to ArrowUp/ArrowDown row focus.
-    expect(branchTag.getAttribute('aria-hidden')).toBe('true')
-    expect(branchTag.getAttribute('tabindex')).toBeNull()
-    expect(branchTag.tabIndex).toBe(-1)
+    const rowButton = screen.getByText('Feature work').closest('button')!
 
     // A real Tab puts the document in keyboard modality before focus lands on the row button;
     // jsdom never matches `:focus-visible`, so state the ring Chromium would paint.
@@ -1191,22 +1201,28 @@ describe('PortalAgentProjects worktree branch tags (HADESK-531)', () => {
 
     act(() => rowButton.focus())
 
-    const tooltip = screen.getByRole('tooltip')
-    expect(tooltip.textContent).toBe('~/.worktrees/fix-dark-mode')
-
-    fireEvent.keyDown(branchTag.ownerDocument, { key: 'Escape' })
-
     expect(screen.queryByRole('tooltip')).toBeNull()
   })
 
-  it('reads lanes from its own owner store instead of the global active-profile tree', () => {
+  it('shows no Git branch labels in Simple mode either', () => {
+    const main = chat('main-chat', 'Main work', projectPath)
+    const feature = chat('feature-chat', 'Feature work', '/home/me/.worktrees/fix-dark-mode')
+
+    previewInterfaceMode('simple')
+    const { container } = renderRows([main, feature], twoLanes(main, feature, 'fix-dark-mode'))
+
+    expectRowsWithoutBranchLabels(container, ['Main work', 'Feature work'], ['fix-dark-mode', 'main'])
+    expect(screen.getByRole('button', { name: 'Feature work' })).toBeTruthy()
+  })
+
+  it('keeps owner-scoped rows free of Git branch labels when the global tree differs', () => {
     const main = chat('main-chat', 'Main work', projectPath)
     const feature = chat('feature-chat', 'Feature work', '/home/me/.worktrees/fix-dark-mode')
     const projectId = seedProject(twoLanes(main, feature, 'fix-dark-mode'))
     const count = 2
 
     // Decoy global tree for the active profile: one lane owns both chats, so using it would hide
-    // every tag. The local owner's own lanes must win.
+    // every tag. The local owner's own lanes must still own this list's rows.
     $projectTree.set([
       {
         id: projectId,
@@ -1225,18 +1241,17 @@ describe('PortalAgentProjects worktree branch tags (HADESK-531)', () => {
       }
     ])
 
-    renderProjectList({
+    const { container } = renderProjectList({
       agent: localAgent,
       owner: localOwner,
       sessionRows: true,
       sessionsByProject: new Map([[projectId, [main, feature]]])
     })
 
-    expect(screen.getByText('main', { selector: '.portal-session-branch' })).toBeTruthy()
-    expect(screen.getByText('fix-dark-mode', { selector: '.portal-session-branch' })).toBeTruthy()
+    expectRowsWithoutBranchLabels(container, ['Main work', 'Feature work'], ['fix-dark-mode', 'main'])
   })
 
-  it('carries hydrated lane rows into a fresh projects.tree lane structure', () => {
+  it('carries hydrated lane rows into a fresh tree without Git branch labels', () => {
     const main = chat('main-chat', 'Main work', projectPath)
     const feature = chat('feature-chat', 'Feature work', projectPath)
     const created = createPortalProject(localOwner, 'Hermes Agent')!
@@ -1293,27 +1308,15 @@ describe('PortalAgentProjects worktree branch tags (HADESK-531)', () => {
       }
     ])
 
-    renderProjectList({
+    const { container } = renderProjectList({
       agent: localAgent,
       owner: localOwner,
       sessionRows: true,
       sessionsByProject: new Map([[projectId, [main, feature]]])
     })
 
-    expect(screen.getByText('main', { selector: '.portal-session-branch' })).toBeTruthy()
-    expect(screen.getByText('fix-dark-mode', { selector: '.portal-session-branch' })).toBeTruthy()
-  })
-
-  it('keeps the row click opening its chat when the tag is clicked', () => {
-    const main = chat('main-chat', 'Main work', projectPath)
-    const feature = chat('feature-chat', 'Feature work', '/home/me/.worktrees/fix-dark-mode')
-    const onResume = vi.fn()
-
-    renderTagged([main, feature], twoLanes(main, feature, 'fix-dark-mode'), onResume)
-
-    fireEvent.click(screen.getByText('fix-dark-mode', { selector: '.portal-session-branch' }))
-
-    expect(onResume).toHaveBeenCalledWith('feature-chat', expect.objectContaining({ id: 'feature-chat' }))
+    expectRowsWithoutBranchLabels(container, ['Main work', 'Feature work'], ['fix-dark-mode', 'main', 'new-branch'])
+    expect(screen.queryByText('new-branch')).toBeNull()
   })
 })
 

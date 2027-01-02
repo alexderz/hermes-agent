@@ -32,7 +32,6 @@ export function sessionRowDetails(session: SessionInfo, fmt: SessionRowFormatter
   const hasOwnTitle = Boolean(session.title?.trim())
 
   const metadata = [
-    session.git_branch?.trim() || null,
     modelLabel(session.model),
     session.message_count > 0 ? fmt.messageCount(session.message_count) : null,
     session.tool_call_count > 0 ? fmt.toolCallCount(session.tool_call_count) : null
