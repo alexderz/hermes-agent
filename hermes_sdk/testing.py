@@ -767,6 +767,7 @@ class _Offline:
 
     request = call = _offline
     list = transcript = usage = search = delete = lineage = last_messages = record_delivery = _offline
+    get_meta = get = chain = request_prompt_refresh = resolve_session = create_session = _offline
     providers = models = efforts = known = route = account_usage = normalize_provider = service_tier = _offline
     selected = select = section = config = update_config = task_choices = _offline
     create = update = pause = resume = remove = _offline

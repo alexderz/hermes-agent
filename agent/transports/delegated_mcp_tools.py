@@ -704,8 +704,31 @@ def _load_user_text() -> str:
     return _load_profile_note("user")
 
 
+def _role_plugin() -> Any:
+    """The unified projects plugin when loaded, else a legacy injected session-roles module."""
+    if "projects" in _PLUGINS or sys.modules.get("hermes_plugins.projects"):
+        return _plugin("projects")
+    if "session-roles" in _PLUGINS or sys.modules.get("hermes_plugins.session_roles"):
+        return _plugin("session-roles")
+    try:
+        return _plugin("projects")
+    except Exception:  # health: allow BLE001 -- legacy fallback covers an injected session-roles module
+        return _plugin("session-roles")
+
+
+def _role_attr(module: Any, name: str) -> Any:
+    found = getattr(module, name, None)
+    if found is None:
+        tool_mod = getattr(module, "tool", None)
+        found = getattr(tool_mod, name, None) if tool_mod is not None else None
+    return found
+
+
 def _load_role_text(session_id: str) -> str:
-    text = _plugin("session-roles").render_section({"session_id": session_id})
+    renderer = _role_attr(_role_plugin(), "render_section")
+    if not callable(renderer):
+        raise AttributeError("session role render_section is unavailable")
+    text = renderer({"session_id": session_id})
     return "" if not text else str(text)
 
 
@@ -914,17 +937,50 @@ def _delegate(lease: Any, args: dict[str, Any]) -> str:
 
 
 def _installed_session_roles() -> Any:
-    """The session-roles package the process registered, not a second import."""
+    """The projects package the process registered (or legacy session-roles), not a second import."""
     try:
         from hermes_cli.plugins import get_plugin_manager
 
-        loaded = get_plugin_manager()._plugins.get("session-roles")
-        module = getattr(loaded, "module", None) if loaded is not None else None
-        if module is not None:
-            return module
+        plugins = get_plugin_manager()._plugins
+        for slug in ("projects", "session-roles"):
+            loaded = plugins.get(slug)
+            module = getattr(loaded, "module", None) if loaded is not None else None
+            if module is not None and callable(_role_attr(module, "require_operator")):
+                return module
     except Exception as exc:
         logger.debug("delegated_mcp session-roles lookup failed type=%s", type(exc).__name__)
     return None
+
+
+def _role_context_probe() -> Any:
+    """The current turn's context facts for the installed role gate (fail-closed defaults)."""
+    try:
+        from hermes_cli.plugin_session import (
+            fork_origin,
+            in_delegated_child,
+            session_source,
+            turn_origin,
+        )
+
+        class _Probe:
+            def in_delegated_child(self) -> bool:
+                return bool(in_delegated_child())
+
+            def fork_origin(self) -> str:
+                return str(fork_origin() or "")
+
+            def current_cron_execution(self) -> Any:
+                return None
+
+            def turn_origin(self) -> Any:
+                return turn_origin()
+
+            def session_source(self) -> str:
+                return str(session_source() or "")
+
+        return _Probe()
+    except Exception:  # health: allow BLE001 -- a missing probe keeps the gate's structural checks
+        return None
 
 
 def _require_operator(
@@ -933,22 +989,33 @@ def _require_operator(
     module = _installed_session_roles()
     if module is None:
         return "unavailable"
-    require = getattr(module, "require_operator", None)
-    if not callable(require):
-        tool_mod = getattr(module, "tool", None)
-        require = getattr(tool_mod, "require_operator", None) if tool_mod is not None else None
+    require = _role_attr(module, "require_operator")
     if not callable(require):
         return "unavailable"
+    probe = _role_context_probe()
     if allow_delegation_result:
+        for kwargs in (
+            {"allow_delegation_result": True, "probe": probe},
+            {"allow_delegation_result": True},
+        ):
+            try:
+                return require(session_id, **kwargs)
+            except TypeError:
+                continue
+        return "unavailable"
+    for kwargs in ({"probe": probe}, {}):
         try:
-            return require(session_id, allow_delegation_result=True)
+            return require(session_id, **kwargs)
         except TypeError:
-            return "unavailable"
-    return require(session_id)
+            continue
+    return "unavailable"
 
 
 def _handle_session_role(args: dict[str, Any], session_id: str | None = None, **kwargs: Any) -> str:
-    return _plugin("session-roles").handle_session_role(args, session_id=session_id)
+    handler = _role_attr(_role_plugin(), "handle_session_role")
+    if not callable(handler):
+        raise AttributeError("session role handler is unavailable")
+    return handler(args, session_id=session_id)
 
 
 def _handle_model_policy(args: dict[str, Any], session_id: str | None = None, **kwargs: Any) -> str:
@@ -2429,7 +2496,7 @@ def _tool_specs() -> list[tuple[str, str, dict[str, Any]]]:
     from tools.todo_tool import TODO_SCHEMA
 
     intercom = intercom_schema(False, "the user")
-    role = _plugin("session-roles").TOOL_SCHEMA
+    role = _role_attr(_role_plugin(), "TOOL_SCHEMA")
     model_policy = _model_policy_schema()
     questions = _plugin("session-questions")
     from tools.clarify_tool import clarify_question_base_v1

@@ -30,11 +30,13 @@ if TYPE_CHECKING:
         PostedMessage,
         SessionHit,
         SessionInfo,
+        SessionMeta,
         SessionMessage,
         SessionOrigin,
         SessionService,
         SessionUsage,
         TranscriptView,
+        CreatedSession,
     )
     from .activation import Registrar
 
@@ -46,6 +48,107 @@ _MAX_ROWS = 100
 _SCAN_PAGE = 20  # rows read back at a time while looking for a shown message
 _ACTIVE_CLIENTS_RULE = ("gateway-wide client presence is available only to plugins bundled with Hermes or "
                         "installed from the Hermes plugin catalog at tier verified or official")
+
+
+class GatewayUnavailableError(RuntimeError):
+    """No live gateway owner serves the profile requested for a session create."""
+
+
+def _off_loop(fn: Callable[[], object]) -> object:
+    """Run a synchronous persistence call off a live asyncio loop; inline when no loop runs."""
+    import asyncio
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fn()
+    ctx = contextvars.copy_context()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="plugin-sessions") as pool:
+        return pool.submit(lambda: ctx.run(fn)).result()
+
+
+def gateway_session_create(home: Path, payload: Mapping[str, object]) -> JsonRecord:
+    """Ask the profile's gateway to create a visible session (`session.create`)."""
+    import asyncio
+    import contextvars
+    import threading
+
+    from hermes_cli.gateway_runtime import discover_gateway_endpoint
+
+    found = discover_gateway_endpoint(home, timeout=2.0)
+    endpoint = getattr(found, "endpoint", None)
+    if getattr(found, "state", None) != "ready" or endpoint is None:
+        raise GatewayUnavailableError("gateway owner is not running for this profile")
+
+    async def run() -> object:
+        from hermes_cli.gateway_client import connect_gateway
+
+        async with connect_gateway(endpoint) as client:
+            return await client.rpc("session.create", **payload)
+
+    result: dict[str, object] = {}
+    error: dict[str, BaseException] = {}
+
+    def target() -> None:
+        try:
+            result["value"] = asyncio.run(run())
+        except Exception as exc:  # health: allow BLE001 -- caller thread re-raises this error
+            error["exc"] = exc
+
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(target,))
+    thread.start()
+    thread.join()
+    if "exc" in error:
+        raise error["exc"]
+    value = result.get("value")
+    return value if isinstance(value, dict) else {}
+
+
+def _session_meta(reader: "Persistence", target: "SessionId") -> JsonRecord | None:
+    """One session's metadata row, or None when the profile does not own it."""
+    record = reader.sessions.get(target) if reader.sessions.owns_session(target) else None
+    if record is None:
+        return None
+    try:
+        chain = reader.lineage.lineage(target)
+    except Exception:  # health: allow BLE001 -- lineage failure keeps the session's own id
+        chain = ()
+    root = str(chain[0]) if chain else str(target)
+    if root == str(target):
+        try:
+            rotated = reader.lineage.tool_rotation_root(target)
+        except Exception:  # health: allow BLE001 -- rotation failure keeps the session's own id
+            rotated = None
+        if rotated and str(rotated) != str(target):
+            root = str(rotated)
+    try:
+        tip_value = reader.lineage.tip(target)
+        tip = str(tip_value) if tip_value else str(target)
+    except Exception:  # health: allow BLE001 -- tip failure keeps the session's own id
+        tip = str(target)
+    kind = getattr(record, "lineage_kind", None)
+    kind_text = getattr(kind, "value", None) or str(kind or "none")
+    config = getattr(record, "model_config", None)
+    return {
+        "session_id": str(record.session_id),
+        "source": str(getattr(record, "source", "") or ""),
+        "title": getattr(record, "title", None),
+        "cwd": getattr(record, "cwd", None),
+        "chat_type": getattr(record, "chat_type", None),
+        "system_prompt": getattr(record, "system_prompt", None),
+        "branched_from": str(record.branched_from) if getattr(record, "branched_from", None) else None,
+        "reset_from": str(record.reset_from) if getattr(record, "reset_from", None) else None,
+        "parent_session_id": (
+            str(record.parent_session_id) if getattr(record, "parent_session_id", None) else None
+        ),
+        "lineage_kind": kind_text,
+        "model_config": dict(config) if isinstance(config, Mapping) else {},
+        "lineage_root": root,
+        "tip": tip,
+        "message_count": int(getattr(record, "message_count", 0) or 0),
+    }
 
 
 def _window(limit: int, name: str = "limit") -> int:
@@ -204,6 +307,20 @@ class HostSessions:
             record = reader.sessions.get(target) if reader.sessions.owns_session(target) else None
             return None if record is None else _info(record, reader.sessions.last_active(target))
 
+    def get_meta(self, session_id: str) -> JsonRecord | None:
+        from persistence.core.identity import SessionId
+
+        scope = self._scope()
+        if scope is None:
+            return None
+        target = SessionId(session_id)
+
+        def work() -> JsonRecord | None:
+            with self._reader(scope) as reader:
+                return _session_meta(reader, target)
+
+        return _off_loop(work)  # type: ignore[return-value]
+
     def lineage(self, session_id: str) -> list[str]:
         from persistence.core.identity import SessionId
 
@@ -215,6 +332,90 @@ class HostSessions:
             if not reader.sessions.owns_session(target):
                 return []
             return [str(sid) for sid in reader.lineage.rotation_lineage(target) if reader.sessions.owns_session(sid)]
+
+    def chain(self, session_id: str) -> list[str]:
+        from persistence.core.identity import SessionId
+
+        scope = self._scope()
+        if scope is None:
+            return []
+        target = SessionId(session_id)
+
+        def work() -> list[str]:
+            with self._reader(scope) as reader:
+                if not reader.sessions.owns_session(target):
+                    return []
+                return [str(sid) for sid in reader.lineage.chain(target)]
+
+        return _off_loop(work)  # type: ignore[return-value]
+
+    def request_prompt_refresh(self, session_id: str) -> int:
+        from persistence.core.identity import SessionId
+        from persistence_assembly import open_persistence
+
+        from hermes_cli.plugins_loader import _plugin_home_scope
+
+        scope = self._scope()
+        if scope is None:
+            return 0
+        target = SessionId(session_id)
+
+        def work() -> int:
+            with _plugin_home_scope(scope.profile_dir), self._store_errors():
+                store = open_persistence(scope)
+                try:
+                    return int(store.sessions.request_prompt_refresh(target))
+                finally:
+                    store.close()
+
+        return _off_loop(work)  # type: ignore[return-value]
+
+    def resolve_session(self, token: str) -> str | None:
+        scope = self._scope()
+        if scope is None or not str(token or "").strip():
+            return None
+
+        def work() -> str | None:
+            with self._reader(scope) as reader:
+                found = reader.sessions.resolve_id(token)
+                if found is None:
+                    found = reader.sessions.resolve_by_title(token)
+                if found is None or not reader.sessions.owns_session(found):
+                    return None
+                return str(found)
+
+        return _off_loop(work)  # type: ignore[return-value]
+
+    def create_session(
+        self,
+        *,
+        title: str,
+        cwd: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        request_id: str | None = None,
+    ) -> JsonRecord:
+        payload: dict[str, object] = {"title": title}
+        if request_id is not None:
+            payload["request_id"] = request_id
+        if cwd:
+            payload["cwd"] = cwd
+            payload["cwd_explicit"] = True
+        if isinstance(model, str) and model.strip():
+            payload["model"] = model.strip()
+        if isinstance(provider, str) and provider.strip():
+            payload["provider"] = provider.strip()
+        try:
+            result = gateway_session_create(self._home(), payload)
+        except GatewayUnavailableError:
+            return {"session_id": "", "stored_session_id": None, "available": False}
+        stored = result.get("stored_session_id")
+        session_id = stored or result.get("session_id")
+        return {
+            "session_id": str(session_id) if session_id else "",
+            "stored_session_id": str(stored) if stored else None,
+            "available": bool(session_id),
+        }
 
     def command_identity(
         self, *, target_session_id: str | None = None, target_project_id: str | None = None,
@@ -557,10 +758,52 @@ class _Sessions:
             row = self._ctx.sessions.get(session_id)
         return None if row is None else _rebuilt(SessionInfo, row)
 
+    def get_meta(self, session_id: str) -> "SessionMeta | None":
+        from hermes_sdk.services import SessionMeta
+
+        self._check()
+        with _store_error():
+            row = self._ctx.sessions.get_meta(session_id)
+        return None if row is None else _rebuilt(SessionMeta, row)
+
     def lineage(self, session_id: str) -> tuple[str, ...]:
         self._check()
         with _store_error():
             return tuple(self._ctx.sessions.lineage(session_id))
+
+    def chain(self, session_id: str) -> tuple[str, ...]:
+        self._check()
+        with _store_error():
+            return tuple(self._ctx.sessions.chain(session_id))
+
+    def request_prompt_refresh(self, session_id: str) -> int:
+        self._check()
+        with _store_error():
+            return int(self._ctx.sessions.request_prompt_refresh(session_id))
+
+    def resolve_session(self, token: str) -> str | None:
+        self._check()
+        with _store_error():
+            found = self._ctx.sessions.resolve_session(token)
+        return None if found is None else str(found)
+
+    def create_session(
+        self,
+        *,
+        title: str,
+        cwd: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        request_id: str | None = None,
+    ) -> "CreatedSession":
+        from hermes_sdk.services import CreatedSession
+
+        self._check()
+        with _store_error():
+            row = self._ctx.sessions.create_session(
+                title=title, cwd=cwd, model=model, provider=provider, request_id=request_id
+            )
+        return _rebuilt(CreatedSession, row)
 
     def list(
         self,

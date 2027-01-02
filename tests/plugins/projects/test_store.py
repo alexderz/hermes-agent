@@ -10,6 +10,7 @@ import pytest
 
 from plugins.projects.service import ProjectService
 from plugins.projects.store import (
+    ROLE_TABLES,
     SCHEMA_VERSION,
     STAGE1_TABLES,
     ProjectError,
@@ -21,24 +22,47 @@ def _store(tmp_path):
     return ProjectStore(tmp_path / "plugin-data" / "projects" / "projects.db")
 
 
-def test_store_has_private_modes_wal_and_only_stage1_tables(tmp_path):
+def test_store_has_private_modes_and_expected_tables(tmp_path):
     store = _store(tmp_path)
     assert stat.S_IMODE(store.dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
-    assert store.schema_version == SCHEMA_VERSION == 1
+    assert store.schema_version == SCHEMA_VERSION == 2
     with sqlite3.connect(store.path) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() in ("wal", "delete")
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         tables = {
             row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             )
         }
-    assert tables == set(STAGE1_TABLES)
-    assert len(tables) == 6
-    assert "roles" not in tables and "questions" not in tables
+    expected = set(STAGE1_TABLES) | set(ROLE_TABLES)
+    assert tables == expected
+    assert {"roles", "meta"} <= tables
+    assert "questions" not in tables
     assert not any(name.startswith("recovery_") for name in tables)
-    assert store.table_names() == set(STAGE1_TABLES)
+    assert store.table_names() == expected
+
+
+def test_roles_and_meta_store_round_trip(tmp_path):
+    store = _store(tmp_path)
+    assert store.get_meta("session_roles_migrated_v1") is None
+    store.set_meta("session_roles_migrated_v1", "123")
+    assert store.get_meta("session_roles_migrated_v1") == "123"
+
+    stored = store.put_role("chat", role="owner", source="explicit", updated_at=10)
+    assert stored["role"] == "owner"
+    assert store.get_role("chat")["source"] == "explicit"
+    existing, written = store.put_role_if_absent(
+        "chat", role="worker", source="explicit", updated_at=20
+    )
+    assert written is False and existing["role"] == "owner"
+    fresh, written = store.put_role_if_absent(
+        "child", role=None, source="cleared", updated_at=21
+    )
+    assert written is True and fresh["role"] is None
+    assert store.prune_roles(["chat", "missing"]) == ["chat"]
+    assert store.get_role("chat") is None
+    assert store.get_role("child")["role"] is None
 
 
 def test_single_owning_parent_and_monotonic_attempts(tmp_path):

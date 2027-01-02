@@ -29,10 +29,11 @@ class ProjectError(Exception):
         return {"ok": False, "error": self.code, "message": self.message}
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 STAGE1_TABLES = (
     "threads", "assignments", "submissions", "thread_updates", "update_cursors", "handoffs",
 )
+ROLE_TABLES = ("roles", "meta")
 RUNTIME_KINDS = ("session", "subagent", "systemd-unit", "workbench")
 ASSIGNMENT_STATUSES = ("open", "submitted", "waiting", "paused", "cancelled", "closed")
 WAIT_KINDS = ("none", "quota", "question", "external", "operator")
@@ -173,6 +174,20 @@ CREATE TABLE IF NOT EXISTS handoffs (
     intercom_message_id TEXT,
     destination_chat_link TEXT,
     created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS roles (
+    lineage_root TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    source TEXT NOT NULL,
+    project_id TEXT,
+    parent_root TEXT,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 """
 
@@ -1020,6 +1035,133 @@ class ProjectStore:
         finally:
             conn.close()
 
+    # ── plugin meta and role assignments ───────────────────────────────────
+
+    def get_meta(self, key: str) -> Optional[str]:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            return str(row["value"]) if row is not None else None
+        finally:
+            conn.close()
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+
+    @staticmethod
+    def _role_row(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+        if row is None:
+            return None
+        data = dict(row)
+        data["role"] = data.get("role") or None
+        return data
+
+    def roles_map(self) -> dict[str, dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM roles ORDER BY lineage_root ASC"
+            ).fetchall()
+            return {
+                str(row["lineage_root"]): data
+                for row in rows
+                if (data := self._role_row(row)) is not None
+            }
+        finally:
+            conn.close()
+
+    def get_role(self, lineage_root: str) -> Optional[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            return self._role_row(conn.execute(
+                "SELECT * FROM roles WHERE lineage_root=?", (lineage_root,)
+            ).fetchone())
+        finally:
+            conn.close()
+
+    def put_role(
+        self, lineage_root: str, *, role: Optional[str], source: str,
+        project_id: Optional[str] = None, parent_root: Optional[str] = None,
+        updated_at: Optional[float] = None,
+    ) -> dict[str, Any]:
+        if not lineage_root:
+            raise ProjectError("invalid_role", "lineage_root is required")
+        stamp = _now() if updated_at is None else float(updated_at)
+        with self._write() as conn:
+            conn.execute(
+                """
+                INSERT INTO roles (lineage_root, role, source, project_id, parent_root, updated_at)
+                VALUES (?,?,?,?,?,?)
+                ON CONFLICT(lineage_root) DO UPDATE SET
+                    role=excluded.role, source=excluded.source,
+                    project_id=excluded.project_id, parent_root=excluded.parent_root,
+                    updated_at=excluded.updated_at
+                """,
+                (lineage_root, role or "", source, project_id, parent_root, stamp),
+            )
+            stored = self._role_row(conn.execute(
+                "SELECT * FROM roles WHERE lineage_root=?", (lineage_root,)
+            ).fetchone())
+            assert stored is not None
+            return stored
+
+    def put_role_if_absent(
+        self, lineage_root: str, *, role: Optional[str], source: str,
+        project_id: Optional[str] = None, parent_root: Optional[str] = None,
+        updated_at: Optional[float] = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Store one role assignment only when ``lineage_root`` is absent, under one transaction."""
+        if not lineage_root:
+            raise ProjectError("invalid_role", "lineage_root is required")
+        stamp = _now() if updated_at is None else float(updated_at)
+        with self._write() as conn:
+            current = self._role_row(conn.execute(
+                "SELECT * FROM roles WHERE lineage_root=?", (lineage_root,)
+            ).fetchone())
+            if current is not None:
+                return current, False
+            conn.execute(
+                "INSERT INTO roles (lineage_root, role, source, project_id, parent_root, updated_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (lineage_root, role or "", source, project_id, parent_root, stamp),
+            )
+            stored = self._role_row(conn.execute(
+                "SELECT * FROM roles WHERE lineage_root=?", (lineage_root,)
+            ).fetchone())
+            assert stored is not None
+            return stored, True
+
+    def delete_role(self, lineage_root: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute(
+                "DELETE FROM roles WHERE lineage_root=?", (lineage_root,)
+            )
+            return int(cursor.rowcount or 0) > 0
+
+    def prune_roles(self, lineage_roots: Iterable[str]) -> list[str]:
+        wanted = sorted({str(item) for item in lineage_roots if str(item or "").strip()})
+        if not wanted:
+            return []
+        placeholders = ",".join("?" for _ in wanted)
+        with self._write() as conn:
+            rows = conn.execute(
+                f"SELECT lineage_root FROM roles WHERE lineage_root IN ({placeholders})",
+                wanted,
+            ).fetchall()
+            removed = [str(row["lineage_root"]) for row in rows]
+            if removed:
+                delete_placeholders = ",".join("?" for _ in removed)
+                conn.execute(
+                    f"DELETE FROM roles WHERE lineage_root IN ({delete_placeholders})",
+                    removed,
+                )
+            return removed
+
     def record_handoff_delivery(
         self, handoff_id: str, *, intercom_message_id: Optional[str]
     ) -> dict[str, Any]:
@@ -1040,6 +1182,7 @@ __all__ = [
     "ASSIGNMENT_STATUSES",
     "DISPOSITIONS",
     "DISPOSITION_ALIASES",
+    "ROLE_TABLES",
     "RUNTIME_KINDS",
     "SCHEMA_VERSION",
     "STAGE1_TABLES",

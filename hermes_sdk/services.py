@@ -39,6 +39,7 @@ __all__ = [
     "ClientInfo",
     "ClientPresence",
     "Completion",
+    "CreatedSession",
     "CronAmbiguousError",
     "CronExecution",
     "CronJob",
@@ -84,6 +85,7 @@ __all__ = [
     "SessionHit",
     "SessionInfo",
     "SessionMessage",
+    "SessionMeta",
     "SessionOrigin",
     "SessionReader",
     "SessionService",
@@ -795,6 +797,39 @@ class SessionInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class SessionMeta:
+    """Read-only prompt and lineage metadata for one stored conversation."""
+
+    session_id: str
+    source: str = ""
+    title: str | None = None
+    cwd: str | None = None
+    chat_type: str | None = None
+    system_prompt: str | None = None
+    branched_from: str | None = None
+    reset_from: str | None = None
+    parent_session_id: str | None = None
+    lineage_kind: str = "none"
+    model_config: Mapping[str, object] = field(default_factory=dict)
+    lineage_root: str = ""
+    tip: str = ""
+    message_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CreatedSession:
+    """A session the serving profile's gateway created.
+
+    `session_id` is the durable stored ID when the gateway returned one; `stored_session_id`
+    is set only when it differs. `available` is `False` when no gateway owns the profile.
+    """
+
+    session_id: str
+    stored_session_id: str | None = None
+    available: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class SessionMessage:
     """One transcript row: its role and text, with the tool that produced a tool row."""
 
@@ -844,12 +879,40 @@ class SessionReader(Protocol):
         """One session by its exact ID, whatever its source, or `None` when it is unknown."""
         ...
 
+    def get_meta(self, session_id: str) -> SessionMeta | None:
+        """Read-only prompt, lineage and fork metadata for one session, or `None` when unknown."""
+        ...
+
     def lineage(self, session_id: str) -> tuple[str, ...]:
         """IDs of the compression chain holding this session, oldest first; empty when it is unknown.
 
         A session that was never compressed is its own chain. `lineage(a)[0] == lineage(b)[0]` tells
         whether two IDs are one conversation.
         """
+        ...
+
+    def chain(self, session_id: str) -> tuple[str, ...]:
+        """The compression chain walked forward from this session to its tip, oldest first."""
+        ...
+
+    def request_prompt_refresh(self, session_id: str) -> int:
+        """Queue a rebuild of `session_id`'s stored system prompt on its next turn; returns the epoch."""
+        ...
+
+    def resolve_session(self, token: str) -> str | None:
+        """Resolve an exact ID, a unique ID prefix, or a session title to a stored session ID."""
+        ...
+
+    def create_session(
+        self,
+        *,
+        title: str,
+        cwd: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        request_id: str | None = None,
+    ) -> CreatedSession:
+        """Create a visible session through the serving profile's gateway (`session.create`)."""
         ...
 
     def list(

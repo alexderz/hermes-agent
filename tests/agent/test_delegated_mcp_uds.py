@@ -1740,9 +1740,19 @@ def test_hello_cron_budget_uses_agent_profile_config(bridge, tmp_path):
 
 
 def test_remote_nodes_enabled_reconnect_uses_profile_policy_without_lease(tmp_path, monkeypatch):
-    import yaml
+    import sys
+    import types
+
+    from hermes_yaml import safe_dump, safe_load
 
     from agent.transports import delegated_mcp_uds as uds
+
+    yaml_shim = types.ModuleType("yaml")
+    yaml_shim.safe_dump = safe_dump
+    yaml_shim.safe_load = lambda stream: safe_load(
+        stream.read() if hasattr(stream, "read") else stream
+    )
+    monkeypatch.setitem(sys.modules, "yaml", yaml_shim)
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     key = tmp_path / "key_ed25519"
@@ -1760,7 +1770,7 @@ def test_remote_nodes_enabled_reconnect_uses_profile_policy_without_lease(tmp_pa
             "port": 22, "user": "alice", "identity_file": str(key),
             "host_key_policy": "pinned", "known_hosts_file": str(known), "allow_tofu": False}},
     }
-    (tmp_path / "remote-nodes-policy.yaml").write_text(yaml.safe_dump(policy))
+    (tmp_path / "remote-nodes-policy.yaml").write_text(safe_dump(policy))
     agent = SimpleNamespace(platform="cli")
     assert uds._remote_nodes_enabled_for_agent(agent, str(tmp_path)) is True
     # A delegated child never inherits the operator profile policy on reconnect.

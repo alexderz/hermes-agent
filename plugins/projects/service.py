@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import uuid
@@ -12,6 +13,8 @@ from urllib.parse import quote, quote_plus
 
 from .delivery import DeliveryManager, DeliveryTransport, IntercomToolTransport
 from .store import ProjectError, ProjectStore
+
+logger = logging.getLogger(__name__)
 
 CATCHUP_MAX_UPDATES = 20
 CATCHUP_MAX_CHARS = 4000
@@ -79,6 +82,7 @@ class ProjectService:
         owner_lookup: Optional[Callable[[str], Optional[str]]] = None,
         project_lookup: Optional[Callable[[str], Optional[Mapping[str, Any]]]] = None,
         profile_home: Optional[Path] = None,
+        event_sink: Optional[Callable[[str, dict[str, Any]], Any]] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.store = ProjectStore(self.data_dir / "projects.db")
@@ -89,6 +93,22 @@ class ProjectService:
         self.owner_lookup = owner_lookup
         self.project_lookup = project_lookup
         self.profile_home = Path(profile_home) if profile_home is not None else None
+        self.event_sink = event_sink
+
+    def set_event_sink(
+        self, sink: Optional[Callable[[str, dict[str, Any]], Any]]
+    ) -> None:
+        """Bind the profile's plugin event emitter for live UI synchronization."""
+        self.event_sink = sink
+
+    def _emit(self, event: str, payload: dict[str, Any]) -> None:
+        sink = self.event_sink
+        if sink is None:
+            return
+        try:
+            sink(event, payload)
+        except Exception:  # health: allow BLE001 -- event delivery never fails a mutation
+            logger.error("projects event %s failed", event, exc_info=True)
 
     # ── identity and profile lookups ────────────────────────────────────────
 
@@ -201,6 +221,11 @@ class ProjectService:
         if not assignee_root:
             raise ProjectError("invalid_assignment", "assignee_root is required")
         row = self.store.assign(parent_root=parent_root, assignee_root=assignee_root, **params)
+        self._emit("work.changed", {
+            "assignment_id": row["assignment_id"],
+            "project_id": row.get("project_id", ""),
+            "action": row.get("action"),
+        })
         return {"ok": True, **row}
 
     # ── turn-in ─────────────────────────────────────────────────────────────
@@ -304,6 +329,11 @@ class ProjectService:
             }
         if duplicate:
             return self._duplicate_result(submission, request_completion)
+        self._emit("work.changed", {
+            "submission_id": submission["submission_id"],
+            "assignment_id": submission["assignment_id"],
+            "project_id": assignment.get("project_id", ""),
+        })
         return self._finish_saved(submission, outcome=outcome, request_completion=request_completion)
 
     def _duplicate_result(
@@ -450,6 +480,11 @@ class ProjectService:
             )
         except ProjectError as exc:
             return exc.as_dict()
+        self._emit("threads.changed", {
+            "thread_id": thread_root,
+            "project_id": thread.get("project_id", ""),
+            "state": "settled",
+        })
         if local_settlement:
             self.store.record_delivery(submission["submission_id"], status="delivered")
             submission = self.store.get_submission(submission["submission_id"]) or submission
@@ -507,6 +542,12 @@ class ProjectService:
         except ProjectError as exc:
             return exc.as_dict()
         assignment = self.store.get_assignment(row["assignment_id"])
+        self._emit("work.changed", {
+            "submission_id": row["submission_id"],
+            "assignment_id": row["assignment_id"],
+            "project_id": (assignment or {}).get("project_id", ""),
+            "disposition": row["disposition"],
+        })
         return {
             "ok": True, "submission_id": row["submission_id"],
             "disposition": row["disposition"], "assignment": assignment,
@@ -610,6 +651,11 @@ class ProjectService:
             )
         except ProjectError as exc:
             return exc.as_dict()
+        self._emit("threads.changed", {
+            "thread_id": row["thread_root"],
+            "project_id": row["project_id"],
+            "state": row["state"],
+        })
         return {"ok": True, "action": "opened", "thread": row, "suggested_folder": row["suggested_folder"]}
 
     @staticmethod
@@ -722,6 +768,11 @@ class ProjectService:
             )
         except ProjectError as exc:
             return exc.as_dict()
+        self._emit("work.changed", {
+            "assignment_id": row["assignment_id"],
+            "project_id": thread["project_id"],
+            "thread_id": thread["thread_root"],
+        })
         return {
             "ok": True, "action": "promoted", "thread_root": thread["thread_root"],
             "project_id": thread["project_id"], "assignment": row,
@@ -876,6 +927,17 @@ class ProjectService:
         }
         if not delivery.get("delivered"):
             result["delivery_error"] = delivery.get("error", "delivery failed")
+        if source_thread is not None:
+            self._emit("threads.changed", {
+                "thread_id": source_thread["thread_root"],
+                "project_id": source_thread["project_id"],
+                "state": "settled",
+            })
+        self._emit("work.changed", {
+            "handoff_id": handoff_row["handoff_id"],
+            "project_id": target_project_id,
+            "source_project_id": source_project,
+        })
         return result
 
     def _record_handoff_settlement(

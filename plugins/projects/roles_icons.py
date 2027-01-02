@@ -7,7 +7,7 @@ import math
 import re
 from typing import Any
 
-from .store import plugin_root, update_json
+from .roles_store import _read_json_file, active_scope, locked_file, update_json
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,7 @@ class IconSpecError(ValueError):
 
 
 def meta_path():
-    return plugin_root() / "role-meta.json"
+    return active_scope().data_dir / "role-meta.json"
 
 
 def _finite(value: Any, low: float, high: float) -> float:
@@ -174,11 +174,7 @@ def _load_meta() -> dict[str, Any]:
     path = meta_path()
     if not path.exists() and not path.is_symlink():
         return _default_meta()
-    from .store import locked_file
-
     with locked_file(path):
-        from .store import _read_json_file
-
         loaded = _read_json_file(path, _default_meta())
     icons = loaded.get("icons")
     if not isinstance(icons, dict):
@@ -243,31 +239,52 @@ def public_icon(name: str) -> dict[str, Any]:
 
 
 def generate_icon(
-    ctx: Any, name: str, body: str, hint: str | None = None
+    llm: Any, name: str, body: str, hint: str | None = None
 ) -> dict[str, Any] | None:
     """Ask the host LLM for an icon. Any failure returns None so the role write still succeeds."""
-    llm = getattr(ctx, "llm", None) if ctx is not None else None
-    complete = getattr(llm, "complete_structured", None)
-    if not callable(complete):
+    service = llm if llm is not None else active_scope().llm
+    structured = getattr(service, "structured", None)
+    if not callable(structured):
         return None
     motif = (hint or "").strip() or name
     excerpt = (body or "").strip()[:1500]
     user = f"Role name: {name}\nMotif: {motif}\nRole text:\n{excerpt}"
     try:
-        result = complete(
-            instructions=_ICON_INSTRUCTIONS,
-            input=[{"type": "text", "text": user}],
-            json_schema=_ICON_SCHEMA,
-            schema_name="session_role_icon",
-            purpose="session-roles.icon-gen",
+        result = structured(
+            _ICON_INSTRUCTIONS,
+            [user],
+            schema=_ICON_SCHEMA,
+            purpose="projects.role-icon",
             max_tokens=300,
             temperature=0.2,
         )
-        parsed = getattr(result, "parsed", None)
+        parsed = getattr(result, "data", None)
         if not isinstance(parsed, dict):
             return None
         return validate_icon_spec(parsed)
     # health: allow BLE001 -- model errors can echo the prompt
     except Exception as exc:
-        logger.warning("session-roles icon generation failed: %s", type(exc).__name__)
+        logger.warning("session roles icon generation failed: %s", type(exc).__name__)
         return None
+
+
+__all__ = [
+    "BUILTIN_ROLES",
+    "BUILTIN_SPECS",
+    "CHIEF_PATHS",
+    "COLOR_NAMES",
+    "COLOR_PALETTE",
+    "HEXAGON",
+    "HEX_PATHS",
+    "MANAGER_PATHS",
+    "OWNER_PATHS",
+    "WORKER_PATHS",
+    "IconSpecError",
+    "clear_icon",
+    "generate_icon",
+    "get_icon",
+    "meta_path",
+    "public_icon",
+    "save_icon",
+    "validate_icon_spec",
+]

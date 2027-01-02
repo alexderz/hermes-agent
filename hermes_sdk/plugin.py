@@ -600,6 +600,7 @@ class Plugin:
         requires_env: tuple[str, ...] = (),
         default_platforms: Sequence[str] | None = None,
         never_parallel: bool = False,
+        deferrable: bool = True,
     ) -> _F: ...
 
     @overload
@@ -613,6 +614,7 @@ class Plugin:
         requires_env: tuple[str, ...] = (),
         default_platforms: Sequence[str] | None = None,
         never_parallel: bool = False,
+        deferrable: bool = True,
     ) -> Callable[[_F], _F]: ...
 
     def tool(
@@ -626,6 +628,7 @@ class Plugin:
         requires_env: tuple[str, ...] = (),
         default_platforms: Sequence[str] | None = None,
         never_parallel: bool = False,
+        deferrable: bool = True,
     ) -> Callable[..., object]:
         """Declare a tool. The toolset defaults to the plugin ID. Keep an existing toolset
         name to preserve user selections. The display icon and environment names describe
@@ -633,7 +636,8 @@ class Plugin:
 
         `default_platforms` names the platforms where the tool starts enabled until the user saves
         a choice in `hermes tools`. A toolset is limited this way only when each of its tools
-        names platforms; without it the tool starts enabled everywhere.
+        names platforms; without it the tool starts enabled everywhere. `deferrable=False` keeps the
+        schema eager under `tool_search`, for bundled plugins only.
         """
         check = availability_check(available) if available is not None else None
         if toolset is not None and (
@@ -649,10 +653,13 @@ class Plugin:
         ):
             raise TypeError("requires_env must be a tuple of environment names")
         platforms = _platform_names(default_platforms)
+        if not isinstance(deferrable, bool):
+            raise TypeError("deferrable must be a boolean")
 
         def declare(callback: Callable[..., object]) -> Callable[..., object]:
             tool = declare_tool(callback, check, toolset, emoji, requires_env, summary=summary.strip(),
-                                default_platforms=platforms, never_parallel=never_parallel)
+                                default_platforms=platforms, never_parallel=never_parallel,
+                                deferrable=deferrable)
             if tool.name in self._tools:
                 raise ValueError(f"Duplicate tool: {tool.name}")
             self._tools[tool.name] = tool

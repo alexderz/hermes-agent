@@ -35,14 +35,29 @@ def _call(session_id, data_dir, tools, completion_sink):
     )
 
 
-def test_plugin_declaration_exposes_only_stage1_surface():
+def test_plugin_declaration_exposes_projects_and_role_surface():
     declarations = projects_plugin.declarations()
-    assert declarations["provides_tools"] == ["project_thread", "project_turn_in", "project_work"]
-    assert declarations["provides_hooks"] == ["on_session_end", "post_llm_call", "pre_llm_call"]
+    assert declarations["provides_tools"] == [
+        "project_role",
+        "project_thread",
+        "project_turn_in",
+        "project_work",
+        "session_role",
+    ]
+    assert declarations["provides_hooks"] == [
+        "on_session_delete",
+        "on_session_end",
+        "on_session_open",
+        "on_session_reset",
+        "post_llm_call",
+        "pre_llm_call",
+    ]
     tools = {tool.name: tool for tool in projects_plugin.tools}
     assert tools["project_turn_in"].never_parallel is True
     assert tools["project_work"].never_parallel is False
     assert tools["project_thread"].never_parallel is False
+    assert tools["project_role"].deferrable is False
+    assert tools["session_role"].deferrable is False
 
 
 def test_tools_wire_work_turn_in_thread_actions_and_intercom_transport(tmp_path):

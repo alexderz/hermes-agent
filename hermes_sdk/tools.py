@@ -375,6 +375,7 @@ class Tool:
     summary: str = ""
     default_platforms: tuple[str, ...] = ()
     never_parallel: bool = False
+    deferrable: bool = True
 
     @property
     def schema(self) -> dict[str, object]:
@@ -447,6 +448,7 @@ def declare_tool(
     *, summary: str = "",
     default_platforms: tuple[str, ...] = (),
     never_parallel: bool = False,
+    deferrable: bool = True,
 ) -> Tool:
     name, fields = parameters(fn)
     function = fn.__func__ if isinstance(fn, MethodType) else fn
@@ -511,6 +513,7 @@ def declare_tool(
         summary=summary,
         default_platforms=default_platforms,
         never_parallel=never_parallel is True,
+        deferrable=deferrable is not False,
     )
 
 

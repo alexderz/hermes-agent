@@ -1694,9 +1694,9 @@ def _install_session_roles(monkeypatch: pytest.MonkeyPatch) -> Any:
     import agent.transports.delegated_mcp_tools as session_tools
 
     plugin_dir = (
-        Path(session_tools.__file__).resolve().parents[2] / "plugins" / "session-roles"
+        Path(session_tools.__file__).resolve().parents[2] / "plugins" / "projects"
     )
-    module_name = "hermes_plugins.session_roles_http_lease"
+    module_name = "hermes_plugins.projects_http_lease"
     if "hermes_plugins" not in sys.modules:
         namespace = types.ModuleType("hermes_plugins")
         namespace.__path__ = []
@@ -1708,7 +1708,7 @@ def _install_session_roles(monkeypatch: pytest.MonkeyPatch) -> Any:
         submodule_search_locations=[str(plugin_dir)],
     )
     if spec is None or spec.loader is None:
-        raise RuntimeError("session-roles plugin could not be loaded")
+        raise RuntimeError("projects plugin could not be loaded")
     module = importlib.util.module_from_spec(spec)
     module.__package__ = module_name
     module.__path__ = [str(plugin_dir)]
@@ -1716,8 +1716,8 @@ def _install_session_roles(monkeypatch: pytest.MonkeyPatch) -> Any:
     spec.loader.exec_module(module)
     manager = get_plugin_manager()
     plugins = dict(manager._plugins)
-    plugins["session-roles"] = LoadedPlugin(
-        manifest=PluginManifest(name="session-roles"),
+    plugins["projects"] = LoadedPlugin(
+        manifest=PluginManifest(name="projects"),
         module=module,
         enabled=True,
     )
@@ -2566,7 +2566,7 @@ class TestDmt4HttpSessionLease:
         def _require(session_id: str | None) -> None:
             order.append(("require", str(session_id)))
 
-        installed.tool.require_operator = _require
+        installed.require_operator = _require
 
         def _cron(*args: Any, **kwargs: Any) -> str:
             order.append(("cron", str(kwargs.get("session_id"))))

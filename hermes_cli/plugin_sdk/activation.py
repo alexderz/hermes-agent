@@ -461,6 +461,7 @@ class Activation:
                 validate_args=tool.validate,
                 default_platforms=tool.default_platforms,
                 never_parallel=tool.never_parallel,
+                deferrable=tool.deferrable,
             )
         for sub in declaration.subscriptions:
             self.ctx.register_hook(

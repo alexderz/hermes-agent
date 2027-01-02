@@ -2,22 +2,20 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextvars
+import importlib.util
 import logging
 import threading
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-from hermes_constants import get_hermes_home
-
-from .events import emit_assignments
-from .store import (
+from .roles_store import (
     CWD_MISSING,
     GATEWAY_DOWN,
     RoleError,
     RoleValidationError,
+    active_scope,
+    emit_event,
     explicit_entry,
     put_assignment,
     read_role,
@@ -39,10 +37,10 @@ def _is_explicit(value: Any) -> bool:
 def _model_policy_module() -> Any:
     """The model-routing policy module, or None. Never raises.
 
-    Imported from the loaded plugin when available; otherwise the sibling ``policy.py`` is loaded
-    standalone (it imports nothing from its own plugin), so this stays fail-open when model-routing
-    is disabled or absent. First-load is locked and marked done only after the result is stored, so
-    concurrent session creation never sees a half-initialised cache.
+    The sibling ``policy.py`` imports nothing from its own plugin, so this stays
+    fail-open when model-routing is disabled or absent. First-load is locked and
+    marked done only after the result is stored, so concurrent session creation
+    never sees a half-initialised cache.
     """
     global _POLICY_MODULE, _POLICY_MODULE_TRIED
     if _POLICY_MODULE_TRIED:
@@ -51,30 +49,23 @@ def _model_policy_module() -> Any:
         if _POLICY_MODULE_TRIED:
             return _POLICY_MODULE
         module = None
+        path = Path(__file__).resolve().parents[1] / "model-routing" / "policy.py"
         try:
-            from hermes_plugins.model_routing import policy as policy_mod
-
-            module = policy_mod
-        except Exception:  # health: allow BLE001 -- optional plugin; fall back to the sibling policy module
-            logger.debug("model-routing policy import unavailable", exc_info=True)
-        if module is None:
-            import importlib.util
-
-            path = Path(__file__).resolve().parents[1] / "model-routing" / "policy.py"
-            try:
-                spec = importlib.util.spec_from_file_location("_hermes_model_policy", path)
-                if spec is not None and spec.loader is not None:
-                    loaded = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(loaded)
-                    module = loaded
-            except Exception:  # health: allow BLE001 -- a missing or broken sibling file leaves defaults unchanged
-                logger.debug("sibling model-policy module unavailable", exc_info=True)
+            spec = importlib.util.spec_from_file_location("_hermes_model_policy", path)
+            if spec is not None and spec.loader is not None:
+                loaded = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(loaded)
+                module = loaded
+        except Exception:  # health: allow BLE001 -- a missing or broken sibling file leaves defaults unchanged
+            logger.debug("sibling model-policy module unavailable", exc_info=True)
         _POLICY_MODULE = module
         _POLICY_MODULE_TRIED = True
         return _POLICY_MODULE
 
 
-def _policy_defaults(role_name: str, model: str | None, provider: str | None) -> tuple[str | None, str | None]:
+def _policy_defaults(
+    role_name: str, model: str | None, provider: str | None, *, home: Path | None = None
+) -> tuple[str | None, str | None]:
     """Fill omitted model/provider live from model-policy.yaml. Explicit pins always win."""
     if _is_explicit(model) or _is_explicit(provider):
         return model, provider
@@ -82,7 +73,7 @@ def _policy_defaults(role_name: str, model: str | None, provider: str | None) ->
     if module is None:
         return model, provider
     try:
-        resolved = module.resolve_role(role_name)
+        resolved = module.resolve_role(role_name, home=home)
     except Exception:  # health: allow BLE001 -- an unreadable policy must not break session creation
         logger.debug("model policy resolve failed", exc_info=True)
         return model, provider
@@ -121,39 +112,6 @@ def build_create_payload(
     return payload
 
 
-def _gateway_create(payload: dict[str, Any]) -> dict[str, Any]:
-    from hermes_cli.gateway_runtime import discover_gateway_endpoint
-
-    found = discover_gateway_endpoint(get_hermes_home(), timeout=2.0)
-    endpoint = getattr(found, "endpoint", None)
-    if getattr(found, "state", None) != "ready" or endpoint is None:
-        raise RoleError(GATEWAY_DOWN)
-
-    async def run() -> Any:
-        from hermes_cli.gateway_client import connect_gateway
-
-        async with connect_gateway(endpoint) as client:
-            return await client.rpc("session.create", **payload)
-
-    result: dict[str, Any] = {}
-    error: dict[str, BaseException] = {}
-
-    def target() -> None:
-        try:
-            result["value"] = asyncio.run(run())
-        # health: allow BLE001 -- caller thread re-raises this error
-        except Exception as exc:
-            error["exc"] = exc
-
-    thread = threading.Thread(target=contextvars.copy_context().run, args=(target,))
-    thread.start()
-    thread.join()
-    if "exc" in error:
-        raise error["exc"]
-    value = result.get("value")
-    return value if isinstance(value, dict) else {}
-
-
 def create_tagged_session(
     name: str,
     title: str,
@@ -178,8 +136,11 @@ def create_tagged_session(
             "ok": False,
             "error": f"{validation_error(inspection)} No session was created.",
         }
+    scope = active_scope()
     try:
-        model, provider = _policy_defaults(clean, model, provider)
+        model, provider = _policy_defaults(
+            clean, model, provider, home=scope.profile_home
+        )
         payload = build_create_payload(title, cwd=cwd, model=model, provider=provider)
     except RoleError as exc:
         return {"ok": False, "error": str(exc)}
@@ -187,12 +148,27 @@ def create_tagged_session(
         if session_create is not None:
             result = session_create(payload)
         else:
-            result = _gateway_create(payload)
+            sessions = scope.sessions
+            if sessions is None:
+                return {"ok": False, "error": GATEWAY_DOWN}
+            created = sessions.create_session(
+                title=str(payload["title"]),
+                cwd=payload.get("cwd"),
+                model=payload.get("model"),
+                provider=payload.get("provider"),
+                request_id=payload.get("request_id"),
+            )
+            if getattr(created, "available", True) is False:
+                return {"ok": False, "error": GATEWAY_DOWN}
+            result = {
+                "session_id": getattr(created, "session_id", "") or "",
+                "stored_session_id": getattr(created, "stored_session_id", None),
+            }
     except RoleError as exc:
         return {"ok": False, "error": str(exc)}
     # health: allow BLE001 -- gateway errors stay type-only in the log
     except Exception as exc:
-        logger.error("session-roles session create failed: %s", type(exc).__name__)
+        logger.error("session roles session create failed: %s", type(exc).__name__)
         return {
             "ok": False,
             "error": "Could not create a session. No role was assigned.",
@@ -207,5 +183,13 @@ def create_tagged_session(
         }
     durable = str(session_id)
     put_assignment(durable, explicit_entry(clean))
-    emit_assignments(durable, clean)
+    emit_event("assignments.changed", {"conversation_id": durable, "role": clean})
     return {"ok": True, "session_id": durable, "title": title, "role": clean}
+
+
+__all__ = [
+    "_model_policy_module",
+    "_policy_defaults",
+    "build_create_payload",
+    "create_tagged_session",
+]

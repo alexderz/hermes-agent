@@ -4,21 +4,18 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import sqlite3
 import stat
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from hermes_constants import (
-    PROFILE_ID_RE,
-    get_hermes_home,
-    named_profile_is_live,
-)
-
-from .events import emit_assignments, emit_roles
-from .icons import (
+from .roles_icons import (
     BUILTIN_ROLES,
     BUILTIN_SPECS,
+    COLOR_PALETTE,
     HEXAGON,
     IconSpecError,
     generate_icon,
@@ -27,27 +24,53 @@ from .icons import (
     save_icon,
     validate_icon_spec,
 )
-from .lineage import call_with_persistence, resolve_lineage_root, resolve_lineage_tip
-from .resolver import is_branch_or_reset
-from .store import (
+from .roles_resolver import (
+    is_branch_or_reset,
+    resolve_lineage_root,
+    resolve_lineage_tip,
+)
+from .roles_store import (
+    RoleError,
+    RoleValidationError,
+    UNINITIALIZED,
+    active_scope,
     assignment_map,
     cleared_entry,
     delete_assignment,
     display_roles_dir,
+    emit_event,
+    ensure_migration,
     explicit_entry,
+    get_assignment,
     inspect_role_body,
     list_roles,
     put_assignment,
+    put_assignment_if_absent,
     read_role,
     require_valid_role,
-    RoleValidationError,
+    role_scope,
     roles_dir,
+    scope_or_none,
     validate_role_body,
     validate_role_name,
     write_role_file,
 )
 
 logger = logging.getLogger(__name__)
+
+_PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
+_PROFILE_IDENTITY_MARKERS = ("config.yaml", ".env", "SOUL.md", "profile.yaml", "auth.json", "state.db")
+_SIBLING_READ_CAP = 256 * 1024
+_CHAIN_CAP = 1000
+_EPOCH_WINDOW = "BETWEEN 0.0 AND 4200000000.0"
+_RESET_REASONS_SQL = (
+    "'session_reset', 'session_switch', 'idle', 'daily', 'suspended', "
+    "'resume_pending_expired'"
+)
+
+
+def emit_roles(role: str) -> None:
+    emit_event("roles.changed", {"role": role})
 
 
 def format_write_message(info: dict[str, Any]) -> str:
@@ -72,9 +95,17 @@ def confirm_clear(turn_one: bool) -> str:
     return "Role cleared (explicit). Takes effect on the next turn."
 
 
+def _field(record: Any, name: str, default: Any = None) -> Any:
+    if isinstance(record, Mapping):
+        return record.get(name, default)
+    return getattr(record, name, default)
+
+
 def _count(record: Any) -> int:
+    if record is None:
+        return 0
     try:
-        return int(getattr(record, "message_count", 0) or 0)
+        return int(_field(record, "message_count", 0) or 0)
     except (TypeError, ValueError):
         return 0
 
@@ -87,29 +118,25 @@ def _refresh_holders(name: str) -> list[str]:
     ]
     if not holders:
         return []
-
-    def work(db: Any) -> list[str]:
-        refreshed: list[str] = []
-        for cid in holders:
-            try:
-                if db.sessions.get(cid) is None:
-                    continue
-                tip = resolve_lineage_tip(cid, persistence=db)
-                if db.sessions.get(tip) is None:
-                    continue
-                db.sessions.request_prompt_refresh(tip)
-                refreshed.append(str(tip))
-            except Exception:
-                logger.error(
-                    "session-roles prompt refresh skipped for %s", cid, exc_info=True
-                )
-        return refreshed
-
-    try:
-        return call_with_persistence(work, None)
-    except Exception:
-        logger.error("session-roles holder refresh failed", exc_info=True)
+    scope = scope_or_none()
+    sessions = scope.sessions if scope is not None else None
+    if sessions is None:
         return []
+    refreshed: list[str] = []
+    for cid in holders:
+        try:
+            if sessions.get_meta(cid) is None:
+                continue
+            tip = resolve_lineage_tip(cid, sessions=sessions)
+            if not tip or sessions.get_meta(tip) is None:
+                continue
+            sessions.request_prompt_refresh(tip)
+            refreshed.append(str(tip))
+        except Exception:
+            logger.error(
+                "session roles prompt refresh skipped for %s", cid, exc_info=True
+            )
+    return refreshed
 
 
 def write_role_and_refresh(name: str, content: str) -> dict[str, Any]:
@@ -138,7 +165,7 @@ def write_role_with_icon(
     icon: dict[str, Any] | None = None,
     icon_hint: str | None = None,
     auto_icon: bool = True,
-    ctx: Any = None,
+    llm: Any = None,
 ) -> dict[str, Any]:
     """Validate an explicit icon before the markdown write. Generation failure stays non-fatal."""
     clean = validate_role_name(name)
@@ -155,7 +182,7 @@ def write_role_with_icon(
             auto_icon and clean not in BUILTIN_ROLES and get_icon(clean) is None
         )
         if needs_icon:
-            generated = generate_icon(ctx, clean, body, hint or None)
+            generated = generate_icon(llm, clean, body, hint or None)
             if generated is not None:
                 saved = save_icon(clean, generated)
                 emit_roles(clean)
@@ -169,55 +196,71 @@ def write_role_with_icon(
     return info
 
 
-def _refresh_one(db: Any, root: str, record: Any) -> None:
+def _refresh_one(record: Any, root: str) -> None:
+    scope = scope_or_none()
+    sessions = scope.sessions if scope is not None else None
+    if sessions is None:
+        return
     if _count(record) <= 0:
         return
-    tip = resolve_lineage_tip(root, persistence=db)
-    if db.sessions.get(tip) is None:
+    tip = _field(record, "tip", "") or root
+    if not tip:
+        tip = resolve_lineage_tip(root, sessions=sessions)
+    if not tip or sessions.get_meta(tip) is None:
         return
-    db.sessions.request_prompt_refresh(tip)
+    sessions.request_prompt_refresh(tip)
+
+
+def _meta_for(session_id: str) -> Any:
+    scope = scope_or_none()
+    sessions = scope.sessions if scope is not None else None
+    if sessions is None or not session_id:
+        return None
+    try:
+        return sessions.get_meta(session_id)
+    except Exception:
+        logger.debug("session roles session metadata failed", exc_info=True)
+        return None
 
 
 def assign_role(session_id: str, name: str) -> dict[str, Any]:
     inspection = require_valid_role(name)
-
-    def work(db: Any) -> dict[str, Any]:
-        record = db.sessions.get(session_id) if session_id else None
-        root = resolve_lineage_root(session_id, persistence=db)
-        put_assignment(root, explicit_entry(inspection.name))
-        emit_assignments(root, inspection.name)
-        _refresh_one(db, root, record)
-        turn_one = _count(record) == 0
-        return {
-            "ok": True,
-            "role": inspection.name,
-            "root": root,
-            "turn_one": turn_one,
-            "message": confirm_set(inspection.name, turn_one),
-        }
-
-    return call_with_persistence(work, None)
+    record = _meta_for(session_id)
+    root = resolve_lineage_root(session_id, sessions=(scope_or_none().sessions if scope_or_none() else None))
+    if not root:
+        root = session_id
+    put_assignment(root, explicit_entry(inspection.name))
+    emit_event("assignments.changed", {"conversation_id": root, "role": inspection.name})
+    _refresh_one(record, root)
+    turn_one = _count(record) == 0
+    return {
+        "ok": True,
+        "role": inspection.name,
+        "root": root,
+        "turn_one": turn_one,
+        "message": confirm_set(inspection.name, turn_one),
+    }
 
 
 def clear_role(session_id: str) -> dict[str, Any]:
-    def work(db: Any) -> dict[str, Any]:
-        record = db.sessions.get(session_id) if session_id else None
-        root = resolve_lineage_root(session_id, persistence=db)
-        if is_branch_or_reset(record):
-            put_assignment(root, cleared_entry())
-        else:
-            delete_assignment(root)
-        emit_assignments(root, None)
-        _refresh_one(db, root, record)
-        turn_one = _count(record) == 0
-        return {
-            "ok": True,
-            "root": root,
-            "turn_one": turn_one,
-            "message": confirm_clear(turn_one),
-        }
-
-    return call_with_persistence(work, None)
+    record = _meta_for(session_id)
+    scope = scope_or_none()
+    root = resolve_lineage_root(session_id, sessions=(scope.sessions if scope else None))
+    if not root:
+        root = session_id
+    if is_branch_or_reset(record):
+        put_assignment(root, cleared_entry())
+    else:
+        delete_assignment(root)
+    emit_event("assignments.changed", {"conversation_id": root, "role": None})
+    _refresh_one(record, root)
+    turn_one = _count(record) == 0
+    return {
+        "ok": True,
+        "root": root,
+        "turn_one": turn_one,
+        "message": confirm_clear(turn_one),
+    }
 
 
 def holder_count(name: str) -> int:
@@ -248,6 +291,7 @@ def empty_list_message() -> str:
 
 
 def _build_single_home_state() -> dict[str, Any]:
+    ensure_migration()
     roles = []
     for inspection in list_roles():
         roles.append(
@@ -276,16 +320,17 @@ def _build_single_home_state() -> dict[str, Any]:
             "invalid_reason": reason,
         }
     segments: dict[str, str] = {}
-    try:
-
-        def work(db: Any) -> dict[str, str]:
+    scope = scope_or_none()
+    sessions = scope.sessions if scope is not None else None
+    if sessions is not None:
+        try:
             mapping: dict[str, str] = {}
             for root in assignments:
                 try:
-                    chain = db.lineage.chain(root) or (root,)
+                    chain = sessions.chain(root) or (root,)
                 except Exception:
                     logger.debug(
-                        "session-roles segment chain failed for %s",
+                        "session roles segment chain failed for %s",
                         root,
                         exc_info=True,
                     )
@@ -293,12 +338,10 @@ def _build_single_home_state() -> dict[str, Any]:
                 for sid in chain:
                     mapping[str(sid)] = str(root)
                 mapping[str(root)] = str(root)
-            return mapping
-
-        segments = call_with_persistence(work, None)
-    except Exception:
-        logger.error("session-roles segment map failed", exc_info=True)
-        segments = {}
+            segments = mapping
+        except Exception:
+            logger.error("session roles segment map failed", exc_info=True)
+            segments = {}
     return {
         "assignments": assignments,
         "roles": roles,
@@ -307,25 +350,16 @@ def _build_single_home_state() -> dict[str, Any]:
 
 
 def _canonical_host_root(active: Path) -> Path:
-    """Host root that owns *active*.
-
-    Same shape as ``hermes_cli.profiles.profile_root_for_env_home`` and
-    ``hermes_constants``: ``<root>/profiles/<name>`` unwraps to ``<root>``;
-    every other home is its own root. Taken from the active home so a named
-    profile is not scanned as if it were the root, and an isolated home is
-    never replaced by the process-native default.
-    """
     if active.parent.name == "profiles":
         return active.parent.parent
     return active
 
 
 def _active_profile_name(active: Path, root: Path) -> str | None:
-    """Named-profile id when *active* is ``<root>/profiles/<name>``, else None."""
     if active.parent != root / "profiles":
         return None
     name = active.name
-    if name.startswith(".") or name == "default" or not PROFILE_ID_RE.match(name):
+    if name.startswith(".") or name == "default" or not _PROFILE_ID_RE.match(name):
         return None
     return name
 
@@ -337,41 +371,95 @@ def _same_home(left: Path, right: Path) -> bool:
         return str(left) == str(right)
 
 
-def _multiplex_profiles_enabled() -> bool:
-    """True when this host's default gateway serves every profile.
-
-    Same reader as the dashboard and the other CLI surfaces
-    (``default_gateway_multiplexes``): true when a live gateway's
-    ``served_profiles`` record lists profiles, or, when no live record exists,
-    when the multiplex flag or env is explicitly set. A retired explicit false
-    counts as set. False only when that choice is unset, or when a live
-    gateway recorded an empty served set. The root is the active home's host
-    root, so the read stays on that home even when process env names another.
-    """
-    try:
-        from hermes_cli.gateway_multiplex_mode import default_gateway_multiplexes
-
-        root = _canonical_host_root(get_hermes_home())
-        return bool(default_gateway_multiplexes(root))
-    except Exception:
-        logger.debug("session-roles multiplex flag unreadable", exc_info=True)
+def _parse_bool_token(value: str) -> bool | None:
+    text = value.strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
         return False
+    return None
 
 
-_SIBLING_READ_CAP = 256 * 1024
-_CHAIN_CAP = 1000
-# Compression-continuation step, inlined from the store walk so a sibling read
-# does not import a private module. Keep the predicates and the last-active
-# ordering aligned with persistence/sqlite/conversation/_store/compression.py.
-_EPOCH_WINDOW = "BETWEEN 0.0 AND 4200000000.0"
-_RESET_REASONS_SQL = (
-    "'session_reset', 'session_switch', 'idle', 'daily', 'suspended', "
-    "'resume_pending_expired'"
-)
+def _parse_config_scalar(value: str) -> bool | None:
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
+    if not text:
+        return None
+    parsed = _parse_bool_token(text)
+    return parsed
+
+
+def _read_multiplex_flag_text(text: str) -> bool | None:
+    """Read top-level or ``gateway.multiplex_profiles`` from a small config document."""
+    in_gateway = False
+    try:
+        lines = text.splitlines()
+    except AttributeError:
+        return None
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if "\t" in raw:
+            return None
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if ":" not in stripped:
+            return None
+        key, _, value = stripped.partition(":")
+        key = key.strip()
+        value = value.strip()
+        if indent == 0:
+            if key == "gateway":
+                if value:
+                    return None
+                in_gateway = True
+                continue
+            in_gateway = False
+            if key == "multiplex_profiles":
+                return _parse_config_scalar(value)
+        elif in_gateway and key == "multiplex_profiles":
+            return _parse_config_scalar(value)
+    return None
+
+
+def _explicit_multiplex_flag(root: Path) -> bool | None:
+    env = os.environ.get("GATEWAY_MULTIPLEX_PROFILES")
+    if env is not None and env.strip():
+        parsed = _parse_bool_token(env)
+        if parsed is not None:
+            return parsed
+    path = root / "config.yaml"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return None
+    try:
+        return _read_multiplex_flag_text(text)
+    except Exception:  # health: allow BLE001 -- unreadable config reads as unset
+        return None
+
+
+def _multiplex_profiles_enabled(scope: Any = None) -> bool:
+    """Mirror of the host's settled multiplex flag for read-only sibling aggregation.
+
+    An explicit value (including the retired ``false``) counts as enabled; an unset flag
+    stays off unless the caller bound the number of served profiles explicitly.
+    """
+    if scope is not None and scope.multiplexed is not None:
+        return bool(scope.multiplexed)
+    active = scope.profile_home if scope is not None and scope.profile_home else active_scope().profile_home
+    try:
+        flag = _explicit_multiplex_flag(_canonical_host_root(active))
+    except Exception:
+        logger.debug("session roles multiplex flag unreadable", exc_info=True)
+        return False
+    return flag is not None
 
 
 def _json_extract(expression: str, path: str) -> str:
-    """Non-throwing JSON marker lookup. Invalid text reads as an empty object."""
     safe = (
         f"(CASE WHEN json_valid({expression}) THEN {expression} "
         f"ELSE json_object() END)"
@@ -380,7 +468,6 @@ def _json_extract(expression: str, path: str) -> str:
 
 
 def _reset_child_sql(alias: str) -> str:
-    """Reset fork: the marker, or the pre-marker same-key heuristic."""
     marker = _json_extract(f"{alias}.model_config", "$._reset_from")
     return (
         f"{marker} IS NOT NULL OR EXISTS ("
@@ -392,7 +479,6 @@ def _reset_child_sql(alias: str) -> str:
 
 
 def _last_active(alias: str) -> str:
-    """Freshest of last_activity_at and the latest message time, else started_at."""
     msg_max = (
         f"(SELECT MAX(_act_m.timestamp) FROM messages _act_m "
         f"INDEXED BY idx_messages_session "
@@ -409,13 +495,6 @@ def _last_active(alias: str) -> str:
 
 
 def _chain_step_sql(*, exclude_markerless_subagents: bool) -> str:
-    """One compression-continuation step.
-
-    A chat does not continue into a child its subagent created when that child
-    has no ``_delegate_from`` marker, the parent is not itself a worker, and
-    the child was not adopted onto the chat. A store from before
-    ``created_source`` cannot express that case; the walker drops the clause.
-    """
     worker_parent = (
         f"((COALESCE(parent.created_source, '') = 'subagent' "
         f"OR COALESCE(parent.source, '') = 'subagent' "
@@ -461,7 +540,6 @@ _CHAIN_STEP_SQL_WITHOUT_CREATED = _chain_step_sql(exclude_markerless_subagents=F
 
 
 def _read_regular_text(path: Path) -> str:
-    """Read a regular file. A symlink or a missing path is an error, not a create."""
     if path.is_symlink() or not path.is_file():
         raise OSError("not a regular file")
     if path.stat().st_size > _SIBLING_READ_CAP:
@@ -480,11 +558,6 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
 
 
 def _resolve_sibling_icon(meta_icons: dict[str, Any], role: str) -> dict[str, Any]:
-    """Builtin, custom, or fallback icon from an already-loaded meta map.
-
-    Does not call ``get_icon`` or ``public_icon``: those load ``role-meta.json``
-    through ``locked_file``, which creates a lock file.
-    """
     spec = meta_icons.get(role)
     if isinstance(spec, dict):
         try:
@@ -532,7 +605,6 @@ def _sibling_invalid_reason(roles_dir: Path, role: str) -> str | None:
 
 
 def _path_kind(path: Path) -> str:
-    """``regular``, ``missing``, or ``bad`` from lstat. Never follows a symlink."""
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -545,14 +617,6 @@ def _path_kind(path: Path) -> str:
 
 
 def _sibling_db_uri(db_path: Path) -> str | None:
-    """Read-only URI that neither creates sidecars nor reads a stale checkpoint.
-
-    ``mode=ro`` on a paired WAL database reads the live tip and creates nothing.
-    ``immutable=1`` on a checkpointed database (no sidecars) reads the main file
-    and creates nothing. An unpaired sidecar, a symlink, or a non-regular file
-    fails closed: SQLite would otherwise create the missing half or ignore a
-    live WAL and return the checkpoint.
-    """
     if _path_kind(db_path) != "regular":
         return None
     wal = _path_kind(db_path.with_name(db_path.name + "-wal"))
@@ -594,7 +658,6 @@ def _compression_chain(conn: sqlite3.Connection, root: str) -> list[str]:
 
 
 def _sibling_segments(home: Path, roots: list[str]) -> dict[str, str]:
-    """Map compression segments for *roots*. An unsafe database stays empty."""
     if not roots:
         return {}
     uri = _sibling_db_uri(home / "state.db")
@@ -609,7 +672,7 @@ def _sibling_segments(home: Path, roots: list[str]) -> dict[str, str]:
                 chain = _compression_chain(conn, root) or [root]
             except sqlite3.Error:
                 logger.debug(
-                    "session-roles sibling segment chain failed for %s",
+                    "session roles sibling segment chain failed for %s",
                     root,
                     exc_info=True,
                 )
@@ -618,7 +681,7 @@ def _sibling_segments(home: Path, roots: list[str]) -> dict[str, str]:
                 mapping[str(sid)] = str(root)
             mapping[str(root)] = str(root)
     except sqlite3.Error:
-        logger.debug("session-roles sibling state.db unreadable", exc_info=True)
+        logger.debug("session roles sibling state.db unreadable", exc_info=True)
         return {}
     finally:
         if conn is not None:
@@ -626,18 +689,36 @@ def _sibling_segments(home: Path, roots: list[str]) -> dict[str, str]:
     return mapping
 
 
-def _read_sibling_state(home: Path) -> dict[str, Any]:
-    """Read one sibling profile without creating locks or a writer database.
+def _sibling_role_rows(data: Path) -> dict[str, dict[str, Any]]:
+    uri = _sibling_db_uri(data / "projects.db")
+    if uri is None:
+        return {}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        rows = conn.execute(
+            "SELECT lineage_root, role, source FROM roles ORDER BY lineage_root ASC"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+    return {
+        str(row[0]): {
+            "role": (str(row[1]) if row[1] else None),
+            "source": row[2],
+        }
+        for row in rows
+        if str(row[0] or "").strip()
+    }
 
-    ``assignments.json`` and ``role-meta.json`` are plain reads. Role files are
-    plain reads. ``state.db`` is opened only when it already exists, its WAL
-    sidecars are paired or both absent, and there is at least one assignment,
-    and only with a URI that does not create sidecars.
-    """
-    data = home / "plugin-data" / "session-roles"
-    loaded = _read_json_object(data / "assignments.json")
-    raw = loaded.get("assignments") if loaded else None
-    if not isinstance(raw, dict) or not raw:
+
+def _read_sibling_state(home: Path) -> dict[str, Any]:
+    """Read one sibling profile without creating locks or a writer database."""
+    data = home / "plugin-data" / "projects"
+    raw = _sibling_role_rows(data)
+    if not raw:
         return {"assignments": {}, "roles": [], "active_segment_to_root": {}}
     meta = _read_json_object(data / "role-meta.json")
     meta_icons = meta.get("icons") if meta else None
@@ -704,19 +785,24 @@ def _absorb_sibling(
             segments[seg] = root
 
 
-def _is_other_live_named_profile(entry: Path, active: Path) -> bool:
-    """A live named profile under the host root, other than the active home.
+def _named_profile_has_identity(home: Path) -> bool:
+    return any(
+        (home / marker).is_file() or (home / marker).is_symlink()
+        for marker in _PROFILE_IDENTITY_MARKERS
+    )
 
-    ``PROFILE_ID_RE`` plus ``named_profile_is_live`` are the repo's gates.
-    Dot-prefixed staging dirs and symlinks are not profiles.
-    """
+
+def _is_other_live_named_profile(entry: Path, active: Path) -> bool:
     if entry.name.startswith(".") or entry.name == "default":
         return False
     if entry.is_symlink() or not entry.is_dir():
         return False
-    if not PROFILE_ID_RE.match(entry.name):
+    if not _PROFILE_ID_RE.match(entry.name):
         return False
-    if not named_profile_is_live(entry):
+    if not entry.is_dir() or not _named_profile_has_identity(entry):
+        return False
+    tombstone = entry.parent / ".deleted" / entry.name
+    if tombstone.exists():
         return False
     return not _same_home(entry, active)
 
@@ -728,13 +814,13 @@ def _merge_home(
     home: Path,
     profile_name: str,
 ) -> None:
-    marker = home / "plugin-data" / "session-roles" / "assignments.json"
+    marker = home / "plugin-data" / "projects" / "projects.db"
     try:
         if marker.is_symlink() or not marker.is_file():
             return
     except OSError:
         logger.debug(
-            "session-roles sibling profile skipped: %s",
+            "session roles sibling profile skipped: %s",
             profile_name,
             exc_info=True,
         )
@@ -748,18 +834,13 @@ def _merge_home(
         }
     except Exception:
         logger.debug(
-            "session-roles sibling profile skipped: %s",
+            "session roles sibling profile skipped: %s",
             profile_name,
             exc_info=True,
         )
 
 
 def _sibling_homes(active: Path) -> list[tuple[Path, str]]:
-    """Other live homes under the active home's host root.
-
-    A named active profile includes the default root. Named profiles are the
-    live dirs under ``<root>/profiles`` except the active home itself.
-    """
     root = _canonical_host_root(active)
     homes: list[tuple[Path, str]] = []
     if _active_profile_name(active, root) is not None and root.is_dir():
@@ -772,7 +853,7 @@ def _sibling_homes(active: Path) -> list[tuple[Path, str]]:
             else []
         )
     except OSError:
-        logger.debug("session-roles sibling profile scan failed", exc_info=True)
+        logger.debug("session roles sibling profile scan failed", exc_info=True)
         return homes
     for entry in children:
         try:
@@ -780,23 +861,16 @@ def _sibling_homes(active: Path) -> list[tuple[Path, str]]:
                 homes.append((entry, entry.name))
         except OSError:
             logger.debug(
-                "session-roles sibling profile skipped: %s",
+                "session roles sibling profile skipped: %s",
                 entry.name,
                 exc_info=True,
             )
     return homes
 
 
-def _merge_sibling_profile_states(state: dict[str, Any]) -> None:
-    """Copy sibling assignments into ``state`` without touching this home's roles.
-
-    Each copied row keeps the sibling profile's resolved icon, so a shared role
-    name cannot pick up the launch profile's color. Sibling files are read
-    only: no lock file, no layout directory, and no ``state.db`` is created.
-    The active home's rows and ``state["roles"]`` stay as
-    ``_build_single_home_state`` wrote them.
-    """
-    active = get_hermes_home()
+def _merge_sibling_profile_states(state: dict[str, Any], scope: Any = None) -> None:
+    bound = scope or scope_or_none()
+    active = bound.profile_home if bound is not None else active_scope().profile_home
     active_name = _active_profile_name(active, _canonical_host_root(active)) or "default"
     assignments = state.setdefault("assignments", {})
     segments = state.setdefault("active_segment_to_root", {})
@@ -808,13 +882,49 @@ def _merge_sibling_profile_states(state: dict[str, Any]) -> None:
             "assignments": dict(assignments),
             "active_segment_to_root": dict(segments),
         }
-    if not _multiplex_profiles_enabled():
+    if not _multiplex_profiles_enabled(bound):
         return
     for home, name in _sibling_homes(active):
         _merge_home(assignments, segments, profiles, home, name)
 
 
-def build_state() -> dict[str, Any]:
-    state = _build_single_home_state()
-    _merge_sibling_profile_states(state)
+def build_state(multiplexed: bool | None = None) -> dict[str, Any]:
+    scope = scope_or_none()
+    token = None
+    if scope is not None and multiplexed is not None:
+        from dataclasses import replace
+
+        from .roles_store import _SCOPE
+
+        scope = replace(scope, multiplexed=multiplexed)
+        token = _SCOPE.set(scope)
+    try:
+        state = _build_single_home_state()
+        _merge_sibling_profile_states(state, scope)
+    finally:
+        if token is not None:
+            from .roles_store import _SCOPE
+
+            _SCOPE.reset(token)
+    state["palette"] = COLOR_PALETTE
+    role_names = {item["name"] for item in state.get("roles", []) if isinstance(item, dict)}
+    icon_names = sorted(set(BUILTIN_ROLES) | role_names)
+    state["icons"] = {name: public_icon(name) for name in icon_names}
+    state["icons"]["__fallback__"] = public_icon("")
     return state
+
+
+__all__ = [
+    "assign_role",
+    "build_state",
+    "clear_role",
+    "confirm_clear",
+    "confirm_set",
+    "emit_roles",
+    "empty_list_message",
+    "format_write_message",
+    "holder_count",
+    "seed_starter_roles",
+    "write_role_and_refresh",
+    "write_role_with_icon",
+]

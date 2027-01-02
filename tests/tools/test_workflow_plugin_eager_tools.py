@@ -22,6 +22,7 @@ _EAGER = (
     ("session_question_resolve", "session_questions"),
     ("session_question_withdraw", "session_questions"),
     ("intercom", "intercom"),
+    ("project_role", "projects"),
     ("session_role", "session-roles"),
 )
 _DEFERRED = "workflow_eager_control_deferred"

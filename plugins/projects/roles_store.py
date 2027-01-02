@@ -1,7 +1,9 @@
-"""Profile-scoped role files and chat assignments.
+"""Profile-scoped role files, icons sidecar and role assignments in ``projects.db``.
 
-Storage is resolved on every call from ``get_hermes_home()`` so two profiles never
-share a cache. Role markdown stays plain prompt text; icons live in a sidecar.
+The active profile's data directory is bound per call through :func:`role_scope`
+(``services.data_dir`` / ``services.profile_home`` in the plugin, a disposable
+directory in tests).  Legacy ``plugin-data/session-roles`` files are migrated
+once into this layout and left untouched as a backup.
 """
 
 from __future__ import annotations
@@ -10,16 +12,18 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, NoReturn
 
-from hermes_constants import display_hermes_home, get_hermes_home
+from .store import ProjectStore
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +34,8 @@ RESERVED_ROLE_NAMES = frozenset(
 MAX_RENDERED_CHARS = 4000
 MAX_READ_BYTES = 256 * 1024
 MARKER_START = "<!-- hermes-plugin-sections:start"
-MARKER_END = "<!-- hermes-plugin-sections:end"
+MARKER_END = "<!-- hermes-plugin-sections:end -->"
+MIGRATION_KEY = "session_roles_migrated_v1"
 
 OPERATOR_ONLY = "Role writes are allowed only from operator-owned interactive sessions."
 UNINITIALIZED = (
@@ -43,6 +48,8 @@ CWD_MISSING = "cwd must be an existing directory; no session was created."
 
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
+_MIGRATING: set[str] = set()
+_MIGRATING_GUARD = threading.Lock()
 
 
 class RoleError(Exception):
@@ -97,6 +104,82 @@ class RoleInspection:
         return render_role_section(self.name, self.body)
 
 
+@dataclass(frozen=True)
+class RoleScope:
+    """The profile a role operation serves."""
+
+    data_dir: Path
+    profile_home: Path
+    sessions: Any = None
+    llm: Any = None
+    emit: Callable[[str, dict[str, Any]], Any] | None = None
+    multiplexed: bool | None = None
+    probe: Any = None
+
+
+_SCOPE: ContextVar[RoleScope | None] = ContextVar("projects_role_scope", default=None)
+_FALLBACK_SCOPE: RoleScope | None = None
+
+
+@contextmanager
+def role_scope(
+    data_dir: Path,
+    profile_home: Path | None = None,
+    *,
+    sessions: Any = None,
+    llm: Any = None,
+    emit: Callable[[str, dict[str, Any]], Any] | None = None,
+    multiplexed: bool | None = None,
+    probe: Any = None,
+) -> Iterator[RoleScope]:
+    """Bind the profile a role operation serves for this block."""
+    data_path = Path(data_dir).expanduser()
+    home = Path(profile_home).expanduser() if profile_home is not None else data_path.parent.parent
+    scope = RoleScope(
+        data_dir=data_path,
+        profile_home=home,
+        sessions=sessions,
+        llm=llm,
+        emit=emit,
+        multiplexed=multiplexed,
+        probe=probe,
+    )
+    token = _SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _SCOPE.reset(token)
+
+
+def set_fallback_scope(scope: RoleScope | None) -> None:
+    """Bind the profile used by adapters that receive no services (delegated bridge)."""
+    global _FALLBACK_SCOPE
+    _FALLBACK_SCOPE = scope
+
+
+def scope_or_none() -> RoleScope | None:
+    return _SCOPE.get() or _FALLBACK_SCOPE
+
+
+def active_scope() -> RoleScope:
+    scope = scope_or_none()
+    if scope is None:
+        raise RoleError("No profile is bound for role storage.")
+    return scope
+
+
+def emit_event(event: str, payload: dict[str, Any]) -> None:
+    """Publish a role event through the bound profile, if any. Delivery never fails a write."""
+    scope = scope_or_none()
+    emitter = scope.emit if scope is not None else None
+    if emitter is None:
+        return
+    try:
+        emitter(event, payload)
+    except Exception:  # health: allow BLE001 -- event delivery is best effort
+        logger.error("session roles event %s failed", event, exc_info=True)
+
+
 def header_chars(name: str) -> int:
     return len(f"# Session Role: {name}\n\n")
 
@@ -106,19 +189,28 @@ def render_role_section(name: str, body: str) -> str:
 
 
 def display_roles_dir() -> str:
-    return f"{display_hermes_home()}/plugin-data/session-roles/roles/"
+    return str(active_scope().data_dir / "roles") + "/"
 
 
 def plugin_root() -> Path:
-    return get_hermes_home() / "plugin-data" / "session-roles"
+    return active_scope().data_dir
 
 
 def roles_dir() -> Path:
-    return plugin_root() / "roles"
+    return active_scope().data_dir / "roles"
 
 
 def assignments_path() -> Path:
-    return plugin_root() / "assignments.json"
+    """The legacy JSON path, kept for the migration backup and diagnostics."""
+    return active_scope().profile_home / "plugin-data" / "session-roles" / "assignments.json"
+
+
+def legacy_root() -> Path:
+    return active_scope().profile_home / "plugin-data" / "session-roles"
+
+
+def store_path() -> Path:
+    return active_scope().data_dir / "projects.db"
 
 
 def validate_role_name(name: str) -> str:
@@ -206,38 +298,176 @@ def validate_role_body(name: str, content: str) -> str:
     return inspection.body
 
 
-def _reject_symlink_dir(path: Path) -> None:
+def _reject_symlink_dir(path: Path, label: str | None = None) -> None:
     if not path.exists() and not path.is_symlink():
         return
     try:
         info = path.lstat()
     except OSError as exc:
-        raise RoleError(f"Could not stat {path.name}.") from exc
+        raise RoleError(f"Could not stat {label or path.name}.") from exc
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise RoleError(f"{path.name} must be a real directory.")
+        raise RoleError(f"{label or path.name} must be a real directory.")
 
 
-def _ensure_real_dir(directory: Path) -> None:
+def _ensure_real_dir(directory: Path, label: str | None = None) -> None:
     """Create ``directory`` at mode 0700, or refuse a symlink or non-directory."""
+    name = label or directory.name
     if directory.is_symlink():
-        raise RoleError(f"{directory.name} must be a real directory.")
-    _reject_symlink_dir(directory)
+        raise RoleError(f"{name} must be a real directory.")
+    _reject_symlink_dir(directory, name)
     try:
         directory.mkdir(mode=0o700, exist_ok=True)
     except FileExistsError as exc:
-        raise RoleError(f"{directory.name} must be a real directory.") from exc
-    _reject_symlink_dir(directory)
+        raise RoleError(f"{name} must be a real directory.") from exc
+    _reject_symlink_dir(directory, name)
     os.chmod(directory, 0o700)
+
+
+def _profile_data_under_home(scope: RoleScope) -> bool:
+    try:
+        data = Path(os.path.abspath(scope.data_dir))
+        home = Path(os.path.abspath(scope.profile_home))
+        return data == home or home in data.parents
+    except (OSError, ValueError):
+        return False
 
 
 def ensure_layout() -> Path:
     """Create the profile data directories at mode 0700. Never follows a symlink."""
-    plugin_data = get_hermes_home() / "plugin-data"
-    _ensure_real_dir(plugin_data)
-    root = plugin_data / "session-roles"
-    for directory in (root, root / "roles"):
+    scope = active_scope()
+    if _profile_data_under_home(scope):
+        plugin_data = scope.profile_home / "plugin-data"
+        _reject_symlink_dir(plugin_data, "plugin-data")
+        _ensure_real_dir(plugin_data, "plugin-data")
+    else:
+        scope.data_dir.parent.mkdir(parents=True, exist_ok=True)
+    for directory in (scope.data_dir, scope.data_dir / "roles"):
         _ensure_real_dir(directory)
-    return root
+    ensure_migration(scope)
+    return scope.data_dir
+
+
+def ensure_migration(scope: RoleScope | None = None) -> None:
+    """Run the one-shot legacy ``session-roles`` import when legacy data exists."""
+    active = scope or active_scope()
+    legacy = active.profile_home / "plugin-data" / "session-roles"
+    try:
+        if legacy.is_symlink() or not legacy.is_dir():
+            return
+    except OSError:
+        return
+    key = str(active.data_dir)
+    with _MIGRATING_GUARD:
+        if key in _MIGRATING:
+            return
+        _MIGRATING.add(key)
+    try:
+        store = _open_store(active)
+        if store.get_meta(MIGRATION_KEY) is not None:
+            return
+        _migrate_legacy(store, active, legacy)
+        store.set_meta(MIGRATION_KEY, str(int(time.time())))
+    except Exception:  # health: allow BLE001 -- a broken legacy backup must not block role use
+        logger.error("session-roles legacy migration failed", exc_info=True)
+    finally:
+        with _MIGRATING_GUARD:
+            _MIGRATING.discard(key)
+
+
+def _open_store(scope: RoleScope) -> ProjectStore:
+    ensure_layout()
+    return ProjectStore(scope.data_dir / "projects.db")
+
+
+def _read_legacy_assignments(legacy: Path) -> dict[str, Any]:
+    path = legacy / "assignments.json"
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(_read_regular(path))
+    except (OSError, RoleReadError, ValueError):
+        logger.warning("session-roles legacy assignments.json is unreadable; skipped")
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    assignments = loaded.get("assignments")
+    return assignments if isinstance(assignments, dict) else {}
+
+
+def _copy_legacy_role_files(legacy: Path, destination: Path) -> None:
+    source_dir = legacy / "roles"
+    roles_destination = destination / "roles"
+    try:
+        if source_dir.is_symlink() or not source_dir.is_dir():
+            return
+        entries = sorted(source_dir.iterdir(), key=lambda path: path.name)
+    except OSError:
+        return
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_file() or entry.suffix != ".md":
+            continue
+        try:
+            clean = validate_role_name(entry.stem)
+        except RoleValidationError:
+            continue
+        target = roles_destination / f"{clean}.md"
+        if target.exists() or target.is_symlink():
+            continue
+        try:
+            text = _read_regular(entry)
+        except (OSError, RoleReadError):
+            continue
+        _atomic_text(target, text)
+
+    folder = legacy / "role-meta.json"
+    if folder.is_symlink() or not folder.is_file():
+        return
+    try:
+        loaded = json.loads(_read_regular(folder))
+    except (OSError, RoleReadError, ValueError):
+        return
+    icons = loaded.get("icons") if isinstance(loaded, dict) else None
+    if not isinstance(icons, dict):
+        return
+    meta = destination / "role-meta.json"
+
+    def mutate(doc: dict[str, Any]) -> dict[str, Any]:
+        current = dict(doc.get("icons") or {})
+        changed = False
+        for name, spec in icons.items():
+            if not isinstance(name, str) or name in current:
+                continue
+            current[name] = spec
+            changed = True
+        if not changed:
+            return doc
+        return {"schema_version": 1, "icons": current}
+
+    try:
+        update_json(meta, mutate, {"schema_version": 1, "icons": {}})
+    except (StoreError, RoleError):
+        logger.warning("session-roles legacy role-meta.json could not be merged; skipped")
+
+
+def _migrate_legacy(store: ProjectStore, scope: RoleScope, legacy: Path) -> None:
+    """Copy legacy assignments, role markdown and icon metadata without overwriting."""
+    assignments = _read_legacy_assignments(legacy)
+    for root, entry in assignments.items():
+        if not isinstance(root, str) or not root.strip() or not isinstance(entry, dict):
+            continue
+        role = entry.get("role")
+        role_text = str(role) if isinstance(role, str) and role.strip() else None
+        source = str(entry.get("source") or ("cleared" if role_text is None else "explicit"))
+        updated = entry.get("updated_at")
+        try:
+            stamp = float(updated) if updated is not None else None
+        except (TypeError, ValueError):
+            stamp = None
+        store.put_role_if_absent(
+            root, role=role_text, source=source, updated_at=stamp
+        )
+    _ensure_real_dir(scope.data_dir / "roles")
+    _copy_legacy_role_files(legacy, scope.data_dir)
 
 
 def role_path(name: str) -> Path:
@@ -301,7 +531,6 @@ def _located_role(name: str) -> tuple[str, Path]:
 def read_role(name: str) -> RoleInspection:
     clean, path = _located_role(name)
     if path.is_symlink():
-        inspection = inspect_role_body(clean, "", missing=False)
         return RoleInspection(
             name=clean,
             valid=False,
@@ -370,6 +599,7 @@ def list_role_names() -> list[str]:
 
 
 def list_roles() -> list[RoleInspection]:
+    ensure_migration()
     return [read_role(name) for name in list_role_names()]
 
 
@@ -389,11 +619,7 @@ def _lock_error(lock_path: Path) -> RoleError:
 
 @contextmanager
 def locked_file(path: Path) -> Iterator[None]:
-    """Sibling ``fcntl`` lock plus a process-local re-entrant lock.
-
-    The lock file is created at mode 0600 and opened with ``O_NOFOLLOW`` so a
-    planted symlink cannot redirect the lock onto another file.
-    """
+    """Sibling ``fcntl`` lock plus a process-local re-entrant lock."""
     ensure_layout()
     lock_path = path.with_name(f".{path.name}.lock")
     with _LOCKS_GUARD:
@@ -442,13 +668,9 @@ def locked_file(path: Path) -> Iterator[None]:
                 os.close(fd)
 
 
-def _default_assignments() -> dict[str, Any]:
-    return {"schema_version": 1, "assignments": {}}
-
-
 def _read_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
     if path.is_symlink():
-        logger.error("session-roles data file %s is a symlink; ignoring it", path.name)
+        logger.error("roles data file %s is a symlink; ignoring it", path.name)
         return dict(default)
     if not path.exists():
         return dict(default)
@@ -457,13 +679,12 @@ def _read_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
         loaded = json.loads(text)
     except (OSError, RoleReadError, ValueError):
         logger.error(
-            "session-roles data file %s is unreadable; treating it as empty", path.name
+            "roles data file %s is unreadable; treating it as empty", path.name
         )
         return dict(default)
     if not isinstance(loaded, dict):
         logger.error(
-            "session-roles data file %s is not an object; treating it as empty",
-            path.name,
+            "roles data file %s is not an object; treating it as empty", path.name
         )
         return dict(default)
     return loaded
@@ -471,8 +692,7 @@ def _read_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
 
 def _refuse_corrupt(path: Path, reason: str) -> NoReturn:
     logger.error(
-        "session-roles data file %s is corrupt or unreadable (%s); "
-        "refusing to overwrite it",
+        "roles data file %s is corrupt or unreadable (%s); refusing to overwrite it",
         path.name,
         reason,
     )
@@ -483,12 +703,6 @@ def _refuse_corrupt(path: Path, reason: str) -> NoReturn:
 
 
 def _load_json_for_update(path: Path, default: dict[str, Any]) -> dict[str, Any]:
-    """Load JSON for a mutating update.
-
-    A missing file, or a symlink that the caller will replace in place, uses
-    ``default``. An existing regular file that is unreadable, truncated, or not
-    a JSON object is refused so other sessions' rows are not wiped.
-    """
     if path.is_symlink() or not path.exists():
         return dict(default)
     try:
@@ -512,116 +726,103 @@ def update_json(
     with locked_file(path):
         current = _load_json_for_update(path, default)
         updated = mutator(current)
-        # Returning the same object means the mutator declined the write.
-        # Replace the path itself. The shared JSON helper resolves symlinks
-        # first, which would write the link target outside this profile.
         if updated is not current:
             _atomic_text(path, json.dumps(updated, indent=2) + "\n")
     return updated
 
 
-def assignment_document() -> dict[str, Any]:
-    path = assignments_path()
-    if not path.exists() and not path.is_symlink():
-        return _default_assignments()
-    lock_path = path.with_name(f".{path.name}.lock")
-    if lock_path.is_symlink():
-        logger.error(
-            "session-roles lock %s is a symlink; reading %s without it",
-            lock_path.name,
-            path.name,
-        )
-        loaded = _read_json_file(path, _default_assignments())
-    else:
-        with locked_file(path):
-            loaded = _read_json_file(path, _default_assignments())
-    assignments = loaded.get("assignments")
-    if not isinstance(assignments, dict):
-        return _default_assignments()
-    return {"schema_version": 1, "assignments": assignments}
+# ── assignments in projects.db ──────────────────────────────────────────────
+
+
+def _assignment_entry(row: dict[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "role": row.get("role"),
+        "source": row.get("source"),
+        "updated_at": row.get("updated_at"),
+    }
+    if row.get("project_id") is not None:
+        entry["project_id"] = row["project_id"]
+    if row.get("parent_root") is not None:
+        entry["parent_root"] = row["parent_root"]
+    return entry
 
 
 def assignment_map() -> dict[str, dict[str, Any]]:
-    raw = assignment_document()["assignments"]
-    clean: dict[str, dict[str, Any]] = {}
-    for key, entry in raw.items():
-        if isinstance(key, str) and isinstance(entry, dict):
-            clean[key] = entry
-    return clean
+    scope = scope_or_none()
+    if scope is None:
+        return {}
+    try:
+        ensure_migration(scope)
+        store = _open_store(scope)
+        rows = store.roles_map()
+    except (RoleError, sqlite3.Error, OSError):
+        logger.error("roles assignment read failed", exc_info=True)
+        return {}
+    return {root: _assignment_entry(row) for root, row in rows.items()}
 
 
 def get_assignment(conversation_id: str) -> dict[str, Any] | None:
     if not conversation_id:
         return None
-    entry = assignment_map().get(conversation_id)
-    return dict(entry) if isinstance(entry, dict) else None
+    scope = scope_or_none()
+    if scope is None:
+        return None
+    try:
+        ensure_migration(scope)
+        row = _open_store(scope).get_role(conversation_id)
+    except (RoleError, sqlite3.Error, OSError):
+        logger.error("roles assignment read failed", exc_info=True)
+        return None
+    return _assignment_entry(row) if row is not None else None
 
 
 def put_assignment(conversation_id: str, entry: dict[str, Any]) -> None:
-    def mutate(doc: dict[str, Any]) -> dict[str, Any]:
-        assignments = dict(doc.get("assignments") or {})
-        assignments[conversation_id] = entry
-        return {"schema_version": 1, "assignments": assignments}
-
-    update_json(assignments_path(), mutate, _default_assignments())
+    if not conversation_id:
+        raise RoleError("assignment key is empty")
+    scope = active_scope()
+    ensure_migration(scope)
+    _open_store(scope).put_role(
+        conversation_id,
+        role=entry.get("role"),
+        source=str(entry.get("source") or ("cleared" if not entry.get("role") else "explicit")),
+        project_id=entry.get("project_id"),
+        parent_root=entry.get("parent_root"),
+        updated_at=entry.get("updated_at"),
+    )
 
 
 def put_assignment_if_absent(
     root: str, entry: dict[str, Any]
 ) -> tuple[dict[str, Any], bool]:
-    """Store ``entry`` only when ``root`` is absent. Check and write share one lock."""
+    """Store ``entry`` only when ``root`` is absent. Check and write share one transaction."""
     if not root:
         raise ValueError("assignment key is empty")
-    stored = dict(entry)
-    written = False
-
-    def mutate(doc: dict[str, Any]) -> dict[str, Any]:
-        nonlocal stored, written
-        assignments = doc.get("assignments")
-        if isinstance(assignments, dict) and root in assignments:
-            current = assignments[root]
-            stored = dict(current) if isinstance(current, dict) else {}
-            written = False
-            return doc
-        updated = dict(assignments) if isinstance(assignments, dict) else {}
-        updated[root] = dict(entry)
-        stored = dict(entry)
-        written = True
-        return {"schema_version": 1, "assignments": updated}
-
-    update_json(assignments_path(), mutate, _default_assignments())
-    return stored, written
+    scope = active_scope()
+    ensure_migration(scope)
+    row, written = _open_store(scope).put_role_if_absent(
+        root,
+        role=entry.get("role"),
+        source=str(entry.get("source") or ("cleared" if not entry.get("role") else "explicit")),
+        project_id=entry.get("project_id"),
+        parent_root=entry.get("parent_root"),
+        updated_at=entry.get("updated_at"),
+    )
+    return _assignment_entry(row), written
 
 
 def delete_assignment(conversation_id: str) -> bool:
-    removed = False
-
-    def mutate(doc: dict[str, Any]) -> dict[str, Any]:
-        nonlocal removed
-        assignments = dict(doc.get("assignments") or {})
-        removed = conversation_id in assignments
-        assignments.pop(conversation_id, None)
-        return {"schema_version": 1, "assignments": assignments}
-
-    update_json(assignments_path(), mutate, _default_assignments())
-    return removed
+    scope = active_scope()
+    ensure_migration(scope)
+    return _open_store(scope).delete_role(conversation_id)
 
 
 def prune_assignments(ids: list[str]) -> list[str]:
-    wanted = {item for item in ids if item}
-    removed: list[str] = []
-
-    def mutate(doc: dict[str, Any]) -> dict[str, Any]:
-        assignments = dict(doc.get("assignments") or {})
-        for key in list(assignments):
-            if key in wanted:
-                removed.append(key)
-                del assignments[key]
-        return {"schema_version": 1, "assignments": assignments}
-
-    if wanted:
-        update_json(assignments_path(), mutate, _default_assignments())
-    return removed
+    wanted = [item for item in ids if item]
+    if not wanted:
+        return []
+    scope = active_scope()
+    ensure_migration(scope)
+    return _open_store(scope).prune_roles(wanted)
 
 
 def explicit_entry(role: str) -> dict[str, Any]:
@@ -630,3 +831,62 @@ def explicit_entry(role: str) -> dict[str, Any]:
 
 def cleared_entry() -> dict[str, Any]:
     return {"role": None, "source": "cleared", "updated_at": int(time.time())}
+
+
+__all__ = [
+    "CWD_MISSING",
+    "GATEWAY_DOWN",
+    "MARKER_END",
+    "MARKER_START",
+    "MAX_READ_BYTES",
+    "MAX_RENDERED_CHARS",
+    "MIGRATION_KEY",
+    "NO_ROLE",
+    "OPERATOR_ONLY",
+    "RESERVED_ROLE_NAMES",
+    "ROLE_NAME_RE_TEXT",
+    "UNINITIALIZED",
+    "RoleError",
+    "RoleInspection",
+    "RoleReadError",
+    "RoleScope",
+    "RoleTooLargeError",
+    "RoleValidationError",
+    "StoreError",
+    "UnknownRoleError",
+    "active_scope",
+    "assignment_map",
+    "assignments_path",
+    "cleared_entry",
+    "delete_assignment",
+    "display_roles_dir",
+    "emit_event",
+    "ensure_layout",
+    "ensure_migration",
+    "explicit_entry",
+    "get_assignment",
+    "header_chars",
+    "inspect_role_body",
+    "legacy_root",
+    "list_role_names",
+    "list_roles",
+    "locked_file",
+    "plugin_root",
+    "prune_assignments",
+    "put_assignment",
+    "put_assignment_if_absent",
+    "read_role",
+    "render_role_section",
+    "require_valid_role",
+    "role_path",
+    "role_scope",
+    "roles_dir",
+    "scope_or_none",
+    "set_fallback_scope",
+    "store_path",
+    "update_json",
+    "validate_role_body",
+    "validate_role_name",
+    "validation_error",
+    "write_role_file",
+]

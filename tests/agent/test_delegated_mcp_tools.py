@@ -951,8 +951,8 @@ def test_context_byte_cap_includes_long_cwd_and_project(monkeypatch):
     assert "sections" in body
 
 
-def test_require_operator_uses_the_installed_session_roles_module(monkeypatch):
-    """Cron backstop reads the process-installed session-roles module, and only for operators."""
+def test_require_operator_uses_the_installed_projects_module(monkeypatch):
+    """Cron backstop reads the process-installed projects module, and only for operators."""
     import importlib.util
     import sys
     import types
@@ -961,7 +961,7 @@ def test_require_operator_uses_the_installed_session_roles_module(monkeypatch):
     from hermes_cli.plugins import LoadedPlugin, get_plugin_manager
     from hermes_cli.plugins_manifest import PluginManifest
 
-    plugin_dir = Path(tools.__file__).resolve().parents[2] / "plugins" / "session-roles"
+    plugin_dir = Path(tools.__file__).resolve().parents[2] / "plugins" / "projects"
 
     def _load(name: str):
         if "hermes_plugins" not in sys.modules:
@@ -975,7 +975,7 @@ def test_require_operator_uses_the_installed_session_roles_module(monkeypatch):
             submodule_search_locations=[str(plugin_dir)],
         )
         if spec is None or spec.loader is None:
-            raise RuntimeError("session-roles plugin could not be loaded")
+            raise RuntimeError("projects plugin could not be loaded")
         module = importlib.util.module_from_spec(spec)
         module.__package__ = name
         module.__path__ = [str(plugin_dir)]
@@ -983,45 +983,25 @@ def test_require_operator_uses_the_installed_session_roles_module(monkeypatch):
         spec.loader.exec_module(module)
         return module
 
-    class _CronCtx:
-        def current_cron_execution(self):
-            return {"job": "nightly"}
-
-        def in_delegated_child(self):
-            return False
-
-        def fork_origin(self):
-            return ""
-
-        def turn_origin(self):
-            return None
-
-        def session_source(self):
-            return ""
-
-    installed = _load("hermes_plugins.session_roles_process")
-    decoy = _load("hermes_plugins.session_roles_decoy")
-    installed.tool.install(_CronCtx())
-    installed.tool._record_blocked = lambda session_id: False
-    decoy.tool.install(None)
-    decoy.tool._record_blocked = lambda session_id: False
+    installed = _load("hermes_plugins.projects_process")
+    decoy = _load("hermes_plugins.projects_decoy")
     calls = {"require": 0, "body": 0}
-    real_require = installed.tool.require_operator
 
-    def _spy(session_id):
+    def _spy(session_id, **kwargs):
         calls["require"] += 1
-        return real_require(session_id)
+        return "Role writes are allowed only from operator-owned interactive sessions."
 
-    installed.tool.require_operator = _spy
+    installed.require_operator = _spy
+    decoy.require_operator = lambda *args, **kwargs: None
     manager = get_plugin_manager()
-    previous = manager._plugins.get("session-roles")
-    manager._plugins["session-roles"] = LoadedPlugin(
-        manifest=PluginManifest(name="session-roles"),
+    previous = manager._plugins.get("projects")
+    manager._plugins["projects"] = LoadedPlugin(
+        manifest=PluginManifest(name="projects"),
         module=installed,
         enabled=True,
     )
-    previous_cached = tools._PLUGINS.get("session-roles")
-    tools._PLUGINS["session-roles"] = decoy
+    previous_cached = tools._PLUGINS.get("projects")
+    tools._PLUGINS["projects"] = decoy
     monkeypatch.setattr(
         tools,
         "_cronjob_handler",
@@ -1042,16 +1022,16 @@ def test_require_operator_uses_the_installed_session_roles_module(monkeypatch):
         assert calls["body"] == 0
     finally:
         if previous_cached is None:
-            tools._PLUGINS.pop("session-roles", None)
+            tools._PLUGINS.pop("projects", None)
         else:
-            tools._PLUGINS["session-roles"] = previous_cached
+            tools._PLUGINS["projects"] = previous_cached
         if previous is None:
-            manager._plugins.pop("session-roles", None)
+            manager._plugins.pop("projects", None)
         else:
-            manager._plugins["session-roles"] = previous
+            manager._plugins["projects"] = previous
         for name in list(sys.modules):
-            if name.startswith("hermes_plugins.session_roles_process") or name.startswith(
-                "hermes_plugins.session_roles_decoy"
+            if name.startswith("hermes_plugins.projects_process") or name.startswith(
+                "hermes_plugins.projects_decoy"
             ):
                 sys.modules.pop(name, None)
 
@@ -2172,8 +2152,8 @@ def test_live_require_operator_rechecks_lease_context_and_record(monkeypatch):
     from persistence.conversation.sessions import NewSession
     from persistence_assembly import open_persistence, profile_scope
 
-    plugin_dir = Path(tools.__file__).resolve().parents[2] / "plugins" / "session-roles"
-    name = "hermes_plugins.session_roles_delegation_wake"
+    plugin_dir = Path(tools.__file__).resolve().parents[2] / "plugins" / "projects"
+    name = "hermes_plugins.projects_delegation_wake"
     if "hermes_plugins" not in sys.modules:
         namespace = types.ModuleType("hermes_plugins")
         namespace.__path__ = []
@@ -2190,7 +2170,19 @@ def test_live_require_operator_rechecks_lease_context_and_record(monkeypatch):
     installed.__path__ = [str(plugin_dir)]
     sys.modules[name] = installed
     spec.loader.exec_module(installed)
-    installed.tool.install(None)
+    home = get_hermes_home()
+    from types import SimpleNamespace
+
+    from hermes_cli.plugin_sdk.sessions import HostSessions
+
+    installed.roles_store.set_fallback_scope(
+        installed.roles_store.RoleScope(
+            data_dir=home / "plugin-data" / "projects",
+            profile_home=home,
+            sessions=HostSessions(SimpleNamespace(plugin_id="projects"), lambda: home),
+            emit=None,
+        )
+    )
 
     calls = []
     monkeypatch.setattr(
@@ -2200,9 +2192,9 @@ def test_live_require_operator_rechecks_lease_context_and_record(monkeypatch):
     )
     monkeypatch.setattr(scope, "_lookup_session", _REAL_SESSION_LOOKUP)
     manager = get_plugin_manager()
-    previous = manager._plugins.get("session-roles")
-    manager._plugins["session-roles"] = LoadedPlugin(
-        manifest=PluginManifest(name="session-roles"),
+    previous = manager._plugins.get("projects")
+    manager._plugins["projects"] = LoadedPlugin(
+        manifest=PluginManifest(name="projects"),
         module=installed,
         enabled=True,
     )
@@ -2272,10 +2264,11 @@ def test_live_require_operator_rechecks_lease_context_and_record(monkeypatch):
         assert refused == {"error": "caller_forbidden", "tool": "session_role"}
         assert calls == []
     finally:
+        installed.roles_store.set_fallback_scope(None)
         if previous is None:
-            manager._plugins.pop("session-roles", None)
+            manager._plugins.pop("projects", None)
         else:
-            manager._plugins["session-roles"] = previous
+            manager._plugins["projects"] = previous
         for loaded in list(sys.modules):
             if loaded.startswith(name):
                 del sys.modules[loaded]
