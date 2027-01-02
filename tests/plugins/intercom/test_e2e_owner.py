@@ -438,8 +438,10 @@ def test_no_legacy_inbox_or_drain_hook_after_the_restart(world: World, restarted
     The drain would be registered lazily, at the first intercom call in a process, so each live hook
     table is read after one: the owner's after a tool call in a session it hosts, the dashboard's
     (B12: never in a dashboard process) after a tool call from its own chat. Intercom's
-    ``pre_llm_call`` and ``pre_api_request`` hooks are the echo's and the held notes' (G16b), and it
-    has no ``on_session_end``.
+    ``pre_llm_call`` and ``pre_api_request`` hooks are the echo's and the held notes' (G16b);
+    ``post_llm_call`` has the reply callback plus passive's held-note confirmation for a delegated
+    turn that reaches its model without ``pre_api_request``; and it has no ``on_session_end``.
+    Neither process registers the legacy inbox or its drain.
     """
     world.quiet()
     tag = f"d{secrets.token_hex(3)}"
@@ -456,9 +458,12 @@ def test_no_legacy_inbox_or_drain_hook_after_the_restart(world: World, restarted
         ours = {hook: sorted(f"{cb.split(':')[0].rsplit('.', 1)[-1]}:{cb.rsplit(':', 1)[1]}"
                              for cb in snapshots[-1][hook] if "intercom" in cb.split(":")[0])
                 for hook in ("pre_llm_call", "pre_api_request", "post_llm_call", "on_session_end")}
-        assert ours == {"pre_llm_call": ["echo:on_pre_llm_call", "passive:on_pre_llm_call"],
-                        "pre_api_request": ["echo:on_pre_api_request", "passive:on_pre_api_request"],
-                        "post_llm_call": ["replies:on_post_llm_call"], "on_session_end": []}, (name, ours)
+        assert ours == {
+            "pre_llm_call": ["echo:on_pre_llm_call", "passive:on_pre_llm_call"],
+            "pre_api_request": ["echo:on_pre_api_request", "passive:on_pre_api_request"],
+            "post_llm_call": ["passive:on_post_llm_call", "replies:on_post_llm_call"],
+            "on_session_end": [],
+        }, (name, ours)
     sessions = world.hermes_home / "intercom" / "sessions"
     assert not (sessions.exists() and any(sessions.iterdir())), sorted(p.name for p in sessions.iterdir())
 
