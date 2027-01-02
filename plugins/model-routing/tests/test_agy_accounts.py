@@ -206,6 +206,25 @@ class AgyAccountsConfigTests(IsolatedHome):
         self.assertNotIn("agy_accounts", state)
 
 
+class ReserveConfigTests(IsolatedHome):
+    def test_reserve_validation_matches_selector_strict_bool_and_null(self):
+        work_dir = self.named_dir("work")
+        pro_dir = self.named_dir("pro")
+        config = accounts_config(
+            {
+                "work": {"gemini_dir": work_dir, "reserve": True},
+                "pro": {"gemini_dir": pro_dir, "reserve": False},
+            }
+        )
+        specs = readers._parse_account_specs(readers._accounts_config_raw(config)[1])
+        self.assertEqual([spec["id"] for spec in specs], ["work", "pro"])
+        for bad in (None, "true", 1, 0, [], {}):
+            with self.assertRaises(ValueError):
+                readers._parse_account_specs({"work": {"gemini_dir": work_dir, "reserve": bad}})
+        with self.assertRaises(ValueError):
+            readers._parse_account_specs({"work": {"gemini_dir": work_dir, "bogus": 1}})
+
+
 class AgyAccountsReadTests(IsolatedHome):
     def test_named_account_reads_status_models_and_usage_once(self):
         root = self.named_dir("work")

@@ -326,7 +326,7 @@ READERS: dict[str, Callable[[], dict[str, Any]]] = {
 # against one explicit login root. Nothing here reads credentials or prompt text.
 
 _ACCOUNT_ID = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
-_ACCOUNT_KEYS = frozenset({"label", "priority", "gemini_dir"})
+_ACCOUNT_KEYS = frozenset({"label", "priority", "gemini_dir", "reserve"})
 _MISSING = object()
 _MODEL_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 _EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low")
@@ -442,6 +442,8 @@ def _parse_account_specs(raw_accounts: dict[str, Any]) -> list[dict[str, Any]]:
             if isinstance(raw_priority, bool) or not isinstance(raw_priority, int) or raw_priority < 0:
                 raise ValueError("priority must be a nonnegative integer")
             priority = raw_priority
+        if "reserve" in raw_spec and not isinstance(raw_spec.get("reserve"), bool):
+            raise ValueError("reserve must be a boolean")
         raw_dir = raw_spec.get("gemini_dir", _MISSING)
         if raw_id == "default":
             if raw_dir is not _MISSING and raw_dir is not None:
