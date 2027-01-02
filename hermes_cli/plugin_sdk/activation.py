@@ -460,6 +460,7 @@ class Activation:
                 strict_args=True,
                 validate_args=tool.validate,
                 default_platforms=tool.default_platforms,
+                never_parallel=tool.never_parallel,
             )
         for sub in declaration.subscriptions:
             self.ctx.register_hook(

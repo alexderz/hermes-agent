@@ -16,12 +16,14 @@ import { TranscriptWindowProvider } from '@/components/assistant-ui/thread/trans
 import { FreePlanLimitProvider, useFreePlanLimitOwner } from '@/components/assistant-ui/thread/use-free-plan-limit'
 import { Backdrop } from '@/components/Backdrop'
 import { ChatIdentityChip } from '@/components/chat-identity-chip'
+import { composerFloatingStrip } from '@/components/chat/composer-dock'
 import { ComposerSlot } from '@/components/free-tier/trial-ended'
 import { useSetupChatView } from '@/components/onboarding/first-run/assembly'
 import { IntroCopy } from '@/components/onboarding/first-run/intro-copy'
 import { usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { $hoveredTreeGroup } from '@/components/pane-shell/tree/store'
 import { PromptOverlays } from '@/components/prompt-overlays'
+import { ContribBoundary } from '@/contrib/react/boundary'
 import { type HermesGateway, type ResolvedOwner } from '@/hermes'
 import { type ChatMessage, retireSupersededErrorCards, transcriptTipSession } from '@/lib/chat-messages'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
@@ -63,6 +65,8 @@ import { ChatSwitchIndicator } from './chat-switch-indicator'
 import { ChatVisualIdentityLayers, useChatVisualIdentity, useSyncZoneChatVisualIdentity } from './chat-visual-identity'
 import { ChatBar, ChatBarFallback } from './composer'
 import { ComposerHeartField } from './composer/chat-bar-parts'
+import { ComposerConnectionNotice } from './composer/connection-notice'
+import { type ComposerLockClaim, useComposerLock } from './composer/contrib'
 import { FloatingComposerSurface } from './composer/floating-surface'
 import {
   ComposerScopeProvider,
@@ -72,6 +76,7 @@ import {
 } from './composer/scope'
 import { useSwitchSendTarget } from './composer/send-target-hint'
 import { composerSurfaceAttributes } from './composer/surface-attributes'
+import type { ChatBarProps } from './composer/types'
 import { useChatConnectionStatus } from './connection-status'
 import { whenWritable, writableActions } from './free-tier-composer'
 import { useFreeTierChatSurface } from './free-tier-surface'
@@ -646,6 +651,114 @@ const surfaceAttention = (groupId: null | string, focused: boolean, hovered: boo
   'data-chat-unfocused': focused || hovered ? undefined : ''
 })
 
+/** The composer's per-session lock verdict. Free-tier hard stops outrank a plugin
+ *  claim; a connection notice only makes the transcript read-only (`transcriptReadOnly`)
+ *  and never unlocks a locked session (`lockedClaim` stays atomic). */
+export interface ChatComposerLockState {
+  /** The composer itself cannot accept input (free-tier stop or plugin lock). */
+  composerReadOnly: boolean
+  lockedClaim: ComposerLockClaim | null
+  /** The transcript must not accept writes (composer read-only or connection notice). */
+  transcriptReadOnly: boolean
+  writable: boolean
+}
+
+export function resolveChatComposerLock(
+  claim: ComposerLockClaim | null,
+  chatOwner: { readOnly: boolean; writable: boolean },
+  notice: boolean
+): ChatComposerLockState {
+  const lockedClaim = chatOwner.readOnly ? null : claim
+  const composerReadOnly = chatOwner.readOnly || lockedClaim !== null
+
+  return {
+    composerReadOnly,
+    lockedClaim,
+    transcriptReadOnly: composerReadOnly || notice,
+    writable: chatOwner.writable && lockedClaim === null
+  }
+}
+
+function useChatComposerLock(
+  selectedSessionId: null | string,
+  activeSessionId: null | string,
+  chatOwner: { readOnly: boolean; writable: boolean },
+  notice: boolean
+): ChatComposerLockState {
+  const claim = useComposerLock(selectedSessionId || activeSessionId || null)
+
+  return resolveChatComposerLock(claim, chatOwner, notice)
+}
+
+/** Stable component type around a locked composer's `render()` output so a fresh
+ *  inline `render` identity never remounts the bar or drops focus. */
+export const ComposerLockBody: React.FC<{ render: () => React.ReactNode }> = ({ render }) => <>{render()}</>
+
+interface ChatComposerAreaProps extends ChatBarProps {
+  awaitingInput: boolean
+  centered: boolean
+  composerLock: ComposerLockClaim | null
+  empty: boolean
+  focused: boolean
+  haltRun: () => Promise<void> | void
+  ownerConnectionId: null | string | undefined
+  routeSessionMismatch: boolean
+}
+/** The composer slot and its body: the stock floating composer, or the
+ *  contributor's read-only bottom bar when a `composer.lock` claim owns it. */
+function ChatComposerArea({
+  awaitingInput,
+  busy,
+  centered,
+  composerLock,
+  connection,
+  empty,
+  focused,
+  haltRun,
+  landing,
+  ownerConnectionId,
+  routeSessionMismatch,
+  sessionId,
+  ...chatBar
+}: ChatComposerAreaProps) {
+  return (
+    <ComposerSlot
+      awaitingInput={awaitingInput}
+      busy={busy}
+      empty={empty}
+      fallback={<ChatBarFallback />}
+      focused={focused}
+      onCancel={haltRun}
+      ownerConnectionId={ownerConnectionId ?? null}
+    >
+      {composerLock ? (
+        <>
+          {connection?.banner && (
+            <div className={cn(composerFloatingStrip, 'px-[5px] pb-1.5')} data-slot="composer-above">
+              <ComposerConnectionNotice
+                machine={connection.connectionName}
+                message={connection.banner}
+                onRetry={connection.retry}
+                reconnecting={connection.reconnecting}
+              />
+            </div>
+          )}
+          <ContribBoundary id="composer.lock" variant="pane">
+            <ComposerLockBody render={composerLock.render} />
+          </ContribBoundary>
+        </>
+      ) : (
+        <FloatingComposerSurface
+          overlay={{ busy, focused, landing: centered, sessionId: sessionId ?? null }}
+          suppressOverlay={routeSessionMismatch}
+        >
+          <ChatBar busy={busy} connection={connection} landing={landing} sessionId={sessionId} {...chatBar} />
+        </FloatingComposerSurface>
+      )}
+    </ComposerSlot>
+  )
+}
+
 const ChatViewContent = memo(function ChatViewContent({
   className,
   gateway,
@@ -814,7 +927,7 @@ const ChatViewContent = memo(function ChatViewContent({
   const composerLanding = useComposerLanding(landing.centered, isPrimary, composerScope.target, gatewayOpen)
 
   const chatOwner = useFreeTierChatSurface(isPrimary, selectedSessionId, composerScope.connectionId)
-  const { ownerConnectionId, readOnly: readOnlyByFreeTier, routeOwner, writable } = chatOwner
+  const { ownerConnectionId, routeOwner } = chatOwner
   const awaitingBinding = awaitingRuntime(
     resumePending,
     isRoutedSessionView,
@@ -834,15 +947,9 @@ const ChatViewContent = memo(function ChatViewContent({
     resumeId: routedSessionId,
     resumePending: awaitingBinding
   })
-
+  const composerLock = useChatComposerLock(selectedSessionId, activeSessionId, chatOwner, Boolean(connection.notice))
   const routedHasHistory = sessionHasHistory(sessions, routedSessionId)
-
-  // Session is still loading if the route references a session we haven't
-  // resumed yet. Brand-new routed drafts are empty on purpose once a runtime
-  // is bound. A session the list already knows has history must keep the
-  // loader up until a display-authoritative transcript arrives — including
-  // the unproven warm-cache hold, where the runtime is bound but messages
-  // are still suppressed.
+  // Still loading while the route waits for an authoritative transcript (including warm-cache holds).
   const loadingSession = routedSessionIsLoading({
     activeSessionId,
     knownHistory: routedHasHistory,
@@ -876,7 +983,7 @@ const ChatViewContent = memo(function ChatViewContent({
 
   const { dragKind, dropHandlers } = useConversationFileDrop({
     cwd: currentCwd,
-    enabled: composerAcceptsDrops(showChatBar, readOnlyByFreeTier),
+    enabled: composerAcceptsDrops(showChatBar, composerLock.composerReadOnly),
     target: composerScope.target
   })
 
@@ -940,7 +1047,7 @@ const ChatViewContent = memo(function ChatViewContent({
         onEdit={onEdit}
         onReload={onReload}
         onThreadMessagesChange={onThreadMessagesChange}
-        readOnly={readOnlyByFreeTier || Boolean(connection.notice)}
+        readOnly={composerLock.transcriptReadOnly}
         routeOwner={routeOwner}
         sessionKey={composerSessionKey(queueSessionKey, activeSessionId)}
         suppressMessages={routeSessionMismatch}
@@ -957,7 +1064,11 @@ const ChatViewContent = memo(function ChatViewContent({
             gateway={gateway}
             intro={landing.intro}
             loading={threadLoading}
-            {...writableActions(writable, { onBranchInNewChat, onRestoreToMessage, onRetryFailedTurn: onReload })}
+            {...writableActions(composerLock.writable, {
+              onBranchInNewChat,
+              onRestoreToMessage,
+              onRetryFailedTurn: onReload
+            })}
             onCancel={haltRun}
             onDismissError={onDismissError}
             scrollProfile={modelOptionsProfile || activeGatewayProfile}
@@ -967,7 +1078,11 @@ const ChatViewContent = memo(function ChatViewContent({
           {classicPrimary && <IntroCopy />}
           <ChatDiscovery primary={isPrimary} routedSessionId={routedSessionId} />
           {connection.blocksFullPane && routedSessionId && (
-            <ResumeExhaustedOverlay historySignIn={connection.historySignIn} onRetryResume={onRetryResume} sessionId={routedSessionId} />
+            <ResumeExhaustedOverlay
+              historySignIn={connection.historySignIn}
+              onRetryResume={onRetryResume}
+              sessionId={routedSessionId}
+            />
           )}
           {showChatBar && <ScrollToBottomButton sessionId={activeSessionId} />}
           <ClassicComposerHeartField />
@@ -977,54 +1092,47 @@ const ChatViewContent = memo(function ChatViewContent({
         </div>
         {/* The slot is the surface's own child, so a trial-ended notice is never clipped off-screen with the popped-out dock. */}
         {showChatBar && (
-          <ComposerSlot
+          <ChatComposerArea
             awaitingInput={awaitingInput}
             busy={busy}
+            centered={landing.centered}
+            composerLock={composerLock.lockedClaim}
+            connection={connection}
+            cwd={currentCwd}
+            disabled={composerLanding.disabled}
             empty={composerEmpty}
-            fallback={<ChatBarFallback />}
             focused={surfaceFocused}
-            onCancel={haltRun}
+            focusKey={activeSessionId}
+            freshDraftKey={freshDraftKey}
+            gateway={gateway}
+            haltRun={haltRun}
+            landing={composerLanding.around}
+            onAddContextRef={onAddContextRef}
+            onAddUrl={onAddUrl}
+            onAttachDroppedItems={onAttachDroppedItems}
+            onAttachImageBlob={onAttachImageBlob}
+            onAttachPastedText={onAttachPastedText}
+            onCancel={onCancel}
+            onChangeCwd={onChangeCwd}
+            onPasteClipboardImage={onPasteClipboardImage}
+            onPickFiles={onPickFiles}
+            onPickFilesOrPhotos={onPickFilesOrPhotos}
+            onPickFolders={onPickFolders}
+            onPickImages={onPickImages}
+            onRemoveAttachment={onRemoveAttachment}
+            onStartVoiceChat={onStartVoiceChat}
+            onSteer={onSteer}
+            onSteerHidden={onSteerHidden}
+            onSubmit={onSubmit}
+            onTranscribeAudio={onTranscribeAudio}
             ownerConnectionId={ownerConnectionId}
-          >
-            <FloatingComposerSurface
-              overlay={{ busy, focused: surfaceFocused, landing: landing.centered, sessionId: activeSessionId }}
-              suppressOverlay={routeSessionMismatch}
-            >
-              <ChatBar
-                busy={busy}
-                connection={connection}
-                cwd={currentCwd}
-                disabled={composerLanding.disabled}
-                focusKey={activeSessionId}
-                freshDraftKey={freshDraftKey}
-                gateway={gateway}
-                landing={composerLanding.around}
-                onAddContextRef={onAddContextRef}
-                onAddUrl={onAddUrl}
-                onAttachDroppedItems={onAttachDroppedItems}
-                onAttachImageBlob={onAttachImageBlob}
-                onAttachPastedText={onAttachPastedText}
-                onCancel={onCancel}
-                onChangeCwd={onChangeCwd}
-                onPasteClipboardImage={onPasteClipboardImage}
-                onPickFiles={onPickFiles}
-                onPickFilesOrPhotos={onPickFilesOrPhotos}
-                onPickFolders={onPickFolders}
-                onPickImages={onPickImages}
-                onRemoveAttachment={onRemoveAttachment}
-                onStartVoiceChat={onStartVoiceChat}
-                onSteer={onSteer}
-                onSteerHidden={onSteerHidden}
-                onSubmit={onSubmit}
-                onTranscribeAudio={onTranscribeAudio}
-                profile={modelOptionsProfile || activeGatewayProfile}
-                queueSessionKey={queueSessionKey}
-                sessionId={activeSessionId}
-                sessionLoading={holdComposer(loadingSession, awaitingBinding, connection.connectionUnusable)}
-                state={chatBarState}
-              />
-            </FloatingComposerSurface>
-          </ComposerSlot>
+            profile={modelOptionsProfile || activeGatewayProfile}
+            queueSessionKey={queueSessionKey}
+            routeSessionMismatch={routeSessionMismatch}
+            sessionId={activeSessionId}
+            sessionLoading={holdComposer(loadingSession, awaitingBinding, connection.connectionUnusable)}
+            state={chatBarState}
+          />
         )}
       </ChatRuntimeBoundary>
     </div>

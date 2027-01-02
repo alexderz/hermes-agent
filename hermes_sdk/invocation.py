@@ -46,6 +46,20 @@ class ToolCall(_Invocation):
         """Whether the caller has requested this tool to stop."""
         return self._interrupted()
 
+    def request_turn_completion(
+        self, final_response: str, *, reason: str = "tool_completed_turn"
+    ) -> bool:
+        """Ask the active native turn to end cleanly with `final_response`.
+
+        Returns `False` when no native turn is bound (a delegated or MCP call), so the
+        tool can keep its durable state and report honestly to the model. Under
+        subprocess plugin host isolation (`plugins.isolation: host`) no in-process native
+        turn sink is bound, so this always returns `False` there.
+        """
+        from agent.turn_completion import request_turn_completion
+
+        return request_turn_completion(final_response, reason=reason)
+
 
 @dataclass(frozen=True, slots=True)
 class HookContext(_Invocation):

@@ -195,6 +195,13 @@ def _schema(projects: bool, user_name: str = "the user") -> dict:
                         "For passive or queue. A newer message with the same key replaces a held one."
                     ),
                 },
+                "unless_closed_by_user": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "For send. When true, refuse instead of reopening a session the user closed."
+                    ),
+                },
                 "within": {
                     "type": "integer",
                     "minimum": 5,
@@ -290,6 +297,7 @@ def _owner_dispatch(args: dict, **kw) -> dict:
                 profile=args.get("profile"),
                 within=args.get("within"),
                 gist=args.get("gist"),
+                unless_closed_by_user=bool(args.get("unless_closed_by_user")),
             )
         except ValueError as exc:
             return {"ok": False, "error": "usage", "exit": 2, "message": str(exc)}

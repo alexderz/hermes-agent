@@ -26,13 +26,18 @@
  * draft, pass it through, or cancel the send by returning null.
  */
 
-import { type ReactNode, useMemo } from 'react'
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 
 import { useContributions } from '@/contrib/react/use-contributions'
 import { registry } from '@/contrib/registry'
+import type { Contribution } from '@/contrib/types'
 import type { TodoItem } from '@/lib/todos'
 import type { ComposerAttachment } from '@/store/composer'
 import type { ComposerAction } from '@/store/composer-actions'
+
+/** The composer lock seam: a provider claims a chat read-only and swaps the
+ *  composer for its own bottom bar (checked after the free-tier hard stops). */
+export const COMPOSER_LOCK_AREA = 'composer.lock'
 
 export const COMPOSER_AREAS = {
   top: 'composer.top',
@@ -40,6 +45,7 @@ export const COMPOSER_AREAS = {
   underside: 'composer.underside',
   leading: 'composer.leading',
   actions: 'composer.actions',
+  lock: COMPOSER_LOCK_AREA,
   middleware: 'composer.middleware',
   attachments: 'composer.attachments',
   microActions: 'composer.microActions',
@@ -52,6 +58,116 @@ export const COMPOSER_AREAS = {
   modelPillTrail: 'composer.modelPillTrail',
   contextMenu: 'composer.contextMenu'
 } as const
+
+/** What a `composer.lock` provider is given: the chat the composer belongs to
+ *  (stored id when known, else the runtime id; null for a draft). */
+export interface ComposerLockContext {
+  sessionId: null | string
+}
+
+/** What a `composer.lock` provider returns to claim a chat read-only. `render`
+ *  returns the contributor's read-only bottom bar (hook-free: return an element).
+ *  The host feeds `readOnly` into the transcript access gates and swaps the
+ *  composer for that bar. */
+export interface ComposerLockClaim {
+  readOnly: true
+  render: () => ReactNode
+}
+
+/** Payload of a `composer.lock` data contribution. `resolve` runs per session
+ *  during render; return a claim or null. A throwing provider declines.
+ *  `subscribe` fires `onChange` when resolve()'s answer can have changed. */
+export interface ComposerLockProvider {
+  resolve: (ctx: ComposerLockContext) => ComposerLockClaim | null
+  subscribe?: (onChange: () => void) => () => void
+}
+
+/** The first provider claiming this session read-only, or null. A claim only
+ *  counts when it says `readOnly: true` and brings a render. Free-tier hard
+ *  stops still outrank it at the host (`composerLockReadOnly`). */
+export function resolveComposerLock(
+  contributions: readonly Contribution[],
+  sessionId: null | string,
+  // Re-evaluation counter from `useComposerLock`; keeps memoized callers fresh.
+  _revision = 0
+): ComposerLockClaim | null {
+  if (!sessionId) {
+    return null
+  }
+
+  for (const contribution of contributions) {
+    const provider = contribution.data as ComposerLockProvider | undefined
+
+    if (typeof provider?.resolve !== 'function') {
+      continue
+    }
+
+    try {
+      const claim = provider.resolve({ sessionId })
+
+      if (claim?.readOnly === true && typeof claim.render === 'function') {
+        return claim
+      }
+    } catch {
+      // Decline on throw: the next provider, then the stock composer, wins.
+    }
+  }
+
+  return null
+}
+
+/** Free-tier hard stops win over a plugin composer lock. */
+export function composerLockReadOnly(claim: ComposerLockClaim | null, freeTierReadOnly: boolean): boolean {
+  return freeTierReadOnly || claim?.readOnly === true
+}
+
+/** The `composer.lock` claim for this session, re-evaluated whenever a provider's
+ *  `subscribe` says its answer moved. Null renders the exact stock composer. */
+export function useComposerLock(sessionId: null | string): ComposerLockClaim | null {
+  const contributions = useContributions(COMPOSER_AREAS.lock)
+  const [revision, bumpRevision] = useState(0)
+  const claim = useMemo(
+    () => resolveComposerLock(contributions, sessionId, revision),
+    [contributions, sessionId, revision]
+  )
+  const claimRef = useRef(claim)
+
+  claimRef.current = claim
+
+  useEffect(() => {
+    const disposers: Array<() => void> = []
+
+    for (const contribution of contributions) {
+      const provider = contribution.data as ComposerLockProvider | undefined
+
+      if (typeof provider?.subscribe !== 'function') {
+        continue
+      }
+
+      try {
+        const dispose = provider.subscribe(() => bumpRevision(value => value + 1))
+
+        if (typeof dispose === 'function') {
+          disposers.push(dispose)
+        }
+      } catch {
+        // A provider that cannot subscribe simply won't re-trigger evaluation.
+      }
+    }
+
+    // Close the render-to-subscribe gap: a provider update between the render
+    // snapshot and subscription installation would otherwise wait for the next event.
+    const latest = resolveComposerLock(contributions, sessionId)
+
+    if (latest !== claimRef.current) {
+      bumpRevision(value => value + 1)
+    }
+
+    return () => disposers.forEach(dispose => dispose())
+  }, [contributions, sessionId])
+
+  return claim
+}
 
 /** Rows inside the status card above the composer. Unlike `COMPOSER_AREAS`
  *  this area's host is the status stack, not the composer surface itself. */

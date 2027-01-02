@@ -188,6 +188,8 @@ class ToolEntry:
     deferrable: bool = True
     strict_args: bool = False
     validate_args: Callable[[dict], None] | None = None
+    # Tools that must never race sibling calls in a batch (turn-ending or interactive state).
+    never_parallel: bool = False
 
 
 class _PluginOverridePolicy:
@@ -803,7 +805,8 @@ class ToolRegistry:
         compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
         deadline_floor: Callable | None = None, default_platforms: Iterable[str] = (),
         deferrable: bool = True, search_hint: str = "",
-        strict_args: bool = False, validate_args: Callable[[dict], None] | None = None):
+        strict_args: bool = False, validate_args: Callable[[dict], None] | None = None,
+        never_parallel: bool = False):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -882,7 +885,8 @@ class ToolRegistry:
                 search_hint=search_hint, deadline_floor=deadline_floor, strict_args=strict_args,
                 validate_args=validate_args,
                 default_platforms=frozenset(map(str, default_platforms)),
-                deferrable=deferrable is not False)
+                deferrable=deferrable is not False,
+                never_parallel=never_parallel is True)
             self._generation += 1
 
     def deregister(self, name: str, *, scope: Optional[str] = None) -> None:

@@ -321,6 +321,35 @@ def _peel_bridge_call(tool_name: str, function_args: dict) -> tuple[str, dict]:
         return tool_name, function_args
 
 
+def _tool_progress_enabled(agent) -> bool:
+    return not agent.quiet_mode and getattr(agent, "tool_progress_mode", "all") != "off"
+
+
+def _preview(text: str, limit: int) -> str:
+    return text[:limit] + "..." if len(text) > limit else text
+
+
+def _print_tool_completed(agent, index: int, tool_duration: float, result) -> None:
+    """Non-quiet ``✅ Tool N completed`` line (full result under verbose logging)."""
+    if agent.verbose_logging:
+        print(f"  ✅ Tool {index} completed in {tool_duration:.2f}s")
+        print(agent._wrap_verbose("Result: ", result))
+    else:
+        print(f"  ✅ Tool {index} completed in {tool_duration:.2f}s - {_preview(result if isinstance(result, str) else str(result), agent.log_prefix_chars)}")
+
+
+def _never_parallel_tool(tool_name: str) -> bool:
+    """True when the tool is a sequential barrier (built-in set or registry metadata)."""
+    if tool_name in _NEVER_PARALLEL_TOOLS:
+        return True
+    try:
+        from tools.registry import registry
+        entry = registry.get_entry(tool_name)
+    except Exception:  # health: allow BLE001 -- registry probe must never alter batch planning
+        return False
+    return bool(entry is not None and getattr(entry, "never_parallel", False))
+
+
 # Trace-only reason codes for why the planner serialized a call (see ``_plan_tool_batch_segments``).
 SERIAL_INTERACTIVE_BARRIER = "interactive_barrier"
 SERIAL_UNPARSEABLE_ARGS = "unparseable_args"
@@ -354,7 +383,7 @@ def _batch_admission(tool_call, execution_cwd: Optional[Path], *, agent=None) ->
 def _classify_batch_admission(tool_call, execution_cwd: Optional[Path], *, agent=None) -> BatchAdmission:
     """Classify one call for the batch planner (see ``BatchAdmission``)."""
     tool_name = tool_call.function.name
-    if tool_name in _NEVER_PARALLEL_TOOLS:
+    if _never_parallel_tool(tool_name):
         return BatchAdmission(tool_name, barrier=SERIAL_INTERACTIVE_BARRIER)
     try:
         function_args = json.loads(tool_call.function.arguments)
@@ -375,7 +404,7 @@ def _classify_batch_admission(tool_call, execution_cwd: Optional[Path], *, agent
     from agent.inline_tool_executors import PROVIDER_ROUTES, tool_route
     if tool_route(agent, name) in PROVIDER_ROUTES:
         return BatchAdmission(name, barrier=SERIAL_NOT_PARALLEL_SAFE)
-    if name in _NEVER_PARALLEL_TOOLS:
+    if _never_parallel_tool(name):
         return BatchAdmission(name, barrier=SERIAL_INTERACTIVE_BARRIER)
     if _requires_extended_tool_deadline(name):
         return BatchAdmission(name, barrier=SERIAL_EXTENDED_DEADLINE)
@@ -823,11 +852,15 @@ __all__ = [
     "_extract_parallel_scope_paths",
     "_is_destructive_command",
     "_maybe_append_elision_notice",
+    "_never_parallel_tool",
     "_paths_overlap",
     "_plan_tool_batch_segments",
+    "_preview",
+    "_print_tool_completed",
     "_pruned_arguments_block",
     "_release_post_claim",
     "_should_parallelize_tool_batch",
+    "_tool_progress_enabled",
     "_trajectory_normalize_msg",
     "_worker_abandoned",
     "make_tool_result_message",

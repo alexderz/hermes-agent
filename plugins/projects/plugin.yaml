@@ -1,0 +1,15 @@
+manifest_version: 2
+name: projects
+version: "0.1.0"
+kind: standalone
+license: MIT
+author: "Nous Research"
+description: "Native project work and threads: durable assignments, one-call turn-in with clean turn completion, shared-awareness updates, local Owner promotion and structured cross-project handoffs."
+provides_tools:
+  - project_work
+  - project_turn_in
+  - project_thread
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - on_session_end

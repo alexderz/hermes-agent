@@ -374,6 +374,7 @@ class Tool:
     requires_env: tuple[str, ...]
     summary: str = ""
     default_platforms: tuple[str, ...] = ()
+    never_parallel: bool = False
 
     @property
     def schema(self) -> dict[str, object]:
@@ -445,6 +446,7 @@ def declare_tool(
     requires_env: tuple[str, ...],
     *, summary: str = "",
     default_platforms: tuple[str, ...] = (),
+    never_parallel: bool = False,
 ) -> Tool:
     name, fields = parameters(fn)
     function = fn.__func__ if isinstance(fn, MethodType) else fn
@@ -508,6 +510,7 @@ def declare_tool(
         requires_env=requires_env,
         summary=summary,
         default_platforms=default_platforms,
+        never_parallel=never_parallel is True,
     )
 
 

@@ -1460,6 +1460,7 @@ export { ConnectorsTab } from '@/app/capabilities/connectors/connectors-tab'
 // the same area ids + payload types core uses.
 export {
   COMPOSER_AREAS,
+  COMPOSER_LOCK_AREA,
   type ComposerAtCompletionItem,
   type ComposerAtCompletionSource,
   type ComposerAttachmentProvider,
@@ -1467,6 +1468,9 @@ export {
   type ComposerContextMenuContext,
   type ComposerContextMenuItem,
   type ComposerContextMenuProvider,
+  type ComposerLockClaim,
+  type ComposerLockContext,
+  type ComposerLockProvider,
   type ComposerMiddleware,
   type ComposerModelPillContext,
   type ComposerModelPillProvider
@@ -1877,6 +1881,11 @@ export {
   type TranscriptDirectiveContribution,
   type TranscriptDirectiveProps
 } from '@/lib/transcript-directives'
+export {
+  TRANSCRIPT_MESSAGE_FOOTER_AREA,
+  type TranscriptMessageFooterContribution,
+  type TranscriptMessageFooterProps
+} from '@/lib/transcript-message-footer'
 export { cn } from '@/lib/utils'
 export { $artifactRegistry, artifactPreviewTarget, type ArtifactRecord } from '@/store/artifacts'
 export { gatewayActivationEpoch, useGatewayActivationEpoch } from '@/store/gateway'

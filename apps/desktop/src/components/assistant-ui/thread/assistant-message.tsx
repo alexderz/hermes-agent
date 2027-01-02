@@ -11,7 +11,18 @@ import {
 } from '@assistant-ui/react'
 import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { type FC, type ReactNode, use, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  type FC,
+  type ReactNode,
+  use,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
 import { useInRouterContext, useNavigate } from 'react-router'
 
 import { getApiRequestProfile } from '@/api/client'
@@ -36,6 +47,7 @@ import {
   messageContentText,
   pickPrimaryPreviewTarget
 } from '@/components/assistant-ui/thread/content'
+import { TranscriptMessageFooterSlot } from '@/components/assistant-ui/thread/message-footer-slot'
 import { MessageHoverTime } from '@/components/assistant-ui/thread/message-hover-time'
 import { MESSAGE_PARTS_COMPONENTS } from '@/components/assistant-ui/thread/message-parts'
 import { ReactionPicker } from '@/components/assistant-ui/thread/message-reactions'
@@ -562,11 +574,7 @@ const AssistantStatusSlot: FC = () => {
     return null
   }
 
-  return slot === 'placeholder' ? (
-    <PendingReplyIndicator />
-  ) : (
-    <TurnActivityIndicator thinking={slot === 'thinking'} />
-  )
+  return slot === 'placeholder' ? <PendingReplyIndicator /> : <TurnActivityIndicator thinking={slot === 'thinking'} />
 }
 
 /**
@@ -1356,11 +1364,7 @@ const OpenBillingAction: FC<{ className: string; label: string; surface?: ErrorS
   // This chat's wall, and only for the provider this card failed on: a later wall from another
   // provider in the same chat must not retarget an older card.
   const block =
-    surface?.code !== 'usage_window' &&
-    wall &&
-    sameProvider(wall.block.provider, surface?.provider)
-      ? wall.block
-      : null
+    surface?.code !== 'usage_window' && wall && sameProvider(wall.block.provider, surface?.provider) ? wall.block : null
 
   const nousBilling = surface?.code === 'usage_window' || (surface?.provider || 'nous').toLowerCase() === 'nous'
 
@@ -1452,11 +1456,7 @@ const ERROR_ACTION_RENDERERS: Record<ErrorActionId, (ctx: ErrorActionContext) =>
       />
     ) : null,
   set_up_provider: ({ className, copy, ...owner }) =>
-    textButton(
-      className,
-      () => startManualOnboarding(null, chatOwnerScope(owner)),
-      copy.errorProviderMissing.action
-    ),
+    textButton(className, () => startManualOnboarding(null, chatOwnerScope(owner)), copy.errorProviderMissing.action),
   sign_in_again: ({ className, copy, surface, ...owner }) =>
     isOAuthReauthSurface(surface)
       ? textButton(
@@ -1874,6 +1874,12 @@ const ReadAloudButton: FC<{ action: ReadAloudActionState }> = ({ action }) => {
 const AssistantFooter: FC<MessageActionProps & { durationS?: number }> = ({ durationS, ...props }) => {
   const footerRef = useRef<HTMLDivElement>(null)
   useResponseHover(footerRef)
+  const sessionView = useSessionView()
+  const storedSessionId = useStore(sessionView.$storedId)
+  const runtimeSessionId = useStore(sessionView.$runtimeId)
+  const transcriptStoredId = useStore(sessionView.$transcriptStoredId)
+  const rowId = useAuiState(state => state.message.metadata?.custom?.rowId as null | number | string | undefined)
+  const sessionId = transcriptStoredId || storedSessionId || runtimeSessionId || null
 
   return (
     <div
@@ -1896,6 +1902,7 @@ const AssistantFooter: FC<MessageActionProps & { durationS?: number }> = ({ dura
         </BranchPickerPrimitive.Next>
       </BranchPickerPrimitive.Root>
       <AssistantActionBar durationS={durationS} {...props} />
+      <TranscriptMessageFooterSlot messageId={props.messageId} rowId={rowId ?? null} sessionId={sessionId} />
     </div>
   )
 }

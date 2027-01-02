@@ -23,6 +23,7 @@ from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
 from agent.review_signals import build_review_signals, restart_skill_review_count, reviews_due
 from agent.served_model import result_model_fields
+from agent.turn_completion import is_tool_turn_completion_reason
 
 # Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
 # returned/live history to avoid role-alternation breaks; the assistant response is
@@ -423,7 +424,8 @@ def _explain_abnormal_exit(agent, final_response, _turn_exit_reason, preserved_v
             not _is_empty_terminal
             and not preserved_verification_fallback
             and not str(_turn_exit_reason).startswith("text_response")
-            and _turn_exit_reason != "fallback_prior_turn_content"
+            and str(_turn_exit_reason) != "fallback_prior_turn_content"
+            and not is_tool_turn_completion_reason(_turn_exit_reason)
             and len(_stripped) <= 24
             and _stripped[-1:] not in _SENTENCE_END
         )
@@ -742,9 +744,12 @@ def finalize_turn(
         final_response is not None
         and not failed
         and not interrupted
-        and (api_call_count < agent.max_iterations
-             or str(_turn_exit_reason).startswith("text_response(")
-             or (_turn_exit_reason == "fallback_prior_turn_content" and bool(str(final_response).strip())))
+        and (
+            api_call_count < agent.max_iterations
+            or str(_turn_exit_reason).startswith("text_response(")
+            or (_turn_exit_reason == "fallback_prior_turn_content" and bool(str(final_response).strip()))
+            or is_tool_turn_completion_reason(_turn_exit_reason)
+        )
     )
 
     _rollback_interrupted_preflight_display(agent, interrupted)
@@ -984,4 +989,5 @@ def finalize_turn(
 
     agent._turn_preflight_display_snapshot = None
     agent._turn_received_provider_response = False
+    agent._tool_turn_completion = None
     return result

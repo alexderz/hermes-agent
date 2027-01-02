@@ -50,11 +50,13 @@ from agent.interpreter_shutdown import interpreter_shutting_down
 from agent.message_metadata import stamp_data_use, tag_turn_row
 from agent.session_persistence import sync_rewritten_tool_rows
 from agent.tool_batch_publication import ConcurrentBatchLanding
+from agent.turn_completion import skip_remaining_after_turn_completion, turn_completion_pending
 from agent.tool_dispatch_evidence import DISPATCH_INTERRUPTED, refuse_unrecorded_dispatch
 from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS, _TerminalPostClaim, _blocked_tool_result, _bound_post_claim, _is_destructive_command,
-    _refused_request_result, _release_post_claim, _append_subdir_hint_to_multimodal, _plan_tool_batch_segments, _pruned_arguments_block,
-    make_tool_result_message, untrusted_bridge_entry,
+    _never_parallel_tool, _preview, _print_tool_completed, _refused_request_result, _release_post_claim,
+    _append_subdir_hint_to_multimodal, _plan_tool_batch_segments, _pruned_arguments_block,
+    _tool_progress_enabled, make_tool_result_message, untrusted_bridge_entry,
 )
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
 from terminal_backends.lifecycle import get_active_env
@@ -1270,24 +1272,10 @@ def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tool
     sync_rewritten_tool_rows(agent, batch, contents_before)
     record_tool_batch(agent, batch, contents_before)
     release_replaced_skill_views(effective_task_id, batch, contents_before)
-    agent._apply_pending_steer_to_tool_results(messages, num_tools)
-
-
-def _tool_progress_enabled(agent) -> bool:
-    return not agent.quiet_mode and getattr(agent, "tool_progress_mode", "all") != "off"
-
-
-def _preview(text: str, limit: int) -> str:
-    return text[:limit] + "..." if len(text) > limit else text
-
-
-def _print_tool_completed(agent, index: int, tool_duration: float, result) -> None:
-    """Non-quiet ``✅ Tool N completed`` line (full result under verbose logging)."""
-    if agent.verbose_logging:
-        print(f"  ✅ Tool {index} completed in {tool_duration:.2f}s")
-        print(agent._wrap_verbose("Result: ", result))
-    else:
-        print(f"  ✅ Tool {index} completed in {tool_duration:.2f}s - {_preview(result if isinstance(result, str) else str(result), agent.log_prefix_chars)}")
+    # A turn-completing tool owns the closing row; leave a /steer for the finalizer
+    # to hand back (never splice it unread ahead of the reply, never drop a transfer).
+    if getattr(agent, "_tool_turn_completion", None) is None:
+        agent._apply_pending_steer_to_tool_results(messages, num_tools)
 
 
 # ── Concurrent batch machinery ──────────────────────────────────────────────
@@ -1886,7 +1874,13 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
 
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
     from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
-    for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
+    runs = list(terminal_approval_runs(agent, assistant_message.tool_calls))
+    for run_index, calls in enumerate(runs):
+        if turn_completion_pending(agent):
+            remaining = [tc for later in runs[run_index:] for tc in later]
+            if not skip_remaining_after_turn_completion(agent, messages, remaining, effective_task_id):
+                return
+            break
         with terminal_approval_batch(agent, calls, messages, effective_task_id):
             _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
         if getattr(agent, "_incremental_persistence_failed", False):
@@ -1905,6 +1899,10 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
     for i, tool_call in enumerate(tool_calls, 1):
         if getattr(agent, "_incremental_persistence_failed", False):
             return
+        if turn_completion_pending(agent):
+            if not skip_remaining_after_turn_completion(agent, messages, tool_calls[i - 1:], effective_task_id):
+                return
+            break
         # Check interrupt BEFORE each tool so a "stop" during the previous one skips the rest.
         if agent._interrupt_requested:
             if not _skip_remaining_sequential(
@@ -1968,9 +1966,14 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
     if segments is None:
         segments = plan_tool_execution(agent, assistant_message.tool_calls, effective_task_id)
 
-    for kind, calls in segments:
+    for seg_index, (kind, calls) in enumerate(segments):
         if getattr(agent, "_incremental_persistence_failed", False):
             return
+        if turn_completion_pending(agent):
+            remaining = [tc for _, later in segments[seg_index:] for tc in later]
+            if not skip_remaining_after_turn_completion(agent, messages, remaining, effective_task_id):
+                return
+            break
         segment_message = SimpleNamespace(tool_calls=list(calls))
         run_segment = execute_tool_calls_concurrent if kind == "parallel" else execute_tool_calls_sequential
         run_segment(agent, segment_message, messages, effective_task_id, api_call_count, finalize=False)

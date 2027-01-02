@@ -754,15 +754,19 @@ def _register_queued(batch: _Batch) -> None:
 def _run_batch(batch: _Batch, background: bool) -> str:
     """Tool result JSON: a dispatch handle (background) or the joined combined results."""
     from tools.delegate_task_tool import session_joins_delegation
+    from agent.turn_completion import turn_completion_scope
     # Every unit of this call shares task_list, so its last joined unit emits the call's one row.
     begin_delegation_run(
         batch.task_list, subagents=len(batch.children), depth=getattr(batch.parent_agent, "_delegate_depth", 0) + 1,
     )
     _register_queued(batch)
     try:
-        if batch.detached_only or (background and not session_joins_delegation(batch.parent_agent)):
-            return _dispatch_background(batch)
-        return json.dumps(_execute_and_aggregate(batch), ensure_ascii=False)
+        # Delegated children (sync or background, including contexts copied for async units)
+        # must never inherit the parent's open turn-completion sink.
+        with turn_completion_scope(None):
+            if batch.detached_only or (background and not session_joins_delegation(batch.parent_agent)):
+                return _dispatch_background(batch)
+            return json.dumps(_execute_and_aggregate(batch), ensure_ascii=False)
     except BaseException:
         _release_unlaunched_children(batch)
         raise

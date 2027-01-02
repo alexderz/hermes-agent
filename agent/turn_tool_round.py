@@ -56,6 +56,38 @@ def _maybe_prepare_tool_batch(agent: Any, messages: Any, turn_compaction_guard: 
         maybe_prepare(agent, messages, origin="tool-batch")
 
 
+def _early_tool_exit(agent: Any, messages: Any) -> Optional[tuple[str, str]]:
+    """Guardrail halt or tool-requested clean completion: ``(exit_reason, final_response)``."""
+    if agent._tool_guardrail_halt_decision is not None:
+        decision = agent._tool_guardrail_halt_decision
+        final_response = agent._toolguard_controlled_halt_response(decision)
+        agent._emit_diagnostic_status(f"⚠️ Tool guardrail halted {decision.tool_name}: {decision.code}")
+        append_message(messages, {"role": "assistant", "content": final_response})
+        # Emit the halt so it isn't mistaken for a crash; the stream callback is still
+        # alive, so SSE/TUI clients see the explanation. A held turn shows it as the final only.
+        if final_response:
+            agent._safe_print(f"\n{final_response}\n")
+            if agent.stream_delta_callback and not getattr(agent, "_hold_stream", False):
+                with suppress(Exception):
+                    agent.stream_delta_callback(final_response)
+                    agent.stream_delta_callback(None)
+        return "guardrail_halt", final_response
+
+    from agent.turn_completion import active_turn_completion
+    completion = active_turn_completion(agent)
+    if completion is None:
+        return None
+    # A tool asked to complete this turn cleanly: its response is the closing assistant
+    # row, with zero extra model call. Concurrent steers stayed in _pending_steer
+    # (the batch finalizer skipped splicing them) and the finalizer hands them back.
+    append_message(messages, {"role": "assistant", "content": completion.final_response})
+    if completion.final_response and agent.stream_delta_callback and not getattr(agent, "_hold_stream", False):
+        with suppress(Exception):
+            agent.stream_delta_callback(completion.final_response)
+            agent.stream_delta_callback(None)
+    return completion.reason, completion.final_response
+
+
 def run_tool_round(
     agent: Any, *, assistant_message: Any, finish_reason: Any, messages: Any,
     conversation_history: Any, api_call_count: Any, effective_task_id: Any, user_message: Any,
@@ -193,8 +225,9 @@ def run_tool_round(
     _maybe_prepare_tool_batch(agent, messages, turn_compaction_guard)
 
     from agent.tool_attempts import record_tool_attempts
+    from agent.turn_completion import turn_completion_scope
     _first_result = len(messages)
-    with record_tool_attempts(agent, assistant_msg):
+    with turn_completion_scope(agent), record_tool_attempts(agent, assistant_msg):
         agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     # The in-turn compaction guard's progress test reads what this round returned (#163542).
     if turn_compaction_guard is not None:
@@ -215,20 +248,9 @@ def run_tool_round(
         failed = True
         return _verdict("break")
 
-    if agent._tool_guardrail_halt_decision is not None:
-        decision = agent._tool_guardrail_halt_decision
-        _turn_exit_reason = "guardrail_halt"
-        final_response = agent._toolguard_controlled_halt_response(decision)
-        agent._emit_diagnostic_status(f"⚠️ Tool guardrail halted {decision.tool_name}: {decision.code}")
-        append_message(messages, {"role": "assistant", "content": final_response})
-        # Emit the halt so it isn't mistaken for a crash; the stream callback is still
-        # alive, so SSE/TUI clients see the explanation. A held turn shows it as the final only.
-        if final_response:
-            agent._safe_print(f"\n{final_response}\n")
-            if agent.stream_delta_callback and not getattr(agent, "_hold_stream", False):
-                with suppress(Exception):
-                    agent.stream_delta_callback(final_response)
-                    agent.stream_delta_callback(None)
+    _early_exit = _early_tool_exit(agent, messages)
+    if _early_exit is not None:
+        _turn_exit_reason, final_response = _early_exit
         return _verdict("break")
 
     # Reset per-turn retry counters so one truncation can't poison the turn.

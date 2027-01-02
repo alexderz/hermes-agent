@@ -599,6 +599,7 @@ class Plugin:
         emoji: str = "",
         requires_env: tuple[str, ...] = (),
         default_platforms: Sequence[str] | None = None,
+        never_parallel: bool = False,
     ) -> _F: ...
 
     @overload
@@ -611,6 +612,7 @@ class Plugin:
         emoji: str = "",
         requires_env: tuple[str, ...] = (),
         default_platforms: Sequence[str] | None = None,
+        never_parallel: bool = False,
     ) -> Callable[[_F], _F]: ...
 
     def tool(
@@ -623,6 +625,7 @@ class Plugin:
         emoji: str = "",
         requires_env: tuple[str, ...] = (),
         default_platforms: Sequence[str] | None = None,
+        never_parallel: bool = False,
     ) -> Callable[..., object]:
         """Declare a tool. The toolset defaults to the plugin ID. Keep an existing toolset
         name to preserve user selections. The display icon and environment names describe
@@ -649,7 +652,7 @@ class Plugin:
 
         def declare(callback: Callable[..., object]) -> Callable[..., object]:
             tool = declare_tool(callback, check, toolset, emoji, requires_env, summary=summary.strip(),
-                                default_platforms=platforms)
+                                default_platforms=platforms, never_parallel=never_parallel)
             if tool.name in self._tools:
                 raise ValueError(f"Duplicate tool: {tool.name}")
             self._tools[tool.name] = tool
