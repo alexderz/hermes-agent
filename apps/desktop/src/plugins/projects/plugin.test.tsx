@@ -293,7 +293,7 @@ describe('Projects plugin live hydration and follow-up', () => {
 
     setup({ rest })
 
-    expect(rest).toHaveBeenCalledWith('/state', undefined)
+    expect(rest).toHaveBeenCalledWith('/state', { profile: 'default' })
     await waitFor(() => expect($projectsThreads.get()).toEqual([settledThread]))
     expect($projectsWorkItems.get()).toEqual([workItem])
     expect($projectsRolesState.get()).toEqual(rolesState)
@@ -425,6 +425,65 @@ describe('Projects plugin live hydration and follow-up', () => {
     expect(settledSource).toEqual(settledThread)
     expect(settledSource?.state).toBe('settled')
     expect(threads.find(row => row.threadSessionId === 'session-real-1')).toEqual(backendThread)
+  })
+
+  it('keeps an in-flight follow-up inside its starting scope after a profile switch', async () => {
+    const profile = atom('default')
+    const backendThread: ProjectsThread = {
+      anchorMessageId: 'outcome-1',
+      messageCount: 0,
+      parentSessionId: 'parent-1',
+      projectId: 'project-1',
+      state: 'open',
+      threadSessionId: 'session-real-1'
+    }
+    let defaultThreads: ProjectsThread[] = [settledThread]
+    let resolveFollowUp!: (value: ProjectsThread) => void
+    const rest = vi.fn((path: string, options?: { profile?: string }) => {
+      if (path === '/state') {
+        return Promise.resolve({
+          threads: options?.profile === 'peer' ? [] : defaultThreads,
+          workItems: [],
+          rolesState: null
+        })
+      }
+
+      if (path === '/threads/settled-1/follow-up') {
+        return new Promise<ProjectsThread>(resolve => {
+          resolveFollowUp = resolve
+        })
+      }
+
+      throw new Error(`unexpected path ${path}`)
+    })
+    const openSession = vi.fn(async () => undefined)
+
+    setup({ openSession, profile, rest })
+    await waitFor(() => expect($projectsThreads.get()).toEqual([settledThread]))
+    expect(rest).toHaveBeenCalledWith('/state', { profile: 'default' })
+
+    const pending = followUpFromSettlement('settled-1')
+    await waitFor(() => expect(rest).toHaveBeenCalledWith('/threads/settled-1/follow-up', { method: 'POST', body: {} }))
+    await waitFor(() => expect(typeof resolveFollowUp).toBe('function'))
+
+    profile.set('peer')
+    await waitFor(() => expect($projectsScopeKey.get()).toBe('local::peer'))
+    await waitFor(() => expect(rest).toHaveBeenCalledWith('/state', { profile: 'peer' }))
+
+    resolveFollowUp(backendThread)
+    await act(async () => {
+      expect(await pending).toBe(true)
+    })
+
+    expect(openSession).not.toHaveBeenCalled()
+    expect($projectsThreads.get()).toEqual([])
+    expect($projectsWorkItems.get()).toEqual([])
+
+    defaultThreads = [settledThread, backendThread]
+    profile.set('default')
+    await waitFor(() => expect($projectsScopeKey.get()).toBe('local::default'))
+    expect($projectsThreads.get()).toEqual([settledThread, backendThread])
+    expect(openSession).not.toHaveBeenCalled()
   })
 
   it('surfaces a follow-up refusal without opening a fake session or mutating the settled thread', async () => {

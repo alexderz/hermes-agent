@@ -33,6 +33,15 @@ describe('projects api', () => {
     expect(state.rolesState).toEqual({ active_segment_to_root: {}, assignments: {}, roles: [] })
   })
 
+  it('passes an explicit profile and connection scope to the state route', async () => {
+    const rest = vi.fn(async () => ({ rolesState: null, threads: [], workItems: [] }))
+    const ctx: ProjectsApiContext = { rest: rest as unknown as RestFn }
+
+    await fetchProjectsState(ctx, { connectionId: 'remote-1', profile: 'peer' })
+
+    expect(rest).toHaveBeenCalledWith('/state', { connectionId: 'remote-1', profile: 'peer' })
+  })
+
   it('returns empty state for a missing route or disabled plugin', async () => {
     for (const error of [
       refusal(404, { error: 'not_found', ok: false }),

@@ -566,20 +566,33 @@ def _cli_result(text: str, status: int) -> CliResult:
     return CliResult(text, status)
 
 
+def _cli_failure(exc: RoleError | IconSpecError, as_json: bool) -> CliResult:
+    message = f"Icon was not saved: {exc}" if isinstance(exc, IconSpecError) else str(exc)
+    text = json.dumps({"ok": False, "error": message}) if as_json else message
+    return _cli_result(text, 1)
+
+
 def cli_role_list(ctx: Any, values: Mapping[str, Any]) -> CliResult:
     """List roles in this profile."""
-    text, code = _cli_list(bool(values.get("json")))
+    try:
+        text, code = _cli_list(bool(values.get("json")))
+    except (RoleError, IconSpecError) as exc:
+        return _cli_failure(exc, bool(values.get("json")))
     return _cli_result(text, code)
 
 
 def cli_role_show(ctx: Any, values: Mapping[str, Any]) -> CliResult:
     """Show one role."""
-    text, code = _cli_show(str(values.get("name") or ""), bool(values.get("json")))
+    try:
+        text, code = _cli_show(str(values.get("name") or ""), bool(values.get("json")))
+    except (RoleError, IconSpecError) as exc:
+        return _cli_failure(exc, bool(values.get("json")))
     return _cli_result(text, code)
 
 
 def cli_role_write(ctx: Any, values: Mapping[str, Any]) -> CliResult:
     """Write a role from a file or stdin."""
+    as_json = bool(values.get("json"))
     file_name = values.get("file")
     use_stdin = bool(values.get("stdin"))
     if bool(file_name) == use_stdin:
@@ -593,65 +606,88 @@ def cli_role_write(ctx: Any, values: Mapping[str, Any]) -> CliResult:
             ui = getattr(ctx, "ui", None)
             body = ui.read_input() if ui is not None else sys.stdin.read()
     except RoleError as exc:
-        return _cli_result(str(exc), 1)
+        return _cli_failure(exc, as_json)
     except OSError as exc:
         return _cli_result(f"Could not read role body: {exc}", 1)
-    text, code = _cli_write(
-        str(values.get("name") or ""),
-        body=body,
-        icon_json=values.get("icon_json"),
-        icon_hint=values.get("icon_hint"),
-        auto_icon=not bool(values.get("no_auto_icon")),
-        as_json=bool(values.get("json")),
-    )
+    try:
+        text, code = _cli_write(
+            str(values.get("name") or ""),
+            body=body,
+            icon_json=values.get("icon_json"),
+            icon_hint=values.get("icon_hint"),
+            auto_icon=not bool(values.get("no_auto_icon")),
+            as_json=as_json,
+        )
+    except (RoleError, IconSpecError) as exc:
+        return _cli_failure(exc, as_json)
     return _cli_result(text, code)
 
 
 def cli_role_set(ctx: Any, values: Mapping[str, Any]) -> CliResult:
     """Assign a role to a session."""
-    text, code = _cli_set(
-        str(values.get("session") or ""),
-        str(values.get("name") or ""),
-        bool(values.get("json")),
-    )
+    as_json = bool(values.get("json"))
+    try:
+        text, code = _cli_set(
+            str(values.get("session") or ""),
+            str(values.get("name") or ""),
+            as_json,
+        )
+    except (RoleError, IconSpecError) as exc:
+        return _cli_failure(exc, as_json)
     return _cli_result(text, code)
 
 
 def cli_role_clear(ctx: Any, values: Mapping[str, Any]) -> CliResult:
     """Clear a session role."""
-    text, code = _cli_clear(str(values.get("session") or ""), bool(values.get("json")))
+    as_json = bool(values.get("json"))
+    try:
+        text, code = _cli_clear(str(values.get("session") or ""), as_json)
+    except (RoleError, IconSpecError) as exc:
+        return _cli_failure(exc, as_json)
     return _cli_result(text, code)
 
 
 def cli_role_create_session(ctx: Any, values: Mapping[str, Any]) -> CliResult:
     """Create and tag a visible session."""
-    text, code = _cli_create_session(
-        values.get("role"),
-        values.get("title"),
-        cwd=values.get("cwd"),
-        model=values.get("model"),
-        provider=values.get("provider"),
-        as_json=bool(values.get("json")),
-    )
+    as_json = bool(values.get("json"))
+    try:
+        text, code = _cli_create_session(
+            values.get("role"),
+            values.get("title"),
+            cwd=values.get("cwd"),
+            model=values.get("model"),
+            provider=values.get("provider"),
+            as_json=as_json,
+        )
+    except (RoleError, IconSpecError) as exc:
+        return _cli_failure(exc, as_json)
     return _cli_result(text, code)
 
 
 def cli_role_icon(ctx: Any, values: Mapping[str, Any]) -> CliResult:
     """Set or clear a role icon."""
-    text, code = _cli_icon(
-        str(values.get("name") or ""),
-        hint=values.get("hint"),
-        paths=values.get("path") or values.get("paths"),
-        color=values.get("color"),
-        reset=bool(values.get("reset")),
-        as_json=bool(values.get("json")),
-    )
+    as_json = bool(values.get("json"))
+    try:
+        text, code = _cli_icon(
+            str(values.get("name") or ""),
+            hint=values.get("hint"),
+            paths=values.get("path") or values.get("paths"),
+            color=values.get("color"),
+            reset=bool(values.get("reset")),
+            as_json=as_json,
+        )
+    except (RoleError, IconSpecError) as exc:
+        return _cli_failure(exc, as_json)
     return _cli_result(text, code)
 
 
 def cli_role_seed(ctx: Any, values: Mapping[str, Any]) -> CliResult:
     """Install the bundled starter roles."""
-    text, code = _cli_seed(bool(values.get("force")), bool(values.get("json")))
+    as_json = bool(values.get("json"))
+    try:
+        text, code = _cli_seed(bool(values.get("force")), as_json)
+    except (RoleError, IconSpecError) as exc:
+        return _cli_failure(exc, as_json)
     return _cli_result(text, code)
 
 

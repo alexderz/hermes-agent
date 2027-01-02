@@ -3,7 +3,10 @@
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import fields
 from inspect import Parameter, isawaitable
+import logging
 from typing import TYPE_CHECKING, Any
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from hermes_cli.approval_transport import ApprovalDecision, ApprovalPresentFn, ApprovalRequest
@@ -72,16 +75,24 @@ def approval_presenter(
 
 def prompt_projection(
     callback: Callable[[Mapping[str, Any]], str],
+    *,
+    facts: Callable[[], Mapping[str, object]] | None = None,
 ) -> Callable[[Mapping[str, object]], str]:
     """Discard private fields before the session facts cross the wire."""
     from hermes_sdk.surface import PromptSession
 
     def render(info: Mapping[str, object]) -> str:
+        available: dict[str, object] = dict(info)
+        if facts is not None:
+            try:
+                available.update(dict(facts()))
+            except Exception:  # health: allow BLE001 -- missing host facts keep prompt defaults
+                logger.debug("prompt projection host facts unavailable", exc_info=True)
         return callback(
             {
-                field.name: info[field.name]
+                field.name: available[field.name]
                 for field in fields(PromptSession)
-                if type(info.get(field.name)) is str
+                if type(available.get(field.name)) in (str, bool)
             }
         )
 

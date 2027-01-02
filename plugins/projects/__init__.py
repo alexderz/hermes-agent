@@ -27,7 +27,7 @@ from . import (
     sdk_hooks,
     tools,
 )
-from .roles_store import RoleScope, role_scope, set_fallback_scope
+from .roles_store import RoleScope, remove_fallback_scope, role_scope, set_fallback_scope
 
 plugin = Plugin()
 
@@ -78,13 +78,23 @@ def _probe_for(ctx: Any) -> Any:
 @plugin.setup
 def setup(ctx: SetupContext):
     services = ctx.services
+    scope: RoleScope | None = None
     try:
-        set_fallback_scope(_scope_for(services))
+        scope = _scope_for(services)
+        set_fallback_scope(scope)
     except Exception:  # health: allow BLE001 -- setup still provides cleanup when services are partial
-        set_fallback_scope(None)
+        scope = None
+    cleanup_home: Path | None
+    try:
+        cleanup_home = Path(services.profile_home)
+    except Exception:  # health: allow BLE001 -- partial services may omit profile_home
+        cleanup_home = None
 
     def cleanup() -> None:
-        set_fallback_scope(None)
+        if scope is not None:
+            remove_fallback_scope(scope.profile_home)
+        elif cleanup_home is not None:
+            remove_fallback_scope(cleanup_home)
         runtime.cleanup_services(ctx.services)
 
     return cleanup
@@ -140,6 +150,8 @@ def _render_role_prompt(prompt: PromptSession, services: Services) -> str:
                 "session_id": prompt.session_id,
                 "conversation_id": prompt.conversation_id,
                 "platform": prompt.platform,
+                "fork_origin": prompt.fork_origin,
+                "in_delegated_child": prompt.in_delegated_child,
             },
             sessions=services.sessions,
         )

@@ -48,6 +48,8 @@ _MAX_ROWS = 100
 _SCAN_PAGE = 20  # rows read back at a time while looking for a shown message
 _ACTIVE_CLIENTS_RULE = ("gateway-wide client presence is available only to plugins bundled with Hermes or "
                         "installed from the Hermes plugin catalog at tier verified or official")
+_PRIVILEGED_SESSION_RULE = ("creating sessions and requesting prompt refreshes is available only to plugins "
+                            "bundled with Hermes")
 
 
 class GatewayUnavailableError(RuntimeError):
@@ -349,12 +351,18 @@ class HostSessions:
 
         return _off_loop(work)  # type: ignore[return-value]
 
+    def _require_bundled(self, action: str) -> None:
+        manifest = getattr(self._ctx, "manifest", None)
+        if getattr(manifest, "source", None) != "bundled":
+            raise PermissionError(f"{action}: {_PRIVILEGED_SESSION_RULE}")
+
     def request_prompt_refresh(self, session_id: str) -> int:
         from persistence.core.identity import SessionId
         from persistence_assembly import open_persistence
 
         from hermes_cli.plugins_loader import _plugin_home_scope
 
+        self._require_bundled("request_prompt_refresh")
         scope = self._scope()
         if scope is None:
             return 0
@@ -364,6 +372,8 @@ class HostSessions:
             with _plugin_home_scope(scope.profile_dir), self._store_errors():
                 store = open_persistence(scope)
                 try:
+                    if not store.sessions.owns_session(target):
+                        return 0
                     return int(store.sessions.request_prompt_refresh(target))
                 finally:
                     store.close()
@@ -395,6 +405,7 @@ class HostSessions:
         provider: str | None = None,
         request_id: str | None = None,
     ) -> JsonRecord:
+        self._require_bundled("create_session")
         payload: dict[str, object] = {"title": title}
         if request_id is not None:
             payload["request_id"] = request_id

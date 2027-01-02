@@ -761,3 +761,67 @@ def test_named_profile_merges_default_root(hermes_home, tmp_path, monkeypatch):
     assert default["profile"] == "default"
     assert default["icon"]["color"] == "amethyst"
     assert "profile" not in state["assignments"]["peer-chat"]
+
+
+def test_sdk_cli_handlers_return_errors_instead_of_raising(hermes_home, tmp_path):
+    from types import SimpleNamespace
+
+    from plugins.projects.roles_commands import (
+        cli_role_clear,
+        cli_role_icon,
+        cli_role_set,
+        cli_role_write,
+    )
+
+    missing_set = cli_role_set(
+        SimpleNamespace(),
+        {"session": "missing-title", "name": "owner", "json": True},
+    )
+    assert missing_set.status == 1
+    payload = json.loads(missing_set.text)
+    assert payload["ok"] is False and "No session matches" in payload["error"]
+
+    missing_clear = cli_role_clear(
+        SimpleNamespace(), {"session": "missing-title", "json": False}
+    )
+    assert missing_clear.status == 1 and "No session matches" in missing_clear.text
+
+    missing_icon = cli_role_icon(
+        SimpleNamespace(),
+        {"name": "missing-role", "json": True},
+    )
+    assert missing_icon.status == 1
+    assert json.loads(missing_icon.text)["ok"] is False
+
+    write_role_file("reviewer", "Look closely.")
+    bad_icon = cli_role_icon(
+        SimpleNamespace(),
+        {
+            "name": "reviewer",
+            "paths": ["not-a-valid-path!"],
+            "color": "teal",
+            "reset": False,
+            "json": True,
+        },
+    )
+    assert bad_icon.status == 1
+    icon_error = json.loads(bad_icon.text)
+    assert icon_error["ok"] is False and icon_error["error"].startswith("Icon was not saved:")
+
+    body = tmp_path / "body.md"
+    body.write_text("Look closely.\n", encoding="utf-8")
+    bad_write = cli_role_write(
+        SimpleNamespace(),
+        {
+            "name": "bad name",
+            "file": str(body),
+            "stdin": False,
+            "icon_json": None,
+            "icon_hint": None,
+            "no_auto_icon": True,
+            "json": True,
+        },
+    )
+    assert bad_write.status == 1
+    write_error = json.loads(bad_write.text)
+    assert write_error["ok"] is False and "invalid" in write_error["error"]

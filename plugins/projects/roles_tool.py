@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
+from contextlib import nullcontext
 from typing import Any, Literal, Optional
 
 from .roles_icons import IconSpecError
@@ -17,6 +18,7 @@ from .roles_store import (
     active_scope,
     list_roles,
     read_role,
+    role_scope,
     scope_or_none,
     validate_role_name,
 )
@@ -276,6 +278,41 @@ def handle_session_role(
     return _dump(handle_role_action(args, session_id=session_id, probe=probe))
 
 
+def _call_role_scope(call: Any, probe: Any = None):
+    """Bind the profile services of the tool call, like every other plugin entry point."""
+    try:
+        services = call.services
+    except Exception:  # health: allow BLE001 -- no bound services leaves the active scope in place
+        return nullcontext()
+    try:
+        data_dir = services.data_dir
+        profile_home = services.profile_home
+    except Exception:  # health: allow BLE001 -- partial services leave the active scope in place
+        return nullcontext()
+    multiplexed = None
+    try:
+        if len(services.profiles.names) > 1:
+            multiplexed = True
+    except Exception:  # health: allow BLE001 -- services without profiles fall back to config
+        multiplexed = None
+    emit = None
+    try:
+        emitter = services.events.emit
+        if callable(emitter):
+            emit = emitter
+    except Exception:  # health: allow BLE001 -- events are optional for role reads/writes
+        emit = None
+    return role_scope(
+        data_dir,
+        profile_home,
+        sessions=getattr(services, "sessions", None),
+        llm=getattr(services, "llm", None),
+        emit=emit,
+        multiplexed=multiplexed,
+        probe=probe,
+    )
+
+
 def project_role(
     call: Any,
     action: Literal["list", "get", "write", "set", "clear", "create_session"] = "list",
@@ -309,11 +346,12 @@ def project_role(
         probe = SessionProbe(call.session)
     except Exception:  # health: allow BLE001 -- a missing session binding skips the probe
         probe = None
-    return handle_session_role(
-        payload,
-        session_id=str(getattr(call, "session_id", "") or ""),
-        probe=probe,
-    )
+    with _call_role_scope(call, probe=probe):
+        return handle_session_role(
+            payload,
+            session_id=str(getattr(call, "session_id", "") or ""),
+            probe=probe,
+        )
 
 
 def session_role(

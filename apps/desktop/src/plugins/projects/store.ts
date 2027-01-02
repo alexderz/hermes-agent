@@ -104,18 +104,30 @@ export function setProjectsRolesState(state: null | ProjectsRolesState): void {
   $projectsRolesState.set(state)
 }
 
-export function upsertProjectsThread(thread: ProjectsThread): void {
-  const current = $projectsThreads.get()
+function upsertThreadInList(current: readonly ProjectsThread[], thread: ProjectsThread): ProjectsThread[] {
   const index = current.findIndex(row => row.threadSessionId === thread.threadSessionId)
 
   if (index === -1) {
-    $projectsThreads.set([...current, thread])
-    return
+    return [...current, thread]
   }
 
   const next = [...current]
   next[index] = thread
-  $projectsThreads.set(next)
+  return next
+}
+
+/** Update a scope's cached snapshot in place without touching the live atoms. */
+export function cacheProjectsThreadInScope(scopeKey: string, thread: ProjectsThread): void {
+  const snapshot = scopedSnapshots.get(scopeKey) ?? { rolesState: null, threads: [], workItems: [] }
+
+  scopedSnapshots.set(scopeKey, {
+    ...snapshot,
+    threads: upsertThreadInList(snapshot.threads, thread)
+  })
+}
+
+export function upsertProjectsThread(thread: ProjectsThread): void {
+  $projectsThreads.set(upsertThreadInList($projectsThreads.get(), thread))
 }
 
 /** The thread anchored to one message of a parent session (latest wins). */

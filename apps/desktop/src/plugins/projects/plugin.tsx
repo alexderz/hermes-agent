@@ -47,6 +47,7 @@ import {
   $projectsWorkItems,
   activateProjectsScope,
   applyProjectsSnapshot,
+  cacheProjectsThreadInScope,
   projectsScopeKey,
   setProjectsActions,
   threadBySessionId,
@@ -122,6 +123,7 @@ export function registerProjects(ctx: ProjectsContext, adapter: ProjectsHost = {
       void adapter.openSession?.(thread.threadSessionId)
     },
     onFollowUpFromSettlement: async input => {
+      const startScope = readScope()
       const source = $projectsThreads.get().find(thread => thread.threadSessionId === input.fromThreadId)
 
       if (!source || source.state !== 'settled' || !source.settlement) {
@@ -134,8 +136,12 @@ export function registerProjects(ctx: ProjectsContext, adapter: ProjectsHost = {
 
       const realThread = await createFollowUpThread({ rest: ctx.rest }, source.threadSessionId)
 
-      upsertProjectsThread(realThread)
-      await adapter.openSession?.(realThread.threadSessionId)
+      cacheProjectsThreadInScope(startScope, realThread)
+
+      if (!disposed && readScope() === startScope) {
+        upsertProjectsThread(realThread)
+        await adapter.openSession?.(realThread.threadSessionId)
+      }
     }
   })
 
@@ -179,11 +185,16 @@ export function registerProjects(ctx: ProjectsContext, adapter: ProjectsHost = {
 
   // ── live hydration, strictly per (connectionId, profile) scope ───────────
   const rest = ctx.rest
-  const readScope = () => {
-    const profile = normalizeProfileName(readAtom(adapter.profile, 'default'))
-    const connectionId = normalizeConnectionName(readAtom(adapter.connectionId, null))
-
-    return projectsScopeKey(connectionId, profile)
+  const readProfile = () => normalizeProfileName(readAtom(adapter.profile, 'default'))
+  const readConnection = () => {
+    const normalized = normalizeConnectionName(readAtom(adapter.connectionId, null))
+    return normalized === 'local' ? undefined : normalized
+  }
+  const readScope = () => projectsScopeKey(readConnection(), readProfile())
+  const readRestScope = () => {
+    const profile = readProfile()
+    const connectionId = readConnection()
+    return { ...(connectionId ? { connectionId } : {}), profile }
   }
 
   let activeScopeKey = readScope()
@@ -204,7 +215,7 @@ export function registerProjects(ctx: ProjectsContext, adapter: ProjectsHost = {
     const seq = ++requestSeq
     inFlightKey = key
 
-    void fetchProjectsState({ rest })
+    void fetchProjectsState({ rest }, readRestScope())
       .then(snapshot => {
         if (disposed || seq !== requestSeq || readScope() !== key) {
           return

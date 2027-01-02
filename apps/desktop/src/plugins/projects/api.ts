@@ -14,6 +14,8 @@ export interface ProjectsApiContext {
   rest: RestFn
 }
 
+export type ProjectsRestScope = Pick<PluginRestOptions, 'connectionId' | 'profile'>
+
 export interface ProjectsStateSnapshot {
   rolesState: ProjectsRolesState | null
   threads: ProjectsThread[]
@@ -136,8 +138,11 @@ function normalizeRolesState(value: unknown): ProjectsRolesState | null {
 
 /** Fetch the active profile's Projects snapshot. A missing route (404) or a
  *  disabled plugin answers with an empty state so stock views stay untouched. */
-export async function fetchProjectsState(ctx: ProjectsApiContext): Promise<ProjectsStateSnapshot> {
-  const result = await call<unknown>(ctx.rest, '/state')
+export async function fetchProjectsState(
+  ctx: ProjectsApiContext,
+  scope?: ProjectsRestScope
+): Promise<ProjectsStateSnapshot> {
+  const result = await call<unknown>(ctx.rest, '/state', scope)
   const code = errorCode(result.data)
 
   if (result.status === 404 || code === 'plugin_disabled') {

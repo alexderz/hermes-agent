@@ -1347,7 +1347,19 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     ) -> PluginRegistration:
         """Project session facts before a remote prompt renderer sees them."""
         from hermes_cli.plugin_sdk.surface import prompt_projection
-        render = content if isinstance(content, str) else prompt_projection(content)
+
+        def host_facts() -> dict[str, object]:
+            try:
+                fork = str(self.fork_origin() or "")
+            except Exception:  # health: allow BLE001 -- an unavailable fact keeps the default
+                fork = ""
+            try:
+                delegated = bool(self.in_delegated_child())
+            except Exception:  # health: allow BLE001 -- an unavailable fact keeps the default
+                delegated = False
+            return {"fork_origin": fork, "in_delegated_child": delegated}
+
+        render = content if isinstance(content, str) else prompt_projection(content, facts=host_facts)
         return self.register_system_prompt_section(id, render, max_chars=max_chars)
 
     def register_system_prompt_section(

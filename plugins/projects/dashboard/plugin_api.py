@@ -16,6 +16,7 @@ returns the new ``ProjectsThread`` JSON (HTTP 201).
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import logging
@@ -42,6 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 _PKG = "_projects_dashboard_pkg"
 _PKG_LOCK = threading.Lock()
 _NO_BODY: dict[str, Any] = {}
+_TITLE_MAX_CHARS = 200
 
 router = APIRouter()
 
@@ -62,8 +64,7 @@ def _modules() -> dict[str, types.ModuleType]:
         }
 
 
-def _paths() -> tuple[Path, Path]:
-    home = Path(get_hermes_home())
+def _paths(home: Path) -> tuple[Path, Path]:
     return home, home / "plugin-data" / "projects"
 
 
@@ -367,8 +368,19 @@ def _roles_state(home: Path, data_dir: Path, modules: dict[str, types.ModuleType
     roles_store = modules["roles_store"]
     roles_service = modules["roles_service"]
     roles_icons = modules["roles_icons"]
+    try:
+        from hermes_cli.profiles import list_profile_names
+
+        multiplexed = len(list_profile_names()) > 1
+    except Exception:  # health: allow BLE001 -- missing profile discovery falls back to config
+        LOGGER.debug("projects profile discovery skipped", exc_info=True)
+        multiplexed = None
     with roles_store.role_scope(
-        data_dir, home, sessions=_DashboardSessions(home), emit=None
+        data_dir,
+        home,
+        sessions=_DashboardSessions(home),
+        emit=None,
+        multiplexed=multiplexed,
     ):
         state = roles_service.build_state()
         role_rows = state.get("roles") or []
@@ -382,15 +394,66 @@ def _roles_state(home: Path, data_dir: Path, modules: dict[str, types.ModuleType
     return state
 
 
-def _state_payload() -> dict[str, Any]:
-    home, data_dir = _paths()
+class _ReadOnlyProjectStore:
+    """Read-only view over projects.db for GET /state (no schema, PRAGMA or chmod writes)."""
+
+    def __init__(self, uri: str, store_module: Any) -> None:
+        self._uri = uri
+        self._store_module = store_module
+
+    def _rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(self._uri, uri=True, timeout=0.5)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            LOGGER.debug("projects read-only query skipped", exc_info=True)
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
+        return [
+            row
+            for row in (self._store_module._row(item) for item in rows)
+            if row is not None
+        ]
+
+    def _one(self, sql: str, params: tuple[Any, ...]) -> dict[str, Any] | None:
+        rows = self._rows(sql, params)
+        return rows[0] if rows else None
+
+    def list_threads(self) -> list[dict[str, Any]]:
+        return self._rows("SELECT * FROM threads ORDER BY created_at ASC, rowid ASC")
+
+    def list_assignments(self) -> list[dict[str, Any]]:
+        return self._rows("SELECT * FROM assignments ORDER BY created_at ASC, rowid ASC")
+
+    def list_submissions(self) -> list[dict[str, Any]]:
+        return self._rows("SELECT * FROM submissions ORDER BY created_at ASC, rowid ASC")
+
+    def get_submission(self, submission_id: str) -> dict[str, Any] | None:
+        return self._one(
+            "SELECT * FROM submissions WHERE submission_id=?", (submission_id,)
+        )
+
+    def list_handoffs(self) -> list[dict[str, Any]]:
+        return self._rows("SELECT * FROM handoffs ORDER BY created_at ASC, rowid ASC")
+
+    def get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,))
+
+
+def _state_payload(home: Path) -> dict[str, Any]:
+    home, data_dir = _paths(Path(home))
     modules = _modules()
     store_module = modules["store"]
     db_path = data_dir / "projects.db"
     threads: list[dict[str, Any]] = []
     work_items: list[dict[str, Any]] = []
-    if db_path.is_file() and not db_path.is_symlink():
-        store = store_module.ProjectStore(db_path)
+    uri = _readonly_uri(db_path)
+    if uri is not None:
+        store = _ReadOnlyProjectStore(uri, store_module)
         thread_rows = store.list_threads()
         assignment_rows = store.list_assignments()
         session_ids = [
@@ -422,7 +485,8 @@ def _state_payload() -> dict[str, Any]:
 @router.get("/state")
 async def get_state():
     """Live profile-scoped Projects snapshot for Desktop."""
-    return _state_payload()
+    home = Path(get_hermes_home())
+    return await asyncio.to_thread(_state_payload, home)
 
 
 # ── follow-up creation ──────────────────────────────────────────────────────
@@ -443,28 +507,31 @@ async def _body(request: Request, allowed: frozenset[str]) -> tuple[dict[str, An
     return data, None
 
 
-@router.post("/threads/{thread_id}/follow-up")
-async def follow_up(thread_id: str, request: Request):
-    """Create a fresh open thread anchored on a settled thread's outcome (201)."""
-    body, refusal = await _body(request, frozenset({"title"}))
-    if refusal is not None:
-        return refusal
-    title_value = body.get("title")
-    if title_value is not None and not isinstance(title_value, str):
-        return _refuse(400, "invalid_title")
-    home, data_dir = _paths()
+def _clean_fallback_title(text: str) -> str:
+    cleaned = "".join(ch for ch in str(text) if ord(ch) >= 0x20 and ord(ch) != 0x7f)
+    return cleaned.strip()[:_TITLE_MAX_CHARS]
+
+
+def _follow_up_blocking(
+    home: Path, thread_id: str, title_value: str | None
+) -> tuple[int, dict[str, Any]]:
+    home, data_dir = _paths(Path(home))
     modules = _modules()
     store_module = modules["store"]
     db_path = data_dir / "projects.db"
     if not db_path.is_file() or db_path.is_symlink():
-        return _refuse(404, "not_found")
+        return 404, {"ok": False, "error": "not_found"}
     store = store_module.ProjectStore(db_path)
     thread = store.get_thread(thread_id)
     if thread is None:
-        return _refuse(404, "not_found")
+        return 404, {"ok": False, "error": "not_found"}
     if thread.get("state") != "settled":
-        return _refuse(409, "not_settled")
-    title = (title_value or "").strip() or f"{thread.get('title') or 'Thread'} follow-up"
+        return 409, {"ok": False, "error": "not_settled"}
+    if title_value is not None and title_value.strip():
+        title = title_value.strip()
+    else:
+        fallback = f"{thread.get('title') or 'Thread'} follow-up"
+        title = _clean_fallback_title(fallback) or "Thread follow-up"
     anchor = thread.get("outcome_message_id") or thread.get("anchor_message_id") or None
     payload = {
         "title": title,
@@ -473,13 +540,13 @@ async def follow_up(thread_id: str, request: Request):
     try:
         created = gateway_session_create(home, payload)
     except GatewayUnavailableError:
-        return _refuse(503, "gateway_unavailable")
+        return 503, {"ok": False, "error": "gateway_unavailable"}
     except Exception:
         LOGGER.warning("projects follow-up session create failed", exc_info=True)
-        return _refuse(503, "session_create_failed")
+        return 503, {"ok": False, "error": "session_create_failed"}
     stored_id = created.get("stored_session_id") or created.get("session_id")
     if not stored_id:
-        return _refuse(503, "session_create_failed")
+        return 503, {"ok": False, "error": "session_create_failed"}
     new_session_id = str(stored_id)
     service_module = modules["service"]
     service = service_module.ProjectService(data_dir, profile_home=home)
@@ -497,7 +564,7 @@ async def follow_up(thread_id: str, request: Request):
         )
     except store_module.ProjectError as exc:
         LOGGER.warning("projects follow-up thread registration failed: %s", exc.code)
-        return _refuse(500, "thread_register_failed")
+        return 500, {"ok": False, "error": "thread_register_failed"}
     try:
         broadcast_plugin_event(
             PLUGIN_ID,
@@ -517,4 +584,25 @@ async def follow_up(thread_id: str, request: Request):
         home=home,
         sessions={},
     )
-    return JSONResponse(status_code=201, content=content)
+    return 201, content
+
+
+@router.post("/threads/{thread_id}/follow-up")
+async def follow_up(thread_id: str, request: Request):
+    """Create a fresh open thread anchored on a settled thread's outcome (201)."""
+    body, refusal = await _body(request, frozenset({"title"}))
+    if refusal is not None:
+        return refusal
+    title_value = body.get("title")
+    if title_value is not None:
+        if not isinstance(title_value, str):
+            return _refuse(400, "invalid_title")
+        if len(title_value) > _TITLE_MAX_CHARS or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7f for ch in title_value
+        ):
+            return _refuse(400, "invalid_title")
+    home = Path(get_hermes_home())
+    status_code, content = await asyncio.to_thread(
+        _follow_up_blocking, home, thread_id, title_value
+    )
+    return JSONResponse(status_code=status_code, content=content)

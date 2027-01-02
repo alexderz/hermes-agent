@@ -77,6 +77,10 @@ def is_fast_excluded(session_info: Mapping[str, Any] | None, ctx: Any = None) ->
     info = session_info or {}
     if info.get("platform") == "subagent":
         return True
+    if bool(info.get("in_delegated_child")):
+        return True
+    if str(info.get("fork_origin") or ""):
+        return True
     if _delegated(ctx):
         return True
     if _fork(ctx):

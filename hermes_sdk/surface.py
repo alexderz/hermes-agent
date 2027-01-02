@@ -67,6 +67,8 @@ class PromptSession:
     cwd: str = ""
     client: str = ""
     client_version: str = ""
+    fork_origin: str = ""
+    in_delegated_child: bool = False
 
 
 Presenter: TypeAlias = Callable[

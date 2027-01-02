@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -118,7 +119,16 @@ class RoleScope:
 
 
 _SCOPE: ContextVar[RoleScope | None] = ContextVar("projects_role_scope", default=None)
-_FALLBACK_SCOPE: RoleScope | None = None
+_FALLBACK_SCOPES: dict[str, RoleScope] = {}
+_FALLBACK_LOCK = threading.RLock()
+
+
+def _profile_scope_key(profile_home: Path | str) -> str:
+    home = Path(profile_home).expanduser()
+    try:
+        return str(home.resolve(strict=False))
+    except OSError:
+        return str(home.absolute())
 
 
 @contextmanager
@@ -152,13 +162,46 @@ def role_scope(
 
 
 def set_fallback_scope(scope: RoleScope | None) -> None:
-    """Bind the profile used by adapters that receive no services (delegated bridge)."""
-    global _FALLBACK_SCOPE
-    _FALLBACK_SCOPE = scope
+    """Bind the profile used by adapters that receive no services (delegated bridge).
+
+    Each profile keeps its own entry; ``None`` clears the whole registry for test teardown.
+    """
+    with _FALLBACK_LOCK:
+        if scope is None:
+            _FALLBACK_SCOPES.clear()
+        else:
+            _FALLBACK_SCOPES[_profile_scope_key(scope.profile_home)] = scope
+
+
+def remove_fallback_scope(profile_home: Path | str) -> None:
+    """Remove only one unloading profile's fallback scope; sibling profiles stay bound."""
+    with _FALLBACK_LOCK:
+        _FALLBACK_SCOPES.pop(_profile_scope_key(profile_home), None)
+
+
+def scope_for_current_profile() -> RoleScope | None:
+    """The thread/task scope, else the registry entry for the active profile home."""
+    scope = _SCOPE.get()
+    if scope is not None:
+        return scope
+    home: Path | None = None
+    constants = sys.modules.get("hermes_constants")
+    resolver = getattr(constants, "get_hermes_home", None)
+    if callable(resolver):
+        try:
+            home = Path(resolver())
+        except Exception:  # health: allow BLE001 -- an unreadable active home falls back below
+            home = None
+    with _FALLBACK_LOCK:
+        if home is not None:
+            return _FALLBACK_SCOPES.get(_profile_scope_key(home))
+        if len(_FALLBACK_SCOPES) == 1:
+            return next(iter(_FALLBACK_SCOPES.values()))
+        return None
 
 
 def scope_or_none() -> RoleScope | None:
-    return _SCOPE.get() or _FALLBACK_SCOPE
+    return scope_for_current_profile()
 
 
 def active_scope() -> RoleScope:
@@ -377,6 +420,60 @@ def ensure_migration(scope: RoleScope | None = None) -> None:
 def _open_store(scope: RoleScope) -> ProjectStore:
     ensure_layout()
     return ProjectStore(scope.data_dir / "projects.db")
+
+
+def _regular_file_kind(path: Path) -> str:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "bad"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return "bad"
+    return "regular"
+
+
+def _readonly_projects_uri(db_path: Path) -> str | None:
+    if _regular_file_kind(db_path) != "regular":
+        return None
+    wal = _regular_file_kind(db_path.with_name(db_path.name + "-wal"))
+    shm = _regular_file_kind(db_path.with_name(db_path.name + "-shm"))
+    if wal == "bad" or shm == "bad":
+        return None
+    try:
+        uri = db_path.as_uri()
+    except ValueError:
+        return None
+    if wal == "regular" and shm == "regular":
+        return f"{uri}?mode=ro"
+    if wal == "missing" and shm == "missing":
+        return f"{uri}?mode=ro&immutable=1"
+    return None
+
+
+def _read_roles_map_readonly(db_path: Path) -> dict[str, dict[str, Any]]:
+    uri = _readonly_projects_uri(db_path)
+    if uri is None:
+        return {}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM roles ORDER BY lineage_root ASC"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+    return {
+        str(row["lineage_root"]): data
+        for row in rows
+        if str(row["lineage_root"] or "").strip()
+        and (data := ProjectStore._role_row(row)) is not None
+    }
 
 
 def _read_legacy_assignments(legacy: Path) -> dict[str, Any]:
@@ -751,10 +848,18 @@ def assignment_map() -> dict[str, dict[str, Any]]:
     scope = scope_or_none()
     if scope is None:
         return {}
+    db_path = scope.data_dir / "projects.db"
+    legacy = scope.profile_home / "plugin-data" / "session-roles"
     try:
-        ensure_migration(scope)
-        store = _open_store(scope)
-        rows = store.roles_map()
+        legacy_present = not legacy.is_symlink() and legacy.is_dir()
+    except OSError:
+        legacy_present = False
+    if _regular_file_kind(db_path) != "regular" and not legacy_present:
+        return {}
+    try:
+        if legacy_present:
+            ensure_migration(scope)
+        rows = _read_roles_map_readonly(db_path) if _regular_file_kind(db_path) == "regular" else {}
     except (RoleError, sqlite3.Error, OSError):
         logger.error("roles assignment read failed", exc_info=True)
         return {}
@@ -876,11 +981,13 @@ __all__ = [
     "put_assignment",
     "put_assignment_if_absent",
     "read_role",
+    "remove_fallback_scope",
     "render_role_section",
     "require_valid_role",
     "role_path",
     "role_scope",
     "roles_dir",
+    "scope_for_current_profile",
     "scope_or_none",
     "set_fallback_scope",
     "store_path",

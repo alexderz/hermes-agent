@@ -970,7 +970,12 @@ def _role_context_probe() -> Any:
                 return str(fork_origin() or "")
 
             def current_cron_execution(self) -> Any:
-                return None
+                try:
+                    from cron.execution_identity import current_cron_execution
+
+                    return current_cron_execution()
+                except Exception:  # health: allow BLE001 -- unavailable identity keeps the gate open
+                    return None
 
             def turn_origin(self) -> Any:
                 return turn_origin()
@@ -1015,6 +1020,12 @@ def _handle_session_role(args: dict[str, Any], session_id: str | None = None, **
     handler = _role_attr(_role_plugin(), "handle_session_role")
     if not callable(handler):
         raise AttributeError("session role handler is unavailable")
+    probe = _role_context_probe()
+    for options in ({"probe": probe}, {}):
+        try:
+            return handler(args, session_id=session_id, **options)
+        except TypeError:
+            continue
     return handler(args, session_id=session_id)
 
 

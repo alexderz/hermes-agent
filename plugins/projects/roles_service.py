@@ -30,6 +30,7 @@ from .roles_resolver import (
     resolve_lineage_tip,
 )
 from .roles_store import (
+    MIGRATION_KEY,
     RoleError,
     RoleValidationError,
     UNINITIALIZED,
@@ -540,11 +541,23 @@ _CHAIN_STEP_SQL_WITHOUT_CREATED = _chain_step_sql(exclude_markerless_subagents=F
 
 
 def _read_regular_text(path: Path) -> str:
-    if path.is_symlink() or not path.is_file():
-        raise OSError("not a regular file")
-    if path.stat().st_size > _SIBLING_READ_CAP:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise OSError("not a regular file") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a regular file")
+        if info.st_size > _SIBLING_READ_CAP:
+            raise OSError("file exceeds the read cap")
+        raw = os.read(fd, _SIBLING_READ_CAP + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _SIBLING_READ_CAP:
         raise OSError("file exceeds the read cap")
-    return path.read_text(encoding="utf-8")
+    return raw.decode("utf-8", errors="replace")
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:
@@ -587,6 +600,14 @@ def _sibling_invalid_reason(roles_dir: Path, role: str) -> str | None:
         clean = validate_role_name(role)
     except RoleValidationError as exc:
         return str(exc)
+    try:
+        dir_info = roles_dir.lstat()
+    except FileNotFoundError:
+        return "role file is missing"
+    except OSError:
+        return "role file is not a regular file"
+    if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
+        return "role file is not a regular file"
     path = roles_dir / f"{clean}.md"
     if path.parent != roles_dir or path.is_symlink():
         return "role file is not a regular file"
@@ -689,22 +710,32 @@ def _sibling_segments(home: Path, roots: list[str]) -> dict[str, str]:
     return mapping
 
 
-def _sibling_role_rows(data: Path) -> dict[str, dict[str, Any]]:
+def _sibling_db_roles(data: Path) -> tuple[dict[str, dict[str, Any]], bool] | None:
+    """Read a sibling's role rows and migration marker read-only, or None without a DB."""
     uri = _sibling_db_uri(data / "projects.db")
     if uri is None:
-        return {}
+        return None
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=1.0)
-        rows = conn.execute(
-            "SELECT lineage_root, role, source FROM roles ORDER BY lineage_root ASC"
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT lineage_root, role, source FROM roles ORDER BY lineage_root ASC"
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        try:
+            migrated = conn.execute(
+                "SELECT value FROM meta WHERE key=?", (MIGRATION_KEY,)
+            ).fetchone() is not None
+        except sqlite3.Error:
+            migrated = False
     except sqlite3.Error:
-        return {}
+        return None
     finally:
         if conn is not None:
             conn.close()
-    return {
+    raw = {
         str(row[0]): {
             "role": (str(row[1]) if row[1] else None),
             "source": row[2],
@@ -712,19 +743,46 @@ def _sibling_role_rows(data: Path) -> dict[str, dict[str, Any]]:
         for row in rows
         if str(row[0] or "").strip()
     }
+    return raw, migrated
+
+
+def _legacy_sibling_dir(home: Path) -> Path | None:
+    legacy = home / "plugin-data" / "session-roles"
+    try:
+        info = legacy.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return None
+    return legacy
+
+
+def _legacy_sibling_assignments(legacy: Path) -> dict[str, Any]:
+    doc = _read_json_object(legacy / "assignments.json")
+    if not doc:
+        return {}
+    assignments = doc.get("assignments")
+    return assignments if isinstance(assignments, dict) else {}
 
 
 def _read_sibling_state(home: Path) -> dict[str, Any]:
     """Read one sibling profile without creating locks or a writer database."""
     data = home / "plugin-data" / "projects"
-    raw = _sibling_role_rows(data)
-    if not raw:
-        return {"assignments": {}, "roles": [], "active_segment_to_root": {}}
-    meta = _read_json_object(data / "role-meta.json")
+    db_state = _sibling_db_roles(data)
+    if db_state is not None and (db_state[0] or db_state[1]):
+        raw = db_state[0]
+        meta = _read_json_object(data / "role-meta.json")
+        roles_dir = data / "roles"
+    else:
+        legacy = _legacy_sibling_dir(home)
+        if legacy is None:
+            return {"assignments": {}, "roles": [], "active_segment_to_root": {}}
+        raw = _legacy_sibling_assignments(legacy)
+        meta = _read_json_object(legacy / "role-meta.json")
+        roles_dir = legacy / "roles"
     meta_icons = meta.get("icons") if meta else None
     if not isinstance(meta_icons, dict):
         meta_icons = {}
-    roles_dir = data / "roles"
     assignments: dict[str, Any] = {}
     roles: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -807,6 +865,13 @@ def _is_other_live_named_profile(entry: Path, active: Path) -> bool:
     return not _same_home(entry, active)
 
 
+def _sibling_has_data(home: Path) -> bool:
+    data = home / "plugin-data" / "projects"
+    if _path_kind(data / "projects.db") == "regular":
+        return True
+    return _legacy_sibling_dir(home) is not None
+
+
 def _merge_home(
     assignments: dict[str, Any],
     segments: dict[str, Any],
@@ -814,18 +879,9 @@ def _merge_home(
     home: Path,
     profile_name: str,
 ) -> None:
-    marker = home / "plugin-data" / "projects" / "projects.db"
     try:
-        if marker.is_symlink() or not marker.is_file():
+        if not _sibling_has_data(home):
             return
-    except OSError:
-        logger.debug(
-            "session roles sibling profile skipped: %s",
-            profile_name,
-            exc_info=True,
-        )
-        return
-    try:
         sibling = _read_sibling_state(home)
         _absorb_sibling(assignments, segments, profile_name, sibling)
         profiles[profile_name] = {

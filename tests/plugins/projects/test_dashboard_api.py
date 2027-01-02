@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import importlib.util
+import json
 import sqlite3
+import stat
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from hermes_sdk import CreatedSession
 from persistence.conversation.messages import NewMessage
@@ -362,3 +368,220 @@ def test_follow_up_errors_404_409_503_and_immutable_rows(client, seeded, monkeyp
     assert failed.status_code == 503
     assert failed.json() == {"ok": False, "error": "session_create_failed"}
     assert store.list_threads() == before_threads
+
+
+def _post_request(raw: bytes) -> Request:
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            return {"type": "http.disconnect"}
+        sent = True
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+        },
+        receive,
+    )
+
+
+def test_get_state_and_follow_up_stay_off_the_gateway_event_loop(client, seeded, monkeypatch, api):
+    home = seeded
+
+    async def _async_ok() -> dict[str, str]:
+        await asyncio.sleep(0)
+        return {"stored_session_id": "new-thread-id", "session_id": "ephemeral-id"}
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        seen: list[tuple[int, Path]] = []
+
+        def fake_payload(profile_home: Path):
+            seen.append((threading.get_ident(), profile_home))
+            ready = asyncio.run_coroutine_threadsafe(asyncio.sleep(0, result="ok"), loop)
+            assert ready.result(timeout=2.0) == "ok"
+            return {"threads": [], "workItems": [], "rolesState": {}}
+
+        monkeypatch.setattr(api, "_state_payload", fake_payload)
+        state = await asyncio.wait_for(api.get_state(), timeout=2.0)
+        assert state["threads"] == []
+        assert len(seen) == 1 and seen[0][1] == home
+        assert seen[0][0] != loop_thread
+
+        db = open_profile_persistence(home)
+        try:
+            def fake_create(profile_home, payload):
+                ready = asyncio.run_coroutine_threadsafe(_async_ok(), loop)
+                created = ready.result(timeout=2.0)
+                create_session(db, "new-thread-id")
+                db.sessions.set_title("new-thread-id", payload["title"])
+                return created
+
+            monkeypatch.setattr(api, "gateway_session_create", fake_create)
+            monkeypatch.setattr(api, "broadcast_plugin_event", lambda *_args, **_kwargs: None)
+            response = await asyncio.wait_for(
+                api.follow_up("thread-1", _post_request(b'{"title":"Next step"}')),
+                timeout=2.0,
+            )
+        finally:
+            db.close()
+        assert response.status_code == 201
+        body = json.loads(response.body)
+        assert body["threadSessionId"] == "new-thread-id"
+        assert body["title"] == "Next step"
+
+    asyncio.run(scenario())
+
+
+def test_get_state_on_fresh_profile_creates_no_project_storage(client, tmp_path):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    home = tmp_path / "fresh-profile"
+    home.mkdir()
+    token = set_hermes_home_override(home)
+    try:
+        response = client.get(f"{PREFIX}/state")
+    finally:
+        reset_hermes_home_override(token)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["threads"] == []
+    assert body["workItems"] == []
+    assert body["rolesState"]["assignments"] == {}
+    assert not (home / "plugin-data").exists()
+
+
+def test_get_state_reads_existing_projects_db_without_writing(client, seeded):
+    home = seeded
+    db_path = home / "plugin-data" / "projects" / "projects.db"
+    before_stat = db_path.stat()
+    before_hash = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    before_mtime = before_stat.st_mtime_ns
+    before_mode = stat.S_IMODE(before_stat.st_mode)
+
+    response = client.get(f"{PREFIX}/state")
+
+    assert response.status_code == 200
+    assert response.json()["threads"]
+    after_stat = db_path.stat()
+    assert after_stat.st_mtime_ns == before_mtime
+    assert stat.S_IMODE(after_stat.st_mode) == before_mode
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before_hash
+
+
+def test_get_state_multiprofile_surfaces_unmigrated_sibling_legacy_roles_readonly(
+    client, seeded, monkeypatch
+):
+    home = seeded
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("GATEWAY_MULTIPLEX_PROFILES", raising=False)
+    peer = home / "profiles" / "peer"
+    peer.mkdir(parents=True)
+    (peer / "config.yaml").write_text("{}\n", encoding="utf-8")
+    legacy = peer / "plugin-data" / "session-roles"
+    (legacy / "roles").mkdir(parents=True)
+    (legacy / "assignments.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "assignments": {
+                    "peer-root": {"role": "chief", "source": "explicit", "updated_at": 5}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (legacy / "role-meta.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "icons": {
+                    "chief": {"paths": ["M1 1h4z"], "circles": [], "color": "teal"}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (legacy / "roles" / "chief.md").write_text("Lead the peer.\n", encoding="utf-8")
+    before = {
+        path.relative_to(peer): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in peer.rglob("*")
+        if path.is_file()
+    }
+
+    response = client.get(f"{PREFIX}/state")
+
+    assert response.status_code == 200
+    roles_state = response.json()["rolesState"]
+    assert "peer" in roles_state["profiles"]
+    sibling = roles_state["assignments"]["peer-root"]
+    assert sibling["role"] == "chief"
+    assert sibling["profile"] == "peer"
+    assert sibling["icon"]["color"] == "teal"
+    assert not (peer / "plugin-data" / "projects").exists()
+    after = {
+        path.relative_to(peer): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in peer.rglob("*")
+        if path.is_file()
+    }
+    assert after == before
+
+
+def test_get_state_multiprofile_falls_back_for_unmigrated_sibling_db_readonly(
+    client, seeded, monkeypatch
+):
+    home = seeded
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("GATEWAY_MULTIPLEX_PROFILES", raising=False)
+    peer = home / "profiles" / "peer"
+    peer.mkdir(parents=True)
+    (peer / "config.yaml").write_text("{}\n", encoding="utf-8")
+    peer_db = peer / "plugin-data" / "projects" / "projects.db"
+    ProjectStore(peer_db)
+    legacy = peer / "plugin-data" / "session-roles"
+    (legacy / "roles").mkdir(parents=True)
+    (legacy / "assignments.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "assignments": {
+                    "legacy-root": {"role": "chief", "source": "explicit", "updated_at": 9}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (legacy / "roles" / "chief.md").write_text("Lead the legacy peer.\n", encoding="utf-8")
+    before_hash = hashlib.sha256(peer_db.read_bytes()).hexdigest()
+
+    response = client.get(f"{PREFIX}/state")
+
+    assert response.status_code == 200
+    roles_state = response.json()["rolesState"]
+    assert "peer" in roles_state["profiles"]
+    assert roles_state["assignments"]["legacy-root"]["role"] == "chief"
+    assert roles_state["assignments"]["legacy-root"]["profile"] == "peer"
+    assert hashlib.sha256(peer_db.read_bytes()).hexdigest() == before_hash
+    conn = sqlite3.connect(peer_db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM roles").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_follow_up_rejects_invalid_titles(client, seeded):
+    for title in ("bad\nline", "bad\x7fchar", "bad\tchar", "x" * 201):
+        response = client.post(
+            f"{PREFIX}/threads/thread-1/follow-up", json={"title": title}
+        )
+        assert response.status_code == 400, repr(title)
+        assert response.json() == {"ok": False, "error": "invalid_title"}
