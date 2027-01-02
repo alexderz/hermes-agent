@@ -1,15 +1,15 @@
 /**
  * The `composer.lock` contributor for a settled Projects thread: claims the
  * chat read-only and swaps the composer for one compact bottom bar. Follow up
- * starts a fresh thread on the settlement outcome; the settled thread never
- * reopens. General (the permanent project owner chat) is never a settled thread
- * session, so it is never locked.
+ * asks the backend for a fresh thread on the settlement outcome; the settled
+ * thread never reopens. General (the permanent project owner chat) is never a
+ * settled thread session, so it is never locked.
  */
 
-import { Badge, Button, Codicon, type ComposerLockClaim } from '@hermes/plugin-sdk'
+import { Badge, Button, Codicon, type ComposerLockClaim, useValue } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 
-import { $projectsThreads, followUpFromSettlement, threadBySessionId } from './store'
+import { $projectsFollowUpRequests, $projectsThreads, followUpFromSettlement, threadBySessionId } from './store'
 import type { ProjectsThread } from './types'
 
 // One stable claim per thread object, so re-resolving on an unrelated render
@@ -49,6 +49,10 @@ export function resolveSettledComposerLock(sessionId: null | string): ComposerLo
 }
 
 export function SettledComposerBar({ thread }: { thread: ProjectsThread }): ReactNode {
+  const followUpRequests = useValue($projectsFollowUpRequests)
+  const followUp = followUpRequests[thread.threadSessionId]
+  const pending = Boolean(followUp?.pending)
+
   if (thread.state !== 'settled' || !thread.settlement) {
     return null
   }
@@ -71,14 +75,26 @@ export function SettledComposerBar({ thread }: { thread: ProjectsThread }): Reac
           {thread.suggestedFolder}
         </Badge>
       ) : null}
+      {followUp?.error ? (
+        <span
+          className="min-w-0 flex-1 truncate text-destructive"
+          data-testid="projects-follow-up-error"
+          role="alert"
+          title={followUp.error}
+        >
+          {followUp.error}
+        </span>
+      ) : null}
       <Button
+        aria-busy={pending || undefined}
         className="ml-auto"
-        onClick={() => followUpFromSettlement(thread.threadSessionId)}
+        disabled={pending}
+        onClick={() => void followUpFromSettlement(thread.threadSessionId)}
         size="sm"
         type="button"
         variant="default"
       >
-        Follow up
+        {pending ? 'Following up…' : 'Follow up'}
       </Button>
     </div>
   )

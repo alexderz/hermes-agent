@@ -1,10 +1,14 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import type { GatewayEvent } from '@hermes/shared'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { atom } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { COMPOSER_LOCK_AREA, type ComposerLockProvider } from '@/app/chat/composer/contrib'
+import { emitGatewayEvent } from '@/contrib/events'
 import { createPluginContext } from '@/contrib/plugin'
 import { ContribRender } from '@/contrib/react/boundary'
 import { registry } from '@/contrib/registry'
+import { PROJECT_SESSION_ORDER_AREA } from '@/lib/project-session-order'
 import { SESSION_ROW_AREAS, type SessionRowSlotContribution } from '@/lib/session-row-slots'
 import {
   TRANSCRIPT_MESSAGE_FOOTER_AREA,
@@ -13,13 +17,18 @@ import {
 
 import plugin, { registerProjects } from './plugin'
 import {
+  $projectsFollowUpRequests,
+  $projectsRolesState,
+  $projectsScopeKey,
   $projectsThreads,
+  $projectsWorkItems,
+  followUpFromSettlement,
   openProjectsThread,
   resetProjectsState,
   setProjectsThreads,
   setProjectsWorkItems
 } from './store'
-import type { ProjectsThread, ProjectsWorkItem } from './types'
+import type { ProjectsRolesState, ProjectsThread, ProjectsWorkItem } from './types'
 
 const disposers: Array<() => void> = []
 
@@ -54,12 +63,31 @@ const workItem: ProjectsWorkItem = {
   waitKind: null
 }
 
-function setup() {
-  const openSession = vi.fn()
-  const ctx = createPluginContext('projects', dispose => disposers.push(dispose))
-  const dispose = registerProjects(ctx, { openSession })
+type RestMock = ReturnType<typeof vi.fn>
 
-  return { dispose, openSession }
+function setup(
+  options: {
+    connectionId?: ReturnType<typeof atom<null | string>>
+    gateway?: ReturnType<typeof atom<string>>
+    openSession?: (storedSessionId: string) => Promise<void> | void
+    profile?: ReturnType<typeof atom<string>>
+    rest?: RestMock
+  } = {}
+) {
+  const openSession = options.openSession ?? vi.fn(async (_sessionId: string) => undefined)
+  const base = createPluginContext('projects', dispose => disposers.push(dispose))
+  const ctx = {
+    ...base,
+    ...(options.rest ? { rest: options.rest } : {})
+  }
+  const dispose = registerProjects(ctx as Parameters<typeof registerProjects>[0], {
+    connectionId: options.connectionId,
+    gateway: options.gateway,
+    openSession,
+    profile: options.profile
+  })
+
+  return { dispose, openSession, rest: options.rest }
 }
 
 function areaContribution<T>(area: string, id: string): T {
@@ -90,14 +118,15 @@ describe('Projects plugin registration', () => {
     expect(typeof plugin.register).toBe('function')
   })
 
-  it('registers footer, composer lock and trailing sidebar contributions only', () => {
+  it('registers footer, composer lock, sidebar, role badge and owner-order contributions', () => {
     setup()
 
     expect(registry.getArea(TRANSCRIPT_MESSAGE_FOOTER_AREA).some(c => c.id === 'projects:message-footer')).toBe(true)
     expect(registry.getArea(COMPOSER_LOCK_AREA).some(c => c.id === 'projects:composer-lock')).toBe(true)
     expect(registry.getArea(SESSION_ROW_AREAS.trailing).some(c => c.id === 'projects:sidebar-thread')).toBe(true)
+    expect(registry.getArea(SESSION_ROW_AREAS.lead).some(c => c.id === 'projects:role-badge')).toBe(true)
+    expect(registry.getArea(PROJECT_SESSION_ORDER_AREA).some(c => c.id === 'projects:owner-order')).toBe(true)
     expect(registry.getArea(SESSION_ROW_AREAS.leading).some(c => c.source === 'plugin:projects')).toBe(false)
-    expect(registry.getArea(SESSION_ROW_AREAS.lead).some(c => c.source === 'plugin:projects')).toBe(false)
   })
 
   it('renders no extra DOM while Projects state is empty', () => {
@@ -245,5 +274,183 @@ describe('Projects plugin registration', () => {
     expect(registry.getArea('panes').some(c => c.id === 'projects:panel')).toBe(false)
     expect(registry.getArea('sidebar.nav').some(c => c.id === 'projects:nav')).toBe(false)
     expect($projectsThreads.get()).toHaveLength(1)
+  })
+})
+
+describe('Projects plugin live hydration and follow-up', () => {
+  const rolesState: ProjectsRolesState = {
+    active_segment_to_root: {},
+    assignments: { 'session-1': { invalid_reason: null, role: 'owner', source: 'explicit' } },
+    roles: [{ name: 'owner' }]
+  }
+
+  it('hydrates live Projects state from its REST namespace on activation', async () => {
+    const rest = vi.fn(async () => ({
+      threads: [settledThread],
+      workItems: [workItem],
+      rolesState
+    }))
+
+    setup({ rest })
+
+    expect(rest).toHaveBeenCalledWith('/state', undefined)
+    await waitFor(() => expect($projectsThreads.get()).toEqual([settledThread]))
+    expect($projectsWorkItems.get()).toEqual([workItem])
+    expect($projectsRolesState.get()).toEqual(rolesState)
+    expect($projectsScopeKey.get()).toBe('local::default')
+  })
+
+  it('treats a missing or disabled backend route as an empty state with zero extra DOM', async () => {
+    const rest = vi.fn(async () => {
+      throw new Error('Error invoking remote method \'hermes:api\': Error: 404: {"ok":false,"error":"not_found"}')
+    })
+
+    setup({ rest })
+
+    await waitFor(() => expect(rest).toHaveBeenCalledTimes(1))
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect($projectsThreads.get()).toEqual([])
+    expect($projectsWorkItems.get()).toEqual([])
+    expect($projectsRolesState.get()).toBeNull()
+    expect(registry.getArea('panes').some(c => c.id === 'projects:panel')).toBe(false)
+  })
+
+  it('keeps live state isolated per (connectionId, profile) scope and ignores stale responses', async () => {
+    const profile = atom('default')
+    const connectionId = atom<null | string>(null)
+    const pending: Array<(value: unknown) => void> = []
+    const rest = vi.fn(
+      () =>
+        new Promise(resolve => {
+          pending.push(resolve)
+        })
+    )
+
+    setup({ connectionId, profile, rest })
+    expect($projectsScopeKey.get()).toBe('local::default')
+    expect(rest).toHaveBeenCalledTimes(1)
+
+    profile.set('peer')
+    expect($projectsScopeKey.get()).toBe('local::peer')
+    expect($projectsThreads.get()).toEqual([])
+    expect(rest).toHaveBeenCalledTimes(2)
+
+    const peerThread: ProjectsThread = {
+      ...settledThread,
+      parentSessionId: 'peer-parent',
+      projectId: 'peer-project',
+      threadSessionId: 'peer-thread'
+    }
+
+    await act(async () => {
+      pending[1]({ threads: [peerThread], workItems: [], rolesState })
+    })
+    await waitFor(() => expect($projectsThreads.get()).toEqual([peerThread]))
+
+    // The default-profile response arrives late and must not bleed into peer.
+    await act(async () => {
+      pending[0]({ threads: [settledThread], workItems: [workItem], rolesState: null })
+      await Promise.resolve()
+    })
+    expect($projectsThreads.get()).toEqual([peerThread])
+    expect($projectsWorkItems.get()).toEqual([])
+
+    connectionId.set('remote-1')
+    expect($projectsScopeKey.get()).toBe('remote-1::peer')
+    expect($projectsThreads.get()).toEqual([])
+    expect(rest).toHaveBeenCalledTimes(3)
+  })
+
+  it('refetches on gateway open and on every plugin.projects state event', async () => {
+    const gateway = atom('closed')
+    const rest = vi.fn(async () => ({ threads: [], workItems: [], rolesState: null }))
+
+    setup({ gateway, rest })
+    await waitFor(() => expect(rest).toHaveBeenCalledTimes(1))
+
+    gateway.set('open')
+    await waitFor(() => expect(rest).toHaveBeenCalledTimes(2))
+
+    for (const event of ['threads', 'work', 'assignments', 'roles']) {
+      await act(async () => {
+        emitGatewayEvent({
+          payload: {},
+          type: `plugin.projects.${event}.changed`
+        } as unknown as GatewayEvent)
+      })
+    }
+
+    await waitFor(() => expect(rest).toHaveBeenCalledTimes(6))
+  })
+
+  it('creates a real follow-up thread on the backend, upserts it, and opens its real session', async () => {
+    const backendThread: ProjectsThread = {
+      anchorMessageId: 'outcome-1',
+      messageCount: 0,
+      parentSessionId: 'parent-1',
+      projectId: 'project-1',
+      state: 'open',
+      threadSessionId: 'session-real-1'
+    }
+    const rest = vi.fn(async (path: string) => {
+      if (path === '/state') {
+        return { threads: [settledThread], workItems: [], rolesState: null }
+      }
+
+      if (path === '/threads/settled-1/follow-up') {
+        return backendThread
+      }
+
+      throw new Error(`unexpected path ${path}`)
+    })
+    const openSession = vi.fn(async () => undefined)
+
+    setup({ openSession, rest })
+    await waitFor(() => expect($projectsThreads.get()).toHaveLength(1))
+
+    await act(async () => {
+      expect(await followUpFromSettlement('settled-1')).toBe(true)
+    })
+
+    expect(rest).toHaveBeenCalledWith('/threads/settled-1/follow-up', { method: 'POST', body: {} })
+    expect(openSession).toHaveBeenCalledWith('session-real-1')
+
+    const threads = $projectsThreads.get()
+    const settledSource = threads.find(row => row.threadSessionId === 'settled-1')
+
+    expect(settledSource).toEqual(settledThread)
+    expect(settledSource?.state).toBe('settled')
+    expect(threads.find(row => row.threadSessionId === 'session-real-1')).toEqual(backendThread)
+  })
+
+  it('surfaces a follow-up refusal without opening a fake session or mutating the settled thread', async () => {
+    const rest = vi.fn(async (path: string) => {
+      if (path === '/state') {
+        return { threads: [settledThread], workItems: [], rolesState: null }
+      }
+
+      throw new Error(
+        'Error invoking remote method \'hermes:api\': Error: 503: {"ok":false,"error":"gateway_unavailable"}'
+      )
+    })
+    const openSession = vi.fn(async () => undefined)
+
+    setup({ openSession, rest })
+    await waitFor(() => expect($projectsThreads.get()).toHaveLength(1))
+
+    await act(async () => {
+      expect(await followUpFromSettlement('settled-1')).toBe(false)
+    })
+
+    expect(openSession).not.toHaveBeenCalled()
+    expect($projectsThreads.get()).toEqual([settledThread])
+    expect($projectsFollowUpRequests.get()['settled-1']).toEqual({
+      error: 'Follow up is unavailable while the gateway is offline.',
+      pending: false
+    })
   })
 })

@@ -20,7 +20,13 @@ import { Badge, Button, Codicon, host, useValue } from '@hermes/plugin-sdk'
 import { type ReactNode, useState } from 'react'
 
 import { messageCountLabel } from './message-footer'
-import { $projectsThreads, $projectsWorkItems, followUpFromSettlement, openProjectsThread } from './store'
+import {
+  $projectsFollowUpRequests,
+  $projectsThreads,
+  $projectsWorkItems,
+  followUpFromSettlement,
+  openProjectsThread
+} from './store'
 import type { ProjectsThread, ProjectsWaitKind, ProjectsWorkItem, ProjectsWorkStatus } from './types'
 
 export type ProjectsPanelTab = 'threads' | 'work'
@@ -149,6 +155,9 @@ function WorkRow({ item }: { item: ProjectsWorkItem }): ReactNode {
 }
 
 function ThreadRow({ showProject, thread }: { showProject: boolean; thread: ProjectsThread }): ReactNode {
+  const followUpRequests = useValue($projectsFollowUpRequests)
+  const followUp = followUpRequests[thread.threadSessionId]
+  const followUpPending = Boolean(followUp?.pending)
   const settled = thread.state === 'settled'
   const count = messageCountLabel(thread.messageCount)
   const stateLabel = settled ? 'Settled' : 'Open'
@@ -175,7 +184,16 @@ function ThreadRow({ showProject, thread }: { showProject: boolean; thread: Proj
           </Badge>
           {showProject ? <span className="min-w-0 truncate text-muted-foreground">{thread.projectId}</span> : null}
         </span>
-        {thread.suggestedFolder ? (
+        {followUp?.error ? (
+          <span
+            className="min-w-0 truncate text-destructive"
+            data-testid="projects-follow-up-error"
+            role="alert"
+            title={followUp.error}
+          >
+            {followUp.error}
+          </span>
+        ) : thread.suggestedFolder ? (
           <span
             className="min-w-0 truncate text-muted-foreground"
             data-testid="projects-thread-folder"
@@ -189,13 +207,15 @@ function ThreadRow({ showProject, thread }: { showProject: boolean; thread: Proj
       </button>
       {settled ? (
         <Button
+          aria-busy={followUpPending || undefined}
           data-testid="projects-thread-follow-up"
-          onClick={() => followUpFromSettlement(thread.threadSessionId)}
+          disabled={followUpPending}
+          onClick={() => void followUpFromSettlement(thread.threadSessionId)}
           size="xs"
           type="button"
           variant="secondary"
         >
-          Follow up
+          {followUpPending ? 'Following up…' : 'Follow up'}
         </Button>
       ) : null}
     </li>

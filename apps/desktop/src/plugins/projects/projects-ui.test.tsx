@@ -1,7 +1,8 @@
 import { host } from '@hermes/plugin-sdk'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ProjectsApiError } from './api'
 import { messageCountLabel, ProjectsMessageFooter } from './message-footer'
 import { ProjectsThreadSidebarBadge } from './plugin'
 import { ProjectsPanel, waitLabel, workStatusLabel } from './projects-panel'
@@ -13,7 +14,8 @@ import {
   resetProjectsState,
   setProjectsActions,
   setProjectsThreads,
-  setProjectsWorkItems
+  setProjectsWorkItems,
+  upsertProjectsThread
 } from './store'
 import type { ProjectsThread, ProjectsWorkItem } from './types'
 
@@ -158,13 +160,20 @@ describe('Projects message footer', () => {
     expect(screen.queryByTestId('projects-message-footer')).toBeNull()
   })
 
-  it('renders both the settlement card and a follow-up thread anchored on the outcome message', () => {
+  it('renders both the settlement card and a follow-up thread anchored on the outcome message', async () => {
     const onOpenThread = vi.fn()
-    setProjectsActions({ onOpenThread })
+    const realFollowUp = openThread({ anchorMessageId: 'outcome-2', messageCount: 0, threadSessionId: 'follow-real' })
+    const onFollowUpFromSettlement = vi.fn(async () => {
+      upsertProjectsThread(realFollowUp)
+    })
+    setProjectsActions({ onOpenThread, onFollowUpFromSettlement })
     setProjectsThreads([consequentialThread])
-    const followUp = followUpFromSettlement('settled-2')
 
-    expect(followUp?.anchorMessageId).toBe('outcome-2')
+    await act(async () => {
+      expect(await followUpFromSettlement('settled-2')).toBe(true)
+    })
+
+    expect(realFollowUp.anchorMessageId).toBe('outcome-2')
 
     render(<ProjectsMessageFooter messageId="outcome-2" rowId={3} sessionId="parent-1" />)
 
@@ -174,7 +183,7 @@ describe('Projects message footer', () => {
     expect(button.textContent).toBe('0 messages')
     fireEvent.click(button)
 
-    expect(onOpenThread).toHaveBeenCalledWith(expect.objectContaining({ threadSessionId: followUp?.threadSessionId }))
+    expect(onOpenThread).toHaveBeenCalledWith(expect.objectContaining({ threadSessionId: 'follow-real' }))
   })
 })
 
@@ -214,28 +223,66 @@ describe('Projects settled composer bar', () => {
     expect(screen.getByTestId('projects-settled-composer-bar').querySelector('.codicon-lock')).not.toBeNull()
   })
 
-  it('Follow up starts a new thread on the outcome message and never reopens the settled thread', () => {
-    const onFollowUpFromSettlement = vi.fn()
+  it('Follow up requests a real thread without reopening the settled thread', async () => {
+    const onFollowUpFromSettlement = vi.fn(async (_input: unknown) => undefined)
     setProjectsActions({ onFollowUpFromSettlement })
     setProjectsThreads([settledThread])
 
     render(<SettledComposerBar thread={settledThread} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Follow up' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Follow up' }))
+    })
 
     expect(onFollowUpFromSettlement).toHaveBeenCalledTimes(1)
+    expect(onFollowUpFromSettlement.mock.calls[0]).toHaveLength(1)
     expect(onFollowUpFromSettlement.mock.calls[0][0]).toMatchObject({
       anchorMessageId: 'outcome-1',
       fromThreadId: 'settled-1',
       outcome: settledThread.settlement?.outcome
     })
 
-    const original = $projectsThreads.get().find(thread => thread.threadSessionId === 'settled-1')
-    const fresh = $projectsThreads.get().find(thread => thread.threadSessionId !== 'settled-1')
+    const threads = $projectsThreads.get()
 
-    expect(original?.state).toBe('settled')
-    expect(original?.messageCount).toBe(5)
-    expect(fresh?.state).toBe('open')
-    expect(fresh?.anchorMessageId).toBe('outcome-1')
+    expect(threads).toHaveLength(1)
+    expect(threads[0].state).toBe('settled')
+    expect(threads[0].messageCount).toBe(5)
+  })
+
+  it('disables Follow up while in flight and surfaces an accessible failure without touching the settled thread', async () => {
+    let rejectRequest!: (error: unknown) => void
+    const onFollowUpFromSettlement = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectRequest = reject
+        })
+    )
+    setProjectsActions({ onFollowUpFromSettlement })
+    setProjectsThreads([settledThread])
+
+    render(<SettledComposerBar thread={settledThread} />)
+
+    const button = screen.getByRole('button', { name: 'Follow up' })
+
+    await act(async () => {
+      fireEvent.click(button)
+      fireEvent.click(button)
+    })
+
+    expect(onFollowUpFromSettlement).toHaveBeenCalledTimes(1)
+    expect(button.hasAttribute('disabled')).toBe(true)
+
+    await act(async () => {
+      rejectRequest(new ProjectsApiError(503, 'gateway_unavailable'))
+    })
+
+    await waitFor(() => {
+      const alert = screen.getByTestId('projects-follow-up-error')
+
+      expect(alert.getAttribute('role')).toBe('alert')
+      expect(alert.textContent).toBe('Follow up is unavailable while the gateway is offline.')
+    })
+    expect(screen.getByRole('button', { name: 'Follow up' }).hasAttribute('disabled')).toBe(false)
+    expect($projectsThreads.get()).toEqual([settledThread])
   })
 })
 
@@ -268,8 +315,11 @@ describe('Projects settlement card', () => {
     expect(onOpenThread).toHaveBeenCalledWith(settledThread)
   })
 
-  it('shows a consequential settlement outcome directly with provenance, evidence and Follow up', () => {
-    const onFollowUpFromSettlement = vi.fn()
+  it('shows a consequential settlement outcome directly with provenance, evidence and Follow up', async () => {
+    const realFollowUp = openThread({ anchorMessageId: 'outcome-2', threadSessionId: 'follow-real' })
+    const onFollowUpFromSettlement = vi.fn(async () => {
+      upsertProjectsThread(realFollowUp)
+    })
     setProjectsActions({ onFollowUpFromSettlement })
     setProjectsThreads([consequentialThread])
 
@@ -280,10 +330,13 @@ describe('Projects settlement card', () => {
     expect(screen.getByTestId('projects-settlement-evidence').textContent).toContain('tests/report.txt')
     expect(screen.getByTestId('projects-settlement-evidence').textContent).toContain('build/app.bin')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Follow up' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Follow up' }))
+    })
 
     expect(onFollowUpFromSettlement).toHaveBeenCalledTimes(1)
     expect($projectsThreads.get().find(thread => thread.threadSessionId === 'settled-2')?.state).toBe('settled')
+    expect($projectsThreads.get().find(thread => thread.threadSessionId === 'follow-real')?.state).toBe('open')
     expect($projectsThreads.get()).toHaveLength(2)
   })
 
@@ -553,9 +606,12 @@ describe('Projects panel', () => {
     expect(screen.getAllByTestId('projects-thread-folder').length).toBeGreaterThan(0)
   })
 
-  it('opens a thread and follows up a settled thread from the Threads tab', () => {
+  it('opens a thread and follows up a settled thread from the Threads tab', async () => {
     const onOpenThread = vi.fn()
-    const onFollowUpFromSettlement = vi.fn()
+    const realFollowUp = openThread({ anchorMessageId: 'outcome-1', threadSessionId: 'follow-real' })
+    const onFollowUpFromSettlement = vi.fn(async () => {
+      upsertProjectsThread(realFollowUp)
+    })
     setProjectsActions({ onOpenThread, onFollowUpFromSettlement })
     setProjectsThreads([openThread(), settledThread])
 
@@ -572,7 +628,9 @@ describe('Projects panel', () => {
 
     expect(onOpenThread).toHaveBeenCalledWith(settledThread)
 
-    fireEvent.click(screen.getByTestId('projects-thread-follow-up'))
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('projects-thread-follow-up'))
+    })
 
     expect(onFollowUpFromSettlement).toHaveBeenCalledTimes(1)
     expect($projectsThreads.get().find(thread => thread.threadSessionId === 'settled-1')?.state).toBe('settled')

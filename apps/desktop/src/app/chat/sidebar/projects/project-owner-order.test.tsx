@@ -9,9 +9,8 @@ import { StableNavigateProvider } from '@/app/stable-navigate'
 import { SidebarProvider } from '@/components/ui/sidebar'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
 import { emitGatewayEvent } from '@/contrib/events'
+import { createPluginContext } from '@/contrib/plugin'
 import { registry } from '@/contrib/registry'
-import { loadRuntimePlugin, unloadRuntimePlugin } from '@/contrib/runtime-loader'
-import { routeBlobImportsToDataUrls } from '@/contrib/runtime-loader.test-helpers'
 import type { ProfileInfo, ProjectInfo, SessionInfo } from '@/hermes'
 import {
   partitionPrioritizedEntries,
@@ -22,6 +21,8 @@ import {
 } from '@/lib/project-session-order'
 import { queryClient } from '@/lib/query-client'
 import { flattenSessionsWithBranches } from '@/lib/session-branch-tree'
+import projectsPlugin from '@/plugins/projects/plugin'
+import { resetProjectsState } from '@/plugins/projects/store'
 import {
   $pinnedSessionIds,
   $sidebarShowAllSessions,
@@ -47,7 +48,6 @@ import { $removedSessionIds } from '@/store/session-removal'
 import { $archivedSessions } from '@/store/sidebar-archive'
 import { makeSessionInfo } from '@/test/session-info'
 
-import sessionRolesPluginSource from '../../../../../../../plugins/session-roles/desktop/plugin.js?raw'
 import { ChatSidebar } from '../index'
 import { capAgentChats } from '../portal/agent-chat-cap'
 import { PortalSidebar } from '../portal/portal-sidebar'
@@ -164,6 +164,7 @@ function resetStores() {
   $portalProjectBackendSupport.set({})
   $portalProjectOrderByAgent.set({})
   gatewayRequestMock.mockReset()
+  resetProjectsState()
   refreshProjectTreeMock.mockClear()
   scanAndRecordReposMock.mockClear()
   fetchProjectSessionsMock.mockReset()
@@ -431,12 +432,11 @@ describe('classic project tree helpers before preview caps and on expansion', ()
   })
 })
 
-describe('PortalSidebar project-owner ordering (with real session-roles desktop plugin)', () => {
+describe('PortalSidebar project-owner ordering (with absorbed projects desktop plugin)', () => {
   const disposers: (() => void)[] = []
-  let restoreBlobs: () => void = () => undefined
+  let restMock: ReturnType<typeof vi.fn>
 
   beforeEach(() => {
-    restoreBlobs = routeBlobImportsToDataUrls()
     resetStores()
   })
 
@@ -445,11 +445,20 @@ describe('PortalSidebar project-owner ordering (with real session-roles desktop 
       dispose()
     }
 
-    unloadRuntimePlugin('session-roles')
-    restoreBlobs()
     cleanup()
     resetStores()
   })
+
+  function loadProjectsPlugin() {
+    const base = createPluginContext('projects', dispose => disposers.push(dispose))
+    const ctx = { ...base, rest: restMock as unknown as typeof base.rest }
+
+    projectsPlugin.register(ctx)
+  }
+
+  function statePayload(rolesState: Record<string, unknown>) {
+    return { rolesState, threads: [], workItems: [] }
+  }
 
   it('orders role=owner first above newer & running workers, reacts to async load and set/clear events, and leaves Pinned/loose/projects untouched', async () => {
     const owner = { connectionId: null, profile: 'default' }
@@ -486,14 +495,17 @@ describe('PortalSidebar project-owner ordering (with real session-roles desktop 
     $gatewayState.set('open')
 
     let resolveInitialState!: (value: Record<string, unknown>) => void
-    gatewayRequestMock.mockImplementationOnce(
-      () =>
-        new Promise(resolve => {
+
+    restMock = vi.fn((path: string) => {
+      if (path === '/state') {
+        return new Promise(resolve => {
           resolveInitialState = resolve
         })
-    )
+      }
 
-    await loadRuntimePlugin(sessionRolesPluginSource, 'session-roles/plugin.js')
+      return Promise.reject(new Error(`unexpected path ${path}`))
+    })
+    loadProjectsPlugin()
 
     const { container } = renderPortalSidebar()
 
@@ -506,27 +518,29 @@ describe('PortalSidebar project-owner ordering (with real session-roles desktop 
 
     // Role metadata loads asynchronously -> owner automatically jumps to top above running/newer workers.
     await act(async () => {
-      resolveInitialState({
-        active_segment_to_root: {},
-        assignments: {
-          'alpha-own': { invalid_reason: null, role: 'owner', source: 'explicit' },
-          'alpha-run': { invalid_reason: null, role: 'worker', source: 'explicit' },
-          'loose-own': { invalid_reason: null, role: 'owner', source: 'explicit' },
-          'pin-2': { invalid_reason: null, role: 'owner', source: 'explicit' }
-        },
-        profiles: {
-          default: {
-            active_segment_to_root: {},
-            assignments: {
-              'alpha-own': { invalid_reason: null, role: 'owner', source: 'explicit' },
-              'alpha-run': { invalid_reason: null, role: 'worker', source: 'explicit' },
-              'loose-own': { invalid_reason: null, role: 'owner', source: 'explicit' },
-              'pin-2': { invalid_reason: null, role: 'owner', source: 'explicit' }
+      resolveInitialState(
+        statePayload({
+          active_segment_to_root: {},
+          assignments: {
+            'alpha-own': { invalid_reason: null, role: 'owner', source: 'explicit' },
+            'alpha-run': { invalid_reason: null, role: 'worker', source: 'explicit' },
+            'loose-own': { invalid_reason: null, role: 'owner', source: 'explicit' },
+            'pin-2': { invalid_reason: null, role: 'owner', source: 'explicit' }
+          },
+          profiles: {
+            default: {
+              active_segment_to_root: {},
+              assignments: {
+                'alpha-own': { invalid_reason: null, role: 'owner', source: 'explicit' },
+                'alpha-run': { invalid_reason: null, role: 'worker', source: 'explicit' },
+                'loose-own': { invalid_reason: null, role: 'owner', source: 'explicit' },
+                'pin-2': { invalid_reason: null, role: 'owner', source: 'explicit' }
+              }
             }
-          }
-        },
-        roles: []
-      })
+          },
+          roles: []
+        })
+      )
     })
 
     await waitFor(() => {
@@ -545,29 +559,31 @@ describe('PortalSidebar project-owner ordering (with real session-roles desktop 
       'Alpha'
     ])
 
-    // Live session_role(set): promote a second owner -> both owners stay above non-owners, tie-broken by comparator.
-    gatewayRequestMock.mockResolvedValueOnce({
-      active_segment_to_root: {},
-      assignments: {
-        'alpha-new': { invalid_reason: null, role: 'owner', source: 'explicit' },
-        'alpha-own': { invalid_reason: null, role: 'owner', source: 'explicit' }
-      },
-      profiles: {
-        default: {
-          active_segment_to_root: {},
-          assignments: {
-            'alpha-new': { invalid_reason: null, role: 'owner', source: 'explicit' },
-            'alpha-own': { invalid_reason: null, role: 'owner', source: 'explicit' }
+    // Live assignment change: promote a second owner -> both owners above non-owners, tie-broken by comparator.
+    restMock.mockResolvedValueOnce(
+      statePayload({
+        active_segment_to_root: {},
+        assignments: {
+          'alpha-new': { invalid_reason: null, role: 'owner', source: 'explicit' },
+          'alpha-own': { invalid_reason: null, role: 'owner', source: 'explicit' }
+        },
+        profiles: {
+          default: {
+            active_segment_to_root: {},
+            assignments: {
+              'alpha-new': { invalid_reason: null, role: 'owner', source: 'explicit' },
+              'alpha-own': { invalid_reason: null, role: 'owner', source: 'explicit' }
+            }
           }
-        }
-      },
-      roles: []
-    })
+        },
+        roles: []
+      })
+    )
 
     await act(async () => {
       emitGatewayEvent({
         payload: { conversation_id: 'alpha-new', role: 'owner' },
-        type: 'plugin.session-roles.assignments.changed'
+        type: 'plugin.projects.assignments.changed'
       } as unknown as GatewayEvent)
     })
 
@@ -579,18 +595,20 @@ describe('PortalSidebar project-owner ordering (with real session-roles desktop 
       ])
     })
 
-    // Live session_role(clear): clear all owners -> reverts automatically to normal comparator order.
-    gatewayRequestMock.mockResolvedValueOnce({
-      active_segment_to_root: {},
-      assignments: {},
-      profiles: { default: { active_segment_to_root: {}, assignments: {} } },
-      roles: []
-    })
+    // Live clear: clear all owners -> reverts automatically to normal comparator order.
+    restMock.mockResolvedValueOnce(
+      statePayload({
+        active_segment_to_root: {},
+        assignments: {},
+        profiles: { default: { active_segment_to_root: {}, assignments: {} } },
+        roles: []
+      })
+    )
 
     await act(async () => {
       emitGatewayEvent({
         payload: { conversation_id: 'alpha-own', role: null },
-        type: 'plugin.session-roles.assignments.changed'
+        type: 'plugin.projects.assignments.changed'
       } as unknown as GatewayEvent)
     })
 
@@ -602,8 +620,12 @@ describe('PortalSidebar project-owner ordering (with real session-roles desktop 
       ])
     })
 
-    // Disabling/unloading the plugin removes the contribution cleanly with zero errors.
-    act(() => unloadRuntimePlugin('session-roles'))
+    // Unloading the plugin removes the contribution cleanly with zero errors.
+    act(() => {
+      for (const dispose of disposers.splice(0)) {
+        dispose()
+      }
+    })
     expect(projectSessionTitles(container, 'Alpha')).toEqual([
       'Alpha Worker Running',
       'Alpha Worker Newer',
@@ -638,29 +660,30 @@ describe('PortalSidebar project-owner ordering (with real session-roles desktop 
     ])
     $gatewayState.set('open')
 
-    gatewayRequestMock.mockResolvedValue({
-      active_segment_to_root: {},
-      assignments: {
-        'shared-id': { invalid_reason: null, role: 'worker', source: 'explicit' }
-      },
-      profiles: {
-        default: {
-          active_segment_to_root: {},
-          assignments: {
-            'shared-id': { invalid_reason: null, role: 'worker', source: 'explicit' }
+    restMock = vi.fn(async () =>
+      statePayload({
+        active_segment_to_root: {},
+        assignments: {
+          'shared-id': { invalid_reason: null, role: 'worker', source: 'explicit' }
+        },
+        profiles: {
+          default: {
+            active_segment_to_root: {},
+            assignments: {
+              'shared-id': { invalid_reason: null, role: 'worker', source: 'explicit' }
+            }
+          },
+          peer: {
+            active_segment_to_root: {},
+            assignments: {
+              'shared-id': { invalid_reason: null, role: 'owner', source: 'explicit' }
+            }
           }
         },
-        peer: {
-          active_segment_to_root: {},
-          assignments: {
-            'shared-id': { invalid_reason: null, role: 'owner', source: 'explicit' }
-          }
-        }
-      },
-      roles: []
-    })
-
-    await loadRuntimePlugin(sessionRolesPluginSource, 'session-roles/plugin.js')
+        roles: []
+      })
+    )
+    loadProjectsPlugin()
 
     const { container } = renderPortalSidebar()
 
@@ -672,7 +695,7 @@ describe('PortalSidebar project-owner ordering (with real session-roles desktop 
     expect(projectSessionTitles(container, 'DefaultProj')).toEqual(['Default Newer', 'Default Shared Worker'])
   })
 
-  it('works cleanly when session-roles is disabled (zero registrations)', () => {
+  it('works cleanly when projects is disabled (zero registrations)', () => {
     const owner = { connectionId: null, profile: 'default' }
     upsertPortalProject(owner, { createdAt: 1, id: 'proj-only', name: 'Solo', path: '/work/solo' })
     $portalProjectExpanded.set({ 'proj-only': true })

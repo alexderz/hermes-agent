@@ -77,3 +77,42 @@ export interface ProjectsFollowUpInput {
   parentSessionId: string
   request: string
 }
+
+/** One validated role glyph spec (paths in a 16×16 viewBox plus optional hubs). */
+export interface ProjectsRoleIconSpec {
+  circles?: Array<{ cx: number; cy: number; r: number }>
+  color?: string
+  paths?: string[]
+  source?: string
+  strokeWidth?: number | string
+  stroke_width?: number | string
+}
+
+export interface ProjectsRoleAssignment {
+  icon?: null | ProjectsRoleIconSpec
+  invalid_reason?: null | string
+  profile?: string
+  role?: null | string
+  source?: null | string
+}
+
+export interface ProjectsRoleProfileState {
+  active_segment_to_root: Record<string, string>
+  assignments: Record<string, ProjectsRoleAssignment>
+}
+
+export interface ProjectsRoleRow {
+  icon?: null | ProjectsRoleIconSpec
+  invalid_reason?: null | string
+  name: string
+}
+
+/** Live profile-scoped roles snapshot (assignments, role icons, sibling profiles). */
+export interface ProjectsRolesState {
+  active_segment_to_root: Record<string, string>
+  assignments: Record<string, ProjectsRoleAssignment>
+  icons?: Record<string, ProjectsRoleIconSpec>
+  palette?: Record<string, { icon: string }>
+  profiles?: Record<string, ProjectsRoleProfileState>
+  roles: ProjectsRoleRow[]
+}

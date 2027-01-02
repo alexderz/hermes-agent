@@ -7,10 +7,10 @@
  * chat — the thread itself never transfers.
  */
 
-import { Badge, Button, Codicon, host } from '@hermes/plugin-sdk'
+import { Badge, Button, Codicon, host, useValue } from '@hermes/plugin-sdk'
 import { type ReactNode, useState } from 'react'
 
-import { followUpFromSettlement, openProjectsThread } from './store'
+import { $projectsFollowUpRequests, followUpFromSettlement, openProjectsThread } from './store'
 import type { ProjectsThread, ProjectsThreadHandoff } from './types'
 
 const SAFE_COLOR = /^(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(?:rgb|rgba|hsl|hsla)\(\s*[0-9.%,\s/+-]+\))$/
@@ -214,6 +214,9 @@ export function SettlementCard({
   thread: ProjectsThread
 }): ReactNode {
   const [expanded, setExpanded] = useState(false)
+  const followUpRequests = useValue($projectsFollowUpRequests)
+  const followUp = followUpRequests[thread.threadSessionId]
+  const followUpPending = Boolean(followUp?.pending)
   const settlement = thread.settlement
 
   if (!settlement) {
@@ -297,15 +300,27 @@ export function SettlementCard({
         </ul>
       ) : null}
       {handoff ? <HandoffLink handoff={handoff} onOpenDestination={onOpenDestination} /> : null}
-      <div>
+      <div className="flex flex-wrap items-center gap-2">
         <Button
-          onClick={() => followUpFromSettlement(thread.threadSessionId)}
+          aria-busy={followUpPending || undefined}
+          disabled={followUpPending}
+          onClick={() => void followUpFromSettlement(thread.threadSessionId)}
           size="sm"
           type="button"
           variant="secondary"
         >
-          Follow up
+          {followUpPending ? 'Following up…' : 'Follow up'}
         </Button>
+        {followUp?.error ? (
+          <span
+            className="min-w-0 truncate text-destructive"
+            data-testid="projects-follow-up-error"
+            role="alert"
+            title={followUp.error}
+          >
+            {followUp.error}
+          </span>
+        ) : null}
       </div>
     </div>
   )

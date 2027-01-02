@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ProjectsApiError } from './api'
 import {
+  $projectsFollowUpRequests,
+  $projectsRolesState,
+  $projectsScopeKey,
   $projectsThreads,
   $projectsWorkItems,
+  activateProjectsScope,
+  applyProjectsSnapshot,
+  cachedProjectsSnapshot,
   followUpFromSettlement,
   openProjectsThread,
+  projectsScopeKey,
   resetProjectsState,
   setProjectsActions,
   setProjectsThreads,
@@ -127,19 +135,22 @@ describe('projects store', () => {
     expect(onOpenThread).toHaveBeenCalledWith(settled)
   })
 
-  it('follow-up starts a new open thread anchored on the outcome message and never reopens the settled thread', () => {
-    const onFollowUpFromSettlement = vi.fn()
+  it('follow-up asks the bound action for a real thread and never mints a client-only thread', async () => {
+    const onFollowUpFromSettlement = vi.fn(async () => undefined)
     setProjectsActions({ onFollowUpFromSettlement })
     setProjectsThreads([settled])
 
-    const next = followUpFromSettlement('settled-1', 'Check the release notes')
+    const ok = await followUpFromSettlement('settled-1', 'Check the release notes')
 
-    expect(next).not.toBeNull()
-    expect(next?.state).toBe('open')
-    expect(next?.parentSessionId).toBe('parent-1')
-    expect(next?.projectId).toBe('project-1')
-    expect(next?.anchorMessageId).toBe('outcome-1')
-    expect(next?.threadSessionId).not.toBe('settled-1')
+    expect(ok).toBe(true)
+    expect(onFollowUpFromSettlement).toHaveBeenCalledTimes(1)
+    expect(onFollowUpFromSettlement).toHaveBeenCalledWith({
+      anchorMessageId: 'outcome-1',
+      fromThreadId: 'settled-1',
+      outcome: settled.settlement?.outcome,
+      parentSessionId: 'parent-1',
+      request: 'Check the release notes'
+    })
 
     const threads = $projectsThreads.get()
     const original = threads.find(row => row.threadSessionId === 'settled-1')
@@ -147,21 +158,12 @@ describe('projects store', () => {
     expect(original).toEqual(settled)
     expect(original?.state).toBe('settled')
     expect(original?.messageCount).toBe(5)
-    expect(threads).toHaveLength(2)
-
-    expect(onFollowUpFromSettlement).toHaveBeenCalledWith(
-      {
-        anchorMessageId: 'outcome-1',
-        fromThreadId: 'settled-1',
-        outcome: settled.settlement?.outcome,
-        parentSessionId: 'parent-1',
-        request: 'Check the release notes'
-      },
-      next
-    )
+    expect(threads).toHaveLength(1)
   })
 
-  it('follow-up falls back to the anchor when no outcome message is recorded', () => {
+  it('follow-up falls back to the anchor when no outcome message is recorded', async () => {
+    const onFollowUpFromSettlement = vi.fn(async (_input: unknown) => undefined)
+    setProjectsActions({ onFollowUpFromSettlement })
     setProjectsThreads([
       thread({
         settlement: { consequential: false, outcome: 'Informational', settledAt: '2027-01-01T12:00:00Z' },
@@ -169,22 +171,116 @@ describe('projects store', () => {
       })
     ])
 
-    const next = followUpFromSettlement('thread-1')
+    await followUpFromSettlement('thread-1')
 
-    expect(next?.anchorMessageId).toBe('anchor-1')
+    expect(onFollowUpFromSettlement.mock.calls[0][0]).toMatchObject({
+      anchorMessageId: 'anchor-1',
+      fromThreadId: 'thread-1'
+    })
   })
 
-  it('follow-up refuses open threads and unknown ids', () => {
+  it('follow-up refuses open threads and unknown ids', async () => {
+    const onFollowUpFromSettlement = vi.fn(async () => undefined)
+    setProjectsActions({ onFollowUpFromSettlement })
     setProjectsThreads([thread()])
 
-    expect(followUpFromSettlement('thread-1')).toBeNull()
-    expect(followUpFromSettlement('missing')).toBeNull()
+    expect(await followUpFromSettlement('thread-1')).toBe(false)
+    expect(await followUpFromSettlement('missing')).toBe(false)
+    expect(onFollowUpFromSettlement).not.toHaveBeenCalled()
     expect($projectsThreads.get()).toHaveLength(1)
+  })
+
+  it('follow-up ignores double-submits while a request is in flight', async () => {
+    let resolveRequest!: () => void
+    const onFollowUpFromSettlement = vi.fn(
+      () =>
+        new Promise<void>(resolve => {
+          resolveRequest = resolve
+        })
+    )
+    setProjectsActions({ onFollowUpFromSettlement })
+    setProjectsThreads([settled])
+
+    const first = followUpFromSettlement('settled-1')
+    const second = followUpFromSettlement('settled-1')
+
+    expect($projectsFollowUpRequests.get()['settled-1']).toEqual({ error: null, pending: true })
+    expect(await second).toBe(false)
+    expect(onFollowUpFromSettlement).toHaveBeenCalledTimes(1)
+
+    resolveRequest()
+
+    expect(await first).toBe(true)
+    expect($projectsFollowUpRequests.get()['settled-1']).toEqual({ error: null, pending: false })
+    expect($projectsThreads.get()).toEqual([settled])
+  })
+
+  it('follow-up surfaces a failure without opening or unlocking the settled thread', async () => {
+    const onFollowUpFromSettlement = vi.fn(async () => {
+      throw new ProjectsApiError(503, 'gateway_unavailable')
+    })
+    setProjectsActions({ onFollowUpFromSettlement })
+    setProjectsThreads([settled])
+
+    const ok = await followUpFromSettlement('settled-1')
+
+    expect(ok).toBe(false)
+    expect($projectsFollowUpRequests.get()['settled-1']).toEqual({
+      error: 'Follow up is unavailable while the gateway is offline.',
+      pending: false
+    })
+    expect($projectsThreads.get()).toEqual([settled])
+    expect($projectsThreads.get()[0].state).toBe('settled')
+  })
+
+  it('follow-up reports an unavailable action instead of inventing a thread', async () => {
+    setProjectsThreads([settled])
+
+    expect(await followUpFromSettlement('settled-1')).toBe(false)
+    expect($projectsFollowUpRequests.get()['settled-1']).toEqual({
+      error: 'Follow-up is unavailable.',
+      pending: false
+    })
+    expect($projectsThreads.get()).toEqual([settled])
   })
 
   it('stores work items', () => {
     setProjectsWorkItems([workItem])
 
     expect($projectsWorkItems.get()).toEqual([workItem])
+  })
+
+  it('isolates cached snapshots per (connectionId, profile) scope', () => {
+    const defaultKey = projectsScopeKey(null, 'default')
+    const peerKey = projectsScopeKey('remote-1', 'peer')
+
+    expect(defaultKey).toBe('local::default')
+    expect(peerKey).toBe('remote-1::peer')
+
+    activateProjectsScope(defaultKey)
+    applyProjectsSnapshot(defaultKey, { rolesState: null, threads: [settled], workItems: [workItem] })
+
+    activateProjectsScope(peerKey)
+    expect($projectsThreads.get()).toEqual([])
+    expect($projectsWorkItems.get()).toEqual([])
+    expect($projectsRolesState.get()).toBeNull()
+    expect(cachedProjectsSnapshot(defaultKey)?.threads).toEqual([settled])
+
+    // A late response for a scope that is no longer active updates only its cache.
+    const peerThread = thread({ threadSessionId: 'peer-thread' })
+
+    applyProjectsSnapshot(peerKey, { rolesState: null, threads: [peerThread], workItems: [] })
+    activateProjectsScope(defaultKey)
+
+    expect($projectsScopeKey.get()).toBe(defaultKey)
+    expect($projectsThreads.get()).toEqual([settled])
+    expect($projectsWorkItems.get()).toEqual([workItem])
+
+    const stalePeerThread = thread({ threadSessionId: 'stale-peer-thread' })
+
+    applyProjectsSnapshot(peerKey, { rolesState: null, threads: [stalePeerThread], workItems: [] })
+
+    expect($projectsThreads.get()).toEqual([settled])
+    expect(cachedProjectsSnapshot(peerKey)?.threads).toEqual([stalePeerThread])
   })
 })
